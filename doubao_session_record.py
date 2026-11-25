@@ -679,6 +679,32 @@ def _doubao_confirm_row(raw: str) -> Optional[Tuple[bool, str]]:
     return cursor, text
 
 
+def _doubao_is_stop_label(label: str) -> bool:
+    """True for the card row that rejects AND stops the whole turn.
+
+    `Reject and stop` / `拒绝并停止` is the CLI's `reject_and_stop` decision: it ends the run instead
+    of only denying this one command, which is what a cancel-before-kill needs.
+    """
+    low = _doubao_clean_label(label).lower()
+    return low.startswith(("reject and stop", "deny and stop")) or any(
+        token in low for token in ("拒绝并停止", "拒绝并终止")
+    )
+
+
+def doubao_stop_row_index(parsed: Optional[Dict[str, Any]]) -> Optional[int]:
+    """1-based row index of the card's `Reject and stop` option, or None.
+
+    Pure: the caller decides what a card without that row means (the CLI's own `Esc stop`). A card
+    that only offers `Reject` is NOT this row -- rejecting one command leaves the turn running.
+    """
+    if not isinstance(parsed, dict):
+        return None
+    for index, label in enumerate(parsed.get("options") or []):
+        if _doubao_is_stop_label(label):
+            return index + 1
+    return None
+
+
 def classify_doubao_option(label: str) -> str:
     """approve_once | approve_session | persist | deny | deny_feedback | submit for one label.
 
@@ -690,11 +716,9 @@ def classify_doubao_option(label: str) -> str:
     reported so the responder can refuse it, never folded into a session approval. An unknown label
     is a deny, never an approval.
     """
-    low = _doubao_clean_label(label).lower()
-    if low.startswith(("reject and stop", "deny and stop")) or any(
-        token in low for token in ("拒绝并停止", "拒绝并终止")
-    ):
+    if _doubao_is_stop_label(label):
         return "deny_feedback"
+    low = _doubao_clean_label(label).lower()
     if any(token in low for token in _DOUBAO_NEGATION_TOKENS) or low.startswith(
         ("reject", "deny", "cancel", "skip", "no")
     ):
