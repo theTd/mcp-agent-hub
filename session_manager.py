@@ -16,7 +16,7 @@ import time
 import uuid
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 # §5.1: the hub's one terminal core. The wrapper turns a missing build into the build command, and
 # there is no Python PTY or parser behind it after step 3b.
@@ -61,6 +61,7 @@ from doubao_session_record import (
     doubao_card_submitting,
     doubao_data_root,
     doubao_has_idle_composer,
+    doubao_stop_row_index,
     export_doubao_session,
     extract_doubao_screen_reply,
     find_doubao_session_by_marker,
@@ -934,6 +935,65 @@ DOUBAO_SUBMITTING_INJECTION_MODES = frozenset({
 # P0-2: how long `close_session` waits for a cancelled recovery to unwind out of the resume lock.
 # A cancelled task releases it at its next await, so this is a backstop, never a normal wait.
 CLOSE_RESUME_LOCK_WAIT_SEC = 5.0
+# Cancel-before-kill (a user/parent terminate). Doubao runs with `JobPolicy::ClientOnly`, so killing
+# the TUI spares `doubao.exe --type=service` -- and the cloud turn the client started keeps running
+# in the background, executing local tools through that surviving daemon. Its next `ask_risky`
+# permission prompt then waits inside Doubao for an approval no TUI is left to give. So one cancel
+# action goes out first: Enter on the card's own `Reject and stop` row when there is one, else a
+# lone Esc (`S.stop()`). Never `Ctrl+C`: two presses quit the CLI and one clears drafts.
+DOUBAO_CANCEL_CLAIM_TIMEOUT_SEC = 0.75
+# A lone `\x1b` must not merge into an escape sequence: the CLI's 30 ms sequence timer turns any
+# byte arriving within it into one key, so every cancel keystroke is spaced this far apart.
+DOUBAO_CANCEL_KEY_GAP_SEC = 0.05
+# How long the first cancel action gets to prove itself (`esc to interrupt` row gone, no card).
+DOUBAO_CANCEL_SETTLE_SEC = 2.5
+# The one allowed escalation's settle window (a `stop_failed` row, or a card drawn mid-cancel).
+DOUBAO_CANCEL_ESCALATE_SETTLE_SEC = 1.5
+DOUBAO_CANCEL_POLL_SEC = 0.10
+# Cancel actions per terminate: the primary one plus at most one escalation.
+DOUBAO_CANCEL_MAX_KEYS = 2
+# The hard ceiling around the whole helper: the kill runs after it whatever the CLI does.
+DOUBAO_CANCEL_TOTAL_MAX_SEC = 4.5
+# The CLI's own receipt for a cloud stop it could not carry out; the busy row may already be gone.
+# The row is drawn with a leading TUI status glyph (`✗ stop_failed: …`), so any non-word run is
+# skipped -- but the match stays anchored to the line start, so prose quoting `stop_failed:` is
+# never a receipt (a transcript row says "…: stop_failed:" or "the stop_failed row appears").
+DOUBAO_CANCEL_FAILED_RE = re.compile(r"(?m)^\s*[^\w\r\n]*\s*stop_failed\s*:")
+
+
+def _doubao_bottom_is_busy(screen_text: str) -> bool:
+    """True when the bottom rows of a Doubao screen still carry a turn-in-progress marker.
+
+    A busy marker is only drawn near the composer, and `Processing` only as a status row with a
+    leading glyph; a transcript row that merely quotes it must not read as work in progress. One
+    predicate for the turn watcher and the terminate cancel, so "busy" cannot mean two things.
+    """
+    rows = str(screen_text or "").splitlines()[-12:]
+    return any(DOUBAO_TURN_BUSY_RE.search(row) for row in rows)
+
+
+# What the lifecycle event and the log line say about a pre-kill cloud cancel, per state.
+_DOUBAO_CANCEL_STATE_TEXT = {
+    "stopped": "已停止云端任务",
+    "failed": "云端任务停止失败",
+    "timeout": "云端任务未在预算内停下",
+    "not_sent": "取消按键未能发出",
+    "process_exited": "进程在取消确认前已退出",
+    "error": "取消过程异常",
+}
+
+
+def doubao_cancel_content(result: Dict[str, Any]) -> str:
+    """One line naming what the pre-kill cancel did (state, the keys sent and the evidence)."""
+    state = str(result.get("state") or "not_needed")
+    keys = "+".join(str(key) for key in (result.get("keys") or [])) or "无按键"
+    evidence = str(result.get("evidence") or "").strip()
+    label = _DOUBAO_CANCEL_STATE_TEXT.get(state, "无需取消")
+    parts = [keys]
+    if evidence:
+        parts.append(evidence)
+    parts.append(f"{int(result.get('elapsed_ms') or 0)}ms")
+    return f"豆包{label}（{'，'.join(parts)}）"
 
 
 class DoubaoRecoveryAborted(Exception):
@@ -3410,16 +3470,26 @@ class AgentSession:
             return bool(self._alive)
         return self.status in ("running", "waiting_parent")
 
-    async def terminate(self) -> bool:
+    async def terminate(
+        self, before_kill: Optional[Callable[["AgentSession"], Awaitable[Any]]] = None
+    ) -> bool:
         """Closes the session. An ended session keeps its own final status (B9); only a live one becomes terminated.
 
         Returns True when this call really terminated a live process. The core's `kill` blocks its
         caller for its grace (up to `KILL_GRACE_MS`), so it runs off the loop.
+
+        `before_kill` is the last chance to talk to the CLI before its process goes: the Doubao
+        engine uses it to cancel the cloud turn the TUI client owns (see `_cancel_doubao_turn`).
+        The terminate state is already written when it runs, so a turn watcher cannot finish or
+        re-open the turn while its keys are in flight; a failing hook never stops the kill, and
+        neither does a cancellation of this very call (see below). Only a session that was alive
+        runs it -- an ended session has nothing left to talk to, as the docstring always said.
         """
         was_alive = self.is_process_alive()
         self.ended_at = time.time()
         # r3-kimi 4/7: the same 80-row snapshot as the death path, in a worker: `_close_session`
-        # awaits this on the loop, and the read waits on the core like any other.
+        # awaits this on the loop, and the read waits on the core like any other. Before
+        # `before_kill`, so `final_response` is the turn's text, never the cancel's own screen.
         await self._snapshot_final_response_async()
         if was_alive:
             # R14: a live process always ends as terminated, even when telemetry had already marked it
@@ -3428,11 +3498,41 @@ class AgentSession:
             self.status = "terminated"
             self.end_reason = "terminated"
             self.current_activity = "Terminated by parent/user"
-        if was_alive and (self.has_process or self._alive):
-            # A text session has no pid, but the core still holds its entry: the kill publishes the
-            # death record `retire` waits for and ends the ring with the session.
-            await asyncio.to_thread(self.kill, KILL_GRACE_MS)
-        if was_alive:
+            killed = False
+
+            async def kill_once() -> None:
+                """The one kill this terminate owes: off the loop (its grace blocks), never twice."""
+                nonlocal killed
+                if killed:
+                    return
+                killed = True
+                await asyncio.to_thread(self.kill, KILL_GRACE_MS)
+
+            if before_kill is not None:
+                try:
+                    await before_kill(self)
+                except asyncio.CancelledError:
+                    # The caller is gone (a console close cancelled mid-cancel), yet the TUI is
+                    # still live and this session is already marked terminated: skipping the kill
+                    # would leak a process no death record ever reaps or archives. So the kill runs
+                    # anyway -- shielded, so a second cancellation cannot abort it -- and only then
+                    # is the cancellation re-raised.
+                    try:
+                        await asyncio.shield(asyncio.ensure_future(kill_once()))
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        logger.exception(
+                            "[%s] the kill after a cancelled pre-kill hook failed", self.session_id
+                        )
+                    raise
+                except Exception:
+                    # The cloud turn may survive this; a session that cannot be closed is far worse.
+                    logger.exception("[%s] pre-kill hook failed; the kill runs anyway", self.session_id)
+            if self.has_process or self._alive:
+                # A text session has no pid, but the core still holds its entry: the kill publishes the
+                # death record `retire` waits for and ends the ring with the session.
+                await kill_once()
             return True
         # The process had already ended: keep its real final status and activity untouched.
         return False
@@ -3620,6 +3720,9 @@ class HubSessionManager:
         self._recovery_tasks: Dict[str, asyncio.Task] = {}
         self._doubao_recovery: Dict[str, Dict[str, Any]] = {}
         self._recovery_frozen: bool = False
+        # The session ids whose pre-kill cloud cancel is running right now: a second close for the
+        # same id (a console close racing a parent terminate) must not type a second cancel.
+        self._doubao_cancel_inflight: Set[str] = set()
         # One hub-wide gate: N Doubao sessions that lost the shared service at once must not start
         # N CLIs against it; the gate serializes them and lets the followers wait for it.
         self.doubao_service_gate = DoubaoServiceGate.from_env()
@@ -8144,7 +8247,8 @@ class HubSessionManager:
         K5: `source` says who did it -- "console" (the 总控台 pane) or "mcp" (the parent agent through
         terminate_subagent), because the event text used to claim the user did it even when the parent
         had. "auto_cleanup" identifies the Hub's completed-session timeout.
-        Returns {"found": bool, "was_alive": bool, "status": str}.
+        Returns {"found": bool, "was_alive": bool, "status": str}, plus an additive "doubao_cancel"
+        diagnostic for a Doubao session (the pre-kill cloud cancel's outcome).
         """
         # Doubao auto-recovery runs in its own task; a close must end it first, or the recovery would
         # spawn a CLI for a session the user is closing. Not a terminate message: the close writes
@@ -8162,9 +8266,35 @@ class HubSessionManager:
         # takes the death path's worker snapshot first (the same reads the stop's `snapshot_all`
         # makes), so the archive writes every field without touching the core on the loop.
         archive_snapshot = await sess._death_snapshot_async()
-        terminated = await sess.terminate()
+        # Doubao runs with `JobPolicy::ClientOnly`: the kill spares the shared service, so the cloud
+        # turn this TUI client owns would keep running (and stall on its next permission prompt with
+        # no TUI attached). This close is the one place that cancels it first; a resume's
+        # predecessor, a planned stop, the link-loss watchdog and a cancelled recovery all kill
+        # without it by design.
+        doubao_cancel: Dict[str, Any] = {}
+        before_kill = None
+        if (sess.engine or "").strip().lower() == "doubao":
+            async def _cancel_cloud_turn(one: AgentSession) -> None:
+                doubao_cancel.update(await self._cancel_doubao_turn(one))
+            before_kill = _cancel_cloud_turn
+        terminated = await sess.terminate(before_kill=before_kill)
         if terminated:
             sess.end_reason = "terminated"
+        cancel_state = str(doubao_cancel.get("state") or "")
+        if cancel_state and cancel_state != "not_needed":
+            logger.info("[%s] doubao cloud turn cancel: %s", session_id, doubao_cancel)
+            try:
+                await self.record_worker_event(
+                    session_id,
+                    {
+                        "type": "doubao_cloud_cancel",
+                        "category": "lifecycle",
+                        "status": f"doubao_cloud_cancel:{cancel_state}",
+                        "content": doubao_cancel_content(doubao_cancel),
+                    },
+                )
+            except Exception:
+                logger.exception("[%s] recording the cloud cancel event failed", session_id)
         if was_recovering and not terminated:
             # The session being recovered has no process any more; the user still ended it, so its
             # row says terminated and the parent gets the one terminated event a terminate owes it
@@ -8225,7 +8355,11 @@ class HubSessionManager:
             )
         # The id is closed for good: its recovery policy state (budget, crash context) has no reader.
         self._doubao_recovery.pop(session_id, None)
-        return {"found": True, "was_alive": bool(was_alive), "status": sess.status}
+        result = {"found": True, "was_alive": bool(was_alive), "status": sess.status}
+        if doubao_cancel:
+            # Additive diagnostic only: the MCP tool's own response schema is untouched.
+            result["doubao_cancel"] = doubao_cancel
+        return result
 
     def _restart_live_snapshot(self) -> Dict[str, Dict[str, str]]:
         """The sessions a stop would cut off right now, with the status each really has.
@@ -10037,6 +10171,272 @@ class HubSessionManager:
             raise ValueError("豆包卡片光标未能移动到目标选项；已中止发送回车以防误操作")
         return parsed
 
+    @staticmethod
+    def _doubao_approval_in_flight(sess: AgentSession) -> bool:
+        """True when the open card already has an answer in flight (`APPROVAL_ANSWERED_STATES`).
+
+        A second decision on such a card would race the first one, so the cancel leaves it alone
+        and falls back to the footer's own Esc.
+        """
+        inter = getattr(sess, "pending_interaction", None)
+        meta = inter.get("metadata") if isinstance(inter, dict) else None
+        return isinstance(meta, dict) and str(meta.get("response_state") or "") in APPROVAL_ANSWERED_STATES
+
+    async def _read_doubao_screen_off_loop(self, sess: AgentSession) -> str:
+        """The visible screen for the cancel, read in a worker (the core call must not hold the loop)."""
+        try:
+            reply = await asyncio.to_thread(
+                sess.read_screen, max(38, int(getattr(sess, "rows", 38) or 38))
+            )
+        except Exception:
+            logger.exception("[%s] doubao cancel: screen read failed", sess.session_id)
+            return ""
+        return str(getattr(reply, "text", "") or "")
+
+    async def _write_doubao_cancel_key(self, sess: AgentSession, key: str) -> bool:
+        """One keystroke, written in a worker; False when the core's queue refused it (nothing sent)."""
+        try:
+            return bool(await asyncio.to_thread(sess.write_input, key))
+        except Exception:
+            logger.exception("[%s] doubao cancel: writing %r failed", sess.session_id, key)
+            return False
+
+    async def _doubao_cancel_card_action(
+        self, sess: AgentSession, card: Dict[str, Any], stop_idx: int, result: Dict[str, Any]
+    ) -> str:
+        """Move Ink's cursor onto `Reject and stop` and press Enter: "sent" / "failed" / "skip".
+
+        Ink drops every key pressed within 400 ms of painting a card, so the guard runs first, and
+        the card is asked again after it: an approval answer claimed *during* the guard is a card
+        this cancel must leave alone. "skip" means nothing went out (the card closed, an answer was
+        claimed, or the cursor could not be proved to be on the row): the caller's lone Esc is then
+        the CLI's own `Esc stop`. A blind Enter is never sent -- row 1 of a confirmation card is
+        `Allow once`.
+        """
+        await asyncio.sleep(DOUBAO_PROMPT_KEY_GUARD_SEC)
+        if self._doubao_approval_in_flight(sess):
+            # An answer was claimed while the guard ran: this cancel must not race it, and the
+            # caller's own Esc (the CLI's `S.stop()`) is the action that stops the turn.
+            logger.info("[%s] doubao cancel: an approval answer was claimed during the guard; Esc instead",
+                        sess.session_id)
+            return "skip"
+        try:
+            await self._navigate_doubao_cursor(sess, str(card.get("signature") or ""), stop_idx)
+        except Exception as exc:
+            logger.info("[%s] doubao cancel: cursor not proved on the stop row (%s); Esc instead",
+                        sess.session_id, exc)
+            return "skip"
+        await asyncio.sleep(DOUBAO_CANCEL_KEY_GAP_SEC)
+        if not await self._write_doubao_cancel_key(sess, "\r"):
+            return "failed"
+        result["keys"].append("enter")
+        result["evidence"] = f"reject_and_stop_row_{stop_idx}"
+        return "sent"
+
+    async def _doubao_cancel_esc_action(
+        self, sess: AgentSession, result: Dict[str, Any]
+    ) -> str:
+        """A lone `\\x1b` (the CLI's `S.stop()`), spaced on both sides: "sent" / "failed".
+
+        Lone, because any byte within the CLI's 30 ms sequence timer would merge it into an escape
+        sequence, and never `\\x03`: two Ctrl+C presses quit the CLI and one clears drafts.
+        """
+        await asyncio.sleep(DOUBAO_CANCEL_KEY_GAP_SEC)
+        if not await self._write_doubao_cancel_key(sess, "\x1b"):
+            return "failed"
+        result["keys"].append("esc")
+        await asyncio.sleep(DOUBAO_CANCEL_KEY_GAP_SEC)
+        return "sent"
+
+    async def _await_doubao_cancel_settled(
+        self, sess: AgentSession, budget: float, had_card: bool, failed_baseline: int
+    ) -> Tuple[str, str]:
+        """Poll the screen until the turn is provably gone.
+
+        Returns ("stopped"|"failed"|"process_exited"|"busy"|"card", evidence).
+
+        The CLI's own receipt wins over every other signal: a `stop_failed: …` row means the cloud
+        stop did not happen even when the `esc to interrupt` row is already gone. Only a receipt
+        newer than `failed_baseline` (the count on the screen this action was decided on) counts:
+        a row already there -- or one an earlier attempt drew -- proves nothing about this one and
+        must not fail the attempt on its first tick.
+        """
+        deadline = time.monotonic() + max(0.0, float(budget))
+        baseline = max(0, int(failed_baseline))
+        state = "busy"
+        while True:
+            screen = await self._read_doubao_screen_off_loop(sess)
+            if not sess.is_process_alive():
+                # Honest: a dead local TUI does not prove the cloud turn it started has stopped.
+                return "process_exited", "process_exited"
+            if len(DOUBAO_CANCEL_FAILED_RE.findall(screen or "")) > baseline:
+                return "failed", "stop_failed"
+            if str(screen or "").strip():
+                card = parse_doubao_prompt(screen)
+                busy = _doubao_bottom_is_busy(screen)
+                if card is None and not busy:
+                    return "stopped", "card_closed" if had_card else "busy_row_gone"
+                state = "card" if card is not None else "busy"
+            if time.monotonic() >= deadline:
+                return state, "still_busy" if state == "busy" else "card_open"
+            await asyncio.sleep(DOUBAO_CANCEL_POLL_SEC)
+
+    async def _run_doubao_cancel(self, sess: AgentSession, result: Dict[str, Any]) -> None:
+        """The cancel itself (see `_cancel_doubao_turn`): read, act once, verify, escalate once."""
+        screen = await self._read_doubao_screen_off_loop(sess)
+        if not sess.is_process_alive():
+            # It died between the caller's own check and this read: nothing was sent, and the
+            # cloud turn it may have owned is no longer provable from here.
+            result["state"], result["evidence"] = "process_exited", "process_exited"
+            return
+        if not screen.strip():
+            result["evidence"] = "no_screen"
+            return
+        card = parse_doubao_prompt(screen)
+        busy = _doubao_bottom_is_busy(screen)
+        if card is None and not busy:
+            # Idle: the parent/user ended a session that is not working on anything.
+            result["evidence"] = "idle"
+            return
+        answered = self._doubao_approval_in_flight(sess)
+        stop_idx = None if answered else doubao_stop_row_index(card)
+        # The receipt baseline is the screen this action is decided on: only a `stop_failed:` row
+        # that appears AFTER the key proves anything about this attempt.
+        failed_baseline = len(DOUBAO_CANCEL_FAILED_RE.findall(screen))
+        if stop_idx is not None:
+            verdict = await self._doubao_cancel_card_action(sess, card, stop_idx, result)
+            if verdict == "failed":
+                result["state"] = "not_sent"
+                result["evidence"] = "write_refused"
+                return
+        if not result["keys"]:
+            # No usable stop row (or a response is already in flight): the footer's own Esc.
+            if card is not None and answered:
+                result["evidence"] = "approval_in_flight_esc"
+            verdict = await self._doubao_cancel_esc_action(sess, result)
+            if verdict == "failed":
+                result["state"] = "not_sent"
+                result["evidence"] = "write_refused"
+                return
+        had_card = card is not None
+        state, evidence = await self._await_doubao_cancel_settled(
+            sess, DOUBAO_CANCEL_SETTLE_SEC, had_card, failed_baseline
+        )
+        if state == "stopped":
+            result["state"], result["evidence"] = "stopped", evidence
+            return
+        if state == "process_exited":
+            # Nothing is left to escalate into, and the turn's fate is unknown: never "stopped".
+            result["state"], result["evidence"] = "process_exited", evidence
+            return
+        if len(result["keys"]) >= DOUBAO_CANCEL_MAX_KEYS:
+            result["state"] = "failed" if state == "failed" else "timeout"
+            result["evidence"] = evidence
+            return
+        # One escalation: a card drawn while the first Esc was in flight gets its own stop row,
+        # otherwise one more lone Esc. Never a second Enter on the same signature.
+        screen = await self._read_doubao_screen_off_loop(sess)
+        if not sess.is_process_alive():
+            result["state"], result["evidence"] = "process_exited", "process_exited"
+            return
+        card_now = parse_doubao_prompt(screen)
+        stop_now = None
+        if card_now is not None and "enter" not in result["keys"] \
+                and not self._doubao_approval_in_flight(sess):
+            stop_now = doubao_stop_row_index(card_now)
+        failed_baseline = len(DOUBAO_CANCEL_FAILED_RE.findall(screen))
+        if stop_now is not None:
+            verdict = await self._doubao_cancel_card_action(sess, card_now, stop_now, result)
+            if verdict == "skip":
+                # Only "nothing went out" falls back to Esc; a refused write is not retried blind.
+                verdict = await self._doubao_cancel_esc_action(sess, result)
+        else:
+            verdict = await self._doubao_cancel_esc_action(sess, result)
+        if verdict == "failed":
+            # The primary action already put a key out: "nothing was sent" would be a lie, so the
+            # state the first attempt earned is kept and only the evidence names this failure.
+            result["state"] = "failed" if state == "failed" else "timeout"
+            result["evidence"] = "escalation_write_refused"
+            return
+        state, evidence = await self._await_doubao_cancel_settled(
+            sess, DOUBAO_CANCEL_ESCALATE_SETTLE_SEC, had_card or card_now is not None,
+            failed_baseline,
+        )
+        if state == "stopped":
+            result["state"], result["evidence"] = "stopped", evidence
+        elif state == "process_exited":
+            # The TUI died while the escalation was settling: the cloud turn is still unproven.
+            result["state"], result["evidence"] = "process_exited", evidence
+        elif state == "failed":
+            result["state"], result["evidence"] = "failed", evidence
+        else:
+            # Still busy, or a card is still open, after the whole budget: the turn did not stop.
+            result["state"], result["evidence"] = "timeout", evidence
+
+    async def _cancel_doubao_turn(self, sess: AgentSession) -> Dict[str, Any]:
+        """Interrupt the cloud turn a Doubao TUI client owns, before that client is killed.
+
+        Why this exists: the Doubao CLI runs under `JobPolicy::ClientOnly`, so `kill` spares the
+        shared `doubao.exe --type=service` daemon. The agent loop itself runs in the cloud and
+        reaches local tools through that daemon, so the turn outlives the TUI -- and its next
+        `ask_risky` permission card then waits inside Doubao for an approval no TUI is left to
+        give. One cancel action goes out first; the caller kills afterwards, whatever happens here.
+
+        The action: Enter on the card's own `Reject and stop` row (server-side
+        `decide({decision: "reject_and_stop"})`, which also stops a turn whose `activeTurn` is
+        already absent, e.g. a resumed stale card), else a lone `\\x1b` (`S.stop()`); at most one
+        escalation, at most `DOUBAO_CANCEL_MAX_KEYS` actions, and `DOUBAO_CANCEL_TOTAL_MAX_SEC` caps
+        the whole call. An idle session gets zero keystrokes.
+
+        Returns `{"state", "keys", "elapsed_ms", "evidence"}`; `state` is `not_needed` (nothing to
+        cancel, zero keys), `stopped` (the CLI proved the turn gone), `failed` (the CLI's
+        `stop_failed` receipt), `timeout`, `process_exited` (the TUI died before the stop could be
+        proved -- never read as `stopped`), `not_sent` (nothing was written) or `error`.
+        """
+        started = time.monotonic()
+        result: Dict[str, Any] = {"state": "not_needed", "keys": [], "evidence": "", "elapsed_ms": 0}
+
+        def finish() -> Dict[str, Any]:
+            result["elapsed_ms"] = int(round((time.monotonic() - started) * 1000))
+            return result
+
+        if (sess.engine or "").strip().lower() != "doubao":
+            result["evidence"] = "not_doubao"
+            return finish()
+        if not (sess.has_process and sess.is_process_alive()):
+            # A recovery that already lost its process has no cloud turn left to stop.
+            result["evidence"] = "no_process"
+            return finish()
+        session_id = str(sess.session_id or "")
+        if session_id in self._doubao_cancel_inflight:
+            result["evidence"] = "reentry"
+            return finish()
+        self._doubao_cancel_inflight.add(session_id)
+        claim = self._tui_writer_queue(sess).claim("cancel")
+        try:
+            # One ceiling around the whole helper, the writer wait included: the claim timeout
+            # bounds the wait itself, and the total cap bounds claim + cancel together.
+            async with asyncio.timeout(DOUBAO_CANCEL_TOTAL_MAX_SEC):
+                try:
+                    await asyncio.wait_for(claim.wait_turn(), DOUBAO_CANCEL_CLAIM_TIMEOUT_SEC)
+                except asyncio.TimeoutError:
+                    # Another writer is typing startup text or a message: no key may interleave it.
+                    result["state"] = "not_sent"
+                    result["evidence"] = "writer_busy"
+                    return finish()
+                await self._run_doubao_cancel(sess, result)
+        except (asyncio.TimeoutError, TimeoutError):
+            result["state"] = "timeout"
+            result["evidence"] = "total_budget"
+        except Exception:
+            logger.exception("[%s] doubao cancel failed; the kill runs anyway", session_id)
+            result["state"] = "error"
+            result["evidence"] = "exception"
+        finally:
+            claim.release()
+            self._doubao_cancel_inflight.discard(session_id)
+        return finish()
+
     async def _doubao_await_clear(
         self, sess: AgentSession, inter: Dict[str, Any], timeout: float = 0.6
     ) -> bool:
@@ -11141,7 +11541,12 @@ class HubSessionManager:
                         marks=marks,
                         typed_len=len(clean),
                     )
-                    if state == "confirmed":
+                    if state == "aborted":
+                        # The session is being closed: this message is not typed again (no extra
+                        # Enter), and the claim it holds goes back for the pre-kill cancel.
+                        result = {"ok": False, "reason": "session_terminated", "attempts": 1,
+                                  "label": "失败"}
+                    elif state == "confirmed":
                         result = {
                             "ok": True,
                             "reason": reason,
@@ -14085,8 +14490,7 @@ class HubSessionManager:
                 # A busy marker is only drawn near the composer, and `Processing` only as a
                 # status row with a leading glyph; a transcript row that merely quotes it must
                 # not hold the turn open.
-                bottom_rows = screen_text.splitlines()[-12:]
-                busy = any(DOUBAO_TURN_BUSY_RE.search(row) for row in bottom_rows)
+                busy = _doubao_bottom_is_busy(screen_text)
                 input_line = self._tui_input_line(screen_text, "doubao")
                 composer_idle = input_line is not None and input_line.strip() in (
                     "", DOUBAO_COMPOSER_PLACEHOLDER
@@ -15007,6 +15411,9 @@ class HubSessionManager:
         ("unsubmitted", reason) only when the text is POSITIVELY still on the located input row.
         ("unknown", reason) when nothing decides it yet. D3 then lets the caller press Enter once
         more, but only with no known trust/update dialog on screen (see _submit_text_to_tui).
+        ("aborted", "session_terminated") the moment `terminated_by_user` is set: this wait holds
+        the session's TuiWriterQueue claim, and a close/terminate needs that writer to send its
+        pre-kill cancel, so the wait gives it back at once instead of spending its evidence window.
         `marks` holds what was there before the Enter (_tui_submit_marks); the last screen read is
         written back into it, as the next Enter's starting point.
         K7 (fix 9d): `typed_len` lets codex's "[Pasted Content N chars]" row count as the text
@@ -15029,6 +15436,8 @@ class HubSessionManager:
             # Supported engines have native user records. Do not read screen contents to
             # confirm their submission, even when a screen would offer an earlier answer.
             while time.time() < limit:
+                if getattr(session, "terminated_by_user", False):
+                    return "aborted", "session_terminated"
                 proof = self._tui_transcript_proof(session, rules, size_before, marks, probe, tail)
                 if proof:
                     return "confirmed", proof
@@ -15036,6 +15445,10 @@ class HubSessionManager:
             return "unknown", "unconfirmed"
         last_line: Optional[str] = None
         while time.time() < limit:
+            if getattr(session, "terminated_by_user", False):
+                # The close/terminate owns the end now, and it needs this writer for its pre-kill
+                # cancel: returning here releases the claim at once (see the docstring).
+                return "aborted", "session_terminated"
             await asyncio.sleep(TUI_SUBMIT_CONFIRM_POLL_SEC)
             screen = session.read_screen(max_lines=40).text
             marks["screen"] = screen
@@ -15229,6 +15642,11 @@ class HubSessionManager:
                 session, probe, tail, size_before, engine, echoed=seen,
                 deadline=evidence_deadline, marks=marks, typed_len=len(clean),
             )
+            if state == "aborted":
+                # A close/terminate took the session while the evidence window ran: nothing more is
+                # typed (never another Enter), so the caller's writer claim is free again at once.
+                return {"ok": False, "reason": "session_terminated", "attempts": attempts,
+                        "echoed": echoed, "extra_press": extra_press, "label": "失败", **extra}
             if state == "confirmed":
                 return {"ok": True, "reason": reason, "attempts": attempts, "echoed": echoed,
                         "extra_press": extra_press, "label": "成功", **extra}
@@ -15447,6 +15865,11 @@ class HubSessionManager:
         if getattr(session, "_recovery_abandoned", False):
             return False
         if bool(getattr(session, "superseded", False)):
+            return False
+        if bool(getattr(session, "terminated_by_user", False)):
+            # A close/terminate already decided this session's end: the startup text must not be
+            # typed (it would open a turn nobody waits for, right as the cancel stops the old one),
+            # and its submit loops must not keep waiting for evidence that will never come.
             return False
         session_id = str(getattr(session, "session_id", "") or "")
         if session_id in self.sessions and self.sessions[session_id] is not session:
@@ -17244,6 +17667,11 @@ class HubSessionManager:
 
     async def poll_tui_screen_interactions_once(self, session: AgentSession) -> Optional[Dict[str, Any]]:
         """Synchronously checks a live TUI session's hooks/transcript/screen once for approval or multi-choice prompts."""
+        if bool(getattr(session, "terminated_by_user", False)):
+            # A close/terminate already owns this session's end. A card still drawn inside the
+            # pre-kill cancel window must not re-open the session (`waiting_parent`) or register a
+            # stale interaction a parent could answer into a TUI that is about to be killed.
+            return None
         eng = (session.engine or self._infer_engine(session.profile_id, {})).lower()
         if eng == "codex":
             await self._refresh_codex_mcp_response(session)
