@@ -474,6 +474,32 @@ pub fn resolve(
     })
 }
 
+/// Prefer the windowless twin of `python.exe` when it exists.
+///
+/// Windows venvs (and the managed runtime) ship `pythonw.exe` beside `python.exe`. Running the hub
+/// through it keeps both the venv launcher and the real interpreter under the image name
+/// `pythonw.exe`, so a stray `Stop-Process -Name python` / `taskkill /IM python.exe` — easy for a
+/// subagent to fire at the machine — can no longer take the hub down with it. Output still reaches
+/// `hub.log` because `OwnedHub::launch` attaches stdout/stderr handles explicitly.
+///
+/// Any other executable (a name that is not `python.exe`, or a `python.exe` with no windowless
+/// sibling) is returned unchanged, so an explicit `AGENT_HUB_PYTHON`/`config.json` choice is kept
+/// exactly as written.
+pub fn prefer_windowless_python(path: &Path) -> PathBuf {
+    let is_console_python = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("python.exe"));
+    if !is_console_python {
+        return path.to_path_buf();
+    }
+    let candidate = path.with_file_name("pythonw.exe");
+    if candidate.is_file() {
+        return candidate;
+    }
+    path.to_path_buf()
+}
+
 /// Portable configuration never consults the installed edition's environment or repository.
 #[cfg(feature = "portable")]
 pub fn resolve_portable(file: &FileConfig, resources: &Path) -> Result<HubConfig, String> {
@@ -571,7 +597,10 @@ pub fn load_file() -> Result<FileConfig, String> {
 pub fn load() -> Result<HubConfig, String> {
     let file = load_file()?;
     let env = |name: &str| std::env::var(name).ok();
-    resolve(&env, &file, &built_from_repo())
+    let mut cfg = resolve(&env, &file, &built_from_repo())?;
+    // Only after `resolve`, so the pure resolution stays deterministic for tests with fake paths.
+    cfg.python = prefer_windowless_python(&cfg.python);
+    Ok(cfg)
 }
 
 fn encode_query_value(value: &str) -> String {
@@ -734,6 +763,57 @@ mod tests {
         assert!(err.contains(&cfg.python.display().to_string()), "{err}");
         std::fs::write(&cfg.python, "").unwrap();
         assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn prefer_windowless_python_uses_the_sibling_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("python.exe");
+        std::fs::write(&python, "").unwrap();
+        std::fs::write(dir.path().join("pythonw.exe"), "").unwrap();
+        assert_eq!(
+            prefer_windowless_python(&python),
+            dir.path().join("pythonw.exe")
+        );
+    }
+
+    #[test]
+    fn prefer_windowless_python_keeps_python_without_a_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("python.exe");
+        std::fs::write(&python, "").unwrap();
+        assert_eq!(prefer_windowless_python(&python), python);
+        // A file that does not exist yet is kept too: the caller's own error view names it.
+        assert_eq!(
+            prefer_windowless_python(&dir.path().join("missing").join("python.exe")),
+            dir.path().join("missing").join("python.exe")
+        );
+    }
+
+    #[test]
+    fn prefer_windowless_python_matches_the_name_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("Python.EXE");
+        std::fs::write(&python, "").unwrap();
+        std::fs::write(dir.path().join("pythonw.exe"), "").unwrap();
+        assert_eq!(
+            prefer_windowless_python(&python),
+            dir.path().join("pythonw.exe")
+        );
+    }
+
+    #[test]
+    fn prefer_windowless_python_leaves_every_other_executable_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pythonw.exe"), "").unwrap();
+        for name in ["pythonw.exe", "custom-py.exe", "python3", "pythonw"] {
+            let path = dir.path().join(name);
+            assert_eq!(prefer_windowless_python(&path), path, "{name}");
+        }
+        assert_eq!(
+            prefer_windowless_python(&dir.path().join("Scripts").join("custom-py.exe")),
+            dir.path().join("Scripts").join("custom-py.exe")
+        );
     }
 
     #[test]

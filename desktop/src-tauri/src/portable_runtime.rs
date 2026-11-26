@@ -865,6 +865,10 @@ pub async fn prepare_detailed(
         serde_json::from_slice(&fs::read(&result_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     cfg.python = result.python;
+    // The venv launcher and the interpreter it spawns must both run as `pythonw.exe`, so a machine
+    // wide `Stop-Process -Name python` / `taskkill /IM python.exe` cannot stop this hub. Resolved
+    // before the record is written, so `launch.json` names the executable that is really launched.
+    cfg.python = hub_config::prefer_windowless_python(&cfg.python);
     cfg.port = hub_config::select_port(&file)?;
     // Second look for a live app, now that the slow part is done: another path's copy can have
     // started its hub during those minutes, and the probe taken before `unpack` is stale by
@@ -998,6 +1002,47 @@ mod tests {
         ));
         assert!(!hub_command_line_matches(
             r#""C:\Users\me\portable\venvs\abc\Scripts\python.exe" "C:\Other\server.py""#,
+            python,
+            repo
+        ));
+    }
+
+    #[test]
+    fn hub_command_line_match_accepts_the_windowless_launcher() {
+        let python = Path::new(r"C:\Users\me\portable\venvs\abc\Scripts\pythonw.exe");
+        let repo = Path::new(r"C:\Users\me\portable\resources\payload");
+        // The launcher as recorded in launch.json.
+        assert!(hub_command_line_matches(
+            r#""C:\Users\me\portable\venvs\abc\Scripts\pythonw.exe" "C:\Users\me\portable\resources\payload\server.py""#,
+            python,
+            repo
+        ));
+        // The real interpreter the launcher spawns: same image name, same command line.
+        assert!(hub_command_line_matches(
+            r#""C:\Python314\pythonw.exe" "C:\Users\me\portable\venvs\abc\Scripts\pythonw.exe" "C:\Users\me\portable\resources\payload\server.py""#,
+            python,
+            repo
+        ));
+        assert!(hub_command_line_matches(
+            r"C:/Users/me/PORTABLE/venvs/abc/Scripts/PythonW.EXE C:/Users/me/portable/resources/payload/server.py",
+            python,
+            repo
+        ));
+        // A console python of the same venv is not this hub: `python.exe` never contains
+        // `pythonw.exe`, so a record must still name the exact executable to be stopped.
+        assert!(!hub_command_line_matches(
+            r#""C:\Users\me\portable\venvs\abc\Scripts\python.exe" "C:\Users\me\portable\resources\payload\server.py""#,
+            python,
+            repo
+        ));
+        // Neither is a windowless python of another venv or another payload.
+        assert!(!hub_command_line_matches(
+            r#""C:\Users\me\portable\venvs\other\Scripts\pythonw.exe" "C:\Users\me\portable\resources\payload\server.py""#,
+            python,
+            repo
+        ));
+        assert!(!hub_command_line_matches(
+            r#""C:\Users\me\portable\venvs\abc\Scripts\pythonw.exe" "C:\Other\server.py""#,
             python,
             repo
         ));
