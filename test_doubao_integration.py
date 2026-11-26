@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import time
 import unittest
@@ -37,6 +38,7 @@ from session_manager import (
     TUI_READY_BANNERS,
     AgentSession,
     HubSessionManager,
+    _console_python_executable,
 )
 
 DISCOVERY = {
@@ -196,6 +198,41 @@ CONFIRM_CARD_ONE_OPTION = (
     "\n"
     "  是否停止当前任务？\n"
     "❯ Reject and stop\n"
+    "\n"
+    "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
+)
+# CLI 2.37.2 (module 5501): the title comes FIRST and the dim detail rows
+# `[environment, toolName, content, ...paths, consequence, access, suggestedScope, riskType]`
+# come BELOW it, so the tool badge and the raw command live under the title.
+CONFIRM_CARD_MODULE_5501 = (
+    "◇ 请求执行命令\n"
+    "\n"
+    "───────────────────────────────────────────────────────────────────────\n"
+    "\n"
+    "  Allow PowerShell to run a command?\n"
+    "  Windows\n"
+    "  PowerShell\n"
+    "  Remove-Item -Recurse -Force .\\build\n"
+    "  Deletes the build folder and its contents.\n"
+    "❯ Allow once\n"
+    "  Reject\n"
+    "  Reject and stop\n"
+    "\n"
+    "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
+)
+# A card that exposes no raw command at all: the engine only wrote a natural-language summary,
+# and the row it is waiting on (`◇ 继续处理任务中 · Running`) carries no command to borrow.
+OPAQUE_CONFIRM_CARD = (
+    "◇ 继续处理任务中 · Running\n"
+    "◇ 是否允许访问以下目录？\n"
+    "\n"
+    "─────────────────────────────\n"
+    "\n"
+    "  Allow access to these directories?\n"
+    "  D:\\project\\a\n"
+    "❯ Allow once\n"
+    "  Reject\n"
+    "\n"
     "\n"
     "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
 )
@@ -481,6 +518,88 @@ class DoubaoSessionRecordTests(TempCase):
         self.assertEqual(classify_doubao_option("继续"), "approve_once")
         self.assertEqual(classify_doubao_option("删除"), "approve_once")
 
+    def test_a_finished_or_command_less_row_never_lends_its_command_to_the_card(self):
+        def screen(above: str) -> str:
+            return (
+                above
+                + "◇ 是否允许删除 X？\n"
+                "\n"
+                "─────────────────────────────\n"
+                "\n"
+                "  是否允许删除 X？\n"
+                "❯ Allow once\n"
+                "  Reject\n"
+                "\n"
+                "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
+            )
+
+        # The exact live bug: an earlier `◇ 正在执行代码 old_cmd · Done` above the turn's own
+        # command-less `◇ 继续处理任务中 · Running` must not be read as this card's command.
+        borrowed = parse_doubao_prompt(
+            screen(
+                "◇ 正在执行代码 Remove-Item -Recurse -Force E:\\old_target · Done\n"
+                "◇ 继续处理任务中 · Running\n"
+            )
+        )
+        self.assertEqual(borrowed["kind"], "approval_request")
+        self.assertEqual(borrowed["command"], "")
+        self.assertEqual(borrowed["title"], "是否允许删除 X？")
+        self.assertNotIn("old_target", borrowed["prompt"])
+        self.assertNotIn("Done", borrowed["prompt"])
+
+        # A finished row on its own is never the pending card's command either.
+        finished_only = parse_doubao_prompt(
+            screen("◇ 正在执行代码 Remove-Item -Recurse -Force E:\\old_target · Done\n")
+        )
+        self.assertEqual(finished_only["kind"], "approval_request")
+        self.assertEqual(finished_only["command"], "")
+        self.assertNotIn("old_target", finished_only["prompt"])
+
+        # The newer running command above an older finished one still wins: the scan stops at
+        # finished rows, it does not skip every row that has a status suffix.
+        both = parse_doubao_prompt(
+            screen(
+                "◇ 正在执行代码 first_cmd · Done\n"
+                "◇ 正在执行代码 second_cmd · Running\n"
+            )
+        )
+        self.assertEqual(both["command"], "second_cmd")
+        self.assertIn("second_cmd", both["prompt"])
+
+    def test_module_5501_card_reads_the_tool_and_command_from_the_rows_below_its_title(self):
+        parsed = parse_doubao_prompt(CONFIRM_CARD_MODULE_5501)
+        self.assertEqual(parsed["kind"], "approval_request")
+        # The title is the FIRST row; `Windows`/`PowerShell` are dim details below it.
+        self.assertEqual(parsed["title"], "Allow PowerShell to run a command?")
+        self.assertEqual(parsed["tool"], "PowerShell")
+        self.assertEqual(parsed["command"], "Remove-Item -Recurse -Force .\\build")
+        self.assertEqual(parsed["options"], ["Allow once", "Reject", "Reject and stop"])
+        self.assertEqual(parsed["option_actions"], ["approve_once", "deny", "deny_feedback"])
+        self.assertIn("Remove-Item", parsed["prompt"])
+        self.assertIn("Deletes the build folder", parsed["prompt"])
+        # A different raw command is a different card.
+        other = parse_doubao_prompt(CONFIRM_CARD_MODULE_5501.replace(".\\build", ".\\dist"))
+        self.assertEqual(other["command"], "Remove-Item -Recurse -Force .\\dist")
+        self.assertNotEqual(other["signature"], parsed["signature"])
+
+        # A prose sentence under the tool badge ends with `。` and is never taken as a command.
+        described = parse_doubao_prompt(
+            "\n"
+            "─────────────────────────────\n"
+            "\n"
+            "  Allow bash to run a command?\n"
+            "  bash\n"
+            "  这条命令会删除构建产物。\n"
+            "❯ Allow once\n"
+            "  Reject\n"
+            "\n"
+            "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
+        )
+        self.assertEqual(described["kind"], "approval_request")
+        self.assertEqual(described["tool"], "bash")
+        self.assertEqual(described["command"], "")
+        self.assertIn("这条命令会删除构建产物。", described["prompt"])
+
     def test_folder_cards_with_different_directories_have_distinct_signatures(self):
         first = parse_doubao_prompt(folder_card("D:\\project\\a"))
         second = parse_doubao_prompt(folder_card("D:\\project\\b"))
@@ -655,6 +774,27 @@ class DoubaoSessionRecordTests(TempCase):
                 patch("doubao_session_record.shutil.which", return_value=None):
             self.assertEqual(resolve_doubao_binary("my-doubao.exe"), "my-doubao.exe")
             self.assertEqual(resolve_doubao_binary(), "doubao")
+
+
+class ConsolePythonExecutableTests(unittest.TestCase):
+    """The `pythonw.exe` hub must still write console (`python.exe`) commands into engine configs."""
+
+    def test_pythonw_maps_to_its_sibling_console_interpreter(self):
+        root = Path(tempfile.mkdtemp(prefix="hub-pythonw-"))
+        try:
+            (root / "python.exe").write_text("", encoding="utf-8")
+            pythonw = root / "pythonw.exe"
+            pythonw.write_text("", encoding="utf-8")
+            self.assertEqual(_console_python_executable(str(pythonw)), str(root / "python.exe"))
+            # The console build maps to itself; asking twice is idempotent.
+            self.assertEqual(
+                _console_python_executable(str(root / "python.exe")), str(root / "python.exe")
+            )
+            # A build with no sibling console interpreter is returned as given.
+            absent = root / "no-twin" / "pythonw.exe"
+            self.assertEqual(_console_python_executable(str(absent)), str(absent))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 class DoubaoDiscoveryTests(TempCase):
@@ -1361,6 +1501,44 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
             # The card has been on screen for a while; Ink's 400 ms guard is over.
             interaction["created_at"] = time.time() - 2.0
         return interaction
+
+    def approval_events(self, sess: AgentSession):
+        return [
+            event for event in self.hub.get_worker_events(sess.session_id, 0)
+            if event.get("type") == "approval_request"
+        ]
+
+    async def test_a_card_without_a_raw_command_is_opaque_and_warns_against_blind_approval(self):
+        sess = self.session("-opaque")
+        card = self.attach_card(sess, _FakeStaticCard(OPAQUE_CONFIRM_CARD))
+        interaction = await self.register(sess)
+        self.assertEqual(interaction["kind"], "approval_request")
+        self.assertEqual(interaction["metadata"]["command"], "")
+        self.assertTrue(interaction["metadata"]["opaque_command"])
+        content = self.approval_events(sess)[-1]["content"]
+        self.assertIn(
+            "Warning: Opaque approval (no raw command exposed by engine; summary only).", content
+        )
+        self.assertIn("WARNING: No raw command text was exposed by the engine", content)
+        self.assertIn("Do NOT blindly approve", content)
+        self.assertNotIn("answer this one", content)
+        # The card still waits for the parent, and answering it still sends exactly one Enter.
+        self.assertEqual(sess.status, "waiting_parent")
+        result = await self.hub.respond_to_interaction(sess.session_id, decision="approve")
+        self.assertTrue(result["delivered"])
+        self.assertEqual(result["response_state"], "confirmed")
+        self.assertEqual(card.keys, ["\r"])
+
+    async def test_a_card_with_a_parsed_command_keeps_the_normal_approval_text(self):
+        sess = self.session("-command-known")
+        self.attach_card(sess, _FakeStaticCard(CONFIRM_CARD_WIDE))
+        interaction = await self.register(sess)
+        self.assertNotIn("opaque_command", interaction["metadata"])
+        self.assertIn("Remove-Item", interaction["metadata"]["command"])
+        content = self.approval_events(sess)[-1]["content"]
+        self.assertIn("answer this one", content)
+        self.assertNotIn("Opaque approval", content)
+        self.assertNotIn("Do NOT blindly approve", content)
 
     async def test_confirmation_card_registers_and_approve_sends_enter_only(self):
         sess = self.session("-approval")

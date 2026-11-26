@@ -196,6 +196,13 @@ _DOUBAO_COMMAND_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _RUNNING_SUFFIX_RE = re.compile(r"\s*[·•]\s*Running\s*$")
+# A tool row the CLI already finished; such a row belongs to an earlier step, not to a pending card.
+_FINISHED_TOOL_SUFFIX_RE = re.compile(
+    r"\s*[·•]\s*(?:Done|Failed|Handled|Cancelled|Canceled|Skipped|Error|Completed)\s*$",
+    re.IGNORECASE,
+)
+# Tools whose card names a raw command right under the tool badge (module-5501 layout).
+_DOUBAO_SHELL_TOOL_NAMES = frozenset({"powershell", "bash", "shell", "terminal", "cmd"})
 
 
 def doubao_data_root() -> Path:
@@ -754,25 +761,41 @@ def _doubao_collapsed(text: str) -> str:
 
 
 def _doubao_running_command(rows: List[str]) -> str:
-    """The command the CLI drew above the card (`◇ 正在执行代码 … · Running`), wrapped rows kept."""
+    """The command the CLI drew above the card (`◇ 正在执行代码 … · Running`), wrapped rows kept.
+
+    The scan walks up from the card and stops at the first row that is finished or that is the
+    turn's own status: a completed tool (`◇ 正在执行代码 old · Done`) and a command-less running
+    row (`◇ 继续处理任务中 · Running`) both belong to an earlier step, so neither may lend its
+    command (or the absence of one) to the approval card drawn below them.
+    """
     for pos in range(len(rows) - 1, -1, -1):
         text = rows[pos].strip()
         if not text.startswith(TOOL_GLYPH):
             continue
-        match = _DOUBAO_COMMAND_VERB_RE.match(text[len(TOOL_GLYPH):].strip())
-        if not match:
+        payload = text[len(TOOL_GLYPH):].strip()
+        # An older finished tool cannot be the pending approval's command: never reach past it.
+        if _FINISHED_TOOL_SUFFIX_RE.search(payload):
+            return ""
+        # The card's own confirmation question, drawn as a `◇ …？` row above the rule.
+        if payload.endswith(("?", "？")):
             continue
-        parts = [_RUNNING_SUFFIX_RE.sub("", match.group("cmd").strip())]
-        for continuation in rows[pos + 1:]:
-            stripped = continuation.strip()
-            if (
-                not stripped
-                or stripped.startswith((TOOL_GLYPH, ASSISTANT_GLYPH, USER_GLYPH))
-                or _RULE_ROW_RE.match(stripped)
-            ):
-                break
-            parts.append(_RUNNING_SUFFIX_RE.sub("", stripped))
-        return "\n".join(part for part in parts if part).strip()
+        match = _DOUBAO_COMMAND_VERB_RE.match(payload)
+        if match:
+            parts = [_RUNNING_SUFFIX_RE.sub("", match.group("cmd").strip())]
+            for continuation in rows[pos + 1:]:
+                stripped = continuation.strip()
+                if (
+                    not stripped
+                    or stripped.startswith((TOOL_GLYPH, ASSISTANT_GLYPH, USER_GLYPH))
+                    or _RULE_ROW_RE.match(stripped)
+                ):
+                    break
+                parts.append(_RUNNING_SUFFIX_RE.sub("", stripped))
+            return "\n".join(part for part in parts if part).strip()
+        # The running tool exposed no command (`◇ 继续处理任务中 · Running`): stop here rather
+        # than attributing some older row's command to this card.
+        if _RUNNING_SUFFIX_RE.search(payload):
+            return ""
     return ""
 
 
@@ -834,15 +857,37 @@ def _parse_doubao_confirm_card(
     options = [text for _cursor, text in block]
     actions = [classify_doubao_option(text) for text in options]
     header_rows = [row.strip() for row in body[: index + 1] if row.strip()]
-    # The renderer draws the environment and tool name as dim rows above the server's title.
+    # Backwards compatible: some builds draw the environment and tool name as dim rows ABOVE the
+    # server's title.
     tool = ""
     while header_rows and header_rows[0].lower() in _DOUBAO_TOOL_NAMES:
         name = header_rows.pop(0)
         if name.lower() not in ("terminal", "shell", "cmd"):
             tool = tool or name
-    question_text = "\n".join(header_rows).strip()
     above = [lines[i] for i in range(0, rule_line) if not mask[i]]
     command = _doubao_running_command(above)
+    # Doubao CLI 2.37.2 (module 5501) draws the title FIRST and the dim detail rows BELOW it:
+    # `[environment, toolName, content, ...paths, consequence, access, suggestedScope, riskType]`.
+    # The tool badge and the raw command therefore live under the title, and a card parsed without
+    # them would only carry a natural-language summary -- exactly what invites a blind approval.
+    for pos in range(1, len(header_rows)):
+        name = header_rows[pos].lower()
+        if name not in _DOUBAO_TOOL_NAMES:
+            continue
+        if name not in ("terminal", "shell", "cmd"):
+            tool = tool or header_rows[pos]
+        if command or name not in _DOUBAO_SHELL_TOOL_NAMES:
+            continue
+        content = header_rows[pos + 1] if pos + 1 < len(header_rows) else ""
+        # The row right under `PowerShell`/`bash` is the raw command. A prose row (the consequence,
+        # the access note, the title itself) ends with `。`/`？`/`?` and is never a command.
+        if (
+            content
+            and content.lower() not in _DOUBAO_TOOL_NAMES
+            and not re.search(r"[。？?]\s*$", content)
+        ):
+            command = content
+    question_text = "\n".join(header_rows).strip()
     fallback = _doubao_last_question(above)
     details = question_text or fallback
     title = ""

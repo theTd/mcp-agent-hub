@@ -1538,13 +1538,36 @@ def omp_approval_extension_path() -> Path:
     return ENGINE_POLICIES_DIR / OMP_APPROVAL_EXTENSION_NAME
 
 
+def _console_python_executable(executable: Optional[str] = None) -> str:
+    """The console (`python.exe`) twin of this interpreter, so a `pythonw` hub's hooks still run.
+
+    The desktop/portable hub launches under `pythonw.exe` to outlive `Stop-Process -Name python`.
+    A `pythonw` child has no console, so any command written into an engine's config that relies on
+    stdout/stderr (the Claude hook, the MCP bridge note) dies silently there; those commands must
+    name the sibling `python.exe`. Any other interpreter, or a build with no sibling, is returned
+    unchanged.
+    """
+    exe = str(executable or sys.executable or "")
+    if not exe:
+        return exe
+    if Path(exe).name.lower() != "pythonw.exe":
+        return exe
+    sibling = Path(exe).with_name("python.exe")
+    try:
+        if sibling.is_file():
+            return str(sibling)
+    except OSError:  # pragma: no cover - an unreadable path is simply not a sibling
+        return exe
+    return exe
+
+
 def _render_claude_overlay(name: str, events: tuple) -> Path:
     """A shipped Claude settings overlay with this interpreter's hook command, written to
     .runtime_mcp_configs; the shipped template itself when that fails."""
     template_path = ENGINE_POLICIES_DIR / name
     hook_script = ENGINE_POLICIES_DIR / "claude_pre_tool_hook.py"
     if template_path.is_file() and hook_script.is_file():
-        expected_cmd = f'"{sys.executable}" "{hook_script}"'
+        expected_cmd = f'"{_console_python_executable()}" "{hook_script}"'
         try:
             data = json.loads(template_path.read_text(encoding="utf-8"))
             hooks_map = data.setdefault("hooks", {})
@@ -7698,7 +7721,8 @@ class HubSessionManager:
             # Harmless for Doubao (its env never reaches the shell) and the hook a later engine needs.
             env_overrides.setdefault("HUB_MCP_BRIDGE", str(bridge_file))
         return build_mcp_bridge_note(
-            session_id, servers, bridge_file, mcp_cli_script_path(self.base_dir), sys.executable,
+            session_id, servers, bridge_file, mcp_cli_script_path(self.base_dir),
+            _console_python_executable(),
             server_tool_counts=counts, shared_servers=shared_servers, compact=compact,
         )
 
@@ -9717,19 +9741,38 @@ class HubSessionManager:
                 f"\n- Automatic approval stopped: this session already used its cap of "
                 f"{AUTO_APPROVE_ONCE_MAX_USES} auto-approved commands, so this request goes to you."
             )
+        # An approval whose card never exposed a raw command can only be judged on a summary. Say
+        # so, and replace the cwd-layout advice with the anti-blind-approval rule.
+        is_opaque = kind == "approval_request" and bool(
+            (interaction.get("metadata") or {}).get("opaque_command")
+        )
+        opaque_note = ""
+        guidance = (
+            "Repeated approvals outside the worker's cwd mean a wrong layout: "
+            "answer this one, then put the task's own outputs under cwd instead of approving each call; "
+            "leave files it did not create in place and never widen cwd to cover them."
+        )
+        if is_opaque:
+            opaque_note = "- Warning: Opaque approval (no raw command exposed by engine; summary only).\n"
+            guidance = (
+                "WARNING: No raw command text was exposed by the engine — the title above is only an "
+                "unverified natural-language summary. Do NOT blindly approve shell/script/delete/"
+                "process-stopping actions from a summary alone; prefer denying and instructing the "
+                "worker to stay inside cwd with safe commands, switching to an engine that shows raw "
+                "commands, or escalating to the user."
+            )
         formatted_content = (
             f"{'Approval request' if kind == 'approval_request' else 'Interactive question'}\n"
             f"- Engine: `{interaction['engine']}` (`{source}`) | request_id=`{req_id}`\n"
             f"- Title: {title}\n"
             f"- Details: {prompt}\n"
+            f"{opaque_note}"
             f"- Options:\n{opts_lines}\n"
             f"Use respond_to_subagent(session_id='{session.session_id}', "
             f"request_id='{req_id}') with decision='approve' / 'approve_session' / 'deny' for approvals, "
             "option_index=1..N for choices, or custom_input for free text. "
             "Free text alone denies an approval; approve_session may persist an engine allow rule. "
-            "Repeated approvals outside the worker's cwd mean a wrong layout: "
-            "answer this one, then put the task's own outputs under cwd instead of approving each call; "
-            "leave files it did not create in place and never widen cwd to cover them."
+            f"{guidance}"
             f"{cap_note}"
         )
         await self.record_worker_event(
@@ -17869,6 +17912,12 @@ class HubSessionManager:
                     "checked_indices": list(doubao_prompt.get("checked_indices") or []),
                     "esc_action": doubao_prompt.get("esc_action") or "",
                 }
+                # No raw command reached the screen: the card only shows a natural-language
+                # summary. Flag it so the approval prompt can warn against a blind approval.
+                if doubao_prompt["kind"] == "approval_request" and not str(
+                    doubao_prompt.get("command") or ""
+                ).strip():
+                    metadata["opaque_command"] = True
                 return await self.register_pending_interaction(
                     session=session,
                     kind=doubao_prompt["kind"],
