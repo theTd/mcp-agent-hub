@@ -1,6 +1,6 @@
 // Console entry point: top bar, layout, session polling and wiring of all panels.
 import { hubApi } from './hub-api.js';
-import { state, prefs, savePrefs, on, emit, setHubConnected, reloadProfiles } from './console-state.js';
+import { state, prefs, savePrefs, on, emit, setHubConnected, reloadProfiles, setConcurrency } from './console-state.js';
 import { $, $$, toast, copyText, openModal, initModalSystem, icon } from './ui-kit.js';
 import { initSessionLauncher, expandLauncher } from './session-launcher.js';
 import { initSessionWorkspace } from './session-workspace.js';
@@ -39,6 +39,9 @@ async function refreshSessions() {
     state.recentEvents = data.recent_events || [];
     state.globalSeq = data.global_seq || 0;
     state.sessionsLoaded = true;
+    // The poll carries the live active / queued counts: that is what keeps the cap widgets honest
+    // while the settings dialog is open. Absent on older hubs, so the check is not optional.
+    if (data.concurrency !== undefined) setConcurrency(data.concurrency);
     if (!state.sessions.some((s) => s.session_id === state.activeSessionId)) {
       state.activeSessionId = state.sessions.at(-1)?.session_id ?? null;
     }

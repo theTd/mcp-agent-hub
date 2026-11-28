@@ -1,5 +1,5 @@
 // Session list in the sidebar plus the terminal / web GUI panes in the workspace.
-import { hubApi } from './hub-api.js';
+import { hubApi, errorText } from './hub-api.js';
 import { state, on, emit, setActiveSession, removeSession, upsertSession } from './console-state.js';
 import {
   $, $$, escapeHtml, icon, formatDuration, shortPath, toast, confirmDialog, setBusy,
@@ -7,8 +7,9 @@ import {
 } from './ui-kit.js';
 import { statusLabel, statusTone, endReasonLabel } from './session-status-text.js';
 import {
-  isLive, engineKey, profileLabel, sessionTitle, formatRuntimeHms, cwdBase, modelLine,
+  isLive, isQueued, engineKey, profileLabel, sessionTitle, formatRuntimeHms, cwdBase, modelLine,
   bypassBadgeHtml, activityText, idleText, pendingQuestionText,
+  queueText, queuePositionText, queueGroup,
 } from './session-card-fields.js';
 import { createTranscriptView, createTranscriptUiState } from './transcript-view.js';
 
@@ -119,6 +120,8 @@ let historyRecordId = null;
 let historyRec = null;
 
 // 归档 (archive spec §7): paged 50 at a time, filtered by the search box, newest first.
+// A queued session is an admitted-but-not-started launch, never an archived record, so it is kept
+// out of the archive list even if a stale row with that status slips in.
 let archiveItems = [];
 let archiveTotal = 0; // total matching the current query (paging needs it)
 let archiveGrandTotal = 0; // unfiltered archive size, mirrors state.archiveTotal when known
@@ -245,7 +248,7 @@ function orderedSessions() {
 }
 
 function archiveEntries() {
-  return archiveItems;
+  return archiveItems.filter((rec) => !isQueued(rec));
 }
 
 // A14: every archive load carries a sequence number. A page or a query that started earlier must
@@ -287,7 +290,15 @@ function renderSessionList() {
   $$('[data-session-tab]').forEach((tab) =>
     tab.setAttribute('aria-pressed', String(tab.dataset.sessionTab === sessionsMode)));
   const waiting = state.sessions.filter((s) => s.status === 'waiting_parent').length;
-  $('#sessionSummary').innerHTML = waiting ? `<span class="warn">${waiting} 个待回复</span>` : '';
+  const queued = state.sessions.filter(isQueued).length;
+  // 进行中 counts every listed session; the queued ones get their own note so the total never
+  // reads as "that many processes are running".
+  const bits = [];
+  if (queued) bits.push(`<span class="queue-count">${queued} 个排队中</span>`);
+  if (waiting) bits.push(`<span class="warn">${waiting} 个待回复</span>`);
+  $('#sessionSummary').innerHTML = bits.join('<span class="dot-sep"></span>');
+  const liveTab = $('[data-session-tab="live"]');
+  if (liveTab) liveTab.title = queued ? `含 ${queued} 个排队中（尚未启动）` : '';
 
   if (sessionsMode === 'history') {
     renderArchiveList(list);
@@ -321,13 +332,15 @@ function renderSessionList() {
     const sig = [
       sessionTitle(s), s.status, s.process_alive, s.engine, s.kind,
       s.effective_model, s.effective_thinking_level, s.cwd, s.high_risk_approval,
+      // Queue position and channel are baked into the card, so a move in line must rebuild it.
+      isQueued(s) ? `${s.queue?.position ?? ''}|${queueGroup(s)}` : '',
     ].join('|');
     if (sig !== card.sig) {
       card.el.innerHTML = sessionCardHtml(s);
       card.sig = sig;
     }
     card.el.setAttribute('aria-selected', String(s.session_id === state.activeSessionId));
-    card.el.querySelector('[data-ref="activity"]').textContent = activityText(s);
+    card.el.querySelector('[data-ref="activity"]').textContent = isQueued(s) ? queueText(s) : activityText(s);
     card.el.querySelector('[data-ref="idle"]').textContent = idleText(s);
     const durEl = card.el.querySelector('[data-ref="duration"]');
     if (durEl) durEl.textContent = formatRuntimeHms(s);
@@ -355,17 +368,21 @@ function pathMetaHtml(s) {
 
 function sessionCardHtml(s) {
   const live = isLive(s);
+  const queued = isQueued(s);
   const path = pathMetaHtml(s);
+  const group = queued ? queueGroup(s) : '';
+  const closeTitle = queued ? '取消启动' : (live ? '终止会话' : '移除');
   return `
     <div class="sc-row">
       <span class="status-dot" data-status="${escapeHtml(s.status)}" title="${escapeHtml(statusLabel(s.status))}"></span>
       <span class="sc-title" title="${escapeHtml(sessionTitle(s))}">${escapeHtml(sessionTitle(s))}</span>
       <button type="button" class="icon-btn sm danger sc-close" data-action="close"
-        title="${live ? '终止会话' : '移除'}" aria-label="${live ? '终止会话' : '移除'}">${icon('x')}</button>
+        title="${closeTitle}" aria-label="${closeTitle}">${icon('x')}</button>
     </div>
     <div class="sc-activity" data-ref="activity"></div>
     <div class="sc-meta">
       <span class="engine-badge" data-engine="${escapeHtml(engineKey(s))}">${escapeHtml(engineKey(s))}</span>
+      ${group ? `<span class="queue-tag" title="模型分组 ${escapeHtml(group)}">${escapeHtml(group)}</span>` : ''}
       ${bypassBadgeHtml(s)}
       <span class="status-text" data-tone="${statusTone(s.status)}">${escapeHtml(statusLabel(s.status))}</span>
       ${modelMetaHtml(s)}
@@ -590,7 +607,10 @@ function renderWorkspace() {
     // A hidden pane loses its scroll offset; put the transcript back where the reader left it.
     if (isVisible && wasHidden && pane.mounted) transcriptViews.get(s.session_id)?.controller?.reveal();
     if (!pane.el.isConnected) insertPaneInOrder(grid, pane.el, s.session_id);
-    if (isVisible && !pane.mounted) {
+    // Queued sessions show a queue panel instead of a terminal; when the hub admits one the body is
+    // swapped for the real one, and the terminal is only then requested.
+    const kind = isQueued(s) ? 'queued' : 'session';
+    if (isVisible && (!pane.mounted || pane.bodyKind !== kind)) {
       mountPaneBody(pane, s);
       pane.mounted = true;
     }
@@ -640,11 +660,15 @@ function createPane(s) {
     },
     headSig: '',
     mounted: false,
+    // 'queued' | 'session' | null; syncQueuedPanel only repaints while this is 'queued'.
+    bodyKind: null,
+    queueSig: null,
   };
 }
 
 function paneHeadHtml(s) {
   const live = isLive(s);
+  const queued = isQueued(s);
   const wsOpen = !!terminals.get(s.session_id)?.wsOpen;
   const view = transcriptViews.get(s.session_id)?.mode || 'transcript';
   const keys = Object.entries(QUICK_KEYS).map(([key, k]) => {
@@ -652,24 +676,28 @@ function paneHeadHtml(s) {
     const title = enabled ? k.title : '终端未连接';
     return `<button type="button" data-action="key" data-key="${key}" title="${escapeHtml(title)}" ${enabled ? '' : 'disabled'}>${k.label}</button>`;
   }).join('');
+  const closeTitle = queued ? '取消启动' : (live ? '终止会话' : '移除');
   return `
     <div class="pane-title">
       <span class="engine-badge" data-engine="${escapeHtml(engineKey(s))}">${escapeHtml(engineKey(s))}</span>
       <strong title="${escapeHtml(sessionTitle(s))}">${escapeHtml(sessionTitle(s))}</strong>
       ${bypassBadgeHtml(s)}
       ${pillsHtml(s)}
+      ${queued ? `<span class="queue-tag" title="排队中：轮到时自动启动">排队中</span>` : ''}
     </div>
     <div class="pane-actions">
-      <div class="view-switch" role="group" aria-label="会话视图">
+      ${queued ? '' : `<div class="view-switch" role="group" aria-label="会话视图">
         <button type="button" data-action="view" data-view="transcript" aria-pressed="${view === 'transcript'}" title="结构化记录：消息、工具调用与审批（默认）">记录</button>
         <button type="button" data-action="view" data-view="tui" aria-pressed="${view === 'tui'}" title="原始 TUI 终端画面">TUI</button>
-      </div>
-      ${view === 'tui' ? `<div class="key-group" role="group" aria-label="快捷按键">${keys}</div>` : ''}
+      </div>`}
+      ${!queued && view === 'tui' ? `<div class="key-group" role="group" aria-label="快捷按键">${keys}</div>` : ''}
       ${state.layoutMode === 'matrix'
         ? `<button type="button" class="icon-btn sm" data-action="focus-single" title="在单窗口视图中打开（或双击标题栏）" aria-label="在单窗口视图中打开">${icon('maximize')}</button>`
         : ''}
-      ${live ? '' : `<button type="button" class="btn btn-sm" data-action="resume" title="恢复这个会话（沿用同一个会话 ID）">${icon('play', 'icon-sm')}<span class="btn-label">恢复</span></button>`}
-      <button type="button" class="icon-btn sm danger" data-action="close" title="${live ? '终止会话' : '移除'}" aria-label="${live ? '终止会话' : '移除'}">${icon('x')}</button>
+      ${queued
+        ? `<button type="button" class="btn btn-ghost btn-sm btn-danger-text" data-action="cancel-queue" title="从队列中移除，不再自动启动">${icon('x', 'icon-sm')}<span class="btn-label">取消启动</span></button>`
+        : live ? '' : `<button type="button" class="btn btn-sm" data-action="resume" title="恢复这个会话（沿用同一个会话 ID）">${icon('play', 'icon-sm')}<span class="btn-label">恢复</span></button>`}
+      <button type="button" class="icon-btn sm danger" data-action="close" title="${closeTitle}" aria-label="${closeTitle}">${icon('x')}</button>
     </div>`;
 }
 
@@ -702,7 +730,9 @@ function updatePane(pane, s) {
   pane.refs.cwd.hidden = !s.cwd;
   pane.refs.cwd.title = s.cwd || '';
   pane.refs.cwd.querySelector('span').textContent = shortPath(s.cwd);
-  pane.refs.idle.textContent = `空闲 ${formatDuration(s.idle_seconds)}`;
+  // A queued session has no process, so "空闲 N 秒" would be a lie; the panel says where it stands.
+  pane.refs.idle.textContent = isQueued(s) ? '' : `空闲 ${formatDuration(s.idle_seconds)}`;
+  syncQueuedPanel(pane, s);
   updateWaitingBanner(pane, s);
 }
 
@@ -769,6 +799,9 @@ function refreshVisibleTranscripts() {
   // Nothing in the workspace is visible under the session board; its transcripts wait.
   if (document.hidden || state.sessionListView === 'board') return;
   for (const session of visibleSessions()) {
+    // A queued session has no transcript yet (its pane is the queue panel): polling it would cost
+    // one request every 250 ms for an answer that cannot change.
+    if (isQueued(session)) continue;
     if ((transcriptViews.get(session.session_id)?.mode || 'transcript') === 'transcript') {
       refreshTranscript(session.session_id);
     }
@@ -845,7 +878,8 @@ async function sendMessage(id, text) {
     if (!res?.ok) return { ok: false, error: res?.error || '消息未送达', res };
     return { ok: true, res };
   } catch (err) {
-    return { ok: false, error: `发送失败：${err.message || err}` };
+    // A 409 here means the engine is full: the hub's capacity block is what the reader needs.
+    return { ok: false, error: `发送失败：${errorText(err)}` };
   }
 }
 
@@ -873,12 +907,86 @@ async function respondFromTranscript(id, body, trigger) {
 }
 
 function mountPaneBody(pane, s) {
+  if (isQueued(s)) {
+    // No terminal and no terminal-ticket: a queued session has no process to attach to yet, so
+    // opening it must never open a WebSocket. The panel explains the wait instead.
+    pane.body.innerHTML = queuedPanelHtml(s);
+    pane.bodyKind = 'queued';
+    pane.queueSig = queuedPanelSig(s);
+    return;
+  }
   pane.body.innerHTML = `
     <div class="transcript-slot" data-ref="transcript"></div>
     <div class="term-slot" data-ref="alternate"></div>`;
+  pane.bodyKind = 'session';
+  // P0: the queued → live handoff ends on the real terminal body. Clearing the queue signature keeps
+  // this pane's state honest: the body it holds now is the live one, not whatever the queue panel
+  // last painted, so a later queue render can never be skipped as "already up to date".
+  pane.queueSig = null;
   attachTerminal(s.session_id, pane.body.querySelector('[data-ref="alternate"]'));
   mountTranscript(pane, s);
   applyPaneView(pane, s.session_id);
+}
+
+/** `活跃 1 / 2，排队 2`; "" when the hub reported none of the three numbers. */
+function occupancyText(limit, active, queued) {
+  if (limit === undefined && !Number.isFinite(active) && !Number.isFinite(queued)) return '';
+  const activeText = Number.isFinite(active) ? String(active) : '0';
+  // `null` is "unlimited"; a missing field is unknown and simply not printed.
+  const limitText = limit === null ? '不限' : (Number.isFinite(limit) ? String(limit) : '');
+  const queuedText = Number.isFinite(queued) && queued > 0 ? `，排队 ${queued}` : '';
+  return limitText ? `活跃 ${activeText} / ${limitText}${queuedText}` : `活跃 ${activeText}${queuedText}`;
+}
+
+function queuedPanelSig(s) {
+  return JSON.stringify([queueText(s), queueGroup(s), s.queue || null]);
+}
+
+function queuedPanelHtml(s) {
+  const q = s.queue && typeof s.queue === 'object' ? s.queue : {};
+  const engine = q.engine || s.engine || '';
+  const group = queueGroup(s);
+  const rows = [];
+  const position = queuePositionText(s);
+  if (position) rows.push(['队列位置', position]);
+  if (engine) rows.push(['引擎', engine]);
+  if (group) rows.push(['模型分组', group]);
+  const engineOccupancy = occupancyText(q.engine_limit, q.engine_active, q.engine_queued);
+  if (engineOccupancy) rows.push(['引擎占用', engineOccupancy]);
+  const groupOccupancy = occupancyText(q.group_limit, q.group_active, q.group_queued);
+  if (groupOccupancy) rows.push(['分组占用', groupOccupancy]);
+  if (Number.isFinite(Number(q.ahead))) rows.push(['前方', `${Number(q.ahead)} 个`]);
+  if (Number.isFinite(Number(q.queued_at)) && Number(q.queued_at) > 0) rows.push(['排队开始', formatWhen(Number(q.queued_at))]);
+  return `
+    <div class="pane-queue-wrap">
+      <div class="pane-queue">
+        <div class="pq-head">
+          <span class="status-dot" data-status="queued"></span>
+          <strong>${escapeHtml(queueText(s))}</strong>
+          ${group ? `<span class="queue-tag" title="模型分组 ${escapeHtml(group)}">${escapeHtml(group)}</span>` : ''}
+        </div>
+        <p class="pq-sub">引擎并发已占满，这张排队已登记：轮到它时会自动启动，排队期间不连接终端、不占用模型额度。</p>
+        ${rows.length ? `<dl class="kv-list pq-facts">${rows.map(([key, value]) =>
+          `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(String(value))}</dd>`).join('')}</dl>` : ''}
+        <div class="pq-actions">
+          <button type="button" class="btn btn-ghost btn-sm btn-danger-text" data-action="cancel-queue">取消启动</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+/**
+ * The queue panel follows the poll (position, ahead, caps) without touching anything else.
+ * P0: it may only repaint a pane that is actually showing the queue panel. `updatePane` runs on every
+ * poll and on every terminal event (activity text, ws open/close), so a live pane whose
+ * `current_activity` changed would otherwise have its xterm and transcript DOM replaced by this HTML.
+ */
+function syncQueuedPanel(pane, s) {
+  if (!pane.mounted || !isQueued(s) || pane.bodyKind !== 'queued') return;
+  const sig = queuedPanelSig(s);
+  if (pane.queueSig === sig) return;
+  pane.queueSig = sig;
+  pane.body.innerHTML = queuedPanelHtml(s);
 }
 
 function disposeGoneSessions() {
@@ -1192,6 +1300,9 @@ async function onWorkspaceClick(ev) {
     case 'close':
       await closeSession(id);
       break;
+    case 'cancel-queue':
+      await closeSession(id);
+      break;
     case 'focus-single':
       openInSingleView(id);
       break;
@@ -1233,8 +1344,21 @@ function sendKey(id, key) {
 async function closeSession(id) {
   const s = state.sessions.find((x) => x.session_id === id);
   if (!s) return;
+  const queued = isQueued(s);
   const live = isLive(s);
   const label = profileLabel(s);
+  // 取消启动 is the queue's own delete: nothing is running, so there is nothing to confirm.
+  if (queued) {
+    try {
+      const res = await hubApi.terminateSession(id);
+      removeSession(id);
+      emit('sessions:refresh-request');
+      toast(res?.cancelled === false ? `已移除 ${label}` : `已取消排队 ${label}`, 'success', 2200);
+    } catch (err) {
+      toast(`取消排队失败：${errorText(err)}`, 'error');
+    }
+    return;
+  }
   if (live) {
     const ok = await confirmDialog({
       title: '终止这个会话？',
@@ -1260,8 +1384,10 @@ async function closeSession(id) {
 function openSessionOrHistory(id) {
   if (!id) return;
   const session = state.sessions.find((s) => s.session_id === id);
+  const queued = !!session && isQueued(session);
   // S1: a session still in the live list but with no live process opens its record, not a dead pane.
-  if (session && isLive(session)) {
+  // A queued one is the exception: it still becomes a session, so it opens its queue panel instead.
+  if (session && (isLive(session) || queued)) {
     $$('.modal-backdrop:not([hidden])').forEach((el) => {
       if (el.id) closeModal(el.id, { force: true });
     });
@@ -1270,7 +1396,9 @@ function openSessionOrHistory(id) {
     setActiveSession(id);
     requestAnimationFrame(() => {
       cards.get(id)?.el?.scrollIntoView({ block: 'nearest' });
-      focusActiveSession();
+      // No terminal exists for a queued session, so focus lands on its queue panel instead.
+      if (queued) panes.get(id)?.el?.scrollIntoView({ block: 'nearest' });
+      else focusActiveSession();
     });
     return;
   }
@@ -1501,7 +1629,7 @@ async function resumeSession(id, button) {
     toast(`会话已恢复（第 ${res.resume_count || 1} 次）`, 'success');
     if (sessionsMode === 'history') setTimeout(() => loadArchive(true, { quiet: true }), 400);
   } catch (err) {
-    toast(`恢复失败：${err.message}`, 'error', 6000);
+    toast(`恢复失败：${errorText(err)}`, 'error', 6000);
   } finally {
     setBusy(button, false);
   }

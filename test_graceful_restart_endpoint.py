@@ -325,7 +325,7 @@ class RestartStatusTests(_HubCase):
         release = asyncio.Event()
         calls = []
 
-        async def resume(sid, text=None, auto_approval_rules=None, source="parent"):
+        async def resume(sid, text=None, auto_approval_rules=None, source="parent", **kwargs):
             calls.append((sid, text))
             started.set()
             await release.wait()
@@ -431,7 +431,7 @@ class CrashedPolicyTests(_HubCase):
         hub = self.make_hub()
         calls = []
 
-        async def resume(sid, text=None, auto_approval_rules=None, source="parent"):
+        async def resume(sid, text=None, auto_approval_rules=None, source="parent", **kwargs):
             if sid in failure:
                 raise ValueError("cannot")
             calls.append((sid, text))

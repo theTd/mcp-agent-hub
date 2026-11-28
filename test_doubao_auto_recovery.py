@@ -48,7 +48,8 @@ from doubao_recovery import (
     sleep_with_abort,
 )
 from fake_terminal_core import FakeTerminal
-from session_manager import AgentSession, DoubaoRecoveryAborted, HubSessionManager
+from session_manager import (AgentSession, DoubaoRecoveryAborted, HubSessionManager,
+                             QueuedLaunch)
 
 LINK_LOSS_ROW = "❯ auth_unavailable: 运行时与共享服务断开连接，任务已停止。请重试"
 LINK_LOSS = {"kind": "network", "retryable": True, "code": DOUBAO_LINK_LOSS_CODE,
@@ -473,6 +474,9 @@ class RecoveryHubCase(unittest.IsolatedAsyncioTestCase):
         }
         self.fake.spawn(sid, ["fixture"])
         sess._loop = asyncio.get_running_loop()
+        # Exactly what `create_session`/`_make_resumed_session` do: the death path may hold the
+        # engine/group slot for the revival of the same turn (P1-3).
+        self.hub._wire_session_slot_hook(sess)
         self.hub.sessions[sid] = sess
         self.hub._on_core_tick()
         return sess
@@ -954,6 +958,42 @@ class FreshRespawnHandoffTests(RecoveryHubCase):
         self.assertEqual(new._turn_submitted_for_turn_id, sess.turn_id)
 
 
+class RespawnSlotHandoverTests(RecoveryHubCase):
+    """P1-3: the fresh respawn also takes the held slot over, so the hold never lingers."""
+
+    async def test_a_fresh_respawn_takes_the_held_slot_over(self):
+        self.hub.set_engine_concurrency("doubao", 1, {})
+        sess = self.doubao_session()
+        sess.turn_open = True
+        # The hold the death path keeps while the revival starts; the successor must inherit it.
+        self.hub._launch_reservations[sess.session_id] = ("doubao", "")
+        self.hub._death_slot_holds.add(sess.session_id)
+        record = {"profile_snapshot": dict(sess.profile_snapshot), "turn_id": sess.turn_id,
+                  "created_at": sess.created_at, "step_count": 0, "resume_count": 0,
+                  "title": sess.title, "last_task": sess.last_task, "cols": 120, "rows": 36}
+        launch = {"engine": "doubao", "command": "cmd.exe", "args": [], "cwd": str(self.root),
+                  "env": {}, "model": None, "thinking_level": None, "cli_model": None,
+                  "bypass_approvals": False, "notes": []}
+
+        async def no_start(*args, **kwargs):
+            return None
+
+        def drop(coro):
+            coro.close()
+            return None
+
+        with patch.object(self.hub, "resolve_launch", return_value=dict(launch)), \
+                patch.object(self.hub, "_start_with_claim_retry", no_start), \
+                patch.object(self.hub, "_schedule", drop):
+            new = await self.hub._respawn_doubao_session(
+                sess.session_id, record, "把日志整理成 CSV\n\n[Hub Session: session_id=doubao-auto]")
+        self.assertTrue(new.turn_open, "the revived process continues the same turn")
+        self.assertNotIn(sess.session_id, self.hub._death_slot_holds)
+        self.assertNotIn(sess.session_id, self.hub._launch_reservations)
+        self.assertEqual(self.hub._concurrency_state("doubao", "")["engine_active"], 1,
+                         "one turn, charged neither twice nor zero times")
+
+
 class StartupLivenessGuardTests(RecoveryHubCase):
     """P1-4: no PTY write, Enter or stale persist once a recovery replaced the object."""
 
@@ -1022,6 +1062,95 @@ class StartupLivenessGuardTests(RecoveryHubCase):
         held.release()
         await asyncio.wait_for(task, 2.0)
         self.assertEqual(writes, [])
+
+
+class RecoverySlotHoldTests(RecoveryHubCase):
+    """P1-3: a death the same turn survives keeps its engine/group slot, and gives it back.
+
+    Without the hold the exit path clears `turn_open` first: for the length of the revival (a
+    backoff is seconds) the engine looks one turn short, and a drain spends that slot on a queued
+    spawn -- which the revival then overruns, going over the configured limit.
+    """
+
+    def limit_doubao(self, limit: int = 1) -> None:
+        self.hub.set_engine_concurrency("doubao", limit, {})
+        self.assertEqual(self.hub.concurrency_config.engines, {"doubao": limit})
+
+    def queued_ticket(self, sid: str = "doubao-queued") -> QueuedLaunch:
+        """A ticket waiting for the single doubao slot, as a real spawn would have left it."""
+        entry = QueuedLaunch(
+            session_id=sid, turn_id="turn-queued", profile_id="doubao", profile_name="doubao",
+            engine="doubao", kind="tui", title="queued work", cwd=str(self.root), group="",
+            effective_model=None, effective_thinking_level=None, launch_source="agent",
+            spawned_by=None, last_task="queued work", launch_kwargs={},
+        )
+        self.hub._register_queued(entry)
+        return entry
+
+    async def test_a_recoverable_death_keeps_its_slot_out_of_the_queue(self):
+        self.limit_doubao(1)
+        sess = self.doubao_session()
+        sess.turn_open = True
+        entry = self.queued_ticket()
+        started, release = self.block_spawn()
+        await self.crash(sess)
+        await asyncio.wait_for(started.wait(), 10.0)
+
+        self.assertTrue(sess.turn_open, "the slot the revival will need is still counted")
+        self.assertIn(sess.session_id, self.hub._death_slot_holds)
+        self.assertEqual(self.hub._concurrency_state("doubao", "")["engine_active"], 1)
+        # Nothing may spend that slot while the revival is starting, however often it is kicked.
+        for _ in range(3):
+            self.hub._kick_queue()
+            await asyncio.sleep(0.02)
+        self.assertIn(entry.session_id, self.hub.queued_launches)
+        self.assertNotIn(entry.session_id, self.hub.sessions)
+        release.set()
+
+    async def test_the_revival_takes_the_held_slot_over_without_double_counting(self):
+        self.limit_doubao(1)
+        sess = self.doubao_session()
+        sess.turn_open = True
+        started, release = self.block_spawn()
+        await self.crash(sess)
+        await asyncio.wait_for(started.wait(), 10.0)
+        self.assertIn(sess.session_id, self.hub._death_slot_holds)
+
+        self.hub._begin_recovered_turn(sess)
+        self.assertNotIn(sess.session_id, self.hub._death_slot_holds)
+        self.assertEqual(self.hub._concurrency_state("doubao", "")["engine_active"], 1)
+        self.assertEqual(self.hub._concurrency_counts()["active"]["doubao"], 1,
+                         "a handed-over slot is one turn, never the session and its reservation")
+        release.set()
+
+    async def test_a_recovery_that_gives_up_hands_the_slot_back(self):
+        self.limit_doubao(1)
+        sess = self.doubao_session()
+        sess.turn_open = True
+        started, release = self.block_spawn()
+        with patch.dict(os.environ, {"HUB_DOUBAO_AUTO_RECOVERY_MAX_ATTEMPTS": "1"}):
+            self.hub._doubao_recovery.pop(sess.session_id, None)
+            await self.crash(sess)
+            await asyncio.wait_for(started.wait(), 10.0)
+            self.assertIn(sess.session_id, self.hub._death_slot_holds)
+            release.set()
+            await self.until(lambda: sess.status == "crashed")
+
+        self.assertFalse(sess.turn_open)
+        self.assertNotIn(sess.session_id, self.hub._death_slot_holds)
+        self.assertEqual(self.hub._concurrency_state("doubao", "")["engine_active"], 0)
+
+    async def test_an_ordinary_end_never_holds_a_slot(self):
+        self.limit_doubao(1)
+        sess = self.doubao_session()
+        sess.turn_open = True
+        with patch.dict(os.environ, {"HUB_DOUBAO_AUTO_RECOVERY": "0"}):
+            await self.crash(sess)
+            await asyncio.sleep(0.2)
+        self.assertNotIn(sess.session_id, self.hub._death_slot_holds)
+        self.assertFalse(sess.turn_open)
+        self.assertEqual(self.hub._concurrency_state("doubao", "")["engine_active"], 0)
+        self.assertEqual(sess.status, "crashed")
 
 
 if __name__ == "__main__":

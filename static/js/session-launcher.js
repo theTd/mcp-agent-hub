@@ -1,16 +1,18 @@
 // Sidebar launcher (启动 Sub-Agent): pick a Profile, model and thinking level, preview the exact
 // command the hub will run, then start the session in the console (spec F1).
-import { hubApi } from './hub-api.js';
+import { hubApi, errorText, capacityFactsText } from './hub-api.js';
 import {
   state, prefs, savePrefs, on, emit, engineModels, engineDefaultModel, setActiveSession, upsertSession,
 } from './console-state.js';
-import { $, $$, escapeHtml, setBusy, toast } from './ui-kit.js';
+import { $, $$, escapeHtml, icon, setBusy, toast } from './ui-kit.js';
 
 const MAX_RECENT_CWDS = 8;
 const PREVIEW_DEBOUNCE_MS = 250;
 
 // idle = nothing to show, ok = preview answered, error = server said ok:false, failed = request failed
-let preview = { status: 'idle', data: null };
+// `notice` carries a refusal that is not about the command (a full engine), so the preview keeps
+// showing the command it was refused for.
+let preview = { status: 'idle', data: null, notice: '' };
 let previewSeq = 0;
 let previewTimer = 0;
 let currentLevel = '';
@@ -41,6 +43,8 @@ export function initSessionLauncher() {
   pills.addEventListener('keydown', onPillsKeydown);
 
   $('#cwdInput').addEventListener('input', schedulePreview);
+  // The task text is not part of the preview payload, so it only re-checks the capacity note.
+  $('#taskInput').addEventListener('input', syncCapacityNote);
   $('#approvalSelect').addEventListener('change', schedulePreview);
   $('#extraArgsInput').addEventListener('input', schedulePreview);
   $('#mcpServersInput').addEventListener('input', schedulePreview);
@@ -275,7 +279,7 @@ async function runPreview() {
   const profileId = $('#profileSelect').value;
   const seq = ++previewSeq;
   if (!profileId) {
-    preview = { status: 'idle', data: null };
+    preview = { status: 'idle', data: null, notice: '' };
     renderPreview();
     syncLaunchButton();
     return;
@@ -293,20 +297,21 @@ async function runPreview() {
       body.extra_args = sessionExtraArgs();
       Object.assign(body, sessionMcpConfig());
     } catch (err) {
-      preview = { status: 'error', data: { error: err.message } };
+      preview = { status: 'error', data: { error: err.message }, notice: '' };
       renderPreview();
       syncLaunchButton();
       return;
     }
     const data = await hubApi.launchPreview(body);
     if (seq !== previewSeq) return;
-    if (data && data.ok === false) preview = { status: 'error', data };
-    else if (data && data.ok === true) preview = { status: 'ok', data };
-    else preview = { status: 'failed', data: null };
+    if (data && data.ok === false) preview = { status: 'error', data, notice: '' };
+    // A fresh answer supersedes whatever refusal the last attempt produced.
+    else if (data && data.ok === true) preview = { status: 'ok', data, notice: '' };
+    else preview = { status: 'failed', data: null, notice: '' };
   } catch {
     // The hub may not have /api/launch-preview yet; hide the line but keep launching.
     if (seq !== previewSeq) return;
-    preview = { status: 'failed', data: null };
+    preview = { status: 'failed', data: null, notice: '' };
   }
   updateDefaultPillLabel();
   renderPreview();
@@ -323,14 +328,17 @@ const APPROVAL_MODE_LABELS = { auto: '自动审批', ask: '高风险需审批', 
 function renderPreview() {
   const box = $('#runPreview');
   if (!box) return;
+  const notice = preview.notice
+    ? `<div class="preview-error preview-capacity">${icon('alert', 'icon-xs')}<span>${escapeHtml(preview.notice)}</span></div>`
+    : '';
   if (preview.status === 'failed' || preview.status === 'idle') {
-    box.hidden = true;
-    box.innerHTML = '';
+    box.hidden = !notice;
+    box.innerHTML = notice;
     return;
   }
   box.hidden = false;
   if (preview.status === 'error') {
-    box.innerHTML = `<div class="preview-error">${escapeHtml(preview.data?.error || '无法预览启动参数')}</div>`;
+    box.innerHTML = `<div class="preview-error">${escapeHtml(preview.data?.error || '无法预览启动参数')}</div>${notice}`;
     return;
   }
   const d = preview.data || {};
@@ -349,16 +357,47 @@ function renderPreview() {
   const args = Array.isArray(d.args) ? d.args : [];
   const commandLine = [d.command || '', ...args].map(quoteArg).join(' ').trim();
   const env = Object.entries(d.env || {}).map(([key, value]) => `${key}=${value}`).join('\n');
+  // The hub says how loaded the engine is; the note itself follows the task box (syncCapacityNote).
+  const capacity = d.concurrency && typeof d.concurrency === 'object' ? d.concurrency : null;
+  const capacityNote = capacity
+    ? `<div class="preview-note preview-capacity" ${capacityHintText(capacity) ? '' : 'hidden'}>${icon('alert', 'icon-xs')}<span class="pn-text">${escapeHtml(capacityHintText(capacity))}</span></div>`
+    : '';
   box.innerHTML = `
     <div class="preview-head">${head}</div>
     ${notes}
     ${mcpSummary}
+    ${capacityNote}
     <details class="run-command">
       <summary>完整命令</summary>
       <pre class="run-pre">${escapeHtml(commandLine)}</pre>
       ${env ? `<pre class="run-pre run-env">${escapeHtml(env)}</pre>` : ''}
       ${d.cwd ? `<div class="run-cwd">工作目录：<code>${escapeHtml(d.cwd)}</code></div>` : ''}
-    </details>`;
+    </details>
+    ${notice}`;
+}
+
+/**
+ * The "it will be refused" line. Only worth saying when there is a task to submit: a task-less launch
+ * never enters admission (`has_work=False`), so it opens an empty interactive terminal even when
+ * every slot is taken — nothing queues there, and only the message that opens a turn is checked.
+ */
+function capacityHintText(capacity) {
+  if (!capacity || capacity.at_capacity !== true) return '';
+  if (!($('#taskInput')?.value || '').trim()) return '';
+  const facts = capacityFactsText(capacity);
+  const base = '当前引擎/分组并发已满，带任务的控制台启动将被拒绝；可清空任务先打开空交互终端（发消息时再校验并发），或等已有轮次完成';
+  return facts ? `${base}（${facts}）` : base;
+}
+
+/** Task text changed: the preview payload did not, so only the capacity note is re-read. */
+function syncCapacityNote() {
+  const box = $('#runPreview');
+  if (!box || box.hidden) return;
+  const note = box.querySelector('.preview-capacity');
+  if (!note || !note.querySelector('.pn-text')) return;
+  const text = capacityHintText(preview.data?.concurrency);
+  note.hidden = !text;
+  note.querySelector('.pn-text').textContent = text;
 }
 
 function syncLaunchButton() {
@@ -484,7 +523,16 @@ async function launchSession() {
     // Collapse for this visit only: the saved collapsed/expanded preference is untouched (decision 10).
     applyCollapsed(true);
   } catch (err) {
-    toast(`启动失败：${err.message}`, 'error');
+    // A 409 is the capacity refusal: keep the prepared command visible and say exactly which limit
+    // was full, instead of a toast that disappears.
+    if (err?.status === 409) {
+      const text = errorText(err);
+      preview = { ...preview, notice: text };
+      renderPreview();
+      toast(`启动被拒绝：${text}`, 'error', 8000);
+      return;
+    }
+    toast(`启动失败：${errorText(err)}`, 'error');
   } finally {
     setBusy(btn, false);
     syncLaunchButton();

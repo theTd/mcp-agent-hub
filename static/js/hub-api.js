@@ -18,12 +18,62 @@ async function request(method, url, body, { timeoutMs } = {}) {
     const detail = data?.detail ?? data?.error ?? `${res.status} ${res.statusText}`;
     const err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
     err.status = res.status;
+    // The payload rides along: a 409's `capacity` block has to reach whoever explains the refusal.
+    err.data = data ?? null;
     throw err;
   }
   return data ?? {};
 }
 
 const enc = encodeURIComponent;
+
+/** `3` / `null` as text, for the capacity sentences below. */
+function limitText(limit) {
+  return Number.isFinite(limit) ? String(limit) : '不限';
+}
+
+function countText(value) {
+  return Number.isFinite(value) ? String(value) : '?';
+}
+
+/** `引擎 omp：活跃 3 / 3，排队 2；分组 google：活跃 2 / 2` — the capacity block as one sentence. */
+export function capacityFactsText(capacity) {
+  if (!capacity || typeof capacity !== 'object') return '';
+  const bits = [];
+  if (capacity.engine) {
+    const queued = Number.isFinite(capacity.engine_queued) && capacity.engine_queued > 0
+      ? `，排队 ${capacity.engine_queued}` : '';
+    bits.push(`引擎 ${capacity.engine}：活跃 ${countText(capacity.engine_active)} / ${limitText(capacity.engine_limit)}${queued}`);
+  }
+  if (capacity.group) {
+    const queued = Number.isFinite(capacity.group_queued) && capacity.group_queued > 0
+      ? `，排队 ${capacity.group_queued}` : '';
+    bits.push(`分组 ${capacity.group}：活跃 ${countText(capacity.group_active)} / ${limitText(capacity.group_limit)}${queued}`);
+  }
+  return bits.join('；');
+}
+
+/**
+ * A refusal (409 when an engine or model group is full) turned into one readable sentence:
+ * the hub's own `detail` / `message`, followed by the capacity it reported. `capacity` may be
+ * absent, in which case the hub's text is already the whole answer.
+ */
+export function capacityErrorText(err) {
+  const payload = err?.data && typeof err.data === 'object' ? err.data : {};
+  const capacity = payload.capacity && typeof payload.capacity === 'object' ? payload.capacity : null;
+  const raw = payload.detail ?? payload.message;
+  let text = '';
+  if (typeof raw === 'string') text = raw.trim();
+  else if (raw && typeof raw === 'object') text = String(raw.message || raw.detail || '').trim();
+  if (!text) text = String(err?.message || '').trim() || '并发已满';
+  const facts = capacityFactsText(capacity);
+  return facts ? `${text}（${facts}）` : text;
+}
+
+/** A concurrency refusal is worth explaining, anything else is just its message. */
+export function errorText(err) {
+  return err?.status === 409 ? capacityErrorText(err) : String(err?.message || err || '');
+}
 
 export const hubApi = {
   listProfiles: (refresh = false) => request('GET', refresh ? '/api/profiles?refresh=true' : '/api/profiles'),
@@ -39,6 +89,9 @@ export const hubApi = {
   // Aggregator channels (`google`, `ollama-cloud`, …): one switch for a whole group of models.
   toggleEngineModelGroup: (engine, group, enabled) =>
     request('POST', `/api/engines/${enc(engine)}/model-groups/toggle`, { group, enabled }),
+  // Engine and per-channel concurrency caps, counted in active turns; `null` means unlimited.
+  setEngineConcurrency: (engine, payload) =>
+    request('POST', `/api/engines/${enc(engine)}/concurrency`, payload),
   setModelNote: (engine, model, enabled, note) =>
     request('POST', `/api/engines/${enc(engine)}/models/toggle`, { model, enabled, note }),
   saveRoutingGuide: (text, timeoutMinutes) => request('POST', '/api/routing-guide', {

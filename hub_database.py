@@ -510,9 +510,24 @@ class HubDatabase:
                 result.append(item)
             return result
 
-    def list_persisted_sessions(self, limit: int = 30, include_archived: bool = True) -> List[Dict[str, Any]]:
-        """Session summary rows; `include_archived=False` is "live + ended-in-memory" (spec §6)."""
-        where = "" if include_archived else "WHERE archived_at IS NULL"
+    def list_queued_session_ids(self) -> List[str]:
+        """Ids of the rows still marked "queued": a queued launch does not survive a hub restart."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM sessions WHERE status = 'queued'"
+            ).fetchall()
+            return [str(row["session_id"]) for row in rows]
+
+    def list_persisted_sessions(self, limit: int = 30, include_archived: bool = True,
+                                include_queued: bool = False) -> List[Dict[str, Any]]:
+        """Session summary rows; `include_archived=False` is "live + ended-in-memory" (spec §6).
+
+        Queued launches are placeholders, not sessions: a list of sessions leaves them out unless
+        `include_queued` asks for them (the console reads the queue itself).
+        """
+        where = "WHERE archived_at IS NULL" if not include_archived else ""
+        if not include_queued:
+            where = f"{where} {'AND' if where else 'WHERE'} status <> 'queued'"
         with self._conn() as conn:
             rows = conn.execute(
                 f"""
@@ -631,7 +646,8 @@ class HubDatabase:
         """Writes a few session columns directly (startup normalisation, resume blocks)."""
         # The startup normalisation also rewrites the live status it found in the row, and the
         # resume-block updates rewrite nothing else; both sets must be allowed here.
-        allowed = set(ARCHIVE_COLUMNS) | {"status", "ended_at", "current_activity"}
+        allowed = set(ARCHIVE_COLUMNS) | {"status", "ended_at", "current_activity",
+                                          "wait_handle", "turn_id"}
         sets = []
         params: List[Any] = []
         for key, value in fields.items():

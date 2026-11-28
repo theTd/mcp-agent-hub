@@ -7,6 +7,38 @@ const LIVE_STATUSES = new Set(['starting', 'running', 'waiting_parent']);
 
 export const isLive = (s) => (typeof s.process_alive === 'boolean' ? s.process_alive : LIVE_STATUSES.has(s.status));
 
+/**
+ * Concurrency spec: a queued session is an admitted launch whose engine (or channel) has no free
+ * slot yet. Its process is not alive, so it must never be treated as a live terminal — and it is
+ * never an archive record either.
+ */
+export const isQueued = (s) => s?.status === 'queued';
+
+/** Its place in line, as `第 3 位`; "" when the hub did not say (or the session is not queued). */
+export function queuePositionText(s) {
+  const position = Number(s?.queue?.position);
+  return Number.isFinite(position) && position > 0 ? `第 ${position} 位` : '';
+}
+
+/**
+ * One line for a queued card: the hub's own queue sentence ("排队中（第 1 位，共 3 个）") when that
+ * is what `current_activity` holds, else a line built from `queue`, else plain 排队中. A stale
+ * non-queue activity never stands in for the queue line.
+ */
+export function queueText(s) {
+  const activity = activityText(s);
+  if (activity && /排队|queued/i.test(activity)) return activity;
+  const position = queuePositionText(s);
+  if (position) return `排队中（${position}）`;
+  return activity || '排队中';
+}
+
+/** The channel a session occupies (or will occupy): `google/…` models run in group `google`. */
+export function queueGroup(s) {
+  const group = s?.queue?.group ?? s?.group;
+  return typeof group === 'string' ? group.trim() : '';
+}
+
 export const engineKey = (s) => s.engine || s.kind || 'tui';
 
 export const profileLabel = (s) => s.profile_name || s.profile_id || '会话';

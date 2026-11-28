@@ -23,9 +23,12 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.utilities.logging import configure_logging as configure_fastmcp_logging
 import uvicorn
 
+from concurrency_policy import CapacityError, ConcurrencyValidationError
 from session_manager import (
     HubSessionManager,
+    QueuedLaunch,
     default_profiles_path,
+    extract_model_group,
     hub_api_base_url,
     hub_port,
     parent_interaction_view,
@@ -110,7 +113,39 @@ async def profiles_payload() -> Dict[str, Any]:
         "routing_guide_markdown": hub.build_routing_guide_markdown(),
         "default_cwd": hub.hub_default_cwd(),
         "hub_port": hub_port(),
+        # The console's cap widgets read `concurrency.config` / `concurrency.usage` from every
+        # /api/profiles answer; one shared document keeps the boxes and the badges in step.
+        "concurrency": hub.concurrency_payload(),
     }
+
+
+def _concurrency_brief() -> Dict[str, Any]:
+    """The concurrency document minus the per-ticket views, for the MCP profile bodies.
+
+    A queued spawn's full view is large (it mirrors a session record), and a parent that wants one
+    reads `list_active_sessions`. What a spawning parent needs here is the saved caps, the live
+    limit/active/queued counts per engine and group, and how deep the queue is.
+    """
+    payload = hub.concurrency_payload()
+    payload.pop("queued", None)
+    return payload
+
+
+def _capacity_error_text(exc: CapacityError, action: str) -> str:
+    """One readable line plus the machine-readable capacity snapshot, for a ToolError."""
+    return (
+        f"{action}被并发上限拒绝：{exc}；容量详情："
+        f"{json.dumps(exc.to_dict(), ensure_ascii=False)}"
+    )
+
+
+def _concurrency_bad_request(detail: str):
+    """A rejected cap save. `detail` is what the console's fetch wrapper shows; `message` mirrors it
+    for the callers that read that field, and `error` names the failure for the JS form."""
+    return JSONResponse(
+        {"ok": False, "error": "invalid_concurrency", "detail": detail, "message": detail},
+        status_code=400,
+    )
 
 
 def bad_request(detail: str):
@@ -267,6 +302,11 @@ def _control_status(session, *, accepted=True):
         "wait_handle": wait_handle,
         "wait_url": f"{hub_api_base_url()}/api/wait/{wait_handle}" if wait_handle else None,
         "status": session.status,
+        # Concurrency: a parent that reads status must see whether the turn holds a slot and which
+        # (engine, group) bucket it occupies. A live session is never in the waiting queue.
+        "turn_open": bool(getattr(session, "turn_open", False)),
+        "group": extract_model_group(getattr(session, "effective_model", "") or ""),
+        "queue": None,
         "approval": {
             "approval_mode": resolve_session_approval_fields(session.profile_snapshot)["approval_mode"],
             "high_risk_approval": session.high_risk_approval,
@@ -278,6 +318,32 @@ def _control_status(session, *, accepted=True):
         # without reading the crash or the launch snapshot.
         payload["auto_recovery"] = hub.doubao_recovery_view(session.session_id)
     return payload
+
+
+def _queued_control_status(entry: QueuedLaunch, *, accepted=True) -> Dict[str, Any]:
+    """`_control_status` for a spawn the limits held back: same keys, "queued" values.
+
+    A queued launch owns no process and no turn, so `turn_open` is false and `queue` carries its
+    place in line instead of the None a live session reports.
+    """
+    approval = resolve_session_approval_fields(entry.profile_snapshot)
+    wait_handle = entry.wait_handle
+    return {
+        "accepted": bool(accepted),
+        "session_id": entry.session_id,
+        "turn_id": entry.turn_id,
+        "wait_handle": wait_handle,
+        "wait_url": f"{hub_api_base_url()}/api/wait/{wait_handle}" if wait_handle else None,
+        "status": "queued",
+        "turn_open": False,
+        "group": entry.group,
+        "queue": entry.queue_view(hub),
+        "approval": {
+            "approval_mode": approval["approval_mode"],
+            "high_risk_approval": entry.high_risk_approval,
+            "approval_source": approval["approval_source"],
+        },
+    }
 
 # ============================================================================
 # 1. 北向 MCP Server (/mcp) —— 暴露给【主 Agent / Parent Agent】的调度、遥测与双向通信接口
@@ -368,6 +434,10 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
         "hub_console_url": f"{base_url}/",
         "engines_catalog": hub.get_mcp_engines_catalog(),
         "profiles": hub.get_mcp_enabled_profiles(),
+        # Concurrency spec: a spawning parent sees the saved caps and the live limit/active/queued
+        # counts before it picks a route, so a full engine is planned for instead of discovered as a
+        # refusal. `null` limits mean unlimited.
+        "concurrency": _concurrency_brief(),
     }
     if view == "full":
         return payload
@@ -376,7 +446,9 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
         profiles[pid] = {key: profile.get(key) for key in ("id", "name", "engine", "default_model", "default_thinking_level", "when_to_use")}
         if profile.get("env"):
             profiles[pid]["env"] = profile["env"]
-    return {"routing_guide_markdown": payload["routing_guide_markdown"], "hub_console_url": payload["hub_console_url"], "profiles": profiles}
+    return {"routing_guide_markdown": payload["routing_guide_markdown"],
+            "hub_console_url": payload["hub_console_url"], "profiles": profiles,
+            "concurrency": payload["concurrency"]}
 
 
 @mcp.tool()
@@ -391,6 +463,8 @@ async def discover_agent_models_and_thinking_levels(refresh: bool = False) -> Di
         "routing_guide_markdown": hub.build_routing_guide_markdown(),
         "engines": hub.get_mcp_engines_catalog(),
         "usage_hint": "Pass any enabled `model` (from `available_models`) and `thinking_level` directly to `spawn_subagent(agent_type, task, model=..., thinking_level=...)`. Follow `routing_guide_markdown` first; use a profile's `when_to_use` only as a supplemental hint for new or not-yet-benchmarked routes.",
+        # Same concurrency summary as list_agent_profiles: caps, live counts and queue depth.
+        "concurrency": _concurrency_brief(),
     }
 
 
@@ -467,31 +541,61 @@ async def spawn_subagent(
     ``strict_mcp_config`` is accepted and ``disabled_mcp_servers`` is refused there because Doubao
     inherits no MCP source. A bare shell interpreter is refused as a stdio ``command``.
     ``wait_seconds`` is deprecated and ignored for waiting; use ``wait_url``.
+
+    Concurrency: an engine (and its aggregator channel, ``model_group``) has a cap on live turns.
+    When this spawn's bucket is full the hub does not refuse it: it queues it, bucketed by
+    ``(engine, group)``. The reply then says ``status="queued"``, carries the place in line in
+    ``queue`` and the real ids (``session_id``, ``turn_id``, ``wait_handle``), and reports
+    ``delivery={"accepted": False, "state": "not_started"}``: no worker exists yet and no text has
+    been delivered. That same ``wait_handle`` settles once the launch really starts, so wait on it
+    exactly as for a running spawn; ``send_to_subagent`` refuses a queued id until then. A queue
+    that is full (``max_queue``) or switched off (``max_queue: 0``) raises instead, with the
+    capacity snapshot in the error.
     """
     await ensure_profiles_loaded()
-    session = await hub.create_session(
-        profile_id=agent_type,
-        launch_source="agent",
-        spawned_by=await _mcp_caller(),
-        bypass_approvals=bypass_approvals,
-        approval_mode=approval_mode,
-        compaction_threshold=compaction_threshold,
-        leaf_worker=leaf_worker,
-        extra_args=extra_args,
-        mcp_servers=mcp_servers,
-        disabled_mcp_servers=disabled_mcp_servers,
-        strict_mcp_config=strict_mcp_config,
-        auto_approval_rules=auto_approval_rules,
-        auto_approve_once_prefixes=auto_approve_once_prefixes,
-        brief_markdown=brief_markdown,
-        extra_roots=extra_roots,
-        task=task,
-        cwd=cwd,
-        title=title,
-        model=model,
-        thinking_level=thinking_level,
-        env=env,
-    )
+    try:
+        session = await hub.create_session(
+            profile_id=agent_type,
+            launch_source="agent",
+            spawned_by=await _mcp_caller(),
+            bypass_approvals=bypass_approvals,
+            approval_mode=approval_mode,
+            compaction_threshold=compaction_threshold,
+            leaf_worker=leaf_worker,
+            extra_args=extra_args,
+            mcp_servers=mcp_servers,
+            disabled_mcp_servers=disabled_mcp_servers,
+            strict_mcp_config=strict_mcp_config,
+            auto_approval_rules=auto_approval_rules,
+            auto_approve_once_prefixes=auto_approve_once_prefixes,
+            brief_markdown=brief_markdown,
+            extra_roots=extra_roots,
+            task=task,
+            cwd=cwd,
+            title=title,
+            model=model,
+            thinking_level=thinking_level,
+            env=env,
+        )
+    except CapacityError as exc:
+        # No slot and no queue room (or the queue is off): a refusal with the capacity snapshot.
+        raise ToolError(_capacity_error_text(exc, "spawn_subagent 启动会话")) from exc
+    if isinstance(session, QueuedLaunch):
+        # Concurrency: the engine/group is full, so this spawn waits in the queue. The parent gets
+        # the same ids a live spawn would give it, a handle its wait can settle on, and the truth
+        # about delivery: nothing has been delivered, because no worker exists yet.
+        wait = await _wait_contract([session.session_id], turn_ids={session.session_id: session.turn_id})
+        hub.set_queued_wait_handle(session.session_id, wait["wait_handle"])
+        return {
+            **_queued_control_status(session),
+            **wait,
+            "delivery": {"accepted": False, "state": "not_started"},
+            "title": session.title,
+            "agent_type": session.profile_id,
+            "engine": session.engine,
+            "effective_model": session.effective_model,
+            "effective_thinking_level": session.effective_thinking_level,
+        }
     wait = await _wait_contract([session.session_id], turn_ids={session.session_id: session.turn_id})
     # A Doubao recovery may have replaced the object while the contract was being read; the handle
     # belongs to whoever owns the id now, never to the corpse the spawn returned.
@@ -515,7 +619,14 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
     one), brief_markdown (a task description longer than a few lines, written to a file the hub
     deletes when the session closes), extra_roots (folders beyond cwd the worker may read and
     write) and mcp_servers / strict_mcp_config (Codex and Claude natively, Doubao TUI through the
-    Hub's session-level proxy; Doubao refuses disabled_mcp_servers)."""
+    Hub's session-level proxy; Doubao refuses disabled_mcp_servers).
+
+    Concurrency: the batch is admitted spec by spec. A spec whose engine/group bucket is full
+    queues (its entry says ``status="queued"`` and carries ``group`` and ``queue``); the other
+    specs still start. Every accepted entry joins ONE group wait handle, queued ones included, so
+    the handle settles as the launches happen. A spec refused because the queue is full or
+    switched off comes back in ``rejected`` with its capacity snapshot instead of failing the
+    batch; when no spec can be accepted at all this raises, and no handle is minted."""
     if not specs:
         raise ValueError("specs must contain at least one subagent")
     for spec in specs:
@@ -525,28 +636,58 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
                 "itself and never spawn subagents; false sends the task unchanged"
             )
     sessions = []
+    rejected = []
     caller = await _mcp_caller()
-    for spec in specs:
+    for index, spec in enumerate(specs):
         item = dict(spec)
         item.pop("spawned_by", None)  # the hub records the caller itself; a spec cannot name one
         agent_type = item.pop("agent_type", item.pop("profile_id", None))
         if not agent_type:
             raise ValueError("each spec requires agent_type")
-        sessions.append(await hub.create_session(profile_id=agent_type, launch_source="agent",
-                                                 spawned_by=caller, **item))
+        try:
+            sessions.append(await hub.create_session(profile_id=agent_type, launch_source="agent",
+                                                     spawned_by=caller, **item))
+        except CapacityError as exc:
+            # Refused, not deferred: reported per spec so the accepted ones keep their one handle.
+            rejected.append({"index": index, "agent_type": agent_type, "error": exc.to_dict()})
+    if not sessions:
+        raise ToolError(json.dumps(
+            {"error": "capacity_full", "reason": "no_spec_accepted", "rejected": rejected,
+             "message": "批次的每个会话都被并发上限拒绝，未创建任何会话；稍后重试或调低并发需求"},
+            ensure_ascii=False,
+        ))
     wait = await _wait_contract([s.session_id for s in sessions],
                                 turn_ids={s.session_id: s.turn_id for s in sessions},
                                 mode="all_settled" if all_settled else "any_settled")
-    live = [hub.sessions.get(s.session_id) or s for s in sessions]
-    for session in live:
-        session.wait_handle = wait["wait_handle"]
-        await hub.persist_session(session)
-    return {
+    entries = []
+    for spawned in sessions:
+        if isinstance(spawned, QueuedLaunch):
+            # A queued spec has no live object to stamp: its handle is remembered on the ticket
+            # (and mirrored into its row) so the launch starts with the handle the parent holds.
+            hub.set_queued_wait_handle(spawned.session_id, wait["wait_handle"])
+            entries.append({"session_id": spawned.session_id, "turn_id": spawned.turn_id,
+                            "status": "queued", "group": spawned.group,
+                            "queue": spawned.queue_view(hub)})
+            continue
+        live = hub.sessions.get(spawned.session_id) or spawned
+        live.wait_handle = wait["wait_handle"]
+        await hub.persist_session(live)
+        entries.append({"session_id": live.session_id, "turn_id": live.turn_id,
+                        "status": live.status, "group": extract_model_group(live.effective_model or ""),
+                        "queue": None})
+    payload = {
         "accepted": True,
         "mode": "all_settled" if all_settled else "any_settled",
-        "sessions": [{"session_id": s.session_id, "turn_id": s.turn_id, "status": s.status} for s in live],
+        "sessions": entries,
+        "queued_count": sum(1 for entry in entries if entry["status"] == "queued"),
         **wait,
     }
+    if rejected:
+        # Partial acceptance: say exactly what started, what waits and what never will.
+        payload["partial"] = True
+        payload["rejected"] = rejected
+        payload["queue_depth"] = len(hub.queued_launches)
+    return payload
 
 
 @mcp.tool()
@@ -587,6 +728,41 @@ async def get_subagent_status_and_trace(
     recent_messages_limit: int = 10,
 ) -> Dict[str, Any]:
     """Read a compact status snapshot when diagnosis is explicitly needed."""
+    queued = hub.queued_launches.get(session_id)
+    if queued is not None:
+        # A queued launch has no process and no transcript: its ticket IS the status, so nothing
+        # reads a transcript or a screen for it.
+        view = queued.to_dict(hub)
+        return {
+            "session_id": view["session_id"],
+            "turn_id": view["turn_id"],
+            "status": "queued",
+            "current_activity": view["current_activity"],
+            "pending_interaction": None,
+            "final_response": None,
+            "title": view["title"],
+            "group": view["group"],
+            "turn_open": False,
+            "queue": view["queue"],
+            "wait_handle": view["wait_handle"],
+        }
+    launching = hub._launching_queued.get(session_id)
+    if launching is not None:
+        # P1-1: out of the line, process not ready. Still a ticket, never a missing session.
+        view = hub._launching_view(launching)
+        return {
+            "session_id": view["session_id"],
+            "turn_id": view["turn_id"],
+            "status": "starting",
+            "current_activity": view["current_activity"],
+            "pending_interaction": None,
+            "final_response": None,
+            "title": view["title"],
+            "group": view["group"],
+            "turn_open": True,
+            "queue": None,
+            "wait_handle": view["wait_handle"],
+        }
     session = hub.sessions.get(session_id)
     if session is None:
         result = await hub.get_subagent_status_and_trace(session_id=session_id, recent_tools_limit=0, recent_messages_limit=0)
@@ -597,6 +773,10 @@ async def get_subagent_status_and_trace(
         "status": session.status,
         "current_activity": session.current_activity,
         "pending_interaction": parent_interaction_view(session.pending_interaction),
+        # A parent polling a full engine can tell a throttled session from a busy one.
+        "group": extract_model_group(session.effective_model or ""),
+        "turn_open": bool(getattr(session, "turn_open", False)),
+        "queue": None,
         # Present only while a Doubao auto-recovery is bringing the turn back (a poll that sees
         # `recovering` is not a failed turn: the same handle settles when it finishes or gives up).
         **({"auto_recovery": hub.doubao_recovery_view(session.session_id)}
@@ -607,6 +787,28 @@ async def get_subagent_status_and_trace(
 @mcp.tool()
 async def get_subagent_final_response(session_id: str) -> Dict[str, Any]:
     """Compatibility read for callers that did not use the wait URL."""
+    queued = hub.queued_launches.get(session_id)
+    if queued is not None:
+        # Never answer "no result" for a launch that simply has not started yet.
+        return {
+            "session_id": session_id,
+            "status": "queued",
+            "final_response": None,
+            "final_response_source": None,
+            "queue": queued.queue_view(hub),
+            "note": "该会话仍在排队中，尚未启动，因此还没有最终回复；等待 wait_handle 结束后再读取。",
+        }
+    launching = hub._launching_queued.get(session_id)
+    if launching is not None:
+        # P1-1: the launch is in flight; there is no answer yet, but the id is not unknown either.
+        return {
+            "session_id": session_id,
+            "status": "starting",
+            "final_response": None,
+            "final_response_source": None,
+            "queue": None,
+            "note": "该会话正在启动（已出队，进程尚未就绪），因此还没有最终回复；等待 wait_handle 结束后再读取。",
+        }
     return await hub.get_subagent_final_response(session_id=session_id)
 
 
@@ -623,8 +825,50 @@ async def send_to_subagent(
 
     Keep ``text`` short: put a longer follow-up in a file under the session cwd and send a
     one-line pointer to it. ``wait_seconds`` is deprecated and ignored for waiting; use ``wait_url``.
+
+    Concurrency: a session still in the spawn queue cannot take text (it has no process), so the
+    reply is ``error="session_queued"`` with its ``queue`` place and its existing ``wait_handle``;
+    nothing is typed anywhere. A message that would OPEN a turn (a completed session, or an idle
+    pane) needs a slot: when the engine/group is full the reply is
+    ``error="capacity_full"`` with the ``capacity`` snapshot and ``delivered: False``, and the
+    text is not sent. Check ``delivery.delivered`` / ``error`` before assuming it landed.
     """
     await ensure_profiles_loaded()
+    queued = hub.queued_launches.get(session_id)
+    if queued is not None:
+        # Never write to a PTY that does not exist yet, and never resume a queued id into one.
+        handle = queued.wait_handle
+        return {
+            "accepted": False,
+            "session_id": session_id,
+            "turn_id": queued.turn_id,
+            "status": "queued",
+            "error": "session_queued",
+            "message": "会话正在排队启动中，尚无法接收消息；等 wait_handle 结束（或启动后再发）",
+            "group": queued.group,
+            "queue": queued.queue_view(hub),
+            "wait_handle": handle,
+            "wait_url": f"{hub_api_base_url()}/api/wait/{handle}" if handle else None,
+            "delivery": {"delivered": False, "reason": "session_queued"},
+        }
+    launching = hub._launching_queued.get(session_id)
+    if launching is not None:
+        # P1-1: the ticket left the queue and the process is starting. Its PTY does not exist yet,
+        # so nothing is typed and the id is not resumed into a second process.
+        handle = launching.wait_handle
+        return {
+            "accepted": False,
+            "session_id": session_id,
+            "turn_id": launching.turn_id,
+            "status": "starting",
+            "error": "session_starting",
+            "message": "会话正在启动（已出队，进程尚未就绪），暂无法接收消息；启动后再发",
+            "group": launching.group,
+            "queue": None,
+            "wait_handle": handle,
+            "wait_url": f"{hub_api_base_url()}/api/wait/{handle}" if handle else None,
+            "delivery": {"delivered": False, "reason": "session_starting"},
+        }
     if not text.strip() and not clear_input:
         session = hub.sessions.get(session_id)
         if session is None:
@@ -642,7 +886,19 @@ async def send_to_subagent(
         # A2: the resume reports whether IT really resumed and whether the text was delivered; a
         # caller that lost the race gets its text delivered to the now-live session instead of a
         # canned `delivered: true`.
-        result = await hub.resume_subagent(session_id, text=text)
+        try:
+            result = await hub.resume_subagent(session_id, text=text)
+        except CapacityError as exc:
+            # A resume that carries text opens a turn, so a full bucket refuses it: report the
+            # scene, do not pretend the text went through.
+            return {
+                "accepted": False,
+                "session_id": session_id,
+                "error": "capacity_full",
+                "message": str(exc),
+                "capacity": exc.capacity,
+                "delivery": {"delivered": False, "reason": "capacity_full"},
+            }
         session = result["session"]
         resumed = bool(result.get("resumed"))
         delivery = result.get("delivery") or {
@@ -670,6 +926,16 @@ async def send_to_subagent(
             clear_input=clear_input,
         )
 
+    if str(delivery.get("reason") or "") == "capacity_full" and delivery.get("delivered") is not True:
+        # The target holds no slot and its bucket is full: the text was not typed at all.
+        return {
+            **_control_status(session, accepted=False),
+            "error": "capacity_full",
+            "message": str(delivery.get("note") or "该引擎的并发已满，这条消息没有发出"),
+            "capacity": delivery.get("capacity"),
+            "delivery": delivery,
+        }
+
     if not session.wait_handle:
         wait = await _wait_contract([session.session_id], turn_ids={session.session_id: session.turn_id})
         session.wait_handle = wait["wait_handle"]
@@ -693,13 +959,19 @@ async def resume_subagent(
     """Resume a native conversation and return a new turn id plus its existing wait handle.
 
     ``wait_seconds`` is deprecated and ignored for waiting; use ``wait_url``.
+    Concurrency: a resume that carries text opens a turn, so it needs a free slot; when the
+    engine/group is full it raises instead of starting, and the error carries the capacity
+    snapshot (limit, active/queued counts, queue depth).
     """
     await ensure_profiles_loaded()
-    result = await hub.resume_subagent(
-        session_id,
-        text=text,
-        auto_approval_rules=auto_approval_rules,
-    )
+    try:
+        result = await hub.resume_subagent(
+            session_id,
+            text=text,
+            auto_approval_rules=auto_approval_rules,
+        )
+    except CapacityError as exc:
+        raise ToolError(_capacity_error_text(exc, "resume_subagent 恢复会话")) from exc
     session = result["session"]
     delivery = result.get("delivery") or {
         "delivered": bool(result.get("delivered")),
@@ -966,6 +1238,14 @@ async def list_active_sessions(
     {"process", "pid"} for a parent outside the hub, null when unknown (console launches, older
     sessions). mine=true keeps only sessions the calling parent spawned: the same hub session, or
     the same external process (a restarted parent is a new process).
+
+    Concurrency: spawns the limits are holding back are listed too, with status "queued", and a
+    launch that already left the queue but is still starting is listed as "starting" (never
+    missing for the length of the spawn). Both count towards active_count (they are admitted work,
+    not history) and only the waiting ones are counted in queued_count. Every entry -- compact or
+    full -- carries status, group, turn_open, and queue (the place in line for a queued one, null
+    for a live session or one that is starting). mine=true filters queued entries by the same
+    spawned_by rule.
     """
     if view not in {"compact", "full"}:
         raise ValueError("view must be compact or full")
@@ -981,6 +1261,26 @@ async def list_active_sessions(
         if mine and not same_caller(caller, _recorded_caller(snapshot_only)):
             continue
         active.append(item)
+    for entry in list(hub.queued_launches.values()):
+        # The ticket already mirrors a session record, so one loop gives both surfaces one shape.
+        item = entry.to_dict(hub)
+        item.setdefault("effective_model", entry.effective_model)
+        snapshot_only = {"profile_snapshot": entry.profile_snapshot}
+        item["spawned_by"] = _spawned_by_view(snapshot_only)
+        if mine and not same_caller(caller, _recorded_caller(snapshot_only)):
+            continue
+        active.append(item)
+    for entry in list(hub._launching_queued.values()):
+        # P1-1: a launch that left the queue is still admitted work, listed as "starting" so a
+        # parent's own spawn never disappears from its own list for the length of the spawn.
+        item = hub._launching_view(entry)
+        item.setdefault("effective_model", entry.effective_model)
+        snapshot_only = {"profile_snapshot": entry.profile_snapshot}
+        item["spawned_by"] = _spawned_by_view(snapshot_only)
+        if mine and not same_caller(caller, _recorded_caller(snapshot_only)):
+            continue
+        active.append(item)
+    queued_count = sum(1 for s in active if str(s.get("status") or "") == "queued")
     wanted = set(str(x) for x in session_ids or [])
     if wait_handle:
         handle = str(wait_handle).rstrip("/").rsplit("/", 1)[-1]
@@ -991,12 +1291,13 @@ async def list_active_sessions(
     if status_filter:
         allowed = set(status_filter)
         active = [s for s in active if s.get("status") in allowed]
+        queued_count = sum(1 for s in active if str(s.get("status") or "") == "queued")
     def compact(s):
             pending = s.get("pending_interaction") or {}
             prompt = pending.get("prompt") or pending.get("command_or_prompt") or pending.get("command") or ""
             final = s.get("final_response")
             has_final = bool(s.get("has_final_response")) if "has_final_response" in s else bool(final)
-            entry = {"session_id": s.get("session_id"), "title": s.get("title"), "agent_type": s.get("profile_id") or s.get("engine"), "model": s.get("effective_model") or s.get("model") or "", "status": s.get("status"), "current_activity": str(s.get("current_activity") or "")[:120], "step_count": s.get("step_count", 0), "final_response_exists": has_final, "final_response_length": len(final or "") if final is not None else 0, "cwd": s.get("cwd"), "updated_at": s.get("last_output_at") or s.get("ended_at") or s.get("created_at"), "spawned_by": s["spawned_by"] if "spawned_by" in s else _spawned_by_view(s)}
+            entry = {"session_id": s.get("session_id"), "title": s.get("title"), "agent_type": s.get("profile_id") or s.get("engine"), "model": s.get("effective_model") or s.get("model") or "", "status": s.get("status"), "current_activity": str(s.get("current_activity") or "")[:120], "step_count": s.get("step_count", 0), "final_response_exists": has_final, "final_response_length": len(final or "") if final is not None else 0, "cwd": s.get("cwd"), "updated_at": s.get("last_output_at") or s.get("ended_at") or s.get("created_at"), "spawned_by": s["spawned_by"] if "spawned_by" in s else _spawned_by_view(s), "group": s.get("group") or "", "turn_open": bool(s.get("turn_open")), "queue": s.get("queue")}
             if pending:
                 entry["open_request"] = {"request_id": pending.get("request_id"), "kind": pending.get("kind"), "prompt": str(prompt)[:120]}
             entry.update(parent_turn_outcome_fields(s))
@@ -1005,22 +1306,26 @@ async def list_active_sessions(
         historical = []
         if include_historical:
             historical = await hub.db.list_persisted_sessions(limit=limit, include_archived=False, consistent=False)
+            # A queued launch owns a row too: it must not show up as an ended session beside itself.
+            historical = [s for s in historical if str(s.get("status") or "") != "queued"]
             if wanted:
                 historical = [s for s in historical if s.get("session_id") in wanted]
             if status_filter:
                 historical = [s for s in historical if s.get("status") in allowed]
             if mine:
                 historical = [s for s in historical if same_caller(caller, _recorded_caller(s))]
-        return {"global_seq": hub.global_seq, "active_count": len(active), "active_sessions": [compact(s) for s in active], "historical_sessions": [compact(s) for s in historical]}
+        return {"global_seq": hub.global_seq, "active_count": len(active), "queued_count": queued_count, "active_sessions": [compact(s) for s in active], "historical_sessions": [compact(s) for s in historical]}
     result: Dict[str, Any] = {
         "global_seq": hub.global_seq,
         "active_count": len(active),
+        "queued_count": queued_count,
         "active_sessions": active,
     }
     if include_historical:
         # Spec §6: list_active_sessions stays "live + ended-in-memory"; archived records are listed
         # by list_archived_sessions.
         persisted = await hub.db.list_persisted_sessions(limit=limit, include_archived=False, consistent=False)
+        persisted = [s for s in persisted if str(s.get("status") or "") != "queued"]
         if mine:
             persisted = [s for s in persisted if same_caller(caller, _recorded_caller(s))]
         result["persisted_sessions"] = persisted
@@ -1039,6 +1344,11 @@ async def collect_and_terminate(
     A running session closed this way has no answer: its entry says interrupted=true,
     final_response="" and carries a progress block (how far the worker got, as terminate_subagent
     reports it).
+
+    Concurrency: a session still in the spawn queue has no answer and must not be cancelled
+    accidentally. only_completed=True therefore leaves it alone (it lands in skipped with
+    reason="queued"); only_completed=False does cancel its ticket and returns it with
+    interrupted=true, cancelled=true and final_response="".
     """
     if bool(wait_handle) == bool(session_ids):
         raise ValueError("provide exactly one of wait_handle or session_ids")
@@ -1050,9 +1360,26 @@ async def collect_and_terminate(
     else:
         ids = list(dict.fromkeys(str(x) for x in session_ids or []))
     collected, skipped, cwd_dirs = [], [], set()
-    done_states = {"completed", "failed", "ended", "exited", "crashed", "terminated", "interrupted"}
+    # `cancelled` is a done state: a queue ticket this call cancelled (or that expired) ends its
+    # turn without an answer, and `only_completed` must treat it as finished rather than as a member
+    # still waiting for one.
+    done_states = {"completed", "failed", "ended", "exited", "crashed", "terminated", "interrupted",
+                   "cancelled"}
     for sid in ids:
         try:
+            queued = hub.queued_launches.get(sid)
+            if queued is not None:
+                if only_completed:
+                    # Nothing has run, so there is nothing to collect and nothing to cancel.
+                    skipped.append({"session_id": sid, "status": "queued", "reason": "queued"})
+                    continue
+                if queued.cwd:
+                    cwd_dirs.add(str(queued.cwd))
+                await hub.close_session(sid, source="mcp")
+                collected.append({"session_id": sid, "status": "queued", "interrupted": True,
+                                  "cancelled": True, "final_response": "", "full_length": 0,
+                                  "truncated": False, "already_closed": False})
+                continue
             sess = hub.sessions.get(sid)
             rec = sess.to_dict() if sess else await hub.db.get_session_record(sid)
             if not rec:
@@ -1190,7 +1517,40 @@ async def terminate_subagent(session_id: str) -> Dict[str, Any]:
     (last assistant text and how old it is, recent actions, activity, files changed, the cwd's git
     status): how far the worker got, not its answer. If the turn ends on its own during the call,
     the reply is the normal one: interrupted=false with the answer.
+
+    Concurrency: a session still in the spawn queue has no process, so this cancels its queue
+    ticket instead of killing anything and answers terminated=true, cancelled=true,
+    was_alive=false, status="queued". One whose launch is already in flight is the same case with
+    status="starting": the launch is cancelled and closed when its spawn returns.
     """
+    queued = hub.queued_launches.get(session_id)
+    if queued is not None:
+        await hub.close_session(session_id, source="mcp")
+        return {
+            "terminated": True,
+            "session_id": session_id,
+            "cancelled": True,
+            "was_alive": False,
+            "status": "queued",
+            "interrupted": True,
+            "final_response": None,
+            "note": "该会话尚在排队中，未启动：已取消排队，没有进程被终止。",
+        }
+    if session_id in hub._launching_queued:
+        # P1-1: the launch is in flight (out of the queue, process not registered yet). Mark it
+        # rather than read a row that is still "queued": the launch closes its own session as soon
+        # as the spawn returns, so no process survives a terminate that raced the dequeue.
+        await hub.close_session(session_id, source="mcp")
+        return {
+            "terminated": True,
+            "session_id": session_id,
+            "cancelled": True,
+            "was_alive": False,
+            "status": "starting",
+            "interrupted": True,
+            "final_response": None,
+            "note": "该会话正在启动（已出队，进程尚未就绪）：已取消本次启动，进程就绪后立即关闭。",
+        }
     session = hub.sessions.get(session_id)
     if not session:
         persisted = await hub.db.get_session_record(session_id)
@@ -1444,9 +1804,53 @@ async def api_save_routing_guide(req: Request):
 @app.delete("/api/profiles/{profile_id}")
 async def api_delete_profile(profile_id: str):
     try:
-        await asyncio.to_thread(hub.delete_profile, profile_id)
+        await asyncio.to_thread(hub.delete_profile, profile_id, _defer_queue_ops=True)
     except ValueError as e:
         return bad_request(str(e))
+    # P0-2: the tickets of the deleted profile are cancelled on the loop, never in that thread.
+    await hub.cancel_queued_for_profile(profile_id, reason="profile_deleted")
+    payload = await profiles_payload()
+    payload["ok"] = True
+    return payload
+
+
+@app.post("/api/engines/{engine}/concurrency")
+async def api_set_engine_concurrency(engine: str, req: Request):
+    """Save one engine's turn caps: `max_concurrency` and an optional per-group map.
+
+    Body: `{"max_concurrency": 3|null, "model_group_limits": {"google": 2, "x": null}|null}`.
+    `null` (or 0, or an empty body) clears a cap: an absent limit means unlimited. The group map
+    is a whole-set replacement for this engine, so a group sent as null is cleared and a group
+    left out is cleared too -- that is how the console's empty box removes a saved cap. Limits
+    are counted in active turns, the engine ceiling applies to every turn of the engine and the
+    group ceiling on top of it to the turns sharing that aggregator channel.
+    Validation is strict: a bad value (a non-integer, a 0..64 escape, an unknown engine or an
+    unknown group) is a 400 carrying the reason in `detail`/`message`; nothing is written.
+    Success returns the profile payload (so the console's widgets refresh) plus `ok: true` and
+    the fresh `concurrency` document: saved caps, live per-engine/per-group counts, queue depth.
+    """
+    try:
+        body = await _json_object_body(req)
+    except Exception:
+        body = None
+    if body is None:
+        return _concurrency_bad_request("请求体必须是 JSON 对象。")
+    model_group_limits = body.get("model_group_limits")
+    if model_group_limits is not None and not isinstance(model_group_limits, dict):
+        return _concurrency_bad_request("model_group_limits 必须是对象（分组名 -> 上限），或 null。")
+    try:
+        await asyncio.to_thread(
+            hub.set_engine_concurrency, engine, body.get("max_concurrency"), model_group_limits
+        )
+    except (ConcurrencyValidationError, ValueError) as e:
+        # Strict input rejection (a value outside 1..64, an unknown engine/group) -- and, as
+        # `set_engine_concurrency` re-raises it, a profiles-file lock -- is the client's mistake:
+        # a 400 the console shows verbatim, with `detail` for its fetch wrapper and `message` for
+        # everything that reads the other one.
+        return _concurrency_bad_request(str(e))
+    # P0-2: raising a cap frees capacity, so the queue is drained here, on the loop, after the
+    # worker thread returned (a kick inside that thread could not have started a drain).
+    hub._kick_queue()
     payload = await profiles_payload()
     payload["ok"] = True
     return payload
@@ -1514,10 +1918,14 @@ async def api_toggle_engine_model_group(engine: str, req: Request):
         return bad_request("group 必须是非空字符串。")
     try:
         result = await asyncio.to_thread(
-            hub.toggle_engine_model_group, engine, group, body["enabled"]
+            hub.toggle_engine_model_group, engine, group, body["enabled"], _defer_queue_ops=True
         )
     except ValueError as e:
         return bad_request(str(e))
+    if not body["enabled"]:
+        # P0-2: the queue cancellation runs on the loop, after the worker thread wrote the file.
+        await hub.cancel_queued_for_group(result.get("engine") or engine, result.get("group") or group,
+                                          reason="group_disabled")
     payload = await profiles_payload()
     payload.update(result)
     return payload
@@ -1533,9 +1941,15 @@ async def api_toggle_engine(engine: str, req: Request):
     if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
         return bad_request("enabled 必须是布尔值 true 或 false。")
     try:
-        eng_info = await asyncio.to_thread(hub.set_engine_enabled, engine, body["enabled"])
+        eng_info = await asyncio.to_thread(
+            hub.set_engine_enabled, engine, body["enabled"], _defer_queue_ops=True
+        )
     except ValueError as e:
         return bad_request(str(e))
+    if not body["enabled"]:
+        # P0-2: the profile file is written off the loop; the queue is the loop's own structure, so
+        # the tickets of this engine are cancelled here, on the loop, not in that worker thread.
+        await hub.cancel_queued_for_engine(eng_info.get("engine") or engine, reason="engine_disabled")
     payload = await profiles_payload()
     payload.update({"ok": True, "engine": eng_info.get("engine") or engine.strip().lower(),
                     "engine_info": eng_info})
@@ -1545,22 +1959,31 @@ async def api_toggle_engine(engine: str, req: Request):
 @app.get("/api/sessions")
 async def api_list_sessions():
     # B11: never block the first poll on discovery; answer from whatever is already loaded.
+    persisted = await hub.db.list_persisted_sessions(limit=50, consistent=False)
+    # Concurrency: a queued launch writes its own (queued) row so a parent's ticket survives a
+    # restart; that row must never also appear as an ended session beside the live ticket.
+    persisted = [row for row in persisted if str(row.get("status") or "") != "queued"]
     return {
         "global_seq": hub.global_seq,
-        "sessions": [s.to_dict() for s in hub.sessions.values()],
-        "persisted_sessions": await hub.db.list_persisted_sessions(limit=50, consistent=False),
+        # Live sessions AND spawns the limits are holding in the queue, one shape for both: the
+        # console renders a queued ticket with its `queue` block instead of a terminal.
+        "sessions": hub.live_session_views(),
+        "persisted_sessions": persisted,
         "archive_total": await hub.db.count_archived(consistent=False),
         "recent_events": hub.worker_events[-30:],
         "default_cwd": hub.hub_default_cwd(),
         "hub_port": hub_port(),
+        # The poll is the console's concurrency feed: saved caps, live counts, queue depth.
+        "concurrency": hub.concurrency_payload(),
     }
 
 
 @app.get("/api/sessions/{session_id}")
 async def api_get_session(session_id: str):
-    sess = hub.sessions.get(session_id)
-    if sess is not None:
-        return sess.to_dict()
+    # A queued launch has no session object yet; its ticket is a complete, readable view.
+    view = hub.get_session_view(session_id)
+    if view is not None:
+        return view
     rec = await hub.get_archive_record(session_id)
     if rec:
         return rec
@@ -1620,6 +2043,10 @@ async def api_resume_session(session_id: str, req: Request):
             auto_approval_rules=body.get("auto_approval_rules"),
             source="console",
         )
+    except CapacityError as e:
+        # Concurrency: a resume that carries text opens a turn, so a full bucket refuses it with
+        # the snapshot instead of starting a session the limits cannot hold.
+        return JSONResponse(e.to_dict(), status_code=409)
     except ValueError as e:
         # A9: every resume failure is a Chinese 400 (or a 404 for an unknown id), never a 500.
         message = str(e)
@@ -1654,7 +2081,11 @@ async def api_set_approval_rules(session_id: str, req: Request):
 
 @app.post("/api/launch-preview")
 async def api_launch_preview(req: Request):
-    """B7: what a launch would really run. Spawns nothing."""
+    """B7: what a launch would really run. Spawns nothing.
+
+    Also reports whether this launch would start at once or have to queue: `concurrency` is the
+    same `at_capacity` / limit / active / queued snapshot the launcher's task box explains.
+    """
     body = await req.json()
     await ensure_profiles_loaded()
     try:
@@ -1677,6 +2108,12 @@ async def api_launch_preview(req: Request):
         return JSONResponse({"ok": False, "error": str(e)}, status_code=200)
     payload = {"ok": True}
     payload.update(preview)
+    # The group is read from the model that would REALLY run: for agy that is the CLI-resolved
+    # id, exactly as create_session counts it.
+    effective_model = preview.get("model")
+    if str(preview.get("engine") or "").strip().lower() == "agy" and preview.get("cli_model"):
+        effective_model = preview["cli_model"]
+    payload["concurrency"] = hub.preview_concurrency(preview.get("engine") or "", effective_model)
     return payload
 
 
@@ -1735,6 +2172,10 @@ async def api_create_session(req: Request):
             leaf_worker=body.get("leaf_worker", False),
             extra_roots=body.get("extra_roots"),
         )
+    except CapacityError as e:
+        # Concurrency: a console spawn never queues, so a full engine/group is a 409 with the
+        # snapshot -- exactly what the launcher's "启动被拒绝" line explains.
+        return JSONResponse(e.to_dict(), status_code=409)
     except ValueError as e:
         return bad_request(str(e))
     return {"session": sess.to_dict()}
@@ -1744,6 +2185,13 @@ async def api_create_session(req: Request):
 async def api_send_input(session_id: str, req: Request):
     sess = hub.sessions.get(session_id)
     if not sess:
+        if session_id in hub._launching_queued:
+            # P1-1: a launch in flight has no PTY yet; it is not a missing session.
+            return JSONResponse(
+                {"error": "session_starting", "message": "会话正在启动（已出队，进程尚未就绪）",
+                 "session_id": session_id, "queue": None},
+                status_code=409,
+            )
         return not_found(f"找不到会话 {session_id}")
     body = await req.json()
     text = body.get("text", "")
@@ -1772,6 +2220,30 @@ async def api_send_message(session_id: str, req: Request):
     text = str((body or {}).get("text") or "")
     if not text.strip():
         return bad_request("消息为空")
+    queued = hub.queued_launches.get(session_id)
+    if queued is not None:
+        # Concurrency: a queued session has no process to type into; the console shows its line.
+        return JSONResponse(
+            {
+                "error": "session_queued",
+                "message": "会话正在排队启动中，尚无法接收消息",
+                "session_id": session_id,
+                "queue": queued.queue_view(hub),
+            },
+            status_code=409,
+        )
+    if session_id in hub._launching_queued:
+        # P1-1: out of the line, process not ready. Nothing is typed (there is no PTY yet) and the
+        # console is told plainly instead of getting a 404 that reads as "deleted".
+        return JSONResponse(
+            {
+                "error": "session_starting",
+                "message": "会话正在启动（已出队，进程尚未就绪），暂无法接收消息",
+                "session_id": session_id,
+                "queue": None,
+            },
+            status_code=409,
+        )
     session = hub.sessions.get(session_id)
     try:
         if session is not None and _session_can_receive(session):
@@ -1787,9 +2259,24 @@ async def api_send_message(session_id: str, req: Request):
             delivery = result.get("delivery") or {"delivered": bool(result.get("delivered")),
                                                   "injection": result.get("injection") or "none"}
             resumed = bool(result.get("resumed"))
+    except CapacityError as e:
+        # A resume carrying text opens a turn: refused instead of started, with the snapshot.
+        return JSONResponse(e.to_dict(), status_code=409)
     except ValueError as e:
         message = str(e)
         return not_found(message) if message.startswith("找不到会话") else bad_request(message)
+    if delivery.get("delivered") is not True and str(delivery.get("reason") or "") == "capacity_full":
+        # A message that would open a turn found no slot: nothing was typed, so say so with the
+        # capacity block the console's error formatter reads.
+        return JSONResponse(
+            {
+                "error": "capacity_full",
+                "message": str(delivery.get("note") or "该引擎的并发已满，这条消息没有发出"),
+                "capacity": delivery.get("capacity"),
+                "session_id": session_id,
+            },
+            status_code=409,
+        )
     # "pending": typed once the TUI is ready (resume) or handed to the checked background submit.
     accepted = delivery.get("delivered") is True or delivery.get("injection") in ("pending", "argv")
     reply = {"ok": bool(accepted), "resumed": resumed, "delivery": delivery,
@@ -1805,6 +2292,9 @@ async def api_delete_session(session_id: str):
 
     K5: this is the console’s own removal (the pane’s 终止 button), so the lifecycle event says the
     user did it; only the MCP terminate_subagent tool passes source="mcp".
+    Concurrency: the same route is the queued card's 「取消启动」. A queued ticket has no process,
+    so the close cancels it and answers was_alive=false, status="queued", cancelled=true -- what
+    the console turns into 「已取消排队」.
     """
     result = await hub.close_session(session_id, source="console")
     if not result.get("found"):
@@ -1814,6 +2304,8 @@ async def api_delete_session(session_id: str):
         "session_id": session_id,
         "was_alive": result.get("was_alive"),
         "status": result.get("status"),
+        # Absent for an ordinary close; true only for a queue ticket that was cancelled.
+        "cancelled": bool(result.get("cancelled")),
     }
 
 

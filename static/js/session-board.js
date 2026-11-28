@@ -5,12 +5,13 @@ import { state, on, emit, prefs, savePrefs, setActiveSession } from './console-s
 import { $, $$, escapeHtml, icon } from './ui-kit.js';
 import { statusLabel, statusTone } from './session-status-text.js';
 import {
-  isLive, engineKey, sessionTitle, formatRuntimeHms, cwdBase, modelLine, bypassBadgeHtml,
-  activityText, idleText, pendingQuestionText,
+  isLive, isQueued, engineKey, sessionTitle, formatRuntimeHms, cwdBase, modelLine, bypassBadgeHtml,
+  activityText, idleText, pendingQuestionText, queueText, queueGroup,
 } from './session-card-fields.js';
 
 const GROUPS = [
   { key: 'waiting', label: '待回复' },
+  { key: 'queued', label: '排队中' },
   { key: 'running', label: '运行中' },
   { key: 'ended', label: '已结束' },
 ];
@@ -68,6 +69,8 @@ function apply({ moveFocus }) {
 
 // ------------------------------------------------------------------ grouping
 function groupOf(s) {
+  // A queued session has no process yet: it must be its own bucket, never 运行中 or 已结束.
+  if (isQueued(s)) return 'queued';
   if (s.status === 'waiting_parent') return 'waiting';
   return isLive(s) ? 'running' : 'ended';
 }
@@ -81,7 +84,7 @@ function matches(s) {
 // -------------------------------------------------------------------- render
 function render() {
   const all = [...state.sessions].reverse(); // newest first, like the sidebar list
-  const counts = { all: all.length, waiting: 0, running: 0, ended: 0 };
+  const counts = { all: all.length, waiting: 0, queued: 0, running: 0, ended: 0 };
   for (const s of all) counts[groupOf(s)] += 1;
   renderChips(counts);
 
@@ -122,7 +125,7 @@ function render() {
 }
 
 function renderChips(counts) {
-  const sig = `${filter}|${counts.all}|${counts.waiting}|${counts.running}|${counts.ended}`;
+  const sig = `${filter}|${counts.all}|${counts.waiting}|${counts.queued}|${counts.running}|${counts.ended}`;
   if (sig === chipsSig) return;
   chipsSig = sig;
   $('#sessionBoardChips').innerHTML = FILTERS.map((f) => `
@@ -176,6 +179,8 @@ function tileFor(s) {
     group, sessionTitle(s), s.status, s.process_alive, engineKey(s), s.high_risk_approval,
     s.last_task, s.pending_question_id, group === 'waiting' ? pendingQuestionText(s) : '',
     s.final_response, s.cwd,
+    // A queued tile's line and its place in line come from `queue`, not from the live fields below.
+    group === 'queued' ? `${queueText(s)}|${queueGroup(s)}` : '',
   ].join('|');
   if (sig !== tile.sig) {
     tile.el.innerHTML = tileHtml(s, group);
@@ -201,9 +206,10 @@ function contextPercent(s) {
 
 function tileHtml(s, group) {
   const live = isLive(s);
+  const queued = isQueued(s);
   const title = sessionTitle(s);
   const task = clip(s.last_task, TASK_MAX);
-  const answer = group !== 'waiting' ? clip(s.final_response, ANSWER_MAX) : '';
+  const answer = group !== 'waiting' && group !== 'queued' ? clip(s.final_response, ANSWER_MAX) : '';
   const folder = cwdBase(s.cwd);
   const model = modelLine(s);
   let middle = '';
@@ -213,9 +219,17 @@ function tileHtml(s, group) {
         <p title="${escapeHtml(pendingQuestionText(s))}">${escapeHtml(pendingQuestionText(s))}</p>
         <button type="button" class="btn btn-sm btn-primary" data-action="reply">${icon('message', 'icon-sm')}去回复</button>
       </div>`;
+  } else if (queued) {
+    const queueGroupName = queueGroup(s);
+    middle = `
+      <p class="bt-queue" title="${escapeHtml(queueText(s))}">
+        <span class="bt-label">队列</span><span class="bt-queue-text">${escapeHtml(queueText(s))}</span>
+        ${queueGroupName ? `<span class="queue-tag">${escapeHtml(queueGroupName)}</span>` : ''}
+      </p>`;
   } else if (answer) {
     middle = `<p class="bt-answer" title="${escapeHtml(answer)}"><span class="bt-label">回复</span>${escapeHtml(answer)}</p>`;
   }
+  const closeTitle = queued ? '取消启动' : (live ? '终止会话' : '移除');
   return `
     <header class="bt-head">
       <span class="status-dot" data-status="${escapeHtml(s.status)}" title="${escapeHtml(statusLabel(s.status))}"></span>
@@ -223,7 +237,7 @@ function tileHtml(s, group) {
       <span class="engine-badge" data-engine="${escapeHtml(engineKey(s))}">${escapeHtml(engineKey(s))}</span>
       ${bypassBadgeHtml(s)}
       <button type="button" class="icon-btn sm danger bt-close" data-action="close"
-        title="${live ? '终止会话' : '移除'}" aria-label="${live ? '终止会话' : '移除'}">${icon('x')}</button>
+        title="${closeTitle}" aria-label="${closeTitle}">${icon('x')}</button>
     </header>
     ${task ? `<p class="bt-task" title="${escapeHtml(task)}"><span class="bt-label">任务</span>${escapeHtml(task)}</p>` : ''}
     ${live ? '<p class="bt-activity"><span class="bt-label">当前</span><span data-ref="activity"></span></p>' : ''}

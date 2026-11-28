@@ -6,9 +6,15 @@
 // `.model-rows` list exactly as before.
 import { hubApi } from './hub-api.js';
 import {
-  state, reloadProfiles, sortEngines, engineDefaultModel, defaultModelSource,
+  state, on, reloadProfiles, setConcurrency, sortEngines, engineDefaultModel, defaultModelSource,
+  engineConcurrencyLimit, engineConcurrencyUsage,
+  modelGroupConcurrencyLimit, modelGroupConcurrencyUsage,
 } from './console-state.js';
-import { $, escapeHtml, icon, toast, confirmDialog } from './ui-kit.js';
+import { $, escapeHtml, icon, toast, confirmDialog, isModalOpen } from './ui-kit.js';
+
+const PROFILE_MODAL = 'profileModal';
+/** The cap range the console accepts; the hub rejects anything else anyway. */
+const CONCURRENCY_MAX = 64;
 
 let wired = false;
 
@@ -23,13 +29,17 @@ export function renderEngineCatalog() {
     wrap.addEventListener('click', onCatalogClick);
     wrap.addEventListener('change', onCatalogChange);
     wrap.addEventListener('input', onCatalogInput);
+    wrap.addEventListener('keydown', onCatalogKeydown);
+    // A poll's active / queued counts patch the badges in place: a re-render here would take the
+    // caret out of whatever number box the user is filling in.
+    on('concurrency:changed', refreshConcurrencyUsage);
     wired = true;
   }
   // A full re-render (after every reloadProfiles) would otherwise drop the caret out of the filter box.
   const focus = captureFilterFocus(wrap);
   const engines = sortEngines(Object.keys(state.enginesCatalog));
   wrap.innerHTML = `
-    <div class="note">${icon('info')}<span>用开关启用或停用引擎与模型。停用引擎后不能再新建或恢复该引擎的会话，正在运行的会话不受影响；停用的模型会从启动面板与 MCP 可用模型列表中移除；备注是写给主 Agent 看的模型说明。聚合渠道的引擎（模型名形如 <code>google/xxx</code>）按渠道分组，分组开关一次启用或停用整组，新发现的同组模型跟随分组策略。</span></div>
+    <div class="note">${icon('info')}<span>用开关启用或停用引擎与模型。停用引擎后不能再新建或恢复该引擎的会话，正在运行的会话不受影响；停用的模型会从启动面板与 MCP 可用模型列表中移除；备注是写给主 Agent 看的模型说明。聚合渠道的引擎（模型名形如 <code>google/xxx</code>）按渠道分组，分组开关一次启用或停用整组，新发现的同组模型跟随分组策略。并发上限按活跃轮次计（进程启动中、尚未开跑的不算占用），留空表示不限；分组上限只约束该渠道，引擎上限同时约束它下面所有渠道。</span></div>
     ${engines.length ? engines.map(engineCardHtml).join('') : '<div class="list-empty">没有发现任何引擎，试试右上角的「重新扫描模型」。</div>'}`;
   wrap.querySelectorAll('[data-engine-card]').forEach((card) => {
     const engine = card.dataset.engineCard;
@@ -125,6 +135,259 @@ function isCollapsedNow(engine, group, groupCount, queryActive) {
   return defaultCollapsed(group, groupCount);
 }
 
+// -------------------------------------------------------------- concurrency
+// Caps are counted in ACTIVE TURNS, not in processes: a session that started but has not been
+// admitted yet sits in the queue instead. `null` (empty box) means unlimited.
+
+/** The saved cap as text, so an unlimited engine and an unknown one look the same: 不限. */
+function limitText(limit) {
+  return Number.isFinite(limit) ? String(limit) : '不限';
+}
+
+/** `活跃 2 / 3`, plus `· 排队 5` when anything waits; "" when the hub reported no usage. */
+function usageText(usage) {
+  if (!usage) return '';
+  const active = Number.isFinite(usage.active) ? usage.active : 0;
+  const queued = Number.isFinite(usage.queued) ? usage.queued : 0;
+  const head = `活跃 ${active} / ${limitText(usageLimit(usage))}`;
+  return queued > 0 ? `${head} · 排队 ${queued}` : head;
+}
+
+/** A reported `limit` of 0 (or none) is the hub's way of saying "unlimited". */
+function usageLimit(usage) {
+  const value = usage?.limit;
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Colour only says something when it is unusual: full (all slots busy) or queued. */
+function usageClass(usage) {
+  if (!usage) return '';
+  const queued = Number.isFinite(usage.queued) ? usage.queued : 0;
+  const active = Number.isFinite(usage.active) ? usage.active : 0;
+  const limit = usageLimit(usage);
+  if (queued > 0) return ' is-queued';
+  if (limit !== null && active >= limit) return ' is-full';
+  return '';
+}
+
+function engineConcurrencyHtml(engine) {
+  const e = escapeHtml(engine);
+  const limit = engineConcurrencyLimit(engine);
+  const usage = engineConcurrencyUsage(engine);
+  const text = usageText(usage);
+  return `
+        <div class="concurrency-ctl" data-concurrency-engine="${e}">
+          <label class="concurrency-field" title="并发上限按活跃轮次计，留空表示不限（1–${CONCURRENCY_MAX} 的整数）；引擎停用后仍可设置">
+            ${icon('cpu', 'icon-xs')}<span class="concurrency-label">并发上限</span>
+            <input type="number" class="concurrency-input" min="1" max="${CONCURRENCY_MAX}" step="1" placeholder="不限"
+              value="${limit === null ? '' : limit}" data-action="engine-concurrency" data-engine="${e}"
+              data-saved="${limit === null ? '' : limit}" data-esc-local
+              aria-label="引擎 ${e} 的并发上限" />
+          </label>
+          <span class="concurrency-usage${usageClass(usage)}" data-ref="engine-usage" ${text ? '' : 'hidden'}
+            title="按活跃轮次计；引擎上限同时约束它下面所有渠道">${escapeHtml(text)}</span>
+        </div>`;
+}
+
+function groupConcurrencyHtml(engine, group) {
+  const e = escapeHtml(engine);
+  const g = escapeHtml(group);
+  const limit = modelGroupConcurrencyLimit(engine, group);
+  const usage = modelGroupConcurrencyUsage(engine, group);
+  const text = usageText(usage);
+  const engineLimit = engineConcurrencyLimit(engine);
+  // A channel cap above the engine cap is allowed but cannot take effect; say so quietly.
+  const over = limit !== null && engineLimit !== null && limit > engineLimit;
+  return `
+          <div class="concurrency-ctl concurrency-ctl-group" data-concurrency-group="${g}">
+            <label class="concurrency-field" title="分组并发上限按活跃轮次计，留空表示不限（1–${CONCURRENCY_MAX} 的整数）">
+              <span class="concurrency-label">分组并发</span>
+              <input type="number" class="concurrency-input concurrency-input-group" min="1" max="${CONCURRENCY_MAX}" step="1" placeholder="不限"
+                value="${limit === null ? '' : limit}" data-action="group-concurrency" data-engine="${e}" data-group="${g}"
+                data-saved="${limit === null ? '' : limit}" data-esc-local
+                aria-label="分组 ${g} 的并发上限" />
+            </label>
+            <span class="concurrency-usage${usageClass(usage)}" data-ref="group-usage" ${text ? '' : 'hidden'}>${escapeHtml(text)}</span>
+            <span class="concurrency-warn" ${over ? '' : 'hidden'}
+              title="分组上限高于引擎上限，实际受引擎上限约束">高于引擎上限</span>
+          </div>`;
+}
+
+/** The saved value a box was rendered with; "" (unlimited) comes back as null. */
+function savedValue(input) {
+  const raw = input?.dataset.saved ?? '';
+  const value = Number(raw);
+  return raw !== '' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * The group caps the hub last confirmed for this engine, as a plain object, so a save payload can
+ * start from the stored state (the hub replaces the whole set for the engine). Only positive
+ * integers survive: a stored null/0 already means "unlimited" and has nothing to keep.
+ */
+function storedGroupLimits(engine) {
+  const stored = state.concurrency?.config?.model_groups?.[engine];
+  const limits = {};
+  if (!stored || typeof stored !== 'object') return limits;
+  for (const [group, value] of Object.entries(stored)) {
+    const limit = Number(value);
+    if (group && Number.isFinite(limit) && limit > 0) limits[group] = limit;
+  }
+  return limits;
+}
+
+/** "" / 1–64 → a value (null = unlimited); anything else is a validation failure. */
+function parseLimit(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return { ok: true, value: null };
+  if (!/^\d+$/.test(text)) return { ok: false };
+  const value = Number(text);
+  if (!Number.isInteger(value) || value < 1 || value > CONCURRENCY_MAX) return { ok: false };
+  return { ok: true, value };
+}
+
+function concurrencyInputs(card) {
+  return {
+    engine: card?.querySelector('[data-action="engine-concurrency"]') || null,
+    groups: Array.from(card?.querySelectorAll('[data-action="group-concurrency"]') || []),
+  };
+}
+
+/** Put every box of this engine back to what the hub last confirmed and clear the error marks. */
+function restoreConcurrencyInputs(inputs) {
+  for (const el of [inputs.engine, ...inputs.groups]) {
+    if (!el) continue;
+    const saved = savedValue(el);
+    el.value = saved === null ? '' : String(saved);
+    el.classList.remove('is-invalid');
+  }
+}
+
+/**
+ * One request per edit: the box the user touched is only the trigger, so every non-empty cap of
+ * this engine travels with it and a half-typed group cannot silently disagree with its engine.
+ * An empty box for a group that had a saved cap sends `null` there, which is how it is cleared.
+ */
+async function saveEngineConcurrency(input) {
+  const card = input?.closest('[data-engine-card]');
+  const engine = card?.dataset.engineCard;
+  if (!card || !engine) return;
+  const boxes = concurrencyInputs(card);
+  const parsedEngine = parseLimit(boxes.engine?.value);
+  const parsedGroups = boxes.groups.map((el) => ({
+    el, group: el.dataset.group || '', parsed: parseLimit(el.value),
+  }));
+  if (!parsedEngine.ok || parsedGroups.some((entry) => !entry.parsed.ok)) {
+    restoreConcurrencyInputs(boxes);
+    toast(`并发上限只能是 1–${CONCURRENCY_MAX} 的整数，留空表示不限`, 'error');
+    return;
+  }
+
+  let changed = parsedEngine.value !== savedValue(boxes.engine);
+  // P2: the hub replaces this engine's whole group set on save, and the page only renders the groups
+  // it can show right now. Start from what is already stored, so a group that is temporarily absent
+  // (all of its models disabled, or missing from the last discovery) keeps its cap instead of being
+  // silently cleared by an edit of an unrelated box. The rendered boxes below overwrite their keys.
+  const modelGroupLimits = storedGroupLimits(engine);
+  for (const entry of parsedGroups) {
+    const saved = savedValue(entry.el);
+    if (entry.parsed.value !== saved) changed = true;
+    if (entry.parsed.value !== null) modelGroupLimits[entry.group] = entry.parsed.value;
+    else if (saved !== null) modelGroupLimits[entry.group] = null; // clearing a saved channel cap
+  }
+  // Blur fires even when nothing was edited; never re-post the values already stored.
+  if (!changed) {
+    input.classList.remove('is-invalid');
+    return;
+  }
+
+  const info = state.enginesCatalog[engine] || {};
+  card.setAttribute('aria-busy', 'true');
+  try {
+    const res = await hubApi.setEngineConcurrency(engine, {
+      max_concurrency: parsedEngine.value,
+      model_group_limits: modelGroupLimits,
+    });
+    // The answer carries the new config and live counts; wear it before the refresh lands.
+    if (res && res.concurrency !== undefined) {
+      setConcurrency(res.concurrency);
+      applyConfirmedConcurrency(card, res.concurrency);
+    }
+    toast(parsedEngine.value === null
+      ? `${info.name || engine} 的并发不再受限`
+      : `${info.name || engine} 的并发上限已设为 ${parsedEngine.value}`, 'success');
+    try { await reloadProfiles(false); } catch (err) { toast(`并发设置已保存，但刷新失败：${err.message}`, 'error'); }
+  } catch (err) {
+    restoreConcurrencyInputs(boxes);
+    toast(`保存并发设置失败：${err.message}`, 'error');
+  } finally {
+    card.removeAttribute('aria-busy');
+  }
+}
+
+/** Remember what the hub accepted, so the next blur of an unchanged box posts nothing. */
+function applyConfirmedConcurrency(card, raw) {
+  const config = raw && typeof raw.config === 'object' && raw.config ? raw.config : {};
+  const engineCaps = config.engines && typeof config.engines === 'object' ? config.engines : {};
+  const groupCaps = config.model_groups && typeof config.model_groups === 'object' ? config.model_groups : {};
+  const boxes = concurrencyInputs(card);
+  if (boxes.engine) {
+    const value = Number.isFinite(engineCaps[card.dataset.engineCard]) ? engineCaps[card.dataset.engineCard] : null;
+    boxes.engine.dataset.saved = value === null ? '' : String(value);
+  }
+  const engineGroups = groupCaps[card.dataset.engineCard] || {};
+  for (const el of boxes.groups) {
+    const value = Number.isFinite(engineGroups[el.dataset.group || '']) ? engineGroups[el.dataset.group || ''] : null;
+    el.dataset.saved = value === null ? '' : String(value);
+  }
+}
+
+// -------------------------------------------------... live badges (poll-driven)
+/**
+ * The 2.5 s session poll moves the numbers only: badges are re-texted and boxes are never rebuilt,
+ * so a focused or half-typed input keeps its caret and its value.
+ */
+export function refreshConcurrencyUsage() {
+  if (!isModalOpen(PROFILE_MODAL)) return;
+  const wrap = $('#engineCatalog');
+  if (!wrap) return;
+  wrap.querySelectorAll('[data-engine-card]').forEach((card) => {
+    const engine = card.dataset.engineCard;
+    patchUsage(card.querySelector('[data-ref="engine-usage"]'), engineConcurrencyUsage(engine));
+    const engineLimit = engineConcurrencyLimit(engine);
+    syncInputValue(card.querySelector('[data-action="engine-concurrency"]'), engineLimit);
+    card.querySelectorAll('[data-concurrency-group]').forEach((ctl) => {
+      const group = ctl.dataset.concurrencyGroup || '';
+      patchUsage(ctl.querySelector('[data-ref="group-usage"]'), modelGroupConcurrencyUsage(engine, group));
+      const limit = modelGroupConcurrencyLimit(engine, group);
+      syncInputValue(ctl.querySelector('[data-action="group-concurrency"]'), limit);
+      const warn = ctl.querySelector('.concurrency-warn');
+      if (warn) warn.hidden = !(limit !== null && engineLimit !== null && limit > engineLimit);
+    });
+  });
+}
+
+function patchUsage(node, usage) {
+  if (!node) return;
+  const text = usageText(usage);
+  node.textContent = text;
+  node.hidden = !text;
+  node.classList.remove('is-full', 'is-queued');
+  const cls = usageClass(usage).trim();
+  if (cls) node.classList.add(cls);
+}
+
+function syncInputValue(input, limit) {
+  if (!input) return;
+  // A box the user is in, or one holding an uncommitted edit, belongs to the user until they leave.
+  if (document.activeElement === input) return;
+  const current = parseLimit(input.value);
+  if (!current.ok || current.value !== savedValue(input)) return;
+  const next = limit === null ? '' : String(limit);
+  input.dataset.saved = next;
+  if (input.value !== next) input.value = next;
+}
+
 // --------------------------------------------------------------------- cards
 function engineCardHtml(engine) {
   const info = state.enginesCatalog[engine] || {};
@@ -146,6 +409,7 @@ function cardHeadHtml(engine, info, enabledCount, total, bulkLabel, bulkDisabled
         <span class="switch-track"></span>
       </label>
       <span class="ec-engine-state${engineOff ? ' is-off' : ''}">${engineOff ? '引擎已停用' : '引擎已启用'}</span>
+      ${engineConcurrencyHtml(engine)}
       <div class="ec-actions">
         <button type="button" class="btn btn-sm" data-action="enable-all" ${total ? '' : 'disabled'}>全部启用</button>
         <button type="button" class="btn btn-sm" data-action="only-default" ${bulkDisabled ? 'disabled' : ''}
@@ -250,6 +514,7 @@ function groupSectionHtml(engine, info, group, groupCount, query) {
           <span class="mg-name">${escapeHtml(label)}</span>
           <span class="mg-count">${enabledCount} / ${total} 已启用</span>
         </button>
+        ${group.switchless ? '' : groupConcurrencyHtml(engine, group.name)}
         ${stale}
         ${switchHtml}
       </div>
@@ -419,7 +684,26 @@ function onCatalogInput(ev) {
   applyModelFilter(card, engine);
 }
 
+/** Number boxes: Enter commits like a blur would, Escape puts the stored value back. */
+function onCatalogKeydown(ev) {
+  const input = ev.target.closest('[data-action="engine-concurrency"], [data-action="group-concurrency"]');
+  if (!input) return;
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    input.blur(); // the resulting `change` is what posts
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault();
+    restoreConcurrencyInputs(concurrencyInputs(input.closest('[data-engine-card]')));
+    input.blur();
+  }
+}
+
 async function onCatalogChange(ev) {
+  // `change` is the commit point of a number box (blur or Enter): one request per edit.
+  if (ev.target.closest('[data-action="engine-concurrency"], [data-action="group-concurrency"]')) {
+    await saveEngineConcurrency(ev.target.closest('[data-action="engine-concurrency"], [data-action="group-concurrency"]'));
+    return;
+  }
   const groupInput = ev.target.closest('[data-action="toggle-group"]');
   if (groupInput) {
     await toggleModelGroup(groupInput);

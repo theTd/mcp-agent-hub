@@ -28,6 +28,11 @@ export const state = {
   layoutMode: 'single', // 'single' | 'matrix'
   // 会话总览: the session list as tiles over the workspace. Independent of layoutMode.
   sessionListView: 'list', // 'list' | 'board'
+
+  // Engine / model-group concurrency, counted in active turns: `config` holds the saved caps,
+  // `usage` the live `active` / `queued` counts. A hub that predates this sends neither, so both
+  // stay empty: the boxes read 不限 and the usage badges stay hidden instead of claiming zero.
+  concurrency: { config: {}, usage: {} },
 };
 
 // ------------------------------------------------------------------ event bus
@@ -81,8 +86,59 @@ export async function reloadProfiles(refreshDiscovery = false) {
   state.routingGuideMarkdown = data.routing_guide_markdown || '';
   state.defaultCwd = data.default_cwd || '';
   state.hubPort = Number.isFinite(data.hub_port) ? data.hub_port : null;
+  // `/api/profiles` carries the saved caps and the live counts (a concurrency POST answers with the
+  // same payload), so the widgets stay current without a second request. Old hubs omit the field
+  // entirely, and then this state is simply left as it was.
+  if (data.concurrency !== undefined) setConcurrency(data.concurrency);
   state.profilesLoaded = true;
   emit('profiles:changed');
+}
+
+// ---------------------------------------------------------------- concurrency
+/** Whatever shape the hub sent, normalised; junk degrades to "no data" instead of throwing. */
+function normalizeConcurrency(raw) {
+  const config = raw && typeof raw.config === 'object' && raw.config ? raw.config : {};
+  const usage = raw && typeof raw.usage === 'object' && raw.usage ? raw.usage : {};
+  return { config, usage };
+}
+
+let concurrencySig = '';
+
+/**
+ * One snapshot of saved caps + live counts. The 2.5 s poll repeats the same answer, so only a real
+ * change emits `concurrency:changed`; widgets patch numbers in place instead of re-rendering.
+ */
+export function setConcurrency(raw) {
+  const next = normalizeConcurrency(raw);
+  const sig = JSON.stringify([next.config, next.usage]);
+  if (sig === concurrencySig) return;
+  concurrencySig = sig;
+  state.concurrency = next;
+  emit('concurrency:changed');
+}
+
+/** A saved engine cap; `null` means unlimited (0 and an unconfigured engine both read as 不限). */
+export function engineConcurrencyLimit(engine) {
+  const value = state.concurrency.config?.engines?.[engine];
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** The live `{ limit, active, queued, groups }` record for one engine, or null when unknown. */
+export function engineConcurrencyUsage(engine) {
+  const usage = state.concurrency.usage?.[engine];
+  return usage && typeof usage === 'object' ? usage : null;
+}
+
+export function modelGroupConcurrencyLimit(engine, group) {
+  const value = state.concurrency.config?.model_groups?.[engine]?.[group];
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** The live `{ limit, active, queued }` record for one channel of an engine, or null. */
+export function modelGroupConcurrencyUsage(engine, group) {
+  const groups = engineConcurrencyUsage(engine)?.groups;
+  const usage = groups && typeof groups === 'object' ? groups[group] : null;
+  return usage && typeof usage === 'object' ? usage : null;
 }
 
 const ENGINE_ORDER = ['omp', 'kimi', 'agy', 'codex', 'claude', 'doubao', 'pwsh'];

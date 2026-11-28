@@ -1588,6 +1588,120 @@ body.board-open #gridContainer { display: none; }
 .bt-folder { display: inline-flex; align-items: center; gap: 3px; max-width: calc(16ch + 14px); }
 .board-empty { padding: 48px 12px; color: var(--text-3); font-size: 13px; text-align: center; }
 
+/* ---------------------------------------------- engine / group concurrency */
+/* Caps are counted in active turns: one number box per engine and per channel, with the live
+   `active / limit` right beside it so the setting and the load are read together. */
+.concurrency-ctl { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.concurrency-ctl-group { gap: 5px; flex: none; }
+.concurrency-field { display: inline-flex; align-items: center; gap: 5px; }
+.concurrency-field .icon { color: var(--text-3); }
+.concurrency-label { color: var(--text-3); font-size: 11px; white-space: nowrap; }
+.concurrency-input {
+  width: 62px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-sm);
+  background: var(--bg-0);
+  color: var(--text-1);
+  font: 12px var(--font-mono);
+  text-align: center;
+}
+.concurrency-input-group { width: 56px; }
+.concurrency-input:hover { border-color: var(--line-3); }
+.concurrency-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(77, 141, 255, 0.18); }
+.concurrency-usage {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg-2);
+  color: var(--text-2);
+  font: 500 11px/1 var(--font-ui);
+  white-space: nowrap;
+}
+.concurrency-usage.is-full { border-color: rgba(242, 179, 71, 0.45); background: var(--warning-soft); color: var(--warning-text); }
+.concurrency-usage.is-queued { border-color: rgba(167, 139, 250, 0.45); background: var(--violet-soft); color: var(--violet); }
+.concurrency-warn {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px dashed rgba(242, 179, 71, 0.5);
+  border-radius: 5px;
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------- 排队中 (queued sessions) */
+/* A queued session has no process yet: accent-tinted, never the green "running" dot. */
+.queue-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--accent-line);
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: 600 10.5px/1 var(--font-mono);
+  white-space: nowrap;
+}
+.status-dot[data-status="queued"] { background: var(--accent); box-shadow: 0 0 0 3px rgba(77, 141, 255, 0.16); }
+.pane[data-status="queued"] .pane-foot { background: var(--accent-soft); }
+.section-meta .queue-count { color: var(--accent-text); }
+.board-tile[data-group="queued"] { border-color: var(--accent-line); }
+.board-tile .bt-queue { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--accent-text); overflow: hidden; }
+.bt-queue-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The queue panel stands in for the terminal of a session that has not started. */
+.pane-queue-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  overflow: auto;
+  padding: 24px 20px;
+  background: var(--bg-0);
+}
+.pane-queue {
+  width: 100%;
+  max-width: 620px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--bg-1);
+}
+.pq-head { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.pq-head strong { font-weight: 600; }
+.pq-sub { margin: 0; color: var(--text-2); font-size: 12.5px; line-height: 1.6; }
+.pq-facts { font-size: 12px; }
+.pq-facts dt { color: var(--text-3); }
+.pq-facts dd { color: var(--text-2); font-family: var(--font-mono); }
+.pq-actions { display: flex; justify-content: flex-end; }
+
+/* The launch preview's "this will be refused" line keeps the command visible. */
+.preview-capacity {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid rgba(242, 179, 71, 0.35);
+  border-radius: var(--r-sm);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.preview-capacity .icon { flex: none; margin-top: 1px; }
+
 /* ------------------------------------------------------------- responsive */
 @media (max-width: 1360px) {
   .brand-sub { display: none; }

@@ -97,6 +97,13 @@ ROUTING_RULES = (
     "Only the prefix is checked, so name a specific program and subcommand, never a shell or interpreter alone (python.exe, cmd.exe /c, env). "
     "Each automatic approval leaves an approval_auto_resolved event.",
     "brief_markdown: for a task description longer than a few lines. The hub writes it to its data folder, starts the task with a one-line pointer to the file, and deletes it when the session closes. Limit: 200 000 characters.",
+    "Concurrency: each engine caps its live turns (one per session with a turn in flight, not per "
+    "process), and a model group on top caps the turns sharing one aggregator prefix. A spawn that "
+    "finds the limit full and the queue enabled returns status queued with its queue ticket (position, "
+    "ahead, the limits in force): wait on the same wait_url as any turn; it starts by itself and the "
+    "handle then waits on that turn. queued is not an error and needs no resend. A refused spawn "
+    "(capacity_full, or queue_full) reports the capacity snapshot; retry after a turn ends. Answering an "
+    "approval or steering an open turn never needs a slot.",
     "A live measurement brief (numbers read from a running game, device or service under the worker's conditions) must make the worker "
     "read back every controlled variable it set (setting, mode, build, scene, load) on every recorded row, write those values into the row, "
     "and mark a row whose readback differs from the intended value invalid, not keep it.",
