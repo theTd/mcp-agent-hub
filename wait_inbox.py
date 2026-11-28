@@ -546,12 +546,18 @@ class WaitInbox:
                 "result_id": row.get("result_id"),
                 "errors": [{"message": row.get("closed_reason") or "wait failed"}],
             }
+        # P2: the state provider is asked ONCE. It queries the store for every id whose session is
+        # not in memory, so calling it twice in one snapshot doubled every slow read of the poll --
+        # and the second call's answer could disagree with the first one it was merged with.
+        provider_state: Optional[Dict[str, Any]] = None
         if self._state_provider:
-            state = await self._state_provider(list(row["session_ids"]))
-            if state.get("state") == "done" and self._turn_ids_json(handle) != turn_stamp:
+            provider_state = await self._state_provider(list(row["session_ids"]))
+        if provider_state is not None:
+            if provider_state.get("state") == "done" and self._turn_ids_json(handle) != turn_stamp:
                 # A re-arm landed while the provider ran: this done describes the replaced turn.
                 return {"state": "waiting", "wait_handle": handle}
-            if state.get("state") in ("done", "failed", "ask"):
+            if provider_state.get("state") in ("done", "failed", "ask"):
+                state = provider_state
                 if state.get("state") == "failed" and not state.get("errors"):
                     state = {**state, "errors": [{"message": state.get("error") or "wait failed"}]}
                 if state.get("state") == "done":
@@ -562,7 +568,12 @@ class WaitInbox:
                         state.get("result_id"), state.get("final_response"), results
                     )}
                 return state
-        return {"state": "waiting", "wait_handle": handle}
+        waiting: Dict[str, Any] = {"state": "waiting", "wait_handle": handle}
+        if provider_state is not None:
+            # A queued member is still waiting, but it is waiting in a line: carry its ticket
+            # ("queue" for one session, "queued" for a group) so the parent can report the place.
+            waiting.update({key: provider_state[key] for key in ("queue", "queued") if key in provider_state})
+        return waiting
 
     @staticmethod
     def _done_payload(result_id: Any, final_response: Any, results: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -636,13 +647,17 @@ class WaitInbox:
                         # still open must be returned, never hidden behind state=waiting.
                         continue
                     return {"wait_handle": handle, **current}
+                # A queued member's ticket travels with every waiting answer, so a parent that
+                # timed out still learns its place in line (the snapshot may have been computed
+                # before the ticket existed, so it is not required to be there).
+                queued = {key: current[key] for key in ("queue", "queued") if key in current}
                 remain = deadline - time.monotonic()
                 if remain <= 0:
-                    return {"wait_handle": handle, "state": "waiting"}
+                    return {"wait_handle": handle, "state": "waiting", **queued}
                 try:
                     await asyncio.wait_for(asyncio.shield(future), remain)
                 except asyncio.TimeoutError:
-                    return {"wait_handle": handle, "state": "waiting"}
+                    return {"wait_handle": handle, "state": "waiting", **queued}
                 current_waiter = self._waiters.get(handle)
                 if not current_waiter or current_waiter[0] != token:
                     if future.done() and isinstance(future.result(), dict):

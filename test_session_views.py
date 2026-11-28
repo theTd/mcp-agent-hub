@@ -25,7 +25,11 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self._restore, old)
         result = await self.server.list_active_sessions(status_filter=["running"])
         entry = result["active_sessions"][0]
-        self.assertEqual(set(entry), {"session_id", "title", "agent_type", "model", "status", "current_activity", "step_count", "final_response_exists", "final_response_length", "cwd", "updated_at", "spawned_by"})
+        self.assertEqual(set(entry), {"session_id", "title", "agent_type", "model", "status", "current_activity", "step_count", "final_response_exists", "final_response_length", "cwd", "updated_at", "spawned_by", "group", "turn_open", "queue"})
+        # Concurrency fields a parent polls for; a plain session has no group and no queue place.
+        self.assertEqual(entry["group"], "")
+        self.assertFalse(entry["turn_open"])
+        self.assertIsNone(entry["queue"])
         self.assertEqual(len(entry["current_activity"]), 120)
         self.assertEqual((await self.server.list_active_sessions(status_filter=["completed"]))["active_sessions"], [])
 
@@ -80,6 +84,38 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def _restore(self, sessions):
         self.server.hub.sessions = sessions
+
+    async def test_queued_tickets_join_the_active_list_and_are_counted(self):
+        """Concurrency: a spawn the limits held back is admitted work, listed and counted."""
+        old_sessions, old_queue = self.server.hub.sessions, self.server.hub.queued_launches
+        self.server.hub.sessions = {}
+        entry = SimpleNamespace(
+            session_id="q1", turn_id="turn-q", engine="codex", effective_model="zenmux/gpt-5",
+            group="zenmux", cwd=self.tmp.name, profile_snapshot={"spawned_by": None},
+            to_dict=lambda hub: {
+                "session_id": "q1", "turn_id": "turn-q", "status": "queued", "title": "Q",
+                "profile_id": "codex-a", "current_activity": "排队中（第 1 位，共 1 个）",
+                "step_count": 0, "final_response": None, "cwd": self.tmp.name,
+                "turn_open": False, "group": "zenmux",
+                "queue": {"position": 1, "engine_limit": 1, "engine_active": 1},
+            },
+        )
+        self.server.hub.queued_launches = {"q1": entry}
+        self.addAsyncCleanup(self._restore_queued, old_sessions, old_queue)
+        result = await self.server.list_active_sessions()
+        self.assertEqual(result["active_count"], 1)
+        self.assertEqual(result["queued_count"], 1)
+        listed = result["active_sessions"][0]
+        self.assertEqual(listed["status"], "queued")
+        self.assertFalse(listed["turn_open"])
+        self.assertEqual(listed["group"], "zenmux")
+        self.assertEqual(listed["queue"]["position"], 1)
+        # The queue is not history: it is never part of the ended-session list.
+        self.assertEqual(result["historical_sessions"], [])
+
+    async def _restore_queued(self, sessions, queue):
+        self.server.hub.sessions = sessions
+        self.server.hub.queued_launches = queue
 
     async def test_profiles_compact_and_full(self):
         with patch.object(self.server, "ensure_profiles_loaded", new=AsyncMock()), \

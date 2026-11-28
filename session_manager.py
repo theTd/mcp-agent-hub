@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import fnmatch
+import functools
 import hashlib
 import json
 import logging
@@ -15,8 +16,21 @@ import threading
 import time
 import uuid
 import zlib
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+
+from concurrency_policy import (
+    CapacityError,
+    ConcurrencyConfig,
+    ConcurrencyLimit,
+    ConcurrencyValidationError,
+    apply_engine_concurrency_to_raw,
+    concurrency_limit,
+    normalize_concurrency_config,
+    validate_engine_concurrency_update,
+)
 
 # §5.1: the hub's one terminal core. The wrapper turns a missing build into the build command, and
 # there is no Python PTY or parser behind it after step 3b.
@@ -2871,11 +2885,14 @@ class AgentSession:
         # replaced can never be mistaken for the live session's own exit.
         on_exit_cb: Optional[Callable[["AgentSession", Optional[int]], None]] = None,
         on_tui_tool_cb: Optional[Callable[[str, str, str], None]] = None,
+        # Concurrency: a queued launch already minted its turn id, and the revival must keep the
+        # exact turn the parent is waiting on; nothing else passes it.
+        turn_id: Optional[str] = None,
     ):
         self.session_id = session_id
         self.core = core
         # Parent-facing protocol identity.  It is opaque to callers except as a correlation value.
-        self.turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+        self.turn_id = str(turn_id or f"turn-{uuid.uuid4().hex[:12]}")
         self.wait_handle: Optional[str] = None
         self.profile_id = profile_id
         self.profile_name = profile_name
@@ -2886,6 +2903,11 @@ class AgentSession:
         self.args = args
         self.on_exit_cb = on_exit_cb
         self.on_tui_tool_cb = on_tui_tool_cb
+        # Concurrency (P1-3): the manager's hook that decides whether this death keeps its
+        # engine/group slot instead of handing it to the waiting queue, because the same turn is
+        # about to be recovered. Called by `_finish_read` BEFORE `turn_open` is cleared, so the slot
+        # is never free in the window between the death record and the revival.
+        self.on_death_slot_hold: Optional[Callable[["AgentSession"], bool]] = None
 
         self.cols = cols
         self.rows = rows
@@ -2896,6 +2918,10 @@ class AgentSession:
         self.last_output_at = time.time()
         self.ended_at: Optional[float] = None
         self.status = "starting"  # starting | running | waiting_parent | completed | exited | terminated
+        # Concurrency: is a turn of this session really in flight?  It is what the engine/group
+        # limits count, so it is its own flag and never inferred from `status` (a TUI startup, a
+        # revive and a resumed turn all pass through "running" without owning a turn).
+        self.turn_open: bool = False
         self.exit_code: Optional[int] = None
         # V-5: set by terminate(); the PTY reader must not report a second lifecycle event for it.
         self.terminated_by_user: bool = False
@@ -3237,6 +3263,20 @@ class AgentSession:
         # Doubao auto-recovery: what the session really was before this death decides whether the
         # turn may be recovered; the end reason below is written afterwards and can no longer say.
         self._status_before_death = str(getattr(self, "_status", "") or self.status)
+        # Concurrency: the process is gone, so no turn of this object is in flight any more. The
+        # manager frees the engine/group slot from its exit path (`_finalize_session_exit`) -- unless
+        # the same turn is about to be recovered, in which case the slot is handed to that revival
+        # instead of to the queue (P1-3: `on_death_slot_hold` decides BEFORE the flag is cleared, so
+        # no drain can spend the slot on another spawn while the revival is still starting).
+        self.turn_open = False
+        hold = getattr(self, "on_death_slot_hold", None)
+        if hold is not None and not self.terminated_by_user:
+            try:
+                if hold(self):
+                    self.turn_open = True
+            except Exception:
+                logger.exception("[%s] the death slot hook failed; the slot is freed",
+                                 self.session_id)
         self.ended_at = time.time()
         self.exit_code = exit_code
         self._died_crashed = bool(crashed)
@@ -3790,6 +3830,154 @@ class AgentSession:
             "last_injection": self.last_injection,
             # K8 (fix 9d): the recent submit records, newest last (last_injection is one of them).
             "recent_injections": self.recent_injections,
+            # Concurrency: which engine/group bucket this session occupies while a turn is open.
+            "group": extract_model_group(self.effective_model or ""),
+            "turn_open": bool(self.turn_open),
+        }
+
+
+# Concurrency queue tuning. A drain pass launches at most one spawn per (engine, group) bucket,
+# so a busy group cannot starve its siblings; passes repeat while something still fits.
+QUEUE_DRAIN_MAX_PASSES = 64
+QUEUE_IDLE_MAX_ROUNDS = 200
+# What a cancelled queue ticket tells the console, per reason.
+QUEUE_CANCEL_REASONS = {
+    "capacity_full": "并发已满，未能排队",
+    "queue_full": "排队已达上限",
+    "queue_timeout": "排队超时，取消启动",
+    "engine_disabled": "所属引擎已停用，排队启动已取消",
+    "group_disabled": "所属模型分组已停用，排队启动已取消",
+    "profile_deleted": "所属 Profile 已删除，排队启动已取消",
+    "hub_shutdown": "Hub 已停止，排队启动已取消",
+    "hub_restarted": "Hub 重启，排队启动已取消",
+    "launch_failed": "排队后启动失败",
+    "cancelled": "排队启动已取消",
+}
+
+
+@dataclass
+class QueuedLaunch:
+    """A spawn held back by an engine/model-group limit: never a member of `sessions`.
+
+    It owns everything the parent already received (session id, turn id, wait handle) plus the
+    resolved launch arguments, so the queue ticket is a complete, dumpable record while the
+    session itself does not exist yet.  `status` is the one "queued" value; every other field
+    mirrors `AgentSession.to_dict()` so console surfaces read one shape.
+    """
+
+    session_id: str
+    turn_id: str
+    profile_id: str
+    profile_name: str
+    engine: str
+    kind: str
+    title: str
+    cwd: str
+    group: str
+    effective_model: Optional[str]
+    effective_thinking_level: Optional[str]
+    launch_source: str
+    spawned_by: Optional[Dict[str, Any]]
+    last_task: str
+    launch_kwargs: Dict[str, Any]
+    created_at: float = field(default_factory=time.time)
+    queued_at: float = field(default_factory=time.time)
+    profile_snapshot: Dict[str, Any] = field(default_factory=dict)
+    wait_handle: Optional[str] = None
+    status: str = "queued"
+    # Concurrency (P1-1): the launch this ticket became was closed while it was in flight. `_launch_queued`
+    # closes the session it just registered (and releases its slot) instead of leaking a live process
+    # nobody asked for any more.
+    cancelled_while_launching: bool = False
+
+    @property
+    def high_risk_approval(self) -> Optional[bool]:
+        snap = self.profile_snapshot if isinstance(self.profile_snapshot, dict) else {}
+        return high_risk_approval_state(
+            self.engine or snap.get("engine"), snap.get(BYPASS_APPROVALS_KEY) is True
+        )
+
+    def queue_view(self, hub, counts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """The queued member's place in line, in the same shape the usage snapshot reports.
+
+        `counts` is the caller's one-pass snapshot (`HubSessionManager._concurrency_counts`): a list
+        of N tickets passes the same one down, so building the queue view never re-scans every
+        session once per ticket.
+        """
+        state = hub._concurrency_state(self.engine, self.group, counts=counts)
+        ahead = hub._queued_ahead(self.engine, self.group, self.session_id, counts=counts)
+        return {
+            "position": ahead + 1,
+            "ahead": ahead,
+            "engine": self.engine,
+            "group": self.group,
+            "engine_limit": state["engine_limit"],
+            "engine_active": state["engine_active"],
+            "engine_queued": state["engine_queued"],
+            "group_limit": state["group_limit"],
+            "group_active": state["group_active"],
+            "group_queued": state["group_queued"],
+            "queued_at": self.queued_at,
+        }
+
+    def to_dict(self, hub, counts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        view = self.queue_view(hub, counts)
+        # The queued count is the engine's, and every member of it is in some group bucket (the
+        # empty group is a bucket too), so it is the honest "of N" in the activity line.
+        position = view["position"]
+        activity = f"排队中（第 {position} 位，共 {view['engine_queued']} 个）"
+        return {
+            "session_id": self.session_id,
+            "turn_id": self.turn_id,
+            "wait_handle": self.wait_handle,
+            "launch_source": self.launch_source,
+            "profile_id": self.profile_id,
+            "profile_name": self.profile_name,
+            "engine": self.engine,
+            "kind": self.kind,
+            "title": self.title,
+            "cwd": self.cwd,
+            "status": self.status,
+            "process_alive": False,
+            "step_count": 0,
+            "current_activity": activity,
+            "pending_question_id": None,
+            "pending_interaction": None,
+            "final_response": None,
+            "final_response_source": None,
+            "last_turn_outcome": None,
+            "last_turn_error": None,
+            "completion_reported": False,
+            "from_previous_turn": False,
+            "files_changed": [],
+            "pid": None,
+            "created_at": self.created_at,
+            "ended_at": None,
+            "exit_code": None,
+            "last_output_at": self.queued_at,
+            "idle_seconds": 0.0,
+            "last_task": self.last_task,
+            "cols": 0,
+            "rows": 0,
+            "effective_model": self.effective_model,
+            "effective_thinking_level": self.effective_thinking_level,
+            "context_window": None,
+            "high_risk_approval": self.high_risk_approval,
+            **resolve_session_approval_fields(self.profile_snapshot),
+            "transcript_path": "",
+            "end_reason": None,
+            "archived_at": None,
+            "resume_count": 0,
+            "last_resumed_at": None,
+            "resumable": False,
+            "resume_block_reason": None,
+            "last_injection": None,
+            "recent_injections": [],
+            "group": self.group,
+            "turn_open": False,
+            "queue": view,
+            "spawned_by": self.spawned_by,
+            "text": "",
         }
 
 
@@ -3892,6 +4080,38 @@ class HubSessionManager:
         self.global_routing_instructions: str = ""
         self.subagent_idle_timeout_minutes = DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES
         self.sessions: Dict[str, AgentSession] = {}
+        # ---- Engine / model-group concurrency (see concurrency_policy) ------------------------
+        # The limits in effect. `load_profiles` recomputes it from the same file, and a bad section
+        # only costs the limits (it never stops a profile from loading).
+        self.concurrency_config: ConcurrencyConfig = ConcurrencyConfig()
+        # Slot held for a spawn that has not registered its session yet, `session id -> (engine,
+        # group)`. The session id is the reservation id: a launch takes exactly one slot for one
+        # session, and the session itself takes it over the moment it is registered.
+        self._launch_reservations: Dict[str, Tuple[str, str]] = {}
+        # Queued spawns that never became sessions: `session id -> QueuedLaunch`.
+        self.queued_launches: Dict[str, QueuedLaunch] = {}
+        # Concurrency (P1-1): tickets that left the waiting queue and whose `create_session` is in
+        # flight. They are no longer waiting (they hold a reserved slot) but their session is not
+        # registered yet, so every surface still has to see them: without this the card blinks out,
+        # GET 404s and a message mistakes the id for a resumable corpse.
+        self._launching_queued: Dict[str, QueuedLaunch] = {}
+        # Concurrency (P1-3): the session ids whose engine/group slot is held by the death path
+        # because a Doubao revival is about to continue the same turn (see `_hold_death_slot`).
+        self._death_slot_holds: Set[str] = set()
+        # FIFO per (engine, group) bucket, a `queue index -> engine -> group -> deque of ids`. The
+        # empty group is a bucket too, so an engine-level queue keeps one order across its groups.
+        self._queues: Dict[str, Dict[str, Deque[str]]] = {}
+        # Round-robin cursor per engine: the bucket that was served last, so one busy group cannot
+        # starve its siblings. Indexes are pointers only; a stale index is harmless.
+        self._queue_cursor: Dict[str, int] = {}
+        self._admission_lock = asyncio.Lock()
+        self._drain_task: Optional["asyncio.Task"] = None
+        self._queue_dirty: bool = False
+        self._queue_tick_task: Optional["asyncio.Task"] = None
+        # Queue side-effects the hub started (a launch, a cancellation's DB row and wake event), so
+        # a test or the stop can wait for them instead of racing them.
+        self._queue_tasks: Set["asyncio.Task"] = set()
+        self._launch_tasks: Set["asyncio.Task"] = set()
         # One console socket's cumulative loss, by `(session id, handle)` (§5.4). The core numbers
         # handles per session id, so both parts are the key; the count is a diagnostic only and is
         # never added to the ring's `dropped_bytes`.
@@ -4002,6 +4222,13 @@ class HubSessionManager:
                 self._restart_mode = request.mode
                 self._restart_requested_at = request.requested_at
                 self._restart_phase = "resuming"
+            # Concurrency: a queued spawn does not survive a restart. Its row is closed and its
+            # parent woken here, before the archive normalization reads any row (a queued row has
+            # no started turn to resume, and waiting on it forever is the one outcome to avoid).
+            try:
+                await self._cancel_queued_rows_on_start()
+            except Exception as exc:
+                logger.warning("Queue: closing the rows a restart left queued failed: %s", exc)
             live_at_stop = await self._normalize_archive_on_startup()
             await self.db.flush()
             kept = self._peek_kept_at_stop()
@@ -4196,7 +4423,10 @@ class HubSessionManager:
                     continue
                 text = request.text_for(sid, str(info.get("engine") or ""), status_at_stop)
                 try:
-                    res = await self.resume_subagent(sid, text=text, source="console")
+                    # A restart brings back what it interrupted: those sessions start at whatever
+                    # engine/group load is left instead of being refused by the limits.
+                    res = await self.resume_subagent(sid, text=text, source="console",
+                                                     over_capacity=True)
                     results[sid] = {"ok": True, "resumed": bool(res.get("resumed")),
                                     "already_live": bool(res.get("already_live")), "continued": bool(text),
                                     "status_at_stop": status_at_stop}
@@ -4295,9 +4525,35 @@ class HubSessionManager:
         """Compact state provider used by WaitInbox after a restart or a quiet turn."""
         pending = []
         states = []
+        queued_views: Dict[str, Dict[str, Any]] = {}
         for sid in session_ids:
             sess = self.sessions.get(sid)
-            if sess is not None:
+            entry = self.queued_launches.get(sid) if sess is None else None
+            launching = self._launching_queued.get(sid) if sess is None and entry is None else None
+            if entry is not None:
+                # A queued spawn is not a session yet: the parent keeps waiting (a ticket that
+                # expired or a hub that restarted tells it through a session_exited event).
+                view = entry.to_dict(self)
+                queued_views[sid] = view["queue"]
+                states.append({
+                    "session_id": sid,
+                    "status": "queued",
+                    "turn_id": entry.turn_id,
+                    "final_response": None,
+                    "completion_reported": False,
+                    "queue": view["queue"],
+                })
+            elif launching is not None:
+                # P1-1: the launch is in flight (out of the line, not yet a session). The parent's
+                # wait must neither settle nor see a phantom "queued" place: it keeps waiting.
+                states.append({
+                    "session_id": sid,
+                    "status": "starting",
+                    "turn_id": launching.turn_id,
+                    "final_response": None,
+                    "completion_reported": False,
+                })
+            elif sess is not None:
                 inter = sess.pending_interaction
                 if inter and self._request_awaits_parent(sid, str(inter.get("request_id") or "")):
                     # No handle existed when the request was published, so there is no ask event to
@@ -4323,6 +4579,9 @@ class HubSessionManager:
             else:
                 rec = await self.db.get_session_record(sid) or {}
                 status = rec.get("status", "unknown")
+                if status == "queued":
+                    # The row outlived its in-memory ticket (a hub restart): it will never start.
+                    status = "terminated"
                 final_response = rec.get("final_response")
                 reported = rec.get("completion_reported")
                 if reported is None:
@@ -4379,7 +4638,15 @@ class HubSessionManager:
             for s in states
         ):
             return {"state": "failed", "error": "one or more sessions failed", "results": states}
-        return {"state": "waiting"}
+        waiting: Dict[str, Any] = {"state": "waiting"}
+        if queued_views:
+            # Only queued members: the single-session shape carries its ticket under "queue", a
+            # group carries every queued member's ticket under "queued".
+            if len(session_ids) == 1 and session_ids[0] in queued_views:
+                waiting["queue"] = queued_views[session_ids[0]]
+            else:
+                waiting["queued"] = queued_views
+        return waiting
 
     @staticmethod
     def _session_turn_outcome(session: AgentSession) -> Dict[str, Any]:
@@ -5923,6 +6190,9 @@ class HubSessionManager:
             processed_engines[eng] = e_copy
 
         self.engines_catalog = processed_engines
+        # Concurrency limits live in the same file. A broken section costs only the limits: the
+        # normalizer never raises, it drops what it cannot read and keeps the rest.
+        self.concurrency_config = normalize_concurrency_config(data.get("concurrency"))
 
         file_profiles = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
         deleted_ids = {str(x) for x in (data.get("deleted_profiles") or [])}
@@ -6072,6 +6342,8 @@ class HubSessionManager:
                 m_item: Dict[str, Any] = {
                     "id": m.get("id"),
                     "thinking_levels": list(m.get("thinking_levels") or []),
+                    # Concurrency: which aggregator bucket this model competes in ("" = no group).
+                    "group": extract_model_group(m.get("id") or ""),
                 }
                 if m.get("default_thinking_level"):
                     m_item["default_thinking_level"] = m["default_thinking_level"]
@@ -6087,6 +6359,11 @@ class HubSessionManager:
                 "default_thinking_level": info.get("default_thinking_level"),
                 "available_models": list(info.get("available_models") or []),
                 "available_thinking_levels": list(info.get("available_thinking_levels") or []),
+                # Concurrency: the caps this engine runs under, and what it is using right now, so
+                # a parent can plan a spawn instead of being refused by it.
+                "max_concurrency": concurrency_limit(self.concurrency_config, eng).engine,
+                "model_group_limits": dict(self.concurrency_config.model_groups.get(eng) or {}),
+                "concurrency_usage": self._concurrency_state(eng),
                 "models": enabled_models,
             }
         return result
@@ -6157,7 +6434,18 @@ class HubSessionManager:
             header = f"### {eng}"
             if eng == "agy":
                 header += ' (thinking level is a model-name suffix; pass model="gemini-4-argon", thinking_level="high" or model="gemini-4-argon-high")'
+            engine_limit = concurrency_limit(self.concurrency_config, eng).engine
+            group_caps = self.concurrency_config.model_groups.get(eng) or {}
+            if engine_limit is not None:
+                header += f" — concurrency limit {engine_limit} live turn(s)"
             lines.append(header)
+            if group_caps:
+                caps = ", ".join(f"{grp} ≤ {cap}" for grp, cap in sorted(group_caps.items()))
+                lines.append(
+                    f"  Group limits (an aggregator prefix's live turns): {caps}. A model whose id "
+                    "has no '/' is limited by the engine alone. A spawn refused by a full limit starts "
+                    "in queue when the caller is an agent; wait for the queue ticket like a turn."
+                )
             for m in models:
                 levels = ", ".join(m.get("thinking_levels") or []) or "none"
                 note = (m.get("note") or "").strip()
@@ -6165,6 +6453,9 @@ class HubSessionManager:
                 if note:
                     model_line += f" — {note}"
                 model_line += f" | thinking levels: {levels}"
+                if group_caps:
+                    grp = extract_model_group(m.get("id") or "")
+                    model_line += f" | group: {grp or 'none'}"
                 lines.append(model_line)
         return "\n".join(lines)
 
@@ -6303,10 +6594,14 @@ class HubSessionManager:
         seen = [l for l in order if l in levels]
         return seen + [l for l in levels if l not in seen]
 
-    def set_engine_enabled(self, engine: str, enabled: bool) -> Dict[str, Any]:
+    def set_engine_enabled(self, engine: str, enabled: bool, *,
+                           _defer_queue_ops: bool = False) -> Dict[str, Any]:
         """Persists `engine_policies.<engine>.enabled`; model policy (disabled_models, notes) is untouched.
 
         Disabling an engine only refuses new launches and resumes: live sessions keep running.
+        `_defer_queue_ops` (P0-2): `server.py` runs this in `asyncio.to_thread`; the caller then
+        performs the queue cancellation ON the loop (`cancel_queued_for_engine`), so the queue's
+        structures are never mutated from that worker thread.
         """
         eng = (engine or "").strip().lower()
         if not eng:
@@ -6327,6 +6622,10 @@ class HubSessionManager:
 
         self._write_profiles_file(raw_data)
         self._reload_after_write(raw_data)
+        if not enabled and not _defer_queue_ops:
+            # Concurrency: a disabled engine never starts, so no spawn may keep waiting for its slot.
+            self._cancel_queued_now(engine=eng, reason="engine_disabled",
+                                    activity=f"引擎「{eng}」已停用，排队启动已取消")
         info = dict(self.engines_catalog.get(eng) or {"engine": eng})
         info["enabled"] = self.engine_enabled(eng)
         return info
@@ -6452,13 +6751,16 @@ class HubSessionManager:
         write_targets = list(dict.fromkeys(write_targets))
         return options, write_targets
 
-    def toggle_engine_model_group(self, engine: str, group: str, enabled: bool) -> Dict[str, Any]:
+    def toggle_engine_model_group(self, engine: str, group: str, enabled: bool, *,
+                                  _defer_queue_ops: bool = False) -> Dict[str, Any]:
         """Enable or disable a whole aggregator group (`google`, `ollama-cloud`, ...) in one write.
 
         Disabling writes ONLY the group name: the group's per-model ids are stripped from
         `disabled_models` / `enabled_models` so a 1,000-model aggregator keeps `agent_profiles.json`
         compact, and a model discovered later is disabled by the group policy alone. Enabling clears
         the group and every leftover per-model entry of its models.
+        `_defer_queue_ops` (P0-2): the caller (a worker thread) leaves the queue cancellation to the
+        loop, through `cancel_queued_for_group`.
         """
         eng = (engine or "").strip().lower()
         if not eng:
@@ -6503,6 +6805,10 @@ class HubSessionManager:
 
         self._write_profiles_file(raw_data)
         self._reload_after_write(raw_data)
+        if not enabled and not _defer_queue_ops:
+            # Concurrency: a queued spawn of this group can never launch while the group is off.
+            self._cancel_queued_now(engine=eng, group=grp, reason="group_disabled",
+                                    activity=f"模型分组「{grp}」已停用，排队启动已取消")
         return {
             "ok": True,
             "engine": eng,
@@ -6640,8 +6946,1010 @@ class HubSessionManager:
         self._reload_after_write(raw_data)
         return self.global_routing_instructions
 
-    # ---- B5: saving and deleting profiles ------------------------------------------------
+    # ---- Engine / model-group concurrency: admission, queue, usage -------------------------
 
+    def _known_engines(self) -> Set[str]:
+        return set(KNOWN_ENGINES) | set((self.engines_catalog or {}).keys())
+
+    def _catalog_model_groups(self, engine: str) -> Set[str]:
+        info = (self.engines_catalog or {}).get(engine) or {}
+        groups: Set[str] = set()
+        for item in (info.get("model_groups") or []):
+            name = item.get("name") if isinstance(item, dict) else item
+            name = str(name or "").strip()
+            if name:
+                groups.add(name)
+        return groups
+
+    def _concurrency_counts(self) -> Dict[str, Any]:
+        """ONE pass over the live sessions, the reservations and the tickets, as one snapshot.
+
+        Every concurrency surface used to re-scan the whole session list once per queued ticket
+        (a queue of N made a poll O(N²)). This snapshot is built once and handed down: the active
+        turns per engine and per group (a session with `turn_open`; a reservation whose session
+        has not taken the slot over), the queued counts and every ticket's place in its bucket.
+
+        A reservation whose session is already registered *and* has its turn open is skipped:
+        the session has taken the slot over, and counting both would charge the launch twice.
+        """
+        active: Dict[str, int] = {}
+        active_groups: Dict[str, Dict[str, int]] = {}
+        queued: Dict[str, int] = {}
+        queued_groups: Dict[str, Dict[str, int]] = {}
+        for sess in list(self.sessions.values()):
+            if not bool(getattr(sess, "turn_open", False)):
+                continue
+            eng = str(getattr(sess, "engine", "") or "").strip().lower()
+            if not eng:
+                continue
+            active[eng] = active.get(eng, 0) + 1
+            group = extract_model_group(getattr(sess, "effective_model", "") or "")
+            if group:
+                engine_groups = active_groups.setdefault(eng, {})
+                engine_groups[group] = engine_groups.get(group, 0) + 1
+        for sid, (res_engine, res_group) in list(self._launch_reservations.items()):
+            eng = str(res_engine or "").strip().lower()
+            if not eng:
+                continue
+            live = self.sessions.get(sid)
+            if live is not None and bool(getattr(live, "turn_open", False)):
+                continue
+            active[eng] = active.get(eng, 0) + 1
+            if res_group:
+                engine_groups = active_groups.setdefault(eng, {})
+                engine_groups[res_group] = engine_groups.get(res_group, 0) + 1
+        for entry in list(self.queued_launches.values()):
+            eng = str(entry.engine or "").strip().lower()
+            if not eng:
+                continue
+            queued[eng] = queued.get(eng, 0) + 1
+            if entry.group:
+                engine_groups = queued_groups.setdefault(eng, {})
+                engine_groups[entry.group] = engine_groups.get(entry.group, 0) + 1
+        positions: Dict[str, int] = {}
+        for buckets in list(self._queues.values()):
+            for ids in list(buckets.values()):
+                for index, sid in enumerate(ids):
+                    positions[sid] = index
+        return {
+            "active": active,
+            "active_groups": active_groups,
+            "queued": queued,
+            "queued_groups": queued_groups,
+            "positions": positions,
+            "queue_depth": len(self.queued_launches),
+        }
+
+    def _live_group_counts(self, engine: str,
+                           counts: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, int]]:
+        """Active turns of one engine: a live session with `turn_open`, plus a held reservation."""
+        counts = counts if counts is not None else self._concurrency_counts()
+        return int(counts["active"].get(engine, 0)), dict(counts["active_groups"].get(engine) or {})
+
+    def _queued_counts(self, engine: str,
+                       counts: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, int]]:
+        counts = counts if counts is not None else self._concurrency_counts()
+        return int(counts["queued"].get(engine, 0)), dict(counts["queued_groups"].get(engine) or {})
+
+    def _queued_ahead(self, engine: str, group: str, session_id: str,
+                      counts: Optional[Dict[str, Any]] = None) -> int:
+        """How many queued launches of the same bucket are in front of this one."""
+        if counts is None:
+            bucket = (self._queues.get(engine) or {}).get(group) or deque()
+            for idx, sid in enumerate(bucket):
+                if sid == session_id:
+                    return idx
+            return 0
+        return int(counts["positions"].get(session_id, 0))
+
+    def _concurrency_state(self, engine: str, group: str = "",
+                           counts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """One (engine, group) pair's limits, live usage and queue, in one snapshot."""
+        eng = str(engine or "").strip().lower()
+        grp = str(group or "").strip()
+        limit = concurrency_limit(self.concurrency_config, eng, grp)
+        engine_active, group_actives = self._live_group_counts(eng, counts)
+        engine_queued, group_queues = self._queued_counts(eng, counts)
+        group_active = group_actives.get(grp, 0) if grp else 0
+        group_queued = group_queues.get(grp, 0) if grp else 0
+        at_capacity = bool(
+            (limit.engine is not None and engine_active >= int(limit.engine))
+            or (grp and limit.group is not None and group_active >= int(limit.group))
+        )
+        return {
+            "engine": eng,
+            "group": grp,
+            "engine_limit": limit.engine,
+            "engine_active": engine_active,
+            "engine_queued": engine_queued,
+            "group_limit": limit.group if grp else None,
+            "group_active": group_active,
+            "group_queued": group_queued,
+            "at_capacity": at_capacity,
+            "queue_depth": int(counts["queue_depth"]) if counts is not None
+            else len(self.queued_launches),
+            "max_queue": int(self.concurrency_config.max_queue or 0),
+        }
+
+
+    def preview_concurrency(self, engine: str, effective_model: Optional[str] = None) -> Dict[str, Any]:
+        """What the limits look like right now for one launch: also the console's preview."""
+        state = self._concurrency_state(engine, extract_model_group(effective_model or ""))
+        return {
+            "engine": state["engine"],
+            "group": state["group"],
+            "engine_limit": state["engine_limit"],
+            "engine_active": state["engine_active"],
+            "engine_queued": state["engine_queued"],
+            "group_limit": state["group_limit"],
+            "group_active": state["group_active"],
+            "group_queued": state["group_queued"],
+            "at_capacity": state["at_capacity"],
+        }
+
+    def concurrency_usage_snapshot(
+        self, counts: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """Per engine: the limit, live/queued counts and every group bucket with its own counts."""
+        counts = counts if counts is not None else self._concurrency_counts()
+        engines: Set[str] = set(self.engines_catalog or {}) | set(self.concurrency_config.engines)
+        engines |= set(self.concurrency_config.model_groups)
+        engines |= set(counts["active"]) | set(counts["queued"])
+        for entry in list(self.queued_launches.values()):
+            if entry.engine:
+                engines.add(entry.engine)
+        for res_engine, _res_group in list(self._launch_reservations.values()):
+            if res_engine:
+                engines.add(res_engine)
+        usage: Dict[str, Dict[str, Any]] = {}
+        for eng in sorted(engines):
+            limit = concurrency_limit(self.concurrency_config, eng)
+            active, group_actives = self._live_group_counts(eng, counts)
+            queued, group_queues = self._queued_counts(eng, counts)
+            groups: Set[str] = set(self._catalog_model_groups(eng))
+            groups |= set((self.concurrency_config.model_groups.get(eng) or {}).keys())
+            groups |= {g for g, count in group_actives.items() if g and count}
+            groups |= {g for g, count in group_queues.items() if g and count}
+            group_caps = self.concurrency_config.model_groups.get(eng) or {}
+            usage[eng] = {
+                "limit": limit.engine,
+                "active": active,
+                "queued": queued,
+                "groups": {
+                    grp: {
+                        "limit": group_caps.get(grp),
+                        "active": group_actives.get(grp, 0),
+                        "queued": group_queues.get(grp, 0),
+                    }
+                    for grp in sorted(groups)
+                },
+            }
+        return usage
+
+    def concurrency_payload(self) -> Dict[str, Any]:
+        """The console's whole concurrency document: config, per-engine usage and the queue."""
+        counts = self._concurrency_counts()
+        state = self._concurrency_state("", counts=counts)
+        return {
+            "config": {
+                "default": self.concurrency_config.default,
+                "engines": dict(self.concurrency_config.engines),
+                "model_groups": {eng: dict(groups) for eng, groups
+                                 in self.concurrency_config.model_groups.items()},
+                "queue_timeout_sec": self.concurrency_config.queue_timeout_sec,
+                "max_queue": self.concurrency_config.max_queue,
+            },
+            "usage": self.concurrency_usage_snapshot(counts),
+            "queue_depth": state["queue_depth"],
+            "queued": [entry.to_dict(self, counts) for entry in list(self.queued_launches.values())],
+        }
+
+    def set_engine_concurrency(
+        self,
+        engine: str,
+        max_concurrency: Optional[int],
+        model_group_limits: Dict[str, Optional[int]],
+    ) -> Dict[str, Any]:
+        """B: saves one engine's limits, validates like PUT /api/config, reloads like other setters."""
+        eng = str(engine or "").strip().lower()
+        try:
+            engine_limit, groups = validate_engine_concurrency_update(
+                eng, max_concurrency, model_group_limits,
+                valid_engines=self._known_engines(),
+                available_groups=self._catalog_model_groups(eng),
+            )
+        except ConcurrencyValidationError as exc:
+            raise ValueError(str(exc)) from exc
+        raw_data = self._read_profiles_file()
+        if not isinstance(raw_data.get("concurrency"), dict):
+            raw_data["concurrency"] = {}
+        apply_engine_concurrency_to_raw(raw_data, eng, engine_limit, groups)
+        try:
+            self._write_profiles_file(raw_data)
+        except ValueError as exc:
+            if _is_file_lock_error(exc):
+                raise ValueError(PROFILE_FILE_LOCKED_MESSAGE) from exc
+            raise
+        self._reload_after_write(raw_data)
+        return self.concurrency_payload()
+
+    # ---- The queue itself ----------------------------------------------------------------
+
+    def _release_reservation(self, reservation_id: Optional[str]) -> None:
+        if not reservation_id:
+            return
+        self._launch_reservations.pop(reservation_id, None)
+
+    def _prune_queues(self) -> None:
+        for engine, buckets in list(self._queues.items()):
+            alive = False
+            for group, ids in list(buckets.items()):
+                kept = deque(sid for sid in ids if sid in self.queued_launches)
+                if kept:
+                    buckets[group] = kept
+                    alive = True
+                else:
+                    buckets.pop(group, None)
+            if not alive:
+                self._queues.pop(engine, None)
+
+    def _register_queued(self, entry: QueuedLaunch) -> None:
+        self.queued_launches[entry.session_id] = entry
+        self._queues.setdefault(entry.engine, {}).setdefault(entry.group, deque()).append(entry.session_id)
+        self._ensure_queue_tick()
+
+    def _take_queued(self, session_id: str) -> Optional[QueuedLaunch]:
+        """Removes one queued launch from the queue (memory only) and returns it."""
+        entry = self.queued_launches.pop(str(session_id or ""), None)
+        if entry is None:
+            return None
+        bucket = (self._queues.get(entry.engine) or {}).get(entry.group)
+        if bucket is not None:
+            try:
+                bucket.remove(entry.session_id)
+            except ValueError:
+                pass
+        self._prune_queues()
+        return entry
+
+    def _ensure_queue_tick(self) -> None:
+        """The expiry timer exists only while something is queued and a timeout is configured."""
+        if self._shutting_down or self._recovery_frozen:
+            return
+        if self.concurrency_config.queue_timeout_sec <= 0 or not self.queued_launches:
+            return
+        if self._queue_tick_task is not None and not self._queue_tick_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._queue_tick_task = loop.create_task(self._queue_timeout_loop())
+
+    async def _queue_timeout_loop(self) -> None:
+        try:
+            while not self._shutting_down and self.queued_launches:
+                timeout = float(self.concurrency_config.queue_timeout_sec or 0)
+                if timeout <= 0:
+                    return
+                await asyncio.sleep(min(1.0, max(0.2, timeout / 10.0)))
+                if self._shutting_down:
+                    return
+                await self._expire_queued(timeout)
+        finally:
+            self._queue_tick_task = None
+
+    async def _expire_queued(self, timeout_sec: Optional[float] = None, *,
+                             now: Optional[float] = None) -> int:
+        timeout = self.concurrency_config.queue_timeout_sec if timeout_sec is None else timeout_sec
+        try:
+            timeout = float(timeout or 0)
+        except (TypeError, ValueError):
+            return 0
+        if timeout <= 0:
+            return 0
+        now = time.time() if now is None else float(now)
+        expired = [entry.session_id for entry in list(self.queued_launches.values())
+                   if now - entry.queued_at >= timeout]
+        for sid in expired:
+            await self.cancel_queued_launch(
+                sid, reason="queue_timeout",
+                activity="排队超时，取消启动（引擎/分组并发已满）",
+            )
+        return len(expired)
+
+    def _kick_queue(self) -> None:
+        """Schedules one drain of the queue when a slot may have freed.
+
+        Safe from any context (P0-2/P2): on the hub's loop it starts the drain; from a worker
+        thread it hands the whole kick to that loop with `call_soon_threadsafe`, so the queue's
+        own structures stay single-threaded; with no loop at all it marks the queue dirty and the
+        next kick picks it up.
+        """
+        if self._shutting_down or self._recovery_frozen:
+            return
+        if not self.queued_launches and not self._queue_dirty:
+            return
+        loop = self._loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and running is loop:
+            self._kick_queue_on_loop()
+            return
+        if loop is not None and loop.is_running() and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._kick_queue)
+            except RuntimeError:
+                # The loop closed between the check and the call: the hub is going away.
+                self._queue_dirty = True
+            return
+        self._queue_dirty = True
+
+    def _kick_queue_on_loop(self) -> None:
+        """The loop half of `_kick_queue`: one drain at a time, with a dirty flag for the rest."""
+        if self._shutting_down or self._recovery_frozen:
+            return
+        if self._drain_task is not None and not self._drain_task.done():
+            self._queue_dirty = True
+            return
+        loop = asyncio.get_running_loop()
+        self._queue_dirty = False
+        task = loop.create_task(self._drain_queues())
+        self._drain_task = task
+        self._queue_tasks.add(task)
+
+        def _finished(done: "asyncio.Task") -> None:
+            # P2: a drain that raised must not leave the queue silently stuck. It is logged, the
+            # in-flight marker is cleared, and a kick that landed while the drain ran (the drain's
+            # own epilogue included) starts the next pass here instead of being lost.
+            self._queue_tasks.discard(done)
+            if self._drain_task is done:
+                self._drain_task = None
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                logger.error("the queue drain failed; the next kick starts a fresh pass",
+                             exc_info=error)
+            if self._queue_dirty and self.queued_launches and not self._shutting_down:
+                self._kick_queue_on_loop()
+
+        task.add_done_callback(_finished)
+
+    async def _try_reserve(self, engine: str, group: str, session_id: str) -> bool:
+        async with self._admission_lock:
+            if self._concurrency_state(engine, group)["at_capacity"]:
+                return False
+            self._launch_reservations[session_id] = (engine, group)
+            return True
+
+    async def _drain_queues(self) -> None:
+        """Launch queued spawns while slots are free, round-robin across each engine's buckets."""
+        if self._shutting_down or self._recovery_frozen:
+            return
+        launched = 0
+        for _pass in range(QUEUE_DRAIN_MAX_PASSES):
+            launched = 0
+            for engine in list(self._queues):
+                buckets = self._queues.get(engine) or {}
+                keys = [key for key in list(buckets) if buckets.get(key)]
+                if not keys:
+                    continue
+                cursor = int(self._queue_cursor.get(engine, 0)) % len(keys)
+                for offset in range(len(keys)):
+                    key = keys[(cursor + offset) % len(keys)]
+                    dq = buckets.get(key)
+                    while dq:
+                        sid = dq[0]
+                        entry = self.queued_launches.get(sid)
+                        if entry is None:
+                            dq.popleft()
+                            continue
+                        if not await self._try_reserve(engine, key, sid):
+                            break
+                        dq.popleft()
+                        self.queued_launches.pop(sid, None)
+                        # P1-1: the id is out of the line but still a launch in flight. It is
+                        # remembered BEFORE the task starts, so no observation point ever sees it
+                        # as neither queued nor live (a blink, a 404, a duplicate resume).
+                        self._launching_queued[sid] = entry
+                        self._queue_cursor[engine] = (cursor + offset + 1) % max(len(keys), 1)
+                        self._spawn_queued(entry, sid)
+                        launched += 1
+                        break  # one launch per bucket per pass, so one busy group cannot hog
+            self._prune_queues()
+            if launched == 0:
+                break
+        if self._queue_dirty:
+            self._queue_dirty = False
+            self._kick_queue()
+
+    def _spawn_queued(self, entry: QueuedLaunch, reservation_id: str) -> None:
+        task = asyncio.create_task(self._launch_queued(entry, reservation_id))
+        self._launch_tasks.add(task)
+
+        def _finished(done: "asyncio.Task") -> None:
+            # P2: a launch task that dies unexpectedly (a cancelled one included) must not leave
+            # its ticket in `_launching_queued` or its slot reserved forever: the id would keep
+            # showing as "starting" for a launch that will never happen.
+            self._launch_tasks.discard(done)
+            if done.cancelled():
+                self._launching_queued.pop(entry.session_id, None)
+                self._release_reservation(reservation_id)
+                return
+            error = done.exception()
+            if error is not None:
+                logger.error("[%s] the queued launch task failed unexpectedly",
+                             entry.session_id, exc_info=error)
+                self._launching_queued.pop(entry.session_id, None)
+                self._release_reservation(reservation_id)
+
+        task.add_done_callback(_finished)
+
+    async def _launch_queued(self, entry: QueuedLaunch, reservation_id: str) -> None:
+        """One dequeued spawn: the very launch the parent asked for, without a second admission."""
+        session = None
+        try:
+            session = await self.create_session(
+                _session_id=entry.session_id, _turn_id=entry.turn_id,
+                _wait_handle=entry.wait_handle, _reservation=reservation_id,
+                _skip_admission=True, **entry.launch_kwargs,
+            )
+        except asyncio.CancelledError:
+            self._launching_queued.pop(entry.session_id, None)
+            self._release_reservation(reservation_id)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - a dead queued launch must never vanish
+            self._launching_queued.pop(entry.session_id, None)
+            self._release_reservation(reservation_id)
+            await self._fail_queued_launch(entry, exc)
+            self._kick_queue()
+            return
+        finally:
+            # P1-1: from here on the id is a live session or a terminal row, never "in flight".
+            self._launching_queued.pop(entry.session_id, None)
+        if session is not None and getattr(entry, "cancelled_while_launching", False):
+            # P1-1: a close/terminate that landed inside the launch window never saw this object.
+            # The launch it cancelled is closed now, so the slot and the child process are
+            # released instead of leaking behind a card nobody asked for any more.
+            try:
+                await self.close_session(entry.session_id, source="console")
+            except Exception:
+                logger.exception("[%s] the launch cancelled in flight could not be closed",
+                                 entry.session_id)
+            self._kick_queue()
+            return
+        if session is not None and entry.wait_handle and session.wait_handle != entry.wait_handle:
+            # A handle minted while the launch was already in flight is the one the parent holds;
+            # the session (and its row) must carry it, or its wait can never be re-armed.
+            session.wait_handle = entry.wait_handle
+            try:
+                await self.persist_session(session)
+            except Exception:
+                logger.exception("[%s] the late wait handle could not be persisted",
+                                 entry.session_id)
+        self._kick_queue()
+
+    async def _fail_queued_launch(self, entry: QueuedLaunch, exc: BaseException) -> None:
+        """A dequeued launch that never started: a terminal record and a wake, never a ghost."""
+        logger.exception("[%s] the queued launch failed to start", entry.session_id)
+        now = time.time()
+        try:
+            await self.db.update_archive_fields(entry.session_id, **{
+                "status": "crashed",
+                "ended_at": now,
+                "archived_at": now,
+                "end_reason": "launch_failed",
+                "current_activity": f"排队后启动失败：{exc}",
+                "resumable": 0,
+            })
+        except Exception:
+            logger.exception("[%s] the queue failure row could not be written", entry.session_id)
+        await self._publish_queue_terminal(
+            entry, reason="launch_failed", detail=str(exc), status="crashed",
+        )
+
+    async def _publish_queue_terminal(self, entry: QueuedLaunch, *, reason: str,
+                                      detail: str = "", status: str = "cancelled") -> None:
+        """Wakes the parent's handle: a queued launch that will never start is a failed wait."""
+        try:
+            await self.wait_inbox.publish_event({
+                "type": "session_exited",
+                "session_id": entry.session_id,
+                "turn_id": entry.turn_id,
+                "content": f"排队启动未执行（{reason}）",
+                "status": status,
+                "data": {
+                    "reason": reason,
+                    "detail": detail,
+                    "session_status": status,
+                    "at": time.time(),
+                },
+                "timestamp": time.time(),
+            })
+        except Exception:
+            logger.exception("[%s] the queue terminal event could not be published", entry.session_id)
+
+    async def _finish_cancelled(self, entry: QueuedLaunch, *, reason: str,
+                                activity: Optional[str] = None) -> None:
+        """The DB row and the wake event of a queued launch cancelled out of the queue."""
+        now = time.time()
+        human = activity or QUEUE_CANCEL_REASONS.get(reason, "排队启动已取消")
+        try:
+            await self.db.update_archive_fields(entry.session_id, **{
+                "status": "cancelled",
+                "ended_at": now,
+                "archived_at": now,
+                "end_reason": reason,
+                "current_activity": human,
+                "resumable": 0,
+            })
+        except Exception:
+            logger.exception("[%s] the cancelled queue row could not be written", entry.session_id)
+        await self._publish_queue_terminal(entry, reason=reason, detail=human)
+        self._kick_queue()
+
+    async def cancel_queued_launch(self, session_id: str, *, reason: str = "cancelled",
+                                   activity: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Cancels one queued launch. Returns its final view, or None if it is not queued."""
+        entry = self._take_queued(session_id)
+        if entry is None:
+            return None
+        await self._finish_cancelled(entry, reason=reason, activity=activity)
+        view = entry.to_dict(self)
+        view["status"] = "cancelled"
+        view["current_activity"] = activity or QUEUE_CANCEL_REASONS.get(reason, "排队启动已取消")
+        return view
+
+    async def cancel_queued_launches(self, *, reason: str = "cancelled",
+                                     engine: Optional[str] = None,
+                                     group: Optional[str] = None,
+                                     profile_id: Optional[str] = None,
+                                     activity: Optional[str] = None) -> List[str]:
+        """Cancels every queued launch matching the filters, awaiting all side-effects."""
+        targets = self._queued_matching(engine=engine, group=group, profile_id=profile_id)
+        for sid in targets:
+            await self.cancel_queued_launch(sid, reason=reason, activity=activity)
+        return targets
+
+    async def cancel_queued_for_engine(self, engine: str, *, reason: str = "engine_disabled",
+                                       activity: Optional[str] = None) -> List[str]:
+        """P0-2: the loop-side half of an engine switch flipped in a worker thread."""
+        eng = str(engine or "").strip().lower()
+        return await self.cancel_queued_launches(
+            reason=reason, engine=eng,
+            activity=activity or f"引擎「{eng}」已停用，排队启动已取消",
+        )
+
+    async def cancel_queued_for_group(self, engine: str, group: str, *,
+                                      reason: str = "group_disabled",
+                                      activity: Optional[str] = None) -> List[str]:
+        """P0-2: the loop-side half of a model-group switch flipped in a worker thread."""
+        eng = str(engine or "").strip().lower()
+        grp = str(group or "").strip()
+        return await self.cancel_queued_launches(
+            reason=reason, engine=eng, group=grp,
+            activity=activity or f"模型分组「{grp}」已停用，排队启动已取消",
+        )
+
+    async def cancel_queued_for_profile(self, profile_id: str, *,
+                                        reason: str = "profile_deleted",
+                                        activity: Optional[str] = None) -> List[str]:
+        """P0-2: the loop-side half of a profile deletion done in a worker thread."""
+        pid = str(profile_id or "").strip()
+        return await self.cancel_queued_launches(
+            reason=reason, profile_id=pid,
+            activity=activity or f"Profile「{pid}」已删除，排队启动已取消",
+        )
+
+    def _cancel_queued_now(self, *, reason: str, activity: Optional[str] = None,
+                           engine: Optional[str] = None,
+                           group: Optional[str] = None,
+                           profile_id: Optional[str] = None) -> List[str]:
+        """Sync callers (engine/group/profile setters): drop them now, write them out of band.
+
+        P0-2: `server.py` runs these setters in `asyncio.to_thread`, so this method must never
+        touch the queue's structures from that worker thread and must never need a running loop
+        of its own. On the hub's loop it cancels at once; from a worker thread it hands the whole
+        operation to the hub loop with `call_soon_threadsafe` (the ids come back through
+        `call_soon_threadsafe`-safe bookkeeping, not by return value); with no loop at all it cancels
+        synchronously and writes the rows directly.
+        """
+        loop = self._loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and running is loop:
+            return self._cancel_queued_inline(
+                reason=reason, activity=activity, engine=engine, group=group, profile_id=profile_id,
+            )
+        if loop is not None and loop.is_running() and not loop.is_closed():
+            # The loop owns the queue: it takes the tickets and writes the rows in its turn.
+            loop.call_soon_threadsafe(
+                functools.partial(
+                    self._cancel_queued_inline,
+                    reason=reason, activity=activity, engine=engine, group=group,
+                    profile_id=profile_id,
+                )
+            )
+            return []
+        return self._cancel_queued_sync(
+            reason=reason, activity=activity, engine=engine, group=group, profile_id=profile_id,
+        )
+
+    def _queued_matching(self, *, engine: Optional[str] = None, group: Optional[str] = None,
+                         profile_id: Optional[str] = None) -> List[str]:
+        """The tickets the given filters select, in queue order."""
+        eng = str(engine or "").strip().lower()
+        targets: List[str] = []
+        for sid, entry in list(self.queued_launches.items()):
+            if eng and entry.engine != eng:
+                continue
+            if group is not None and entry.group != str(group or "").strip():
+                continue
+            if profile_id is not None and entry.profile_id != profile_id:
+                continue
+            targets.append(sid)
+        return targets
+
+    def _cancel_queued_inline(self, *, reason: str, activity: Optional[str] = None,
+                              engine: Optional[str] = None, group: Optional[str] = None,
+                              profile_id: Optional[str] = None) -> List[str]:
+        """The loop half: takes every matching ticket and schedules its row and wake."""
+        taken: List[QueuedLaunch] = []
+        for sid in self._queued_matching(engine=engine, group=group, profile_id=profile_id):
+            got = self._take_queued(sid)
+            if got is not None:
+                taken.append(got)
+        for entry in taken:
+            task = self._schedule(self._finish_cancelled(entry, reason=reason, activity=activity))
+            if task is not None:
+                self._queue_tasks.add(task)
+                task.add_done_callback(self._queue_tasks.discard)
+        if taken:
+            self._kick_queue()
+        return [entry.session_id for entry in taken]
+
+    def _cancel_queued_sync(self, *, reason: str, activity: Optional[str] = None,
+                            engine: Optional[str] = None, group: Optional[str] = None,
+                            profile_id: Optional[str] = None) -> List[str]:
+        """No event loop at all: cancel, write the rows and wake through the raw database.
+
+        Only reachable outside a running hub (a sync caller in a script or a unit test): nothing
+        else can be touching the queue, and the async persistence service has no loop to run on,
+        so the row is written straight to the database backend when one exists.
+        """
+        taken: List[QueuedLaunch] = []
+        for sid in self._queued_matching(engine=engine, group=group, profile_id=profile_id):
+            got = self._take_queued(sid)
+            if got is not None:
+                taken.append(got)
+        now = time.time()
+        backend = getattr(self.db, "_backend", None)
+        for entry in taken:
+            human = activity or QUEUE_CANCEL_REASONS.get(reason, "排队启动已取消")
+            if backend is not None:
+                try:
+                    backend.update_archive_fields(entry.session_id, **{
+                        "status": "cancelled",
+                        "ended_at": now,
+                        "archived_at": now,
+                        "end_reason": reason,
+                        "current_activity": human,
+                        "resumable": 0,
+                    })
+                except Exception:
+                    logger.exception("[%s] the cancelled queue row could not be written",
+                                     entry.session_id)
+            else:
+                logger.warning(
+                    "[%s] the cancelled queue row is not written: no persistence service without "
+                    "an event loop, and no hub loop to run it on", entry.session_id,
+                )
+        return [entry.session_id for entry in taken]
+
+    def set_queued_wait_handle(self, session_id: str, wait_handle: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Remembers the wait handle minted for a queued spawn, and mirrors it into its row.
+
+        P1-1: the handle may be minted after the ticket already left the queue, so the launch in
+        flight and the live session are handled here too; otherwise the dequeue race loses the
+        handle and the parent's wait can never be re-armed.
+        """
+        sid = str(session_id or "")
+        entry = self.queued_launches.get(sid) or self._launching_queued.get(sid)
+        if entry is not None:
+            entry.wait_handle = wait_handle or None
+            if entry.wait_handle:
+                async def _mirror() -> None:
+                    try:
+                        await self.db.update_archive_fields(entry.session_id, **{
+                            "wait_handle": entry.wait_handle,
+                            "turn_id": entry.turn_id,
+                            "current_activity": self._queued_activity(entry),
+                        })
+                    except Exception:
+                        logger.exception("[%s] the queued wait handle could not be mirrored", entry.session_id)
+                self._schedule(_mirror())
+            if self._launching_queued.get(sid) is entry:
+                return self._launching_view(entry)
+            return entry.to_dict(self)
+        session = self.sessions.get(sid)
+        if session is None or not wait_handle:
+            return None
+        # Already live: the handle belongs to the session now, and its row is updated off the loop.
+        session.wait_handle = wait_handle
+        record_id, record_turn = sid, session.turn_id
+        async def _mirror_session() -> None:
+            try:
+                await self.db.update_archive_fields(record_id, **{
+                    "wait_handle": wait_handle, "turn_id": record_turn,
+                })
+            except Exception:
+                logger.exception("[%s] the live wait handle could not be mirrored", record_id)
+        self._schedule(_mirror_session())
+        return session.to_dict()
+
+    def _queued_activity(self, entry: QueuedLaunch) -> str:
+        """The ticket's place-in-line sentence, from the same shape the usage snapshot reports."""
+        return str(entry.to_dict(self)["current_activity"])
+
+    def _launching_view(self, entry: QueuedLaunch, counts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """A ticket that left the queue and is starting: visible, and never mistaken for queued."""
+        view = entry.to_dict(self, counts)
+        view["status"] = "starting"
+        view["turn_open"] = True
+        view["queue"] = None
+        view["current_activity"] = "正在启动（已出队，进程尚未就绪）"
+        return view
+
+    async def _queue_idle(self) -> None:
+        """Waits until the queue's own work (drain, launches, cancellations) is all done."""
+        for _ in range(QUEUE_IDLE_MAX_ROUNDS):
+            pending = [task for task in list(self._queue_tasks) + list(self._launch_tasks)
+                       if task is not None and not task.done()]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+                continue
+            if self._queue_dirty:
+                self._queue_dirty = False
+                self._kick_queue()
+                continue
+            return
+
+    async def _cancel_queued_rows_on_start(self) -> int:
+        """A queued launch does not survive a hub restart: its row is closed, its parent woken."""
+        rows = await self.db.list_queued_session_ids()
+        now = time.time()
+        for sid in rows:
+            if sid in self.queued_launches:
+                continue
+            try:
+                await self.db.update_archive_fields(sid, **{
+                    "status": "cancelled",
+                    "ended_at": now,
+                    "archived_at": now,
+                    "end_reason": "hub_restarted",
+                    "current_activity": "Hub 重启，排队启动已取消（重启不恢复排队）",
+                    "resumable": 0,
+                })
+            except Exception:
+                logger.exception("[%s] the restarted queue row could not be closed", sid)
+            try:
+                await self.wait_inbox.publish_event({
+                    "type": "session_exited",
+                    "session_id": sid,
+                    "content": "Hub 重启，排队启动已取消",
+                    "data": {"reason": "hub_restarted", "session_status": "cancelled", "at": now},
+                    "timestamp": now,
+                })
+            except Exception:
+                logger.exception("[%s] the restarted queue wake could not be published", sid)
+        return len(rows)
+
+    def live_session_views(self) -> List[Dict[str, Any]]:
+        """Every live view: real sessions, then launches in flight, then the waiting queue.
+
+        P1-1: a ticket whose launch is already in flight is listed too, as `starting`, so the
+        console never shows it vanishing between "queued" and "starting". P2: the counts each
+        ticket needs come from one snapshot, not one scan of every session per ticket.
+        """
+        views = [sess.to_dict() for sess in list(self.sessions.values())]
+        if not self.queued_launches and not self._launching_queued:
+            return views
+        counts = self._concurrency_counts()
+        views.extend(self._launching_view(entry, counts) for entry in list(self._launching_queued.values()))
+        views.extend(entry.to_dict(self, counts) for entry in list(self.queued_launches.values()))
+        return views
+
+    def get_session_view(self, session_id: str) -> Optional[Dict[str, Any]]:
+        sid = str(session_id or "")
+        sess = self.sessions.get(sid)
+        if sess is not None:
+            return sess.to_dict()
+        entry = self._launching_queued.get(sid)
+        if entry is not None:
+            return self._launching_view(entry)
+        entry = self.queued_launches.get(sid)
+        if entry is not None:
+            return entry.to_dict(self)
+        return None
+
+    def _queued_row(self, entry: QueuedLaunch) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        record = entry.to_dict(self)
+        archive = {
+            "profile_snapshot": (
+                json.dumps(entry.profile_snapshot, ensure_ascii=False) if entry.profile_snapshot else ""
+            ),
+            "spawned_at": None,
+            "resumable": None,
+        }
+        return record, archive
+
+    async def _write_queued_row(self, entry: QueuedLaunch) -> None:
+        try:
+            record, archive = self._queued_row(entry)
+            await self.db.upsert_session(record, scrollback_text="", archive=archive)
+        except Exception:
+            # The queue ticket lives in memory; a row that cannot be written must not fail the
+            # spawn the parent just made.
+            logger.exception("[%s] the queued row could not be written", entry.session_id)
+
+    async def _admit_launch(
+        self,
+        *,
+        session_id: str,
+        engine: str,
+        group: str,
+        queue_factory: Optional[Callable[[], QueuedLaunch]] = None,
+        blocked_reason: str = "capacity_full",
+    ) -> Tuple[bool, Optional[QueuedLaunch]]:
+        """Reserves a slot, or queues the launch, or raises: the one admission decision.
+
+        P2: the queue's length limit is checked inside this admission lock, together with the
+        capacity check it belongs to. Deciding it before the lock let two spawns both read
+        "one slot left in the queue" and both take it, over the configured `max_queue`.
+        `max_queue` is a hub-wide cap on waiting spawns (every engine and group bucket together),
+        exactly the number `concurrency_payload.queue_depth` reports.
+        """
+        async with self._admission_lock:
+            state = self._concurrency_state(engine, group)
+            if not state["at_capacity"]:
+                self._launch_reservations[session_id] = (engine, group)
+                return True, None
+            max_queue = int(self.concurrency_config.max_queue or 0)
+            if queue_factory is not None and max_queue > 0 and len(self.queued_launches) < max_queue:
+                entry = queue_factory()
+                self._register_queued(entry)
+                return False, entry
+            detail = dict(state)
+            detail["reason"] = blocked_reason
+            raise CapacityError(
+                f"{engine} 并发已满{'（分组 ' + group + '）' if group else ''}："
+                f"引擎 {state['engine_active']}/{state['engine_limit']}"
+                + (f"，分组 {state['group_active']}/{state['group_limit']}" if group else ""),
+                capacity=detail,
+            )
+
+    @staticmethod
+    def _queued_launch_kwargs(
+        *,
+        profile_id: str,
+        task: Optional[str],
+        cwd: Optional[str],
+        title: Optional[str],
+        model: Optional[str],
+        thinking_level: Optional[str],
+        env: Optional[Any],
+        launch_source: str,
+        bypass_approvals: Optional[bool],
+        mcp_config: Dict[str, Any],
+        extra_args: Optional[List[str]],
+        auto_approval_rules: Any,
+        auto_approve_once_prefixes: Any,
+        brief_markdown: Any,
+        approval_mode: Optional[str],
+        compaction_threshold: Any,
+        leaf_worker: bool,
+        spawned_by: Optional[Dict[str, Any]],
+        extra_roots: Any,
+    ) -> Dict[str, Any]:
+        """The complete original launch call, replayed verbatim when the ticket is dequeued.
+
+        `model`/`thinking_level` are the resolved ids, not the caller's (possibly null) choice, so a
+        profile default that moves while the spawn waits cannot move the spawn to another
+        aggregator group and quietly escape the limit it was queued for.
+        """
+        return {
+            "profile_id": profile_id,
+            "task": task,
+            "cwd": cwd,
+            "title": title,
+            "model": model,
+            "thinking_level": thinking_level,
+            "env": env,
+            "launch_source": launch_source,
+            "bypass_approvals": bypass_approvals,
+            "extra_args": list(extra_args or []),
+            "mcp_servers": mcp_config.get("mcp_servers"),
+            "disabled_mcp_servers": mcp_config.get("disabled_mcp_servers"),
+            "strict_mcp_config": bool(mcp_config.get("strict_mcp_config")),
+            "auto_approval_rules": auto_approval_rules,
+            "auto_approve_once_prefixes": auto_approve_once_prefixes,
+            "brief_markdown": brief_markdown,
+            "approval_mode": approval_mode,
+            "compaction_threshold": compaction_threshold,
+            "leaf_worker": bool(leaf_worker),
+            "spawned_by": dict(spawned_by) if isinstance(spawned_by, dict) else None,
+            "extra_roots": extra_roots,
+        }
+
+    def _make_queued_launch(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        wait_handle: Optional[str],
+        profile_id: str,
+        profile_name: str,
+        engine: str,
+        group: str,
+        kind: str,
+        title: str,
+        work_dir: str,
+        effective_model: Optional[str],
+        effective_thinking: Optional[str],
+        launch_source: str,
+        spawned_by: Optional[Dict[str, Any]],
+        shown_task: str,
+        launch: Dict[str, Any],
+        launch_kwargs: Dict[str, Any],
+    ) -> QueuedLaunch:
+        """The queue ticket: the same launch snapshot fields a live session would carry."""
+        snapshot = {
+            "launch_source": launch_source,
+            "profile_id": profile_id,
+            "engine": engine,
+            "kind": kind,
+            "command": launch.get("command"),
+            "config_dir": launch.get("config_dir"),
+            "args": list(launch.get("args") or []),
+            "extra_args": list(launch.get("extra_args") or []),
+            "extra_roots": list(launch.get("extra_roots") or []),
+            **{key: launch[key] for key in ("mcp_servers", "disabled_mcp_servers", "strict_mcp_config")},
+            "env": dict(launch.get("env") or {}),
+            "model": launch.get("model"),
+            "thinking_level": launch.get("thinking_level"),
+            "cli_model": launch.get("cli_model"),
+            "cwd": work_dir,
+            "spawned_by": dict(spawned_by) if isinstance(spawned_by, dict) else None,
+            "bypass_approvals": bool(launch.get("bypass_approvals")),
+            "queued": True,
+            **resolve_session_approval_fields(launch),
+        }
+        return QueuedLaunch(
+            session_id=session_id,
+            turn_id=turn_id,
+            profile_id=profile_id,
+            profile_name=profile_name,
+            engine=engine,
+            kind=kind,
+            title=title,
+            cwd=work_dir,
+            group=group,
+            effective_model=effective_model,
+            effective_thinking_level=effective_thinking,
+            launch_source=launch_source,
+            spawned_by=dict(spawned_by) if isinstance(spawned_by, dict) else None,
+            last_task=shown_task,
+            launch_kwargs=dict(launch_kwargs),
+            profile_snapshot=snapshot,
+            wait_handle=wait_handle,
+        )
+
+    # ---- B5: saving and deleting profiles ------------------------------------------------
     def _validate_profile_input(
         self,
         eng: str,
@@ -6800,8 +8108,12 @@ class HubSessionManager:
         self._reload_after_write(raw_data)
         return self.profiles.get(pid, {})
 
-    def delete_profile(self, profile_id: str) -> bool:
-        """B5: deletes one Profile; an unknown id raises a Chinese ValueError."""
+    def delete_profile(self, profile_id: str, *, _defer_queue_ops: bool = False) -> bool:
+        """B5: deletes one Profile; an unknown id raises a Chinese ValueError.
+
+        `_defer_queue_ops` (P0-2): the caller runs this off the loop and lets the loop cancel the
+        tickets that point at the deleted profile (`cancel_queued_for_profile`).
+        """
         pid = (profile_id or "").strip()
         raw_data = self._read_profiles_file()
         profiles_map = raw_data.get("profiles") or {}
@@ -6818,6 +8130,10 @@ class HubSessionManager:
             raw_data["deleted_profiles"] = deleted_list
         self._write_profiles_file(raw_data)
         self._reload_after_write(raw_data)
+        # Concurrency: a ticket whose profile no longer exists would only fail at its launch.
+        if not _defer_queue_ops:
+            self._cancel_queued_now(profile_id=pid, reason="profile_deleted",
+                                    activity=f"Profile「{pid}」已删除，排队启动已取消")
         return True
 
 
@@ -7017,6 +8333,13 @@ class HubSessionManager:
     def _finalize_session(self, session: AgentSession, end_reason: Optional[str] = None,
                           snapshot: Optional[Dict[str, Any]] = None) -> AgentSession:
         """Writes the parts of the final record that only exist once the session has stopped."""
+        # Concurrency: the session has stopped for good, so it holds no turn any more. This runs on
+        # every ending (exit, terminate, archive), so the engine/group slot is freed exactly once.
+        session.turn_open = False
+        # P1-3: an ending that never went through the revival (an ordinary crash, a termination, an
+        # exhausted budget) also gives up the slot the death path had held for it.
+        self._release_death_slot(session.session_id)
+        self._kick_queue()
         if end_reason:
             session.end_reason = end_reason
         if session.ended_at is None:
@@ -7397,6 +8720,7 @@ class HubSessionManager:
             on_exit_cb=self._exit_callback,
             on_tui_tool_cb=self._tool_callback,
         )
+        self._wire_session_slot_hook(sess)
         sess.engine = engine
         sess.turn_id = str(record.get("turn_id") or sess.turn_id)
         sess.wait_handle = record.get("wait_handle")
@@ -7497,6 +8821,8 @@ class HubSessionManager:
         text: Optional[str] = None,
         auto_approval_rules: Any = None,
         source: str = "parent",
+        *,
+        over_capacity: bool = False,
     ) -> Dict[str, Any]:
         """Revive an ended session under the same id (spec §5).
 
@@ -7525,7 +8851,8 @@ class HubSessionManager:
                 existing.end_reason = existing.end_reason or "interrupted"
                 existing.ended_at = existing.ended_at or time.time()
             try:
-                result = await self._resume_locked(sid, text, normalized_rules, source)
+                result = await self._resume_locked(sid, text, normalized_rules, source,
+                                                   over_capacity=over_capacity)
                 if result.get("resumed") and text and str(text).strip():
                     # The resume hands the text over at startup, so it never passes
                     # deliver_parent_message; record who sent it for the transcript.
@@ -7536,6 +8863,9 @@ class HubSessionManager:
                     })
                 return result
             except ValueError:
+                raise
+            except CapacityError:
+                # Not a broken resume: the limits refused it, and the caller gets the snapshot.
                 raise
             except PersistenceUnavailable:
                 raise
@@ -7550,7 +8880,13 @@ class HubSessionManager:
         text: Optional[str],
         auto_approval_rules: Optional[List[Dict[str, Any]]] = None,
         source: str = "parent",
+        *,
+        over_capacity: bool = False,
     ) -> Dict[str, Any]:
+        if sid in self._launching_queued:
+            # P1-1: the id is a launch in flight, not an ended row. Reviving it here would spawn a
+            # second process for a session that is already starting.
+            raise ValueError(f"会话 {sid} 正在启动中，暂不能恢复")
         existing = self.sessions.get(sid)
         if existing is not None and existing.is_process_alive():
             if auto_approval_rules is not None:
@@ -7580,7 +8916,7 @@ class HubSessionManager:
         if auto_approval_rules is not None:
             record["profile_snapshot"] = dict(record.get("profile_snapshot") or {})
             record["profile_snapshot"]["auto_approval_rules"] = auto_approval_rules
-        return await self._resume_process_session(sid, record, text)
+        return await self._resume_process_session(sid, record, text, over_capacity=over_capacity)
 
     @staticmethod
     def _task_with_session_marker(session_id: str, task: str) -> str:
@@ -7881,6 +9217,7 @@ class HubSessionManager:
         source: str = "parent",
         reuse_bridge: bool = False,
         raw_text: bool = False,
+        over_capacity: bool = False,
     ) -> AgentSession:
         """Spawn the revived process for `session_id` and install it as the live session.
 
@@ -7899,6 +9236,25 @@ class HubSessionManager:
         built = self.build_resume_launch(record)
         built["attach_offset"] = self._resume_attach_offset(engine, ref)
         message = str(text) if text is not None and str(text).strip() else None
+
+        # Concurrency: a resume that sends a message opens a new turn, so it needs a slot exactly
+        # like a spawn. A resume without text revives an idle session (no turn), a Doubao recovery
+        # CONTINUES the same turn (it already owns its slot), and a restart resume runs at
+        # whatever load is left, so none of those is checked.
+        reservation_id: Optional[str] = None
+        if message and not same_turn and not over_capacity:
+            eng = str(built.get("engine") or engine or "").strip().lower()
+            grp = extract_model_group(built.get("model") or "")
+            async with self._admission_lock:
+                state = self._concurrency_state(eng, grp)
+                if state["at_capacity"]:
+                    detail = dict(state)
+                    detail["reason"] = "capacity_full"
+                    raise CapacityError(
+                        f"{eng} 并发已满，无法恢复会话 {session_id}", capacity=detail
+                    )
+                self._launch_reservations[session_id] = (eng, grp)
+                reservation_id = session_id
 
         def marked(value: str) -> str:
             return str(value) if raw_text else self._resume_task_text(session_id, str(value), engine)
@@ -8030,6 +9386,8 @@ class HubSessionManager:
                 ws_prefix=resume_banner(sess.resume_count) if old is not None else None,
             )
         except BaseException as e:
+            # A resume that never installed its process leaves no slot reserved either.
+            self._release_reservation(reservation_id)
             # Scheme B: the pool and bridge folder a failed resume just created are not leftovers.
             if bridge_created:
                 await self._release_mcp_bridge(session_id)
@@ -8081,10 +9439,22 @@ class HubSessionManager:
                 # carries that per-turn fact too: a second crash continues, never replays turn 1.
                 sess._turn_submitted_for_turn_id = getattr(old, "_turn_submitted_for_turn_id", None)
             self._begin_recovered_turn(sess)
-        else:
+        elif message and str(message).strip():
             # D2: the same shared helper the live follow-up uses marks the archived answer as the
-            # previous turn's; it stays readable until the resumed turn writes its own.
+            # previous turn's; it stays readable until the resumed turn writes its own. Only a
+            # resume that really carries the new turn's text opens one.
             self.begin_new_turn(sess)
+        else:
+            # P1-2: a resume WITHOUT text revives an idle session. It opens no turn, so it must
+            # hold no slot: nothing would ever finish that turn and the slot would never come
+            # back. The first text it really gets opens the turn under admission, in
+            # `deliver_parent_message`, exactly like an idle console pane.
+            sess.turn_open = False
+            sess.current_activity = "已恢复（空闲，未开启轮次）"
+        # From `begin_new_turn` on the session counts itself, so the held reservation lets go; the
+        # slot a recovery held for this id belongs to the revived session now (P1-3).
+        self._release_reservation(reservation_id)
+        self._release_death_slot(session_id)
         await self.persist_session(sess)
 
         if engine == "codex":
@@ -8326,6 +9696,11 @@ class HubSessionManager:
                 continue
             fields: Dict[str, Any] = {}
             status = str(rec.get("status") or "")
+            if status == "queued":
+                # Concurrency: a queued row is not a stopped session. `_cancel_queued_rows_on_start`
+                # already closed it; skipping it keeps the live-at-stop set free of a spawn that
+                # never ran (and of a resume the next start must not attempt).
+                continue
             if not rec.get("archived_at"):
                 fields["archived_at"] = now
                 fields["ended_at"] = rec.get("ended_at") or now
@@ -8357,6 +9732,32 @@ class HubSessionManager:
         at its next await, and its `async with` releases the lock. Only then is the lock taken (bounded,
         a backstop only) and `_close_session` run against whatever live object the id now lists.
         """
+        if session_id in self.queued_launches:
+            # Concurrency: a queued spawn has no process and no turn, so there is nothing to kill
+            # and no resume lock to take. Cancel its ticket instead: one terminal row, one wake.
+            await self.cancel_queued_launch(session_id, reason="cancelled", activity="排队启动已取消")
+            return {
+                "ok": True,
+                "found": True,
+                "was_alive": False,
+                "status": "queued",
+                "cancelled": True,
+                "session_id": session_id,
+            }
+        if session_id in self._launching_queued:
+            # P1-1: the ticket already left the queue and `create_session` is in flight. There is
+            # still no process to kill here, so the launch is flagged instead; `_launch_queued`
+            # closes the session it registered as soon as the spawn returns, and the slot goes
+            # back with it.
+            self._launching_queued[session_id].cancelled_while_launching = True
+            return {
+                "ok": True,
+                "found": True,
+                "was_alive": False,
+                "status": "starting",
+                "cancelled": True,
+                "session_id": session_id,
+            }
         await self._cancel_doubao_recovery(session_id)
         lock = self._resume_lock(session_id)
         acquired = False
@@ -8667,6 +10068,18 @@ class HubSessionManager:
         # spawn), then cancel the pending backoffs -- what is still `recovering` is cut off, and the
         # archive below records it as interrupted, resumable, and resumed by the next start.
         self._recovery_frozen = True
+        # Concurrency: a queued spawn does not survive a stop (a restart does not resume it either).
+        # Cancelling here, before the kill, leaves every ticket with a terminal row and a wake event
+        # instead of a parent waiting on a handle nothing will ever answer.
+        for sid in list(self.queued_launches):
+            try:
+                await self.cancel_queued_launch(
+                    sid, reason="hub_shutdown", activity="Hub 已停止，排队启动已取消")
+            except Exception:
+                logger.exception("[%s] could not cancel its queued launch during the stop", sid)
+        for task in (self._drain_task, self._queue_tick_task):
+            if task is not None and not task.done():
+                task.cancel()
         for sid in list(self._recovery_tasks):
             try:
                 self._cancel_recovery_now(sid)
@@ -9317,6 +10730,10 @@ class HubSessionManager:
                 # A native turn end makes a later process exit a clean one.
                 sess.completion_reported = True
                 sess._turn_completion_emitted = True
+                # Concurrency: the turn is over, so it hands its engine/group slot back and the
+                # queue gets a chance to start the next spawn before the parent even collects.
+                sess.turn_open = False
+                self._kick_queue()
                 event_data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
                 outcome = str(event_data.get("outcome") or "").strip()
                 if outcome in ("error", "aborted"):
@@ -11453,6 +12870,9 @@ class HubSessionManager:
         """
         session._turn_completion_emitted = False
         session.turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+        # Concurrency: this session owns a turn again, so its engine/group slot is taken
+        # (`turn_open` is the one metering flag; a reserved slot hands the count over here).
+        session.turn_open = True
         # P0-1: a new turn has submitted nothing yet; its own submit proves it again.
         session._turn_submitted_for_turn_id = None
         session.final_response_from_previous_turn = bool(session.final_response)
@@ -11503,6 +12923,10 @@ class HubSessionManager:
         """
         session._turn_completion_emitted = False
         session.final_response_from_previous_turn = True
+        # Concurrency: the revived process continues the same turn, so the slot stays taken --
+        # and the hold the death path kept for it hands over to this turn here (P1-3).
+        session.turn_open = True
+        self._release_death_slot(session.session_id)
         session.completion_reported = False
         session.last_turn_outcome = ""
         session.last_turn_error = None
@@ -11776,6 +13200,11 @@ class HubSessionManager:
         sess.last_turn_error = turn_before.get("last_turn_error")
         sess._turn_completion_emitted = bool(turn_before["turn_completion_emitted"])
         sess.final_response_from_previous_turn = bool(turn_before["from_previous_turn"])
+        # Concurrency: the turn this message opened never started, so the slot goes back to the
+        # engine/group it was taken from (the queue is kicked by the next completion, not here).
+        sess.turn_open = bool(turn_before.get("turn_open", False))
+        if not sess.turn_open:
+            self._kick_queue()
 
     @logical_write
     async def deliver_parent_message(
@@ -11828,6 +13257,7 @@ class HubSessionManager:
                 "last_turn_error": sess.last_turn_error,
                 "turn_completion_emitted": getattr(sess, "_turn_completion_emitted", False),
                 "from_previous_turn": sess.final_response_from_previous_turn,
+                "turn_open": bool(getattr(sess, "turn_open", False)),
             }
             if starts_new_turn else None
         )
@@ -11881,6 +13311,39 @@ class HubSessionManager:
                 self.db.on_accept(q_entry["event"].set)
                 resolved_question_id = target_qid
 
+        # Concurrency: a message that OPENS a turn on a session holding no slot needs one. That is
+        # a completed session given a follow-up, or an idle console pane whose first text is this.
+        # Answering a pending request and steering an open turn need nothing, so they pass at any
+        # load. A slot is reserved for the length of the delivery: `turn_open` takes it over below.
+        opens_turn = bool(
+            sess is not None and also_write_pty and press_enter
+            and not resolved_question_id and not getattr(sess, "turn_open", False)
+        )
+        opens_turn_reservation: Optional[str] = None
+        if opens_turn:
+            eng = str(sess.engine or "").strip().lower()
+            grp = extract_model_group(sess.effective_model or "")
+            async with self._admission_lock:
+                state = self._concurrency_state(eng, grp)
+                if state["at_capacity"]:
+                    detail = dict(state)
+                    detail["reason"] = "capacity_full"
+                    return {
+                        "delivered": False,
+                        "reason": "capacity_full",
+                        "session_id": session_id,
+                        "pty_written": False,
+                        "injection": "none",
+                        "capacity": detail,
+                        "note": (
+                            "该引擎的并发已满，这条消息没有发出（未开始的轮次不占槽位）；"
+                            "槽位空出后重发即可，或先等待已启动的轮次结束。"
+                        ),
+                        "resolved_question_id": resolved_question_id,
+                    }
+                self._launch_reservations[session_id] = (eng, grp)
+                opens_turn_reservation = session_id
+
         box = self.parent_messages.setdefault(session_id, [])
         msg_rec = {
             "id": f"pmsg-{uuid.uuid4().hex[:8]}",
@@ -11909,73 +13372,85 @@ class HubSessionManager:
         live_queued = False
         live_injection: Optional[str] = None
         live_submit_id: Optional[str] = None
-        if sess and also_write_pty and not resolved_question_id:
-            if (press_enter and sess.kind == "tui" and pty_text.rstrip("\r\n").strip()
-                  and sess.is_process_alive()):
-                # K6 (fix 9c): a live message with Enter goes through the same checked submit as
-                # the startup text when the composer can be located, one writer at a time.
-                live = await self._deliver_live_text_to_tui(
-                    sess, pty_text.rstrip("\r\n"), turn_before, pending_note=pending_note
-                )
-                pty_written = live["pty_written"]
-                live_injection = live["injection"]
-                live_queued = live["queued"]
-                live_submit_id = live.get("submit_id")
-            else:
-                clean_txt = pty_text.rstrip("\r\n") if press_enter else pty_text
-                if sess.engine == "codex":
-                    claim = self._tui_writer_queue(sess).claim("draft_input")
-                    try:
-                        await claim.wait_turn()
-                        if getattr(sess, "_tui_draft_pending", None) or sess.pending_interaction:
-                            raise ValueError("Input is pending; inspect or clear the draft before writing")
-                        line = self._tui_input_line(sess.read_screen(max_lines=40).text, "codex")
-                        if not self._codex_composer_empty(sess, line):
-                            raise ValueError("Cannot write into a nonempty or unavailable composer")
-                        pty_written = sess.write_input(clean_txt)
-                        if pty_written:
-                            sess._tui_draft_pending = {"reason": "unsubmitted_draft"}
-                    finally:
-                        claim.release()
-                else:
-                    pty_written = sess.write_input(clean_txt)
-                if pty_written and clean_txt:
-                    live_submit_id = f"inj-{uuid.uuid4().hex[:8]}"
-                    # W11: a live steering write is the last injection too, so the tool result no
-                    # longer shows last_injection:null after a send_to_subagent. K6 (fix 9c): a
-                    # text sent with Enter was never checked here, so it does not claim ok:true.
-                    sess.last_injection = (
-                        dict(self._unchecked_live_result(), submit_id=live_submit_id) if press_enter else {
-                            "submit_id": live_submit_id,
-                            "at": round(time.time(), 3),
-                            "ok": True,
-                            "reason": "live_write",
-                            "attempts": 0,
-                            "mode": "parent_message",
-                            "label": "已写入",
-                        }
+        turn_opened = False
+        try:
+            if sess and also_write_pty and not resolved_question_id:
+                if (press_enter and sess.kind == "tui" and pty_text.rstrip("\r\n").strip()
+                      and sess.is_process_alive()):
+                    # K6 (fix 9c): a live message with Enter goes through the same checked submit as
+                    # the startup text when the composer can be located, one writer at a time.
+                    live = await self._deliver_live_text_to_tui(
+                        sess, pty_text.rstrip("\r\n"), turn_before, pending_note=pending_note
                     )
-                if press_enter:
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.call_later(TUI_UNCHECKED_ENTER_DELAY_SEC, sess.write_input, "\r")
-                    except Exception:
-                        sess.write_input("\r")
+                    pty_written = live["pty_written"]
+                    live_injection = live["injection"]
+                    live_queued = live["queued"]
+                    live_submit_id = live.get("submit_id")
+                else:
+                    clean_txt = pty_text.rstrip("\r\n") if press_enter else pty_text
+                    if sess.engine == "codex":
+                        claim = self._tui_writer_queue(sess).claim("draft_input")
+                        try:
+                            await claim.wait_turn()
+                            if getattr(sess, "_tui_draft_pending", None) or sess.pending_interaction:
+                                raise ValueError("Input is pending; inspect or clear the draft before writing")
+                            line = self._tui_input_line(sess.read_screen(max_lines=40).text, "codex")
+                            if not self._codex_composer_empty(sess, line):
+                                raise ValueError("Cannot write into a nonempty or unavailable composer")
+                            pty_written = sess.write_input(clean_txt)
+                            if pty_written:
+                                sess._tui_draft_pending = {"reason": "unsubmitted_draft"}
+                        finally:
+                            claim.release()
+                    else:
+                        pty_written = sess.write_input(clean_txt)
+                    if pty_written and clean_txt:
+                        live_submit_id = f"inj-{uuid.uuid4().hex[:8]}"
+                        # W11: a live steering write is the last injection too, so the tool result no
+                        # longer shows last_injection:null after a send_to_subagent. K6 (fix 9c): a
+                        # text sent with Enter was never checked here, so it does not claim ok:true.
+                        sess.last_injection = (
+                            dict(self._unchecked_live_result(), submit_id=live_submit_id) if press_enter else {
+                                "submit_id": live_submit_id,
+                                "at": round(time.time(), 3),
+                                "ok": True,
+                                "reason": "live_write",
+                                "attempts": 0,
+                                "mode": "parent_message",
+                                "label": "已写入",
+                            }
+                        )
+                    if press_enter:
+                        try:
+                            loop = asyncio.get_running_loop()
+                            loop.call_later(TUI_UNCHECKED_ENTER_DELAY_SEC, sess.write_input, "\r")
+                        except Exception:
+                            sess.write_input("\r")
 
-        if pending_note and not pty_written and not live_queued:
-            # The [Hub MCP] block was taken off the session but the text demonstrably never
-            # reached the worker (write refused, or the process is gone): put it back so the next
-            # message that does land still teaches the worker the bridge.  A queued hand-off
-            # restores it only on a definite failure, inside _submit_queued_live_text.
-            self._restore_pending_mcp_bridge_note(sess, pending_note)
+            if pending_note and not pty_written and not live_queued:
+                # The [Hub MCP] block was taken off the session but the text demonstrably never
+                # reached the worker (write refused, or the process is gone): put it back so the next
+                # message that does land still teaches the worker the bridge.  A queued hand-off
+                # restores it only on a definite failure, inside _submit_queued_live_text.
+                self._restore_pending_mcp_bridge_note(sess, pending_note)
 
-        if sess and starts_new_turn and press_enter and (pty_written or live_queued) and not resolved_question_id:
-            # T1: send_to_subagent's live write, the console's send and a parent reply all land
-            # here. The completed turn's answer is cleared and the status goes back to running, so
-            # the wait in send_to_subagent sees a turn in progress instead of status_completed.
-            # K6 (fix 9c): a message handed to the background submit starts the turn now too, so
-            # that wait does not return at once; a submit that then fails for certain undoes it.
-            self.begin_new_turn(sess, status="running")
+            if sess and press_enter and (pty_written or live_queued) and not resolved_question_id:
+                if starts_new_turn:
+                    # T1: send_to_subagent's live write, the console's send and a parent reply all
+                    # land here. The completed turn's answer is cleared and the status goes back to
+                    # running, so the wait in send_to_subagent sees a turn in progress instead of
+                    # status_completed. K6 (fix 9c): a message handed to the background submit starts
+                    # the turn now too, so that wait does not return at once; a submit that then
+                    # fails for certain undoes it.
+                    self.begin_new_turn(sess, status="running")
+                elif not getattr(sess, "turn_open", False):
+                    # An idle console pane whose first text is this message opens its turn here.
+                    sess.turn_open = True
+                turn_opened = True
+        finally:
+            # The reservation covered the delivery only: from `turn_open` on, the session itself is
+            # counted, and a delivery that certainly did not land leaves no slot behind.
+            self._release_reservation(opens_turn_reservation)
 
         if sess:
             await self.persist_session(sess, final=True)
@@ -16612,6 +18087,72 @@ class HubSessionManager:
             return False
         return self._doubao_budget(session_id).can_attempt()
 
+    def _doubao_death_may_continue(self, session: AgentSession) -> bool:
+        """Whether this death may still be continued by the same turn (the hold's predicate).
+
+        It is `_doubao_recovery_eligible` without the link-loss evidence: the hook runs inside
+        `_finish_read`, where the final snapshot (and therefore the `auth_unavailable` row) has not
+        been read yet. Holding the slot for a death that turns out to be an ordinary end is harmless
+        (the exit path finalizes it and frees the slot one step later); releasing a slot that the
+        revival then needs is not.
+        """
+        if str(getattr(session, "engine", "") or "").strip().lower() != "doubao":
+            return False
+        if str(getattr(session, "kind", "") or "") != "tui":
+            return False
+        if bool(getattr(session, "terminated_by_user", False)) or bool(getattr(session, "superseded", False)):
+            return False
+        if bool(getattr(session, "_recovery_abandoned", False)):
+            return False
+        status_before = str(getattr(session, "_status_before_death", None) or session.status or "")
+        if status_before not in ("starting", "running", "waiting_parent"):
+            return False
+        if bool(getattr(session, "completion_reported", False)):
+            return False
+        if not doubao_auto_recovery_enabled():
+            return False
+        sid = getattr(session, "session_id", "") or ""
+        if sid in self._user_terminated:
+            return False
+        if self._recovery_frozen or self._shutting_down or self._planned_restart:
+            return False
+        try:
+            return bool(self._doubao_budget(sid).can_attempt())
+        except Exception:
+            return False
+
+    def _hold_death_slot(self, session: AgentSession) -> bool:
+        """P1-3: keeps the dead session's engine/group slot for the revival of its own turn.
+
+        Called by `_finish_read` before `turn_open` is cleared. Returning True keeps the session's
+        turn open, so the limits still count it: no drain can hand that slot to a queued spawn in
+        the window between the death record and the recovered turn opening.
+        """
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return False
+        if sid in self._launch_reservations:
+            return True
+        if not self._doubao_death_may_continue(session):
+            return False
+        eng = str(getattr(session, "engine", "") or "").strip().lower()
+        self._launch_reservations[sid] = (eng, extract_model_group(getattr(session, "effective_model", "") or ""))
+        self._death_slot_holds.add(sid)
+        return True
+
+    def _release_death_slot(self, session_id: str) -> bool:
+        """Drops a slot held for a revival: the successor (or the finalized end) owns it now."""
+        sid = str(session_id or "")
+        if sid not in self._death_slot_holds:
+            return False
+        self._death_slot_holds.discard(sid)
+        self._launch_reservations.pop(sid, None)
+        return True
+
+    def _wire_session_slot_hook(self, session: AgentSession) -> None:
+        """Every session the manager registers can keep its slot across a recoverable death."""
+        session.on_death_slot_hold = self._hold_death_slot
+
     async def _doubao_recovery_exhausted_state(self, session_id: str, sess: AgentSession,
                                                link_loss: Optional[Dict[str, Any]]
                                                ) -> Optional[Dict[str, Any]]:
@@ -16764,6 +18305,12 @@ class HubSessionManager:
                 # attempt failed before acquiring the gate (or that was cancelled there) settles
                 # nothing, so another session's active lead keeps its waiters held.
                 self.doubao_service_gate.note_attempt_settled(state.get("lead_token"))
+                # P1-3: a recovery that ends without reviving the turn (interrupted, aborted, no
+                # live object left) must hand back the slot it was holding, or the engine stays
+                # one short for good. `_fail_doubao_recovery` already finalized and released it;
+                # this is the backstop for every other way out.
+                if self._release_death_slot(session_id):
+                    self._kick_queue()
 
     async def _fail_doubao_recovery(self, session_id: str) -> None:
         """The budget is spent: finalize the row as crashed with the recovery's own failure facts."""
@@ -17006,6 +18553,7 @@ class HubSessionManager:
             on_exit_cb=self._exit_callback,
             on_tui_tool_cb=self._tool_callback,
         )
+        self._wire_session_slot_hook(sess)
         sess.engine = "doubao"
         sess.turn_id = str(record.get("turn_id") or sess.turn_id)
         sess.wait_handle = record.get("wait_handle")
@@ -17071,6 +18619,12 @@ class HubSessionManager:
             if sess.has_process:
                 await asyncio.to_thread(sess.kill, KILL_GRACE_MS)
             raise
+        # P1-3: this fresh incarnation continues the SAME turn, so it takes the engine/group slot
+        # over here and the hold the death path kept for it is released -- the respawn twin of the
+        # resume path's `_begin_recovered_turn` hand-over. Without it the reservation would linger
+        # after the turn ended and the engine would stay one short for good.
+        sess.turn_open = True
+        self._release_death_slot(session_id)
         await self.persist_session(sess)
         self._schedule(self._watch_doubao_session(sess))
         self._schedule(self._watch_tui_interactive_prompts(sess))
@@ -18570,10 +20124,22 @@ class HubSessionManager:
         leaf_worker: bool = False,
         spawned_by: Optional[Dict[str, Any]] = None,
         extra_roots: Any = None,
-    ) -> AgentSession:
+        # Concurrency plumbing, used by the queue and the revive path and never by a plain caller:
+        # `_session_id` is the id a queued ticket already gave the parent, and the launch that
+        # carries it skips admission because its slot was reserved (`_reservation`) when dequeued.
+        _session_id: Optional[str] = None,
+        _turn_id: Optional[str] = None,
+        _wait_handle: Optional[str] = None,
+        _reservation: Optional[str] = None,
+        _skip_admission: bool = False,
+    ) -> Any:
         """`spawned_by` is the MCP caller the server found (mcp_caller_identity), kept in the snapshot.
 
         `extra_roots` are folders beyond cwd the worker may read and write (spawn_extra_roots).
+
+        Returns the live `AgentSession`, or -- when an engine/model-group limit is full and the
+        spawn may wait -- a `QueuedLaunch` the caller can report at once. Empty console sessions
+        (no task, no brief) open no turn, so they never take a slot and are never queued.
         """
         if launch_source not in ("user", "agent"):
             raise ValueError("launch_source must be user or agent")
@@ -18618,7 +20184,60 @@ class HubSessionManager:
             effective_model = launch['cli_model']
 
         # Q12: 8 hex characters, wide enough that a reused profile prefix never collides.
-        session_id = f'{profile_id}-{uuid.uuid4().hex[:8]}'
+        # A queued spawn already reported its id and turn to the parent, so both come back in.
+        session_id = str(_session_id or f'{profile_id}-{uuid.uuid4().hex[:8]}')
+        turn_id = str(_turn_id or f"turn-{uuid.uuid4().hex[:12]}")
+        # Concurrency: only a launch that opens a turn takes a slot (an empty console session does
+        # not). Agent spawns that find every slot taken wait in the queue up to `max_queue`; every
+        # other caller (a console spawn, or a queue already full) is refused with the snapshot.
+        # P2: the queue's own length limit is decided inside `_admit_launch`'s lock, not here: two
+        # spawns reading the same "one place left" outside it would both take that place.
+        has_work = bool((task or "").strip() or brief_text is not None)
+        group = extract_model_group(launch.get("model") or "")
+        reservation_id: Optional[str] = None
+        if has_work:
+            if _skip_admission:
+                reservation_id = _reservation
+            else:
+                queue_factory: Optional[Callable[[], QueuedLaunch]] = None
+                if launch_source == "agent" and int(self.concurrency_config.max_queue or 0) > 0:
+                    queue_factory = lambda: self._make_queued_launch(
+                        session_id=session_id, turn_id=turn_id, wait_handle=_wait_handle,
+                        profile_id=profile_id, profile_name=str(prof.get("name", profile_id)),
+                        engine=engine, group=group, kind=kind,
+                        title=derive_readable_session_title(title, task, str(prof.get("name", profile_id)),
+                                                            session_id),
+                        work_dir=work_dir, effective_model=launch.get("model"),
+                        effective_thinking=launch.get("thinking_level"),
+                        launch_source=launch_source, spawned_by=spawned_by,
+                        shown_task=task or brief_first_line(brief_text) or "",
+                        launch=launch,
+                        launch_kwargs=self._queued_launch_kwargs(
+                            profile_id=profile_id, task=task, cwd=cwd, title=title,
+                            model=launch.get("model"), thinking_level=launch.get("thinking_level"),
+                            env=env, launch_source=launch_source,
+                            bypass_approvals=launch.get("bypass_approvals"),
+                            mcp_config=mcp_config, extra_args=extra_args,
+                            auto_approval_rules=auto_approval_rules,
+                            auto_approve_once_prefixes=auto_approve_once_prefixes,
+                            brief_markdown=brief_markdown, approval_mode=approval_mode,
+                            compaction_threshold=compaction_threshold, leaf_worker=leaf_worker,
+                            spawned_by=spawned_by, extra_roots=extra_roots,
+                        ),
+                    )
+                blocked_reason = (
+                    "queue_full"
+                    if (launch_source == "agent" and int(self.concurrency_config.max_queue or 0) > 0)
+                    else "capacity_full"
+                )
+                admitted, queued_entry = await self._admit_launch(
+                    session_id=session_id, engine=engine, group=group,
+                    queue_factory=queue_factory, blocked_reason=blocked_reason,
+                )
+                if queued_entry is not None:
+                    await self._write_queued_row(queued_entry)
+                    return queued_entry
+                reservation_id = session_id if admitted else None
         compaction = launch.get('compaction_threshold')
         if compaction and engine == 'omp':
             # Before the snapshot copy below, so a resume passes the same overlay again.
@@ -18718,10 +20337,15 @@ class HubSessionManager:
                 core=self._ensure_core(),
                 on_exit_cb=self._exit_callback,
                 on_tui_tool_cb=self._tool_callback,
+                turn_id=turn_id,
             )
+            self._wire_session_slot_hook(sess)
             sess.effective_model = effective_model
             sess.effective_thinking_level = effective_thinking
             sess.engine = engine
+            if _wait_handle:
+                # A queued spawn's handle was minted before the worker existed; the session keeps it.
+                sess.wait_handle = _wait_handle
             if claude_session_uuid:
                 sess.conversation_ref = {"session_id": claude_session_uuid}
             sess.profile_snapshot = {
@@ -18806,6 +20430,11 @@ class HubSessionManager:
 
             sess.start_pty(loop, env_overrides=env_overrides or None)
             self.sessions[session_id] = sess
+            # The session takes its slot over from the reservation in the same step it becomes
+            # countable, so the pair is never charged twice and never charged zero times.
+            sess.turn_open = has_work
+            self._release_reservation(reservation_id)
+            reservation_id = None
         except BaseException:
             # Nothing exists yet, so the brief must not outlive the refused launch, and the MCP
             # pool and its bridge file go with it (the worker would have nothing to talk to).
@@ -18813,6 +20442,7 @@ class HubSessionManager:
                 await self._release_mcp_bridge(session_id)
             if brief_path is not None:
                 self._delete_session_brief(session_id)
+            self._release_reservation(reservation_id)
             raise
         await self.persist_session(sess)
 

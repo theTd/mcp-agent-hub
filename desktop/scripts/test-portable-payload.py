@@ -84,6 +84,8 @@ def main():
     check((source / "doubao_session_record.py").is_file(),
           "Doubao CLI session record helper is packaged")
     check((source / "compaction_threshold.py").is_file(), "per-session compaction threshold helper is packaged")
+    check((source / "concurrency_policy.py").is_file(),
+          "engine/model-group concurrency policy module is packaged")
     check((source / "agent_guidance.py").is_file(), "English agent guidance is packaged")
     check((source / "parent_waiting.py").is_file(), "bounded parent waiting contract is packaged")
     check((source / "retired_engine_purge.py").is_file(),

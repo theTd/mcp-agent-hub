@@ -5,6 +5,8 @@ export const STATUS_LABELS = {
   starting: '启动中',
   running: '运行中',
   waiting_parent: '等待主 Agent',
+  // Concurrency spec: the session is admitted but the engine (or its channel) has no free slot yet.
+  queued: '排队中',
   completed: '已完成',
   exited: '已退出',
   terminated: '已终止',
@@ -23,6 +25,7 @@ const STATUS_TONES = {
   starting: 'info',
   running: 'success',
   waiting_parent: 'warning',
+  queued: 'info',
   completed: 'violet',
   exited: 'muted',
   terminated: 'danger',
@@ -88,6 +91,12 @@ const ACTIVITY_RULES = [
   [/^Waiting for parent approval:?\s*(.*)$/i, (m) => (m[1] ? `等待主 Agent 审批：${m[1]}` : '等待主 Agent 审批')],
   [/^Terminated by/i, () => '已终止'],
   [/^Running initial task:\s*(.*)$/i, (m) => (m[1] ? `正在执行初始任务：${m[1]}` : '正在执行初始任务')],
+  // Concurrency spec: the queue's own sentence, in case the hub words it in English.
+  [/^Queued(?:\s+for\s+(?:engine|group)\s+([^\s:：]+))?:?\s*(.*)$/i, (m) => {
+    const rest = (m[2] || '').trim();
+    if (rest) return `排队中：${rest}`;
+    return m[1] ? `排队中（${m[1]}）` : '排队中';
+  }],
 ];
 
 // K5: the two termination sentences the hub writes, one per actor, so the console never turns the

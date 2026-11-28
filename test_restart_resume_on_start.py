@@ -185,7 +185,7 @@ class HubStartTests(_HubCase):
         calls = []
         port_open = asyncio.Event()
 
-        async def resume(sid, text=None, auto_approval_rules=None, source="parent"):
+        async def resume(sid, text=None, auto_approval_rules=None, source="parent", **kwargs):
             calls.append((sid, text, source, hub.restart_resume_gate.is_open))
             if sid == "claude-idle":
                 raise ValueError("cannot")
@@ -242,7 +242,7 @@ class HubStartTests(_HubCase):
         hub = self.make_hub()
         calls = []
 
-        async def resume(sid, text=None, auto_approval_rules=None, source="parent"):
+        async def resume(sid, text=None, auto_approval_rules=None, source="parent", **kwargs):
             calls.append((sid, text))
             return {"resumed": True}
 
@@ -277,7 +277,7 @@ class PlannedRestartTests(_HubCase):
 
     @staticmethod
     def resume_with(hub, calls, deaths=()):
-        async def resume(sid, text=None, auto_approval_rules=None, source="parent"):
+        async def resume(sid, text=None, auto_approval_rules=None, source="parent", **kwargs):
             if sid in deaths:
                 raise asyncio.CancelledError()
             calls[sid] = text
