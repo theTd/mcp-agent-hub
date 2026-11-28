@@ -27,6 +27,7 @@ wait_inbox.py
 engine_errors.py
 mcp_caller_identity.py
 spawn_extra_roots.py
+claude_trust.py
 tools/hub_wait.py
 tools/hub_mcp_cli.py
 tools/hub_graceful_restart.py
