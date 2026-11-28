@@ -31,6 +31,7 @@ from restart_resume_request import (REQUEST_NAME as RESTART_REQUEST_NAME,
                                     RestartResumeGate, RestartResumeRequest, wait_for_port)
 from native_session_launch import normalize_extra_args, strip_legacy_worker_bridge_args
 from spawn_extra_roots import extra_root_args, normalize_extra_roots
+from claude_trust import apply_claude_pretrust
 from compaction_threshold import (
     CLAUDE_PCT_ENV, CODEX_TOKEN_LIMIT_KEY, check_compaction_conflicts, check_compaction_support,
     format_compaction_threshold, normalize_compaction_threshold, write_omp_compaction_overlay,
@@ -820,6 +821,13 @@ TUI_TRUST_DIALOG_PHRASES = (
     # "back" row the page offers next to "Trust and continue".
     "Folder access",
     "Back to Agent Command Center",
+    # Claude Code 2.1.332's `--add-dir` page (capture: tools/fixtures/terminal/
+    # claude-trust-2.1.332). "Is this a directory you created" is a prefix of the question that
+    # cannot be split by a narrow terminal, which the full sentence can.
+    "Adding a new directory",
+    "Is this a directory you created or one you trust?",
+    "Is this a directory you created",
+    "Yes, add it",
 )
 # The question wraps on a narrow terminal ("Trust\nthis\nfolder?"), so it is matched as
 # whitespace-separated words rather than as one literal line.
@@ -847,6 +855,103 @@ def tui_trust_dialog_visible(screen: str) -> bool:
 # (`remountKey: "held" -> "settled"`), resetting focus to "cancel" if Down was pressed too early.
 TUI_TRUST_NO_FOCUSED_RE = re.compile(r"^\s*[❯>›▶]\s*(?:\d+\.\s*)?No\b", re.MULTILINE | re.IGNORECASE)
 TUI_TRUST_OPEN_GUARD_SEC = 0.35
+# Claude Code 2.1.332's trust pages put the safe option first (`❯ No, exit` above `Yes, add it`)
+# and remount 150 ms after opening, which resets focus to it. On such a page Enter must never be
+# pressed blindly: the focus glyph has to be seen on a "Yes" row, and until that is seen the hub
+# only moves down -- twice at most, so a slow remount that bounced the cursor back to "No" gets one
+# recovery press and a third bounce is left to the parent.
+TUI_TRUST_CONFIRM_FOCUSED_RE = re.compile(r"^\s*[❯>›▶]\s*(?:\d+\.\s*)?Yes\b", re.MULTILINE | re.IGNORECASE)
+# The option rows themselves, focused or not: Claude paints the page ~0.44 s before the `❯` glyph,
+# so the `No`-before-`Yes` order is what proves a cancel-first page on those early frames.
+TUI_TRUST_OPTION_NO_RE = re.compile(r"^\s*(?:[❯>›▶]\s*)?(?:\d+\.\s*)?No(?:,|\b)", re.MULTILINE | re.IGNORECASE)
+TUI_TRUST_OPTION_YES_RE = re.compile(r"^\s*(?:[❯>›▶]\s*)?(?:\d+\.\s*)?Yes(?:,|\b)", re.MULTILINE | re.IGNORECASE)
+TUI_TRUST_MAX_DOWNS = 2
+# After a Down the page is redrawn: wait this long before reading it again, so the cursor's real
+# landing row (not a half-painted one) decides whether Enter may be pressed.
+TUI_TRUST_DOWN_SETTLE_SEC = 0.25
+# A cancel-first page that never draws `❯` (or never confirms) cannot be answered by keystrokes at
+# all: after this long on the same page the parent takes it over instead of the hub guessing.
+TUI_TRUST_STUCK_SEC = 10.0
+# The focus glyph is the only thing that moves when the cursor changes rows, so the page fingerprint
+# drops it (and trailing spaces) line by line.
+TUI_TRUST_FOCUS_GLYPH_RE = re.compile(r"^([ \t]*)[❯>›▶](?=[ \t]|$)", re.MULTILINE)
+# A numbered choice row ("1. Trust and continue"), focused or not. Claude's `--add-dir` page has
+# no numbers, so the No/Yes patterns above cover those rows.
+TUI_TRUST_NUMBERED_OPTION_RE = re.compile(r"^\s*(?:[❯>›▶]\s*)?\d+\.\s+\S")
+
+
+def _trust_option_row(line: str) -> bool:
+    return bool(
+        TUI_TRUST_OPTION_NO_RE.match(line)
+        or TUI_TRUST_OPTION_YES_RE.match(line)
+        or TUI_TRUST_NUMBERED_OPTION_RE.match(line)
+    )
+
+
+# A page's title row. `Accessing workspace:` is Claude's other startup question: its own rows carry
+# "Yes, I trust this folder", but the title is what names the page and the folder it opens.
+TUI_TRUST_PAGE_ANCHORS = TUI_TRUST_DIALOG_PHRASES + ("Accessing workspace",)
+
+
+def tui_trust_dialog_is_cancel_first(screen: str) -> bool:
+    """True when the trust page draws its safe option first, so a bare Enter would decline it.
+
+    Covers Claude's `Accessing workspace:` / `Adding a new directory:` / external CLAUDE.md /
+    bypass-permission pages -- including an early frame whose `❯` is not drawn yet, where the
+    `No` row above the `Yes` row is the only proof. Codex's `Folder access` (`Trust and continue`),
+    OMP, Kimi and AGY pages have no such pair and answer False, so their Enter path is unchanged.
+    """
+    text = str(screen or "")
+    if TUI_TRUST_NO_FOCUSED_RE.search(text):
+        return True
+    no_row = TUI_TRUST_OPTION_NO_RE.search(text)
+    yes_row = TUI_TRUST_OPTION_YES_RE.search(text)
+    # BOTH rows are required: a page with a `No` row and no `Yes` row at all is not one of Claude's
+    # safe-first pages -- it is another engine's page (Codex/OMP) whose wrapped prose merely starts
+    # a line with "No ...", and it must keep its Enter path instead of being blocked as cancel-first.
+    return bool(no_row) and bool(yes_row) and no_row.start() < yes_row.start()
+
+
+def tui_trust_dialog_page_key(screen: str) -> str:
+    """A stable fingerprint of THIS page: which question, which folder, which choices.
+
+    Only the page's own rows count -- the title line, the folder/question row under it, and the
+    option rows -- so a redrawn frame, a moving `❯`, or a status line animating above the page do
+    not make a new page. Moving the cursor from `No, exit` to `Yes, add it` keeps the key, while
+    `Adding a new directory: <dirA>` and `:<dirB>` (or the workspace page before them) differ --
+    which is how the startup handler resets its per-page state and answers every page in a
+    sequence. A page whose only matching phrase sits on an option row (`Yes, I trust this folder`
+    with no `Accessing workspace` above it) still gets a key -- all of its non-empty lines, focus
+    glyph dropped -- so a visible trust page NEVER fingerprints as "" and its per-page state is
+    still reset when the next page arrives. "" only when the screen holds no trust page at all.
+    """
+    lines = [ln.rstrip() for ln in str(screen or "").splitlines()]
+    anchor = None
+    for index, line in enumerate(lines):
+        if _trust_option_row(line):
+            continue  # "Yes, add it" is a choice, not the page's title
+        if any(phrase in line for phrase in TUI_TRUST_PAGE_ANCHORS) \
+                or TUI_TRUST_FOLDER_RE.search(line):
+            anchor = index
+            break
+    if anchor is None:
+        if not tui_trust_dialog_visible(screen):
+            return ""
+        # No title row to anchor on: fingerprint the whole page instead, glyph-stripped so the
+        # cursor's own movement (or a redraw) is not read as a new page.
+        parts = [TUI_TRUST_FOCUS_GLYPH_RE.sub(r"\1", ln).strip() for ln in lines if ln.strip()]
+        return hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+    parts = [TUI_TRUST_FOCUS_GLYPH_RE.sub(r"\1", lines[anchor]).strip()]
+    following = [ln for ln in lines[anchor + 1:] if ln.strip()]
+    if following:
+        parts.append(TUI_TRUST_FOCUS_GLYPH_RE.sub(r"\1", following[0]).strip())
+    parts.extend(
+        TUI_TRUST_FOCUS_GLYPH_RE.sub(r"\1", line).strip()
+        for line in lines[anchor + 1:] if _trust_option_row(line)
+    )
+    return hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
 # D3: a known dialog must never receive the extra Enter. The omp ready capture carries this banner
 # right above the composer ("Update Available / New version 18.17.0 is available"), so it counts.
 TUI_UPDATE_DIALOG_PHRASES = (
@@ -7906,6 +8011,16 @@ class HubSessionManager:
                         sess._claude_hook_offset = 0
             elif engine == "omp":
                 self._prime_omp_approval_log(sess, resume_env)
+            if engine == "claude" and session_kind == "tui":
+                # A resume draws the same two pages again (`cwd` and every replayed --add-dir); the
+                # launch dict is `built`, which already carries the finalized command/args/env/cwd.
+                self._pretrust_claude_folders(
+                    session_id,
+                    {"engine": engine, "command": built.get("command"),
+                     "args": list(built.get("args") or []), "env": dict(built.get("env") or {}),
+                     "cwd": built.get("cwd")},
+                    snapshot.get("config_dir"),
+                )
             # A9: a failed spawn (bad command, missing binary) must leave the archived record exactly
             # as it was — no zombie row, and the old ended object back in the live list.
             await self._start_with_claim_retry(
@@ -16003,10 +16118,19 @@ class HubSessionManager:
         # Codex 0.169.0 draws the folder page after its first frame and discards typeahead pressed
         # before then, so one Enter proves nothing: wait for the page text to hold still, press,
         # verify, and press again up to TUI_TRUST_MAX_ATTEMPTS (never dedupe by dialog text).
+        # Claude Code 2.1.332 adds two wrinkles: it paints the page ~0.44 s before its `❯` glyph, and
+        # one spawn may show several pages in a row (`Accessing workspace:` and then one
+        # `Adding a new directory:` per --add-dir). So every page is tracked separately by its own
+        # fingerprint (tui_trust_dialog_page_key), and on a safe-first page the hub only moves the
+        # cursor down first and presses Enter once the `Yes` row is positively focused.
+        trust_page_key = ""
+        trust_page_seen_at = time.time()
         trust_screen: Optional[str] = None
         trust_stable_since = time.time()
         trust_presses = 0
         trust_last_press = 0.0
+        trust_downs = 0
+        trust_last_down = 0.0
         last_text: Optional[str] = None
         stable_since = time.time()
         ready: Dict[str, Any] = {"ready": False, "reason": "no_screen"}
@@ -16032,23 +16156,47 @@ class HubSessionManager:
             screen_txt = session.read_screen(max_lines=40).text
             if tui_trust_dialog_visible(screen_txt):
                 # R1/W4: answer it wherever it appears in the window; never type behind it.
-                if TUI_TRUST_NO_FOCUSED_RE.search(screen_txt) and trust_presses == 0:
-                    # Wait past Claude's 150ms held->settled remount guard before moving focus down
-                    # from "No, exit" to "Yes, I trust this folder", and NEVER press Enter while
-                    # "No" is still the focused option.
-                    await asyncio.sleep(TUI_TRUST_OPEN_GUARD_SEC)
-                    if session.status not in ("starting", "running"):
-                        return
+                page_key = tui_trust_dialog_page_key(screen_txt)
+                if page_key != trust_page_key:
+                    # A page the loop has not seen before (the first frame included): the press
+                    # counters of the page that just left say nothing about this one. A give-up
+                    # belongs to that page as well -- one spawn may draw several pages, and a user
+                    # who dismissed an exhausted one by hand must get the next page answered.
+                    trust_page_key = page_key
+                    trust_page_seen_at = now
+                    trust_screen = screen_txt
+                    trust_stable_since = now
+                    trust_presses = 0
+                    trust_last_press = 0.0
+                    trust_downs = 0
+                    trust_last_down = 0.0
+                    session.trust_auto_dismiss_exhausted = False
+                cancel_first = tui_trust_dialog_is_cancel_first(screen_txt)
+                if (cancel_first
+                        and not getattr(session, "trust_auto_dismiss_exhausted", False)
+                        and TUI_TRUST_NO_FOCUSED_RE.search(screen_txt)
+                        # Past Claude's 150 ms held->settled remount, or a Down lands on a page that
+                        # re-mounts and drops it back onto "No, exit".
+                        and (now - trust_page_seen_at) >= TUI_TRUST_OPEN_GUARD_SEC
+                        and trust_downs < TUI_TRUST_MAX_DOWNS
+                        and (trust_downs == 0
+                             or (now - trust_last_down) >= TUI_TRUST_RETRY_INTERVAL_SEC)):
+                    # Down only with positive proof the cursor is on "No": from there it cannot wrap
+                    # past "Yes". Never pressed blind, and never pressed while "No" is focused.
                     if not self._tui_startup_session_current(session):
                         return
                     session.write_input("\x1b[B")
-                    await asyncio.sleep(0.25)
+                    trust_downs += 1
+                    trust_last_down = time.time()
+                    await asyncio.sleep(TUI_TRUST_DOWN_SETTLE_SEC)
                     if session.status not in ("starting", "running"):
                         return
                     if not self._tui_startup_session_current(session):
                         return
                     screen_txt = session.read_screen(max_lines=40).text
-                    trust_screen = None
+                    # The cursor's landing row must hold still for TUI_TRUST_STABLE_SEC.
+                    trust_screen = screen_txt
+                    trust_stable_since = time.time()
                 if trust_screen != screen_txt:
                     trust_screen = screen_txt
                     trust_stable_since = time.time()
@@ -16058,8 +16206,15 @@ class HubSessionManager:
                         trust_presses == 0
                         or (time.time() - trust_last_press) >= TUI_TRUST_RETRY_INTERVAL_SEC
                     )
+                    # A safe-first page is confirmed only on a positively focused "Yes" row: on the
+                    # early frame (no `❯` drawn) and while "No, exit" is focused Enter would kill
+                    # the CLI ("Claude Code didn't start because this folder isn't trusted.").
+                    confirm_focused = (
+                        bool(TUI_TRUST_CONFIRM_FOCUSED_RE.search(screen_txt)) if cancel_first else True
+                    )
                     if (stable_for_trust and retry_due
                             and trust_presses < TUI_TRUST_MAX_ATTEMPTS
+                            and confirm_focused
                             and not TUI_TRUST_NO_FOCUSED_RE.search(screen_txt)):
                         # P1-4: the trust Enter is a PTY write too: only this object's own live
                         # process may be pressed, never a successor installed under the same id.
@@ -16074,8 +16229,10 @@ class HubSessionManager:
                             return
                         after = session.read_screen(max_lines=40).text
                         if not tui_trust_dialog_visible(after):
+                            trust_page_key = ""
                             trust_screen = None
                             trust_presses = 0
+                            trust_downs = 0
                             last_text = None
                             stable_since = time.time()
                             banner_anchor = time.time()
@@ -16089,6 +16246,16 @@ class HubSessionManager:
                                 "[%s] trust page still on screen after %d Enter(s); leaving it to the "
                                 "parent", session.session_id, trust_presses,
                             )
+                    if (cancel_first
+                            and not getattr(session, "trust_auto_dismiss_exhausted", False)
+                            and (time.time() - trust_page_seen_at) >= TUI_TRUST_STUCK_SEC):
+                        # A safe-first page that never draws `❯` (or never confirms) cannot be
+                        # answered by keystrokes without risking a blind Enter that declines it.
+                        session.trust_auto_dismiss_exhausted = True
+                        logger.warning(
+                            "[%s] %r trust page has not confirmed in %.0f s; leaving it to the parent",
+                            session.session_id, session.engine, time.time() - trust_page_seen_at,
+                        )
                 last_text = None
                 stable_since = time.time()
                 # K1 (fix 9): the banner's fallback clock starts when the last dialog is answered.
@@ -16098,8 +16265,10 @@ class HubSessionManager:
                     return
                 await asyncio.sleep(TUI_DIALOG_POLL_SEC)
                 continue
+            trust_page_key = ""
             trust_screen = None
             trust_presses = 0
+            trust_downs = 0
             if screen_txt != last_text:
                 last_text = screen_txt
                 stable_since = now
@@ -18360,6 +18529,24 @@ class HubSessionManager:
             'notes': notes,
         }
 
+    def _pretrust_claude_folders(self, session_id: str, launch: Dict[str, Any],
+                                 profile_config_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Answer Claude's workspace/`--add-dir` trust pages ahead of time, in `.claude.json`.
+
+        Runs on the spawn path only, after `resolve_launch` fixed cwd/args/env/command: a
+        `--add-dir` answer typed into the TUI lasts for one process and is never persisted, so every
+        respawn asked it again (and a page the startup watcher missed cost the 90 s window).
+        `claude_trust` refuses unsafe folders, keeps every other field, and never raises.
+        """
+        outcome = apply_claude_pretrust(
+            launch,
+            profile_config_dir=profile_config_dir,
+            forbidden=(str(self.data_dir), str(self.runtime_configs_dir)),
+        )
+        if outcome.get("error"):
+            logger.warning("[%s] claude-trust: %s", session_id, outcome["error"])
+        return outcome
+
     async def create_session(
         self,
         profile_id: str,
@@ -18611,6 +18798,11 @@ class HubSessionManager:
                         sess._claude_hook_offset = 0
             elif engine == "omp":
                 self._prime_omp_approval_log(sess, env_overrides)
+
+            if engine == "claude" and kind == "tui":
+                # Pre-trust cwd and the --add-dir folders so Claude draws no trust page at all (see
+                # claude_trust); the startup watcher still answers any page this could not prevent.
+                self._pretrust_claude_folders(session_id, launch, prof.get("config_dir"))
 
             sess.start_pty(loop, env_overrides=env_overrides or None)
             self.sessions[session_id] = sess
