@@ -54,6 +54,19 @@ def _refusal(path: str, home: str, forbidden: List[str]) -> Optional[str]:
     return None
 
 
+def root_refusal(path: str, *, forbidden: Iterable[str] = (),
+                 home: Optional[str] = None) -> str:
+    """Why `path` must never be handed to an engine ("" when it is fine).
+
+    The same rule as `normalize_extra_roots`, exposed for callers that write a folder into an engine's
+    own trust store (`claude_trust`): a drive or share root, the user's home or a folder holding it,
+    a folder inside the user's credentials/engine settings, a system or application folder (inside
+    it or holding it), or the hub's data folder (inside it or holding it).
+    """
+    return _refusal(str(path), _norm(home or os.path.expanduser("~")),
+                    [_norm(str(folder)) for folder in forbidden if folder]) or ""
+
+
 def normalize_extra_roots(value: Any, *, forbidden: Iterable[str] = (), home: Optional[str] = None) -> List[str]:
     """The checked absolute folders, in order, duplicates dropped; raises ValueError naming the entry.
 
