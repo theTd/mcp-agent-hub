@@ -37,6 +37,21 @@ TRUST_SCREEN_WRAPPED = """  Folder access
   enter continue · esc back
 """
 
+# Codex 0.172.0 adds rows besides the two the hub knows: "Keep current directory" leaves the folder
+# untrusted, "Open restricted" opens it without trusting it.
+TRUST_SCREEN_172 = """  Folder access
+
+  E:\\repo
+
+  Trust this folder?
+
+  › 1. Trust and continue
+    2. Keep current directory
+    3. Open restricted
+
+  enter continue · esc back
+"""
+
 COMPOSER_SCREEN = "› \n\n  ? for shortcuts"
 
 
@@ -67,6 +82,13 @@ class TrustParserTests(unittest.TestCase):
     def test_missing_option_rows_fall_back_to_the_two_known_choices(self):
         parsed = parse_codex_trust_prompt("Folder access\n\nTrust this folder?\n")
         self.assertEqual([o["action"] for o in parsed["options"]], ["approve_once", "deny"])
+
+    def test_172_rows_classify_keep_and_open_restricted(self):
+        """P2-7: "Keep current directory" leaves the folder untrusted; "Open restricted" is neither."""
+        parsed = parse_codex_trust_prompt(TRUST_SCREEN_172)
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "deny", "unknown"])
+        self.assertEqual(parsed["option_actions"], ["approve_once", "deny", "unknown"])
 
 
 class _HubCase(unittest.IsolatedAsyncioTestCase):
@@ -112,13 +134,25 @@ class _HubCase(unittest.IsolatedAsyncioTestCase):
         self.written.append(text)
         return True
 
-    def patched_trust_timing(self, trust_stable=0.01):
+    def resume_session(self, sid="codex-trust"):
+        """A session resumed from disk: conversation_ref and transcript predate the new process."""
+        sess = self.session(sid)
+        transcript = self.root / f"{sid}.jsonl"
+        transcript.write_text('{"type": "session_meta"}\n', encoding="utf-8")
+        sess.conversation_ref = "existing-rollout"
+        sess.transcript_path = str(transcript)
+        return sess
+
+    def patched_trust_timing(self, trust_stable=0.01, grace=0.05):
         return patch.multiple(
             "session_manager",
             TUI_DIALOG_POLL_SEC=0.01,
             TUI_TRUST_STABLE_SEC=trust_stable,
             TUI_TRUST_CONFIRM_SETTLE_SEC=0.01,
             TUI_TRUST_RETRY_INTERVAL_SEC=0.01,
+            # These sessions live in an untrusted temp folder; a short grace keeps the tests quick
+            # while the dedicated grace tests below patch their own value.
+            CODEX_UNTRUSTED_STARTUP_GRACE_SECONDS=grace,
         )
 
 
@@ -183,6 +217,29 @@ class TrustStartupWatcherTests(_HubCase):
         self.assertEqual(self.written, ["\x1b"])
         self.assertIsNone(self.sess.pending_interaction)
 
+    async def test_choosing_another_trust_row_moves_the_cursor_instead_of_trusting(self):
+        """P2-7: option 3 ("Open restricted") must never become Enter on row 1 ("Trust")."""
+        self.screen = TRUST_SCREEN_172
+        self.sess.trust_auto_dismiss_exhausted = True
+        interaction = await self.hub.poll_tui_screen_interactions_once(self.sess)
+        self.assertEqual(interaction["metadata"]["option_actions"],
+                         ["approve_once", "deny", "unknown"])
+        result = await self.hub.respond_to_interaction(
+            self.sess.session_id, option_index=3, request_id=interaction["request_id"])
+        self.assertTrue(result["delivered"])
+        self.assertEqual(self.written, ["\x1b[B\x1b[B\r"])
+        self.assertEqual(result["approval_action"], "unknown")
+        self.assertIsNone(self.sess.pending_interaction)
+
+    async def test_choosing_the_keep_row_selects_it_by_cursor(self):
+        self.screen = TRUST_SCREEN_172
+        self.sess.trust_auto_dismiss_exhausted = True
+        interaction = await self.hub.poll_tui_screen_interactions_once(self.sess)
+        result = await self.hub.respond_to_interaction(
+            self.sess.session_id, option_index=2, request_id=interaction["request_id"])
+        self.assertEqual(self.written, ["\x1b[B\r"])
+        self.assertEqual(result["approval_action"], "deny")
+
     async def test_claude_style_dialog_moves_off_no_before_enter(self):
         """The old guard stays: never press Enter while "No, exit" is the focused row."""
         self.screen = "Do you trust the files in this folder?\n❯ 1. No, exit\n  2. Yes, I trust this folder"
@@ -217,15 +274,6 @@ class TrustStartupWatcherTests(_HubCase):
         self.sess._startup_watch_active = False
         interaction = await self.hub.poll_tui_screen_interactions_once(self.sess)
         self.assertEqual(interaction["metadata"]["codex_prompt"], "trust")
-
-    def resume_session(self, sid="codex-trust"):
-        """A session resumed from disk: conversation_ref and transcript predate the new process."""
-        sess = self.session(sid)
-        transcript = self.root / f"{sid}.jsonl"
-        transcript.write_text('{"type":"session_meta"}\n', encoding="utf-8")
-        sess.conversation_ref = "existing-rollout"
-        sess.transcript_path = str(transcript)
-        return sess
 
     async def test_resume_answers_a_folder_page_that_arrives_after_empty_frames(self):
         """A resume keeps conversation_ref from its last process; an empty first frame is not
@@ -291,6 +339,150 @@ class TrustStartupWatcherTests(_HubCase):
                 self.assertFalse(sess._startup_watch_active)
                 self.assertEqual(self.written, [])
                 self.assertIsNone(sess.pending_interaction)
+
+
+class CodexUntrustedStartupTests(_HubCase):
+    """Codex 0.172.0 draws the composer on frame 1 and the trust page seconds later."""
+
+    def codex_home(self, trusted=False):
+        home = self.root / "codex-home"
+        home.mkdir(exist_ok=True)
+        if trusted:
+            key = '"' + str(self.root).replace("\\", "\\\\").replace('"', '\\"') + '"'
+            (home / "config.toml").write_text(
+                f"[projects.{key}]\ntrust_level = \"trusted\"\n", encoding="utf-8")
+        return home
+
+    def frames(self, page_after=0.3):
+        """The session screen: composer first, the folder page only after `page_after` seconds."""
+        state = {"page_at": time.time() + page_after, "dismissed": False}
+
+        def read_screen(**kw):
+            if not state["dismissed"] and time.time() >= state["page_at"]:
+                return ScreenRead(TRUST_SCREEN, 0, 0, 120, 36, 0)
+            return ScreenRead(COMPOSER_SCREEN, 0, 0, 120, 36, 0)
+
+        def write(text):
+            self.written.append(text)
+            if text == "\r":
+                state["dismissed"] = True
+            return True
+
+        return state, read_screen, write
+
+    async def test_untrusted_composer_waits_for_the_late_trust_page(self):
+        """The 5-6 s late page is compressed; the point is the composer alone never ends the watcher."""
+        self.sess.profile_snapshot = {"env": {"CODEX_HOME": str(self.codex_home())}, "args": []}
+        state, read_screen, write = self.frames()
+        self.sess.read_screen = read_screen
+        self.sess.write_input = write
+        with self.patched_trust_timing(grace=60.0):
+            task = self.hub._schedule(
+                self.hub._auto_handle_tui_startup_and_trust(self.sess, None, 0.0, "\r")
+            )
+            try:
+                await asyncio.sleep(0.15)
+                self.assertTrue(self.sess._startup_watch_active,
+                                "a composer over an untrusted folder is not past startup")
+                self.assertEqual(self.written, [])
+                self.assertIsNone(await self.hub.poll_tui_screen_interactions_once(self.sess))
+                async with asyncio.timeout(5):
+                    while not state["dismissed"]:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(self.written, ["\r"], "the late page is answered by the watcher")
+                self.assertIsNone(self.sess.pending_interaction)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_trusted_folder_composer_exits_at_once(self):
+        """A folder Codex already trusts cannot draw the late page, so the composer proves it."""
+        self.sess.profile_snapshot = {
+            "env": {"CODEX_HOME": str(self.codex_home(trusted=True))}, "args": []}
+        self.sess.read_screen = lambda **kw: ScreenRead(COMPOSER_SCREEN, 0, 0, 120, 36, 0)
+        with self.patched_trust_timing(grace=60.0):
+            task = self.hub._schedule(
+                self.hub._auto_handle_tui_startup_and_trust(self.sess, None, 0.0, "\r")
+            )
+            await asyncio.wait_for(task, 5)
+        self.assertFalse(self.sess._startup_watch_active)
+        self.assertEqual(self.written, [])
+        self.assertIsNone(self.sess.pending_interaction)
+
+    async def test_resume_untrusted_waits_and_answers_the_late_page(self):
+        """`codex resume` pre-seeds conversation_ref, so only the grace/live screen may end it."""
+        sess = self.resume_session("codex-resume-grace")
+        sess.profile_snapshot = {"env": {"CODEX_HOME": str(self.codex_home())}, "args": []}
+        state, read_screen, write = self.frames()
+        sess.read_screen = read_screen
+        sess.write_input = write
+        with self.patched_trust_timing(grace=60.0):
+            task = self.hub._schedule(
+                self.hub._auto_handle_tui_startup_and_trust(sess, None, 0.0, "\r")
+            )
+            try:
+                await asyncio.sleep(0.15)
+                self.assertTrue(sess._startup_watch_active)
+                self.assertEqual(self.written, [])
+                async with asyncio.timeout(5):
+                    while not state["dismissed"]:
+                        await asyncio.sleep(0.01)
+                self.assertEqual(self.written, ["\r"])
+                self.assertIsNone(sess.pending_interaction)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_untrusted_composer_exits_after_the_grace_period(self):
+        """A page that never arrives must not hold the window open forever."""
+        self.sess.profile_snapshot = {"env": {"CODEX_HOME": str(self.codex_home())}, "args": []}
+        self.sess.read_screen = lambda **kw: ScreenRead(COMPOSER_SCREEN, 0, 0, 120, 36, 0)
+        with self.patched_trust_timing(grace=0.3):
+            task = self.hub._schedule(
+                self.hub._auto_handle_tui_startup_and_trust(self.sess, None, 0.0, "\r")
+            )
+            await asyncio.sleep(0.15)
+            self.assertTrue(self.sess._startup_watch_active, "still inside the grace period")
+            await asyncio.wait_for(task, 5)
+        self.assertFalse(self.sess._startup_watch_active)
+        self.assertEqual(self.written, [])
+        self.assertIsNone(self.sess.pending_interaction)
+
+    async def test_untrusted_task_is_not_typed_before_the_late_page(self):
+        """P1-1: a startup task must never be typed into frame 1 and lose its typeahead."""
+        self.sess.profile_snapshot = {"env": {"CODEX_HOME": str(self.codex_home())}, "args": []}
+        state, read_screen, write = self.frames(page_after=0.3)
+        self.sess.read_screen = read_screen
+        self.sess.write_input = write
+        submits = []
+
+        async def submit(session, text, submit_key, prior=None):
+            submits.append((text, list(self.written)))
+            return {"ok": True, "reason": "transcript_user_message", "attempts": 1, "label": "成功"}
+
+        async def record(session, result):
+            return None
+
+        with self.patched_trust_timing(grace=60.0), \
+                patch("session_manager.TUI_READY_STABLE_SEC", 0.01), \
+                patch.object(self.hub, "_submit_text_to_tui", submit), \
+                patch.object(self.hub, "_record_tui_injection", record):
+            task = self.hub._schedule(
+                self.hub._auto_handle_tui_startup_and_trust(self.sess, "do the task", 0.05, "\r")
+            )
+            try:
+                async with asyncio.timeout(5):
+                    while not submits:
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(task, 5)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(submits[0][0], "do the task")
+        # The folder page's own Enter is the only keystroke that preceded the task.
+        self.assertEqual(submits[0][1], ["\r"])
+        self.assertTrue(state["dismissed"], "the late page was answered by this watcher")
+        self.assertIsNone(self.sess.pending_interaction)
 
 
 class CodexSubmitReasonTests(_HubCase):

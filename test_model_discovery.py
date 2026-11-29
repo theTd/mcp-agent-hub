@@ -409,9 +409,9 @@ class CodexModelCatalogJsonTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def _write_config(self, catalog_path: str) -> None:
+    def _write_config(self, catalog_path: str, model: str = "gpt-6.2-sol") -> None:
         (self.home / ".codex" / "config.toml").write_text(
-            'model = "gpt-6.2-sol"\n'
+            f'model = "{model}"\n'
             'model_provider = "clay"\n'
             f"model_catalog_json = '{catalog_path}'\n",
             encoding="utf-8",
@@ -494,6 +494,97 @@ class CodexModelCatalogJsonTests(unittest.TestCase):
         self.assertTrue(info["embedded_catalog_loaded"])
         self.assertIn("embedded-only", info["available_models"])
         self.assertEqual(info["default_model"], "gpt-6.2-sol")
+
+    def test_hidden_models_are_not_selectable_but_keep_model_details(self):
+        self._write_catalog([
+            {
+                "slug": "gpt-6.2-sol",
+                "display_name": "GPT-6.2-Sol",
+                "visibility": "list",
+                "context_window": 300000,
+            },
+            {
+                "slug": "codex-auto-review",
+                "display_name": "Codex Auto Review",
+                "visibility": "hide",
+                "context_window": 128000,
+            },
+            {
+                "slug": "gpt-daybreak-blue-latest",
+                "display_name": "Daybreak Blue",
+                "visibility": "hide",
+                "context_window": "1M",
+            },
+            {
+                "slug": "legacy-visible",
+                "display_name": "Legacy Visible",
+                "context_window": "272K",
+            },
+            {
+                "slug": "empty-visibility",
+                "display_name": "Empty Visibility",
+                "visibility": "",
+            },
+        ])
+        self._write_config("catalog.json")
+
+        info = self._discover()
+
+        self.assertIn("gpt-6.2-sol", info["available_models"])
+        self.assertIn("legacy-visible", info["available_models"])
+        self.assertIn("empty-visibility", info["available_models"])
+        self.assertNotIn("codex-auto-review", info["available_models"])
+        self.assertNotIn("gpt-daybreak-blue-latest", info["available_models"])
+        self.assertEqual(info["default_model"], "gpt-6.2-sol")
+
+        by_id = {m["id"]: m for m in info["model_details"]}
+        self.assertEqual(by_id["codex-auto-review"]["visibility"], "hide")
+        self.assertEqual(by_id["codex-auto-review"]["context_window_tokens"], 128000)
+        self.assertEqual(by_id["gpt-daybreak-blue-latest"]["context_window_tokens"], 1_000_000)
+        self.assertEqual(by_id["legacy-visible"]["context_window_tokens"], 272_000)
+
+    def test_hidden_default_model_falls_back_to_a_visible_model(self):
+        self._write_catalog([
+            {"slug": "codex-auto-review", "display_name": "Codex Auto Review", "visibility": "hide"},
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list"},
+        ])
+        self._write_config("catalog.json", model="codex-auto-review")
+
+        info = self._discover()
+
+        self.assertEqual(info["default_model"], "gpt-6.2-sol")
+        self.assertNotIn("codex-auto-review", info["available_models"])
+        hidden = next(m for m in info["model_details"] if m["id"] == "codex-auto-review")
+        self.assertEqual(hidden["visibility"], "hide")
+
+    def test_hidden_recent_model_is_not_added_to_available_models(self):
+        self._write_catalog([
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list"},
+            {"slug": "codex-auto-review", "display_name": "Codex Auto Review", "visibility": "hide"},
+            {"slug": "gpt-daybreak-red-latest", "display_name": "Daybreak Red", "visibility": "hide"},
+        ])
+        self._write_config("catalog.json")
+        (self.home / ".codex" / ".codex-global-state.json").write_text(
+            json.dumps({
+                "electron-persisted-atom-state": {
+                    "composer-recent-model-configurations-v1": [
+                        {"model": "codex-auto-review", "reasoningEffort": "high"},
+                        {"model": "gpt-6.2-sol", "reasoningEffort": "medium"},
+                        {"model": "gpt-daybreak-red-latest", "reasoningEffort": "low"},
+                    ],
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        info = self._discover()
+
+        self.assertNotIn("codex-auto-review", info["available_models"])
+        self.assertNotIn("gpt-daybreak-red-latest", info["available_models"])
+        self.assertIn("gpt-6.2-sol", info["available_models"])
+        detail_ids = [m["id"] for m in info["model_details"]]
+        self.assertEqual(detail_ids.count("codex-auto-review"), 1)
+        self.assertEqual(detail_ids.count("gpt-daybreak-red-latest"), 1)
 
 
 def _omp_models_stdout(rows):

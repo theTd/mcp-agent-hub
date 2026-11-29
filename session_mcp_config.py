@@ -5,6 +5,14 @@ import os
 from pathlib import Path
 import re
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
+
 from session_mcp_bridge import validate_bridge_mcp_servers
 
 
@@ -186,6 +194,181 @@ def merge_claude_settings(args, cwd, *, approval_path=None, disabled=()):
     return replace_claude_settings(args, combined), user_settings
 
 
+def codex_home_dir(env=None):
+    """$CODEX_HOME for a launch: the session env wins, then this process, then ~/.codex."""
+    value = (env or {}).get("CODEX_HOME") if env is not None else None
+    value = value or os.environ.get("CODEX_HOME")
+    if value:
+        return Path(os.path.expandvars(os.path.expanduser(str(value))))
+    return Path.home() / ".codex"
+
+
+def _read_codex_toml(path):
+    """One Codex config layer; missing, unreadable or malformed files contribute nothing."""
+    if tomllib is None:
+        return {}
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _codex_profile_name(profile_args):
+    """The value of -p/--profile in a Codex argv, if any."""
+    args = [str(a) for a in (profile_args or [])]
+    name = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-p", "--profile"):
+            name = args[i + 1] if i + 1 < len(args) else None
+            i += 2
+        else:
+            if arg.startswith("--profile="):
+                name = arg[len("--profile="):]
+            elif arg.startswith("-p="):
+                name = arg[3:]
+            i += 1
+    # The name becomes a file name ($CODEX_HOME/<name>.config.toml); refuse path tricks.
+    if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
+        return None
+    return name
+
+
+def _codex_config_layers(env, profile_args):
+    home = codex_home_dir(env)
+    layers = [home / "config.toml"]
+    profile = _codex_profile_name(profile_args)
+    if profile:
+        layers.append(home / f"{profile}.config.toml")
+    return layers
+
+
+def _normalize_codex_project_path(value):
+    r"""Comparable form of a [projects] key or cwd (Windows: \\?\ prefix, slashes, case)."""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+        if text.upper().startswith("UNC\\"):
+            text = "\\\\" + text[4:]
+    text = os.path.abspath(os.path.expanduser(os.path.expandvars(text)))
+    text = os.path.normpath(text)
+    drive, tail = os.path.splitdrive(text)
+    if len(tail) > 1:
+        text = drive + tail.rstrip("\\/")
+    return os.path.normcase(text)
+
+
+def _codex_project_root(cwd):
+    """Git repository root of cwd: the first ancestor holding a `.git` entry, else cwd.
+
+    Pure filesystem walk (no `git` subprocess). Worktrees and submodules use a `.git`
+    *file* that points elsewhere, so any `.git` entry counts. Missing paths are fine:
+    `abspath` never touches the disk, and a cwd outside any repository is its own root.
+    """
+    try:
+        current = Path(os.path.abspath(
+            os.path.expanduser(os.path.expandvars(str(cwd)))))
+    except (OSError, ValueError):
+        return Path(str(cwd))
+    for candidate in (current, *current.parents):
+        try:
+            if (candidate / ".git").exists():
+                return candidate
+        except OSError:
+            continue
+    return current
+
+
+def _codex_trust_level(target, env, profile_args):
+    """The [projects] trust_level Codex would read for one normalized path, or None."""
+    level = None
+    for layer in _codex_config_layers(env, profile_args):
+        projects = _read_codex_toml(layer).get("projects")
+        if not isinstance(projects, dict):
+            continue
+        for key, value in projects.items():
+            if not isinstance(value, dict) or "trust_level" not in value:
+                continue
+            if _normalize_codex_project_path(key) == target:
+                level = value.get("trust_level")
+    return level
+
+
+def is_codex_project_trusted(cwd, env=None, profile_args=None):
+    r"""Whether Codex's own [projects] trust table trusts this launch directory.
+
+    Codex 0.172.0 anchors project trust at the Git repository root, so a session started
+    in `repo/sub` reads `repo`'s entry (and `repo/.codex/config.toml`). A plain parent
+    directory is still never inherited: only a real `.git` boundary crosses the check.
+    An explicit level recorded for cwd itself wins over the repository root.
+    """
+    if cwd is None or not str(cwd).strip():
+        return False
+    target = _normalize_codex_project_path(cwd)
+    if not target:
+        return False
+    level = _codex_trust_level(target, env, profile_args)
+    if level is not None:
+        return level == "trusted"
+    root = _normalize_codex_project_path(_codex_project_root(cwd))
+    if not root or root == target:
+        return False
+    return _codex_trust_level(root, env, profile_args) == "trusted"
+
+
+def _mcp_transport(spec):
+    if not isinstance(spec, dict):
+        return "unknown"
+    # A layer merge can leave both keys on one table (base `command`, later `url`). Codex reads
+    # `command` as stdio and rejects a stray `url` there ("url is not supported for stdio"), so
+    # that table is stdio: the collision guard must fire instead of letting Codex refuse to start.
+    if "command" in spec:
+        return "stdio"
+    if "url" in spec:
+        return "http"
+    return "unknown"
+
+
+def read_codex_effective_mcp_servers(cwd=None, env=None, profile_args=None):
+    """{server_name: transport} that Codex 0.172.0 itself would see for this launch.
+
+    Layers in Codex merge order: $CODEX_HOME/config.toml, the active -p profile layer,
+    then the trusted Git project root's .codex/config.toml and, for a subdirectory, that
+    subdirectory's own .codex/config.toml. Codex deep-merges the server tables across
+    layers, so a partial override (`enabled = false`, a new `env` key) keeps the base
+    transport fields; transports are computed only after every layer is merged.
+    """
+    layers = _codex_config_layers(env, profile_args)
+    if cwd is not None and str(cwd).strip() and is_codex_project_trusted(
+            cwd, env=env, profile_args=profile_args):
+        root = _codex_project_root(cwd)
+        layers.append(root / ".codex" / "config.toml")
+        if _normalize_codex_project_path(root) != _normalize_codex_project_path(cwd):
+            project = Path(os.path.abspath(
+                os.path.expanduser(os.path.expandvars(str(cwd)))))
+            layers.append(project / ".codex" / "config.toml")
+    merged_specs = {}
+    for layer in layers:
+        servers = _read_codex_toml(layer).get("mcp_servers")
+        if not isinstance(servers, dict):
+            continue
+        for name, spec in servers.items():
+            if not isinstance(name, str):
+                continue
+            merged = merged_specs.setdefault(name, {})
+            if isinstance(spec, dict):
+                merged.update(spec)
+            else:
+                # A non-table value replaces the merged table wholesale, as in Codex's own
+                # layer merge; it carries no transport fields, so it reads as unknown.
+                merged.clear()
+    return {name: _mcp_transport(spec) for name, spec in merged_specs.items()}
+
+
 def _toml(value):
     # Validated server definitions contain strings, lists and maps, plus generated enabled booleans.
     # JSON strings are TOML basic strings, except JSON's unsupported \\/ escape (never emitted here).
@@ -200,18 +383,33 @@ def _toml(value):
     raise ValueError("不支持的 MCP TOML 值")
 
 
-def build_mcp_args(engine, config):
+def build_mcp_args(engine, config, *, cwd=None, env=None, profile_args=None,
+                   existing_codex_mcp_servers=None):
     # Doubao TUI takes no MCP flag at all: its servers live in the Hub's session pool (see
     # session_mcp_bridge), so doubao.exe argv must stay free of MCP arguments.
     args = []
     if engine == "codex":
+        effective = (existing_codex_mcp_servers if existing_codex_mcp_servers is not None
+                     else read_codex_effective_mcp_servers(cwd=cwd, env=env, profile_args=profile_args))
         servers = {}
         for name, spec in config["mcp_servers"].items():
             native = {("http_headers" if k == "headers" else k): v for k, v in spec.items()}
+            new_kind = "http" if "url" in spec else "stdio"
+            existing_kind = effective.get(name)
+            if existing_kind in ("stdio", "http") and existing_kind != new_kind:
+                # Codex deep-merges -c mcp_servers into the config tables: a colliding name keeps
+                # the old transport fields and fails ("url is not supported for stdio", ...).
+                raise ValueError(
+                    f"MCP「{name}」已存在于 Codex 配置中且传输方式不同"
+                    f"（现有 {existing_kind}，本次 {new_kind}），"
+                    f"Codex 无法覆盖不同传输方式，请更换服务器名称")
             # Re-enable an existing disabled name, while otherwise retaining native merge behavior.
             servers[name] = dict(native, enabled=True)
         for name in config["disabled_mcp_servers"]:
-            servers[name] = {"enabled": False}
+            # A name absent from Codex's own config has no transport to disable; emitting
+            # enabled=false would make Codex 0.172.0 fail with "invalid transport in mcp_servers.<name>".
+            if name in effective:
+                servers[name] = {"enabled": False}
         if servers:
             # Codex splits -c paths on dots without decoding quoted keys. Put literal
             # server names inside one TOML value, where the real TOML parser handles them.
