@@ -28,6 +28,74 @@ token: codex-mcp-approval-phase-one
   2. Cancel  Cancel this tool call
 enter to submit | esc to cancel'''
 
+# Codex 0.172.0's approval_overlay.rs draws these three besides the command/edit pair. The option
+# rows carry the shortcut each key means (y approve, a for this session, r strict auto review,
+# d deny, n decline, esc cancel) and the list view ends them with its confirm/cancel footer.
+WRITE_STDIN_MODAL = '''Would you like to send input to terminal 2?
+
+Input: "npm test"
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+Press Enter to confirm or Esc to cancel'''
+
+PERMISSIONS_MODAL = '''Would you like to grant these permissions?
+
+Permission rule: write `C:\\repo\\out`
+
+› 1. Yes, grant these permissions for this turn (y)
+  2. Yes, grant for this turn with strict auto review (r)
+  3. Yes, grant these permissions for this session (a)
+  4. No, continue without permissions (d)
+
+Press Enter to confirm or Esc to cancel'''
+
+ELICITATION_MODAL = '''my-mcp needs your approval.
+
+Server: my-mcp
+
+Allow reading the calendar for this task.
+
+› 1. Yes, provide the requested info (y)
+  2. No, but continue without it (n)
+  3. Cancel this request (esc)
+
+Press Enter to confirm or Esc to cancel'''
+
+# 0.172.0's list view draws the same rows without the `(y)`/`(r)`/`(a)`/`(d)`/`(esc)` suffixes; the
+# action has to come from the label alone, and the session grant is still the keymap's `a`.
+REAL_PERMISSIONS_MODAL = '''Would you like to grant these permissions?
+
+Permission rule: write `C:\\repo\\out`
+
+› 1. Yes, grant these permissions for this turn
+  2. Yes, grant for this turn with strict auto review
+  3. Yes, grant these permissions for this session
+  4. No, continue without permissions
+
+Press Enter to confirm or Esc to cancel'''
+
+NETWORK_MODAL = '''Do you want to approve network access to "example.com"?
+
+Host: example.com
+
+› 1. Yes, just this once
+  2. Yes, and don't ask again for this host in this session
+  3. No, and tell Codex what to do differently
+
+Press Enter to confirm or Esc to cancel'''
+
+PERSISTING_PERMISSIONS_MODAL = '''Would you like to grant these permissions?
+
+Permission rule: write `C:\\repo\\out`
+
+› 1. Yes, grant these permissions for this turn
+  2. Yes, always allow these permissions
+  3. No, continue without permissions
+
+Press Enter to confirm or Esc to cancel'''
+
 
 class ApprovalParserTests(unittest.TestCase):
     def test_auto_approval_rules_are_bounded_and_structured(self):
@@ -65,6 +133,82 @@ class ApprovalParserTests(unittest.TestCase):
                 f"Would you like to {header}?\n$ echo test\n1. Yes (y)\n2. Don't ask again ({key})\n3. No (esc)")
             self.assertEqual(parsed["prompt_kind"], kind)
             self.assertEqual(parsed["session_key"], key)
+
+    def test_172_terminal_input_modal(self):
+        parsed = parse_codex_approval_prompt(WRITE_STDIN_MODAL)
+        self.assertEqual(parsed["prompt_kind"], "write_stdin")
+        self.assertEqual(parsed["header"], "Would you like to send input to terminal 2?")
+        self.assertEqual([o["action"] for o in parsed["options"]], ["approve_once", "deny"])
+        self.assertEqual(parsed["session_key"], "")
+        self.assertTrue(any("Input:" in detail for detail in parsed["details"]))
+        existing = parse_codex_approval_prompt(
+            WRITE_STDIN_MODAL.replace("terminal 2", "the existing terminal"))
+        self.assertEqual(existing["header"], "Would you like to send input to the existing terminal?")
+
+    def test_172_permissions_modal(self):
+        parsed = parse_codex_approval_prompt(PERMISSIONS_MODAL)
+        self.assertEqual(parsed["prompt_kind"], "permissions")
+        self.assertEqual(parsed["header"], "Would you like to grant these permissions?")
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_once", "approve_session", "deny"])
+        # `a` is the row that grants for the session; `y` approves this turn only.
+        self.assertEqual(parsed["session_key"], "a")
+        self.assertTrue(any("Permission rule:" in detail for detail in parsed["details"]))
+
+    def test_172_elicitation_modal_requires_a_complete_modal(self):
+        parsed = parse_codex_approval_prompt(ELICITATION_MODAL)
+        self.assertEqual(parsed["prompt_kind"], "elicitation")
+        self.assertEqual(parsed["server"], "my-mcp")
+        self.assertEqual(parsed["header"], "my-mcp needs your approval.")
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "deny", "deny"])
+        # Ordinary assistant prose never registers, with or without a numbered list.
+        for prose in (
+            "This change needs your approval.\n\nLet me know if you want me to proceed.",
+            "my-mcp needs your approval.\n1. Yes, provide the requested info (y)\n"
+            "2. No, but continue without it (n)",
+            "my-mcp needs your approval.\nPress Enter to confirm or Esc to cancel",
+        ):
+            with self.subTest(prose=prose.splitlines()[0]):
+                self.assertIsNone(parse_codex_approval_prompt(prose))
+
+    def test_172_incomplete_overlay_frame_is_not_a_modal(self):
+        # The title alone (the options have not been drawn yet) waits for the next poll.
+        self.assertIsNone(parse_codex_approval_prompt(PERMISSIONS_MODAL.split("›")[0]))
+
+    def test_172_real_labels_without_shortcut_suffixes(self):
+        parsed = parse_codex_approval_prompt(REAL_PERMISSIONS_MODAL)
+        self.assertEqual(parsed["prompt_kind"], "permissions")
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_once", "approve_session", "deny"])
+        # No `(a)` is printed; the label still proves a session row exists and `a` is its key.
+        self.assertEqual(parsed["session_key"], "a")
+
+    def test_172_command_session_row_without_suffix(self):
+        parsed = parse_codex_approval_prompt(
+            "Would you like to run the following command?\n$ echo test\n"
+            "› 1. Yes, proceed\n"
+            "  2. Yes, and don't ask again for this command in this session\n"
+            "  3. No, and tell Codex what to do differently\n\n"
+            "Press Enter to confirm or Esc to cancel")
+        self.assertEqual(parsed["prompt_kind"], "command")
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_session", "deny"])
+        # `a` grants for the session; `p` would write a permanent rule the label never offered.
+        self.assertEqual(parsed["session_key"], "a")
+
+    def test_172_network_access_modal(self):
+        parsed = parse_codex_approval_prompt(NETWORK_MODAL)
+        self.assertEqual(parsed["prompt_kind"], "network")
+        self.assertEqual(parsed["header"],
+                         'Do you want to approve network access to "example.com"?')
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_session", "deny"])
+        self.assertEqual(parsed["session_key"], "a")
+        # A title without its option rows waits for the next poll; prose never registers.
+        self.assertIsNone(parse_codex_approval_prompt(NETWORK_MODAL.split("›")[0]))
+        self.assertIsNone(parse_codex_approval_prompt(
+            'Do you want to approve network access to "example.com"?\n\nLet me know.'))
 
     def test_strict_policy_types_and_inapplicable_engine(self):
         for value in (0, 1, "false", [], {}):
@@ -245,6 +389,90 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.sess, "write_input", write):
             return await self.hub.respond_to_interaction(self.sess.session_id, decision=decision,
                                                         request_id=pending["request_id"])
+
+    async def answer_screen(self, screen, decision):
+        """Register `screen` as the live modal and answer it like the parent would."""
+        self.screen = screen
+        pending = await self.pending()
+        def write(text):
+            self.pty_inputs.append(text)
+            self.screen = "Working..."
+        with patch.object(self.sess, "write_input", write):
+            return await self.hub.respond_to_interaction(self.sess.session_id, decision=decision,
+                                                        request_id=pending["request_id"])
+
+    async def test_172_permission_modal_approves_once_with_y(self):
+        result = await self.answer_screen(PERMISSIONS_MODAL, "approve")
+        self.assertEqual(self.pty_inputs, ["y"])
+        self.assertEqual(result["approval_action"], "approve_once")
+
+    async def test_172_permission_modal_session_grant_uses_a(self):
+        result = await self.answer_screen(PERMISSIONS_MODAL, "approve_session")
+        self.assertEqual(self.pty_inputs, ["a"])
+        self.assertEqual(result["approval_action"], "approve_session")
+
+    async def test_172_permission_modal_deny_sends_escape(self):
+        # The permission prompt binds deny to d and never to n; Esc cancels it on every overlay.
+        result = await self.answer_screen(PERMISSIONS_MODAL, "deny")
+        self.assertEqual(self.pty_inputs, ["\x1b"])
+        self.assertEqual(result["approval_action"], "deny")
+
+    async def test_172_terminal_input_modal_approves_with_y(self):
+        result = await self.answer_screen(WRITE_STDIN_MODAL, "approve")
+        self.assertEqual(self.pty_inputs, ["y"])
+        self.assertEqual(result["approval_action"], "approve_once")
+
+    async def test_172_elicitation_modal_denies_with_escape(self):
+        result = await self.answer_screen(ELICITATION_MODAL, "deny")
+        self.assertEqual(self.pty_inputs, ["\x1b"])
+        self.assertEqual(result["approval_action"], "deny")
+
+    async def test_172_real_labels_session_grant_uses_a(self):
+        result = await self.answer_screen(REAL_PERMISSIONS_MODAL, "approve_session")
+        self.assertEqual(self.pty_inputs, ["a"])
+        self.assertEqual(result["approval_action"], "approve_session")
+
+    async def test_172_network_modal_approves_with_y(self):
+        result = await self.answer_screen(NETWORK_MODAL, "approve")
+        self.assertEqual(self.pty_inputs, ["y"])
+        self.assertEqual(result["approval_action"], "approve_once")
+
+    async def test_172_network_modal_denies_with_escape(self):
+        result = await self.answer_screen(NETWORK_MODAL, "deny")
+        self.assertEqual(self.pty_inputs, ["\x1b"])
+        self.assertEqual(result["approval_action"], "deny")
+
+    async def test_overlay_registration_never_offers_a_persisting_row(self):
+        self.screen = PERSISTING_PERMISSIONS_MODAL
+        pending = await self.pending()
+        self.assertEqual(pending["metadata"]["option_actions"], ["approve_once", "deny"])
+        self.assertNotIn("always", json.dumps(pending, ensure_ascii=False).lower())
+
+        def write(text):
+            self.pty_inputs.append(text)
+            self.screen = "Working..."
+
+        with patch.object(self.sess, "write_input", write):
+            result = await self.hub.respond_to_interaction(
+                self.sess.session_id, decision="approve", request_id=pending["request_id"])
+        self.assertEqual(self.pty_inputs, ["y"])
+        self.assertEqual(result["approval_action"], "approve_once")
+
+    async def test_overlay_answer_normalizes_an_unknown_row_to_approve_once(self):
+        # A record registered before the labels were understood carries `unknown` for row 1.
+        self.screen = REAL_PERMISSIONS_MODAL
+        pending = await self.pending()
+        pending["metadata"]["option_actions"][0] = "unknown"
+
+        def write(text):
+            self.pty_inputs.append(text)
+            self.screen = "Working..."
+
+        with patch.object(self.sess, "write_input", write):
+            result = await self.hub.respond_to_interaction(
+                self.sess.session_id, option_index=1, request_id=pending["request_id"])
+        self.assertEqual(self.pty_inputs, ["y"])
+        self.assertEqual(result["approval_action"], "approve_once")
 
     async def test_allow_and_identical_following_call(self):
         result = await self.answer()

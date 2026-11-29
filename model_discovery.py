@@ -223,6 +223,25 @@ def parse_omp_models_yml(path: Path) -> Dict[str, Dict[str, Any]]:
     return result
 
 
+_CODEX_VISIBLE_VISIBILITY = "list"
+
+
+def _codex_model_is_visible(entry: Dict[str, Any]) -> bool:
+    """Whether a Codex catalog entry may be offered for selection.
+
+    Codex marks internal models with `visibility: "hide"` (seen in 0.172.0:
+    `codex-auto-review`, `gpt-daybreak-*-latest`). Catalogs without a `visibility`
+    field, or custom entries that leave it empty, stay visible for backward
+    compatibility. `model_details` keeps hidden entries so context-window lookup
+    still matches a user config pinned to one of them.
+    """
+    visibility = entry.get("visibility")
+    if visibility is None:
+        return True
+    text = str(visibility).strip().lower()
+    return not text or text == _CODEX_VISIBLE_VISIBILITY
+
+
 class AgentModelDiscovery:
     """
     Automatically discovers available LLM models and supported thinking/effort levels
@@ -701,13 +720,15 @@ class AgentModelDiscovery:
         def _parse_catalog(catalog_obj: Dict[str, Any]):
             parsed_models: List[Dict[str, Any]] = []
             parsed_ids: List[str] = []
+            seen_slugs: set = set()
             catalog_efforts: List[str] = []
             for m_entry in catalog_obj.get("models") or []:
                 if not isinstance(m_entry, dict):
                     continue
                 slug = str(m_entry.get("slug") or "").strip()
-                if not slug or slug in parsed_ids:
+                if not slug or slug in seen_slugs:
                     continue
+                seen_slugs.add(slug)
                 eff_list = [
                     str(r.get("effort")).strip()
                     for r in (m_entry.get("supported_reasoning_levels") or [])
@@ -722,7 +743,8 @@ class AgentModelDiscovery:
                     if isinstance(eff_pct_raw, (int, float)) and not isinstance(eff_pct_raw, bool) and eff_pct_raw > 0
                     else None
                 )
-                parsed_ids.append(slug)
+                if _codex_model_is_visible(m_entry):
+                    parsed_ids.append(slug)
                 parsed_models.append(
                     {
                         "id": slug,
@@ -805,6 +827,10 @@ class AgentModelDiscovery:
                         m_slug = rc["model"]
                         rc_eff = rc.get("reasoningEffort") or default_effort
                         recent_configs.append({"model": m_slug, "thinking_level": rc_eff})
+                        known_detail = next((m for m in models if m.get("id") == m_slug), None)
+                        if known_detail is not None and not _codex_model_is_visible(known_detail):
+                            # Hidden internal model: recorded as recent activity, never selectable.
+                            continue
                         if m_slug not in discovered_models:
                             discovered_models.insert(0, m_slug)
                             models.insert(0, {
@@ -818,16 +844,29 @@ class AgentModelDiscovery:
             except Exception:
                 pass
 
+        # A config pinned to a hidden internal model must not become the selectable default
+        # while the catalog offers visible models to fall back on.
+        default_detail = next((m for m in models if m.get("id") == default_model), None)
+        if default_detail is not None and not _codex_model_is_visible(default_detail):
+            if discovered_models:
+                default_model = discovered_models[0]
+                default_detail = next((m for m in models if m.get("id") == default_model), None)
+
         if default_model and default_model not in discovered_models:
-            discovered_models.insert(0, default_model)
-            models.insert(0, {
-                "id": default_model,
-                "display_name": default_model,
-                "visibility": "list",
-                "default_thinking_level": default_effort,
-                "supported_thinking_levels": thinking_levels,
-                "provider": default_provider,
-            })
+            if default_detail is not None:
+                # Hidden with nothing selectable to fall back on: keep the default working, but
+                # leave it out of the selectable list.
+                pass
+            else:
+                discovered_models.insert(0, default_model)
+                models.insert(0, {
+                    "id": default_model,
+                    "display_name": default_model,
+                    "visibility": "list",
+                    "default_thinking_level": default_effort,
+                    "supported_thinking_levels": thinking_levels,
+                    "provider": default_provider,
+                })
         elif default_model in discovered_models:
             # Put user's default_model first in available_models
             discovered_models.remove(default_model)

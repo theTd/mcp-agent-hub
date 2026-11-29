@@ -10,6 +10,7 @@ import os
 import re
 import unicodedata
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -52,7 +53,7 @@ from compaction_threshold import (
 )
 from session_mcp_config import (
     normalize_mcp_config, mcp_config_active, validate_mcp_engine, check_mcp_arg_conflicts,
-    build_mcp_args, merge_claude_settings, replace_claude_settings,
+    build_mcp_args, merge_claude_settings, replace_claude_settings, is_codex_project_trusted,
 )
 from mcp_session_pool import PoolRegistry, error_result, spec_secrets, scrub_secrets
 from session_mcp_bridge import (
@@ -853,6 +854,11 @@ TUI_TRUST_FOLDER_RE = re.compile(r"Trust\s+this\s+folder\s*\?", re.IGNORECASE)
 TUI_TRUST_STABLE_SEC = 0.4
 TUI_TRUST_RETRY_INTERVAL_SEC = 1.0
 TUI_TRUST_MAX_ATTEMPTS = 5
+# Codex 0.172.0 draws the main composer on its first frame and the folder-trust page several seconds
+# later (~5-6 s in the capture this fix is based on), so a composer-only screen is not proof the
+# startup dialogs are done while the folder is untrusted: the watcher stays alive this long for the
+# late page before it lets the live screen end the window.
+CODEX_UNTRUSTED_STARTUP_GRACE_SECONDS = 12.0
 
 
 def tui_trust_dialog_visible(screen: str) -> bool:
@@ -2095,8 +2101,8 @@ def classify_approval_label(label: str) -> str:
         if "always deny" in low:
             return "deny_session"
         return "deny"
-    if ("for this session" in low or "during this session" in low or "in this conversation" in low
-            or "don't ask again for these files" in low):
+    if ("for this session" in low or "during this session" in low or "in this session" in low
+            or "in this conversation" in low or "don't ask again for these files" in low):
         return "approve_session"
     if "always" in low or "don't ask again" in low:
         return "persist"
@@ -2393,25 +2399,65 @@ _CODEX_SHORTCUT_RE = re.compile(r"\(([A-Za-z]+)\)\s*$")
 
 
 def _codex_option_action(label: str, shortcut: str) -> str:
-    """What a codex option does, by its shortcut key read from the screen: y once, p (command
-    prompt: permanent allow rule for the command prefix) and a (edit prompt: these files) are the
-    prompt's "don't ask again" choice, esc / n deny."""
+    """What a codex option does, by its shortcut key read from the screen.
+
+    Codex 0.172.0's default approval keymap: y approves once, a approves for the session, p writes
+    a permanent prefix rule, r grants this turn with strict auto review, d denies, c cancels, and
+    esc / n decline. A row whose shortcut could not be read falls back to its label.
+    """
     key = (shortcut or "").lower()
-    if key == "y":
+    if key in ("y", "r"):
         return "approve_once"
     if key in ("p", "a"):
         return "approve_session"
-    if key in ("esc", "n"):
+    if key in ("esc", "n", "d", "c"):
+        return "deny"
+    low = str(label or "").strip().lower()
+    if low.startswith(("cancel", "decline")):
         return "deny"
     return classify_approval_label(label)
 
 
+# Codex 0.172.0's approval overlay (approval_overlay.rs) titles besides the command/edit pair.
+_CODEX_TERMINAL_INPUT_RE = re.compile(
+    r"^Would you like to send input to (?:the existing terminal|terminal \d+)\?$", re.IGNORECASE)
+_CODEX_PERMISSIONS_RE = re.compile(r"^Would you like to grant these permissions\?$", re.IGNORECASE)
+# P2-8: 0.172.0's network approval (`Do you want to approve network access to "example.com"?`).
+_CODEX_NETWORK_RE = re.compile(
+    r"^Do you want to approve network access to\s+(.+?)\?$", re.IGNORECASE)
+_CODEX_NEEDS_APPROVAL_RE = re.compile(r"^(.+?)\s+needs your approval\.$", re.IGNORECASE)
+# The list view's own footer ("Press Enter to confirm or Esc to cancel"): it ends the option block,
+# and its presence is the structural proof that a "<server> needs your approval." line is this
+# modal rather than ordinary assistant prose.
+_CODEX_APPROVAL_FOOTER_RE = re.compile(r"to confirm.*to cancel|to cancel.*to confirm", re.IGNORECASE)
+_CODEX_OVERLAY_KINDS = frozenset({"write_stdin", "permissions", "network", "elicitation"})
+
+
+def _codex_options_after(lines: List[str]) -> List[Dict[str, Any]]:
+    """The numbered options of one codex overlay modal, stopping at its footer hint line."""
+    body = list(lines)
+    for i, raw in enumerate(body):
+        if _CODEX_APPROVAL_FOOTER_RE.search(raw):
+            body = body[:i]
+            break
+    return _numbered_options(body)
+
+
 def parse_codex_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
-    """codex's approval modal: a command prompt or an edit prompt, with its numbered options.
+    """codex's approval modal: a command/edit prompt, or one of 0.172.0's other overlay kinds.
 
     Each option carries the shortcut key shown at the end of its label (`(y)`, `(p)`, `(a)`,
     `(esc)`); session_key is the shortcut of the prompt's "don't ask again" option as read from the
-    screen (`p` on command prompts, `a` on edit prompts), or "" when the screen shows none.
+    screen (`p` on command prompts, `a` on edit and permission prompts), or "" when the screen
+    shows none. A 0.172.0 list view prints no such suffix: a row whose label grants for the session
+    still sets session_key to `a`, the keymap's session grant.
+
+    The 0.172.0 overlay also asks four other questions: terminal input
+    (`prompt_kind="write_stdin"`), extra permissions (`"permissions"`), network access
+    (`"network"`, drawn as `Do you want to approve network access to "<host>"?`), and MCP server
+    elicitation (`"elicitation"`, drawn as `<server> needs your approval.`). The last one only
+    counts as a complete modal -- numbered approve/deny options plus the overlay's confirm/cancel
+    footer -- so an assistant sentence like "This change needs your approval." never registers.
     """
     text = str(screen or "")
     # MCP approvals use the native selector rather than the command/edit y/n shortcuts.
@@ -2431,15 +2477,38 @@ def parse_codex_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
                     "server": " ".join(mcp_header.group(1).split()), "tool": mcp_header.group(2),
                     "arguments": arguments, "options": opts, "session_key": ""}
         return None
-    if "Would you like to run the following command?" in text:
-        kind, marker = "command", "Would you like to run the following command?"
-    elif "Would you like to make the following edits?" in text:
-        kind, marker = "edit", "Would you like to make the following edits?"
-    else:
-        return None
     lines = text.splitlines()
-    head = max(i for i, line in enumerate(lines) if marker in line)
-    opts = _numbered_options(lines[head + 1:])
+    kind = ""
+    head = -1
+    extra: Dict[str, Any] = {}
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if "Would you like to run the following command?" in line:
+            kind, head = "command", i
+        elif "Would you like to make the following edits?" in line:
+            kind, head = "edit", i
+        elif _CODEX_TERMINAL_INPUT_RE.match(stripped):
+            kind, head = "write_stdin", i
+            extra["header"] = " ".join(stripped.split())
+        elif _CODEX_PERMISSIONS_RE.match(stripped):
+            kind, head = "permissions", i
+            extra["header"] = " ".join(stripped.split())
+        elif _CODEX_NETWORK_RE.match(stripped):
+            kind, head = "network", i
+            extra["header"] = " ".join(stripped.split())
+        else:
+            needs = _CODEX_NEEDS_APPROVAL_RE.match(stripped)
+            if needs:
+                kind, head = "elicitation", i
+                extra["header"] = " ".join(stripped.split())
+                extra["server"] = " ".join(needs.group(1).split())
+    if not kind:
+        return None
+    opts = _codex_options_after(lines[head + 1:])
+    if kind in _CODEX_OVERLAY_KINDS and not opts:
+        # A partially drawn frame: wait for the next poll instead of registering a modal whose
+        # rows the parent could not choose.
+        return None
     session_key = ""
     for o in opts:
         m = _CODEX_SHORTCUT_RE.search(o["label"])
@@ -2447,6 +2516,27 @@ def parse_codex_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         o["action"] = _codex_option_action(o["label"], o["shortcut"])
         if o["action"] == "approve_session" and o["shortcut"] in ("p", "a") and not session_key:
             session_key = o["shortcut"]
+    if not session_key and any(o["action"] == "approve_session" for o in opts):
+        # P2-9: 0.172.0's list view prints no `(a)`/`(p)` suffix on its rows, yet `a` is still the
+        # session grant key (`p` would write a permanent rule). The row's own label decided that
+        # this prompt has a session option, so default to `a` instead of downgrading to approve-once.
+        session_key = "a"
+    if kind in _CODEX_OVERLAY_KINDS:
+        if kind == "elicitation":
+            actions = {o["action"] for o in opts}
+            footer = text.lower()
+            if ("approve_once" not in actions or "deny" not in actions
+                    or "to confirm" not in footer or "to cancel" not in footer):
+                return None
+        details: List[str] = []
+        for raw in lines[head + 1:]:
+            s = raw.strip()
+            if _OPTION_LINE_RE.match(raw) or _CODEX_APPROVAL_FOOTER_RE.search(s):
+                break
+            if s:
+                details.append(" ".join(s.split()))
+        return {"prompt_kind": kind, "details": details, "options": opts,
+                "session_key": session_key, **extra}
     reason_parts: List[str] = []
     destination = ""
     in_reason = False
@@ -2479,8 +2569,10 @@ def parse_codex_trust_prompt(screen: str) -> Optional[Dict[str, Any]]:
 
     Returns {prompt_kind:"trust", header, folder, options:[{key,label,action}], option_actions,
     footer} or None. `action` is "approve_once" for the trust/continue row ("1. Trust and continue",
-    Enter) and "deny" for the back row ("2. Back to Agent Command Center", Esc). The question may be
-    wrapped across rows on a narrow terminal; the option block ends at the footer hint.
+    Enter) and "deny" for a row that leaves the folder untrusted ("Back to Agent Command Center",
+    0.172.0's "Keep current directory"). Any other row (e.g. "Open restricted") is "unknown" and is
+    selected by its index, never by a blind Enter on row 1. The question may be wrapped across rows
+    on a narrow terminal; the option block ends at the footer hint.
     """
     text = str(screen or "")
     title = "Folder access" if "Folder access" in text else (
@@ -2507,7 +2599,9 @@ def parse_codex_trust_prompt(screen: str) -> Optional[Dict[str, Any]]:
     for opt in _numbered_options(body):
         label = opt["label"].strip()
         low = label.lower()
-        if any(word in low for word in ("back", "cancel", "exit", "quit")) or low.startswith("no"):
+        if any(word in low for word in ("back", "cancel", "exit", "quit")) or low.startswith(("no", "keep")):
+            # 0.172.0 adds "Keep current directory": it leaves the folder untrusted like the
+            # "Back to Agent Command Center" row, so it is a deny, never a trust.
             action = "deny"
         elif "trust" in low or "continue" in low:
             action = "approve_once"
@@ -2795,6 +2889,116 @@ def unwrap_windows_cmd_shim(
 
     safe_args = [re.sub(r"[\r\n]+", " ", a) for a in arg_list]
     return [cmd_str] + safe_args
+
+
+# Codex 0.172.0 starts one shared background app-server by default and attaches every TUI to it.
+# A Hub-spawned worker must stay its own process instead: the daemon would outlive the session and
+# share one environment across sessions. The flag is only injected where the CLI advertises it
+# (older Codex releases reject it), so the answer is probed once per executable file.
+_CODEX_NO_DAEMON_CACHE: Dict[Tuple[str, int, int], bool] = {}
+_CODEX_NO_DAEMON_CACHE_LOCK = threading.Lock()
+
+
+def _codex_supports_no_daemon(executable: str) -> bool:
+    """Whether this codex executable accepts `--no-daemon`, cached by its file identity.
+
+    Fail-closed: a missing, unrunnable, failing or timed-out executable answers False, so a fake
+    command (a unit-test stub, a wrapper that is not codex) never receives a flag it would reject.
+    Only a completed probe is cached: a cold-disk timeout or a transient OSError says nothing about
+    the CLI, and caching that False would disable the flag for the rest of this Hub's life. The
+    cache key carries mtime and size, so a Codex upgrade re-probes by itself.
+    """
+    resolved = shutil.which(str(executable or ""))
+    if not resolved:
+        return False
+    try:
+        path = Path(resolved).resolve()
+        stat = path.stat()
+    except OSError:
+        return False
+    key = (str(path), int(stat.st_mtime_ns), int(stat.st_size))
+    with _CODEX_NO_DAEMON_CACHE_LOCK:
+        cached = _CODEX_NO_DAEMON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    supported = False
+    definitive = False
+    try:
+        proc = subprocess.run(
+            [str(path), "--help"], capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        supported = proc.returncode == 0 and "--no-daemon" in (proc.stdout + proc.stderr)
+        definitive = True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        supported = False
+    if definitive:
+        with _CODEX_NO_DAEMON_CACHE_LOCK:
+            _CODEX_NO_DAEMON_CACHE[key] = supported
+    return supported
+
+
+async def _warm_codex_no_daemon_probe(executable: str) -> None:
+    """P2-5: run the `--no-daemon` capability probe in a worker thread, off the asyncio loop.
+
+    `resolve_launch` stays synchronous for its sync callers and tests, so the async entrypoints
+    warm the cache here first: a cold `codex --help` takes ~0.2 s (up to its 5 s timeout) and would
+    otherwise stall every other session's coroutine.
+    """
+    if not str(executable or "").strip():
+        return
+    await asyncio.to_thread(_codex_supports_no_daemon, executable)
+
+
+def _codex_args_use_remote(args: Iterable[str]) -> bool:
+    """`--remote`/`--remote=…` in a Codex argv: `--no-daemon` conflicts with a remote app server."""
+    return any(str(a) == "--remote" or str(a).startswith("--remote=") for a in args)
+
+
+def _inject_codex_no_daemon(args: List[str], executable: str, *, reposition: bool = False) -> List[str]:
+    """The argv with `--no-daemon` in front when this Codex supports it and no `--remote` is set.
+
+    The flag is a global option, so the front of the argv is valid for a fresh launch and for
+    `resume` (`codex --no-daemon resume …`) alike. `reposition` moves a flag the spawn argv already
+    carries (the Hub's own) to that global position; when this CLI cannot take it, that stale flag
+    is dropped, because `codex resume` rejects it mid-argv. A user's flag (no `reposition`) is
+    never dropped.
+    """
+    if _codex_args_use_remote(args):
+        return list(args)
+    supported = _codex_supports_no_daemon(executable)
+    if "--no-daemon" in args:
+        if not reposition:
+            return list(args)
+        args = [a for a in args if a != "--no-daemon"]
+    if not supported:
+        return list(args)
+    return ["--no-daemon", *args]
+
+
+def _strip_codex_mcp_table_args(args: List[str]) -> List[str]:
+    """Drop the `-c mcp_servers=<table>` override `build_mcp_args` emits, in every spelling.
+
+    Only the whole table (`mcp_servers=…`) is dropped; a user's `-c mcp_servers.<name>=…` stays.
+    """
+    out: List[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        value: Optional[str] = None
+        if arg in ("-c", "--config"):
+            value = args[i + 1] if i + 1 < len(args) else None
+        elif arg.startswith("--config="):
+            value = arg[len("--config="):]
+        elif arg.startswith("-c") and len(arg) > 2:
+            value = arg[2:].lstrip("=")
+        if value is not None and value.split("=", 1)[0].strip().replace('"', "").replace("'", "") == "mcp_servers":
+            i += 2 if arg in ("-c", "--config") else 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
 
 
 class TuiWriterClaim:
@@ -6588,6 +6792,45 @@ class HubSessionManager:
                 return m
         return None
 
+    def _hidden_model_option(self, engine: str, model_id: str) -> Optional[Dict[str, Any]]:
+        """P2-2: a discovered model that is not selectable (`visibility: "hide"`) as an option.
+
+        Codex 0.172.0 hides its internal models (`codex-auto-review`, `gpt-daybreak-*-latest`) from
+        the picker while `model_details` keeps them. A saved profile pinned to one, or a caller
+        naming one explicitly, must still launch instead of failing as "model unavailable".
+        agy is excluded: its suffix ids are grouped by the caller, and a raw suffix here would be
+        appended to the CLI model a second time.
+        """
+        eng = (engine or "").strip().lower()
+        mid = (model_id or "").strip()
+        if not mid or eng == "agy":
+            return None
+        info = self.engines_catalog.get(eng) or {}
+        if mid in {str(x) for x in (info.get("available_models") or [])}:
+            # Selectable already: the picker's own entry (and its disabled state) decides.
+            return None
+        for detail in info.get("model_details") or []:
+            if not isinstance(detail, dict) or str(detail.get("id") or "") != mid:
+                continue
+            if detail.get("enabled") is False:
+                return None
+            levels = [str(x) for x in (detail.get("supported_thinking_levels") or [])]
+            if not levels:
+                levels = [str(x) for x in (info.get("available_thinking_levels") or [])]
+            default_level = detail.get("default_thinking_level")
+            if default_level not in levels:
+                default_level = None
+            return {
+                "id": mid,
+                "label": str(detail.get("display_name") or mid),
+                "thinking_levels": levels,
+                "default_thinking_level": default_level,
+                "enabled": True,
+                "note": "",
+                "group": extract_model_group(mid),
+            }
+        return None
+
     def _sorted_levels_by_engine_order(self, engine: str, levels: List[str]) -> List[str]:
         info = self.engines_catalog.get(engine) or {}
         order = [str(x) for x in (info.get("available_thinking_levels") or [])]
@@ -7985,6 +8228,10 @@ class HubSessionManager:
                 base, _suffix = split_agy_model_id(str(default_model))
                 chosen = self.engine_model_option(eng, base)
             if chosen is None:
+                # P2-2: a hidden (`visibility: "hide"`) model is never offered, but a profile
+                # already pinned to one keeps saving and launching.
+                chosen = self._hidden_model_option(eng, str(default_model))
+            if chosen is None:
                 raise ValueError(f"模型「{default_model}」不在引擎「{eng}」的可用模型里。可用：{', '.join(enabled_ids) or '无'}")
         if chosen is not None and not chosen.get("enabled"):
             raise ValueError(f"模型「{chosen.get('id')}」已被停用，不能设为默认模型。")
@@ -8573,7 +8820,22 @@ class HubSessionManager:
             built["args"] = [f"--conversation={ref.get('conversation_id')}"] + base_args
             built["message_mode"] = "agy_interactive_flag"
         elif engine == "codex":
-            built["args"] = ["resume", str(ref.get("session_id")), "-C", cwd] + base_args
+            # The snapshot's argv carries the spawn-time `-c mcp_servers=…` table. Rebuild it from
+            # the snapshot's own MCP config against this resume's cwd/env/profile layer: a table
+            # built before the Codex config context was known (or by an older Hub that emitted
+            # enabled=false for names Codex does not define) makes 0.172.0 refuse to start.
+            mcp_config = normalize_mcp_config(
+                snapshot.get("mcp_servers") or {},
+                snapshot.get("disabled_mcp_servers") or [],
+                bool(snapshot.get("strict_mcp_config")),
+            )
+            if mcp_config_active(mcp_config):
+                base_args = _strip_codex_mcp_table_args(base_args)
+                base_args.extend(build_mcp_args(
+                    engine, mcp_config, cwd=cwd, env=env, profile_args=list(base_args)))
+            built["args"] = _inject_codex_no_daemon(
+                ["resume", str(ref.get("session_id")), "-C", cwd] + base_args, command,
+                reposition=True)
             built["message_mode"] = "positional"
         elif engine == "claude":
             prof_cur = self.profiles.get(profile_id) or {}
@@ -9233,6 +9495,9 @@ class HubSessionManager:
         snapshot = record.get("profile_snapshot") or {}
         ref = record.get("conversation_ref") or {}
         engine = str(snapshot.get("engine") or record.get("engine") or "").strip().lower()
+        if engine == "codex":
+            # P2-5: warm the `--no-daemon` probe off this loop before the sync launch builder.
+            await _warm_codex_no_daemon_probe(str(snapshot.get("command") or ""))
         built = self.build_resume_launch(record)
         built["attach_offset"] = self._resume_attach_offset(engine, ref)
         message = str(text) if text is not None and str(text).strip() else None
@@ -12613,7 +12878,18 @@ class HubSessionManager:
                     )
                     if parsed is None:
                         raise ValueError("Codex 信任页已关闭或变化；未发送按键")
-                    if approval_action in ("deny", "deny_feedback"):
+                    rows = list(parsed.get("options") or [])
+                    picked = chosen_idx_1based if (
+                        chosen_idx_1based and 1 <= int(chosen_idx_1based) <= len(rows)
+                    ) else None
+                    if picked and picked > 1:
+                        # P2-7: an explicitly chosen row that is not "Trust and continue" (0.172.0
+                        # adds "Keep current directory", "Open restricted", ...) is selected by
+                        # moving the list cursor; a blind Enter on row 1 would trust the folder.
+                        label = str(rows[picked - 1].get("label") or "")
+                        sess.write_input("\x1b[B" * (picked - 1) + "\r")
+                        action_trace = f"Codex trust page {picked - 1}xDown + Enter ({label})"
+                    elif approval_action in ("deny", "deny_feedback"):
                         sess.write_input("\x1b")
                         action_trace = "Codex trust page Esc (Back to Agent Command Center)"
                         if feedback:
@@ -12649,6 +12925,34 @@ class HubSessionManager:
                         notes.append("输入已送达，原生审批确认将由 HTTP poll 返回；不会自动重发")
                     if feedback:
                         notes.append("MCP Cancel 不支持拒绝反馈输入；未向终端追加反馈")
+                elif meta.get("codex_prompt") in _CODEX_OVERLAY_KINDS:
+                    # 0.172.0's terminal-input / permission / network / elicitation modals: Esc
+                    # cancels every one of them (the permission prompt binds deny to d, not n), `y`
+                    # approves, and the "for this session" row's own key is the one read off the
+                    # screen (or the keymap's `a` when the list view prints no suffix).
+                    if approval_action in ("deny", "deny_feedback"):
+                        sess.write_input("\x1b")
+                        action_trace = (
+                            f"Codex {meta['codex_prompt']} modal Esc ({chosen_label or 'cancel'})"
+                        )
+                        if feedback:
+                            notes.append("该审批弹窗没有拒绝反馈输入；只发送了 Esc")
+                    elif approval_action == "approve_session" and meta.get("codex_session_key") in ("a", "p"):
+                        sess.write_input(str(meta["codex_session_key"]))
+                        action_trace = (
+                            f"Codex {meta['codex_prompt']} modal key "
+                            f"{meta['codex_session_key']!r} (this session)"
+                        )
+                    else:
+                        sess.write_input("y")
+                        action_trace = f"Codex {meta['codex_prompt']} modal key 'y' (approve once)"
+                        if approval_action != "approve_once":
+                            # P2-9: any row that is neither a deny nor a usable session grant is
+                            # sent as a plain approval, and the reported action says what was sent.
+                            if approval_action == "approve_session":
+                                notes.append("这个 codex 提示上没有读到「不再询问」选项：本次只允许了一次")
+                            approval_action = "approve_once"
+                    delivered = True
                 elif approval_action in ("deny", "deny_feedback"):
                     # `n` aborts the codex turn. The feedback goes in afterwards as the next message
                     # through the checked submit (below): typed raw with Enter 0.25 s after `n`, it
@@ -16543,9 +16847,34 @@ class HubSessionManager:
             return False, f"busy:{busy}"
         return True, "stable_prompt"
 
+    @staticmethod
+    def _codex_launch_context(session: Any) -> Tuple[str, Dict[str, str], List[str]]:
+        """(cwd, env, profile argv) the session's Codex CLI was launched with.
+
+        `profile_snapshot` carries the resolved env and argv of the spawn (a resume keeps the
+        spawn's `-p/--profile` layer), which is exactly what decides Codex's own config layers.
+        """
+        snapshot = getattr(session, "profile_snapshot", None)
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        env = snapshot.get("env")
+        env = dict(env) if isinstance(env, dict) else {}
+        args = [str(a) for a in (snapshot.get("args") or [])]
+        return str(getattr(session, "cwd", "") or ""), env, args
+
+    @classmethod
+    def _codex_project_trusted(cls, session: Any) -> bool:
+        """Whether Codex's own [projects] table already trusts this session's exact cwd."""
+        cwd, env, args = cls._codex_launch_context(session)
+        try:
+            return bool(is_codex_project_trusted(cwd, env=env, profile_args=args))
+        except Exception:
+            # A malformed snapshot is not evidence of trust; stay on the safe (waiting) side.
+            return False
+
     @classmethod
     def _tui_startup_past_dialogs(cls, screen_text: str, input_line: Optional[str],
-                                  session: Any = None) -> bool:
+                                  session: Any = None, launched_at: Optional[float] = None,
+                                  trust_dismissed: int = 0) -> bool:
         """A live screen proving this launch is past its startup dialogs.
 
         Non-blank, the engine's composer row is located, and no known dialog (folder trust,
@@ -16553,12 +16882,31 @@ class HubSessionManager:
         place of a conversation claim for a resumed session, whose claim predates the new process.
         A composer over a busy indicator still counts: every engine draws its dialogs before the
         composer, and a resumed turn that is already working has nothing left to answer.
+
+        Codex 0.172.0 is the exception: it draws the composer on frame 1 and the folder-trust page
+        several seconds later, so a composer-only screen only proves the dialogs are done when this
+        watcher already answered that page (`trust_dismissed`), the folder is already trusted, or
+        the untrusted-startup grace period has elapsed since launch. A rollout claimed during this
+        launch is the caller's own proof (see `_watch_tui_startup_and_type`), so it never reaches
+        this method.
         """
         if not str(screen_text or "").strip():
             return False
         if cls._tui_blocking_dialog(screen_text, session):
             return False
-        return input_line is not None
+        if input_line is None:
+            return False
+        if session is not None and str(getattr(session, "engine", "") or "").strip().lower() == "codex":
+            if trust_dismissed:
+                # The page already came and this watcher answered it: no later page can appear.
+                return True
+            if cls._codex_project_trusted(session):
+                return True
+            anchor = launched_at
+            if anchor is None:
+                anchor = getattr(session, "spawned_at", None) or getattr(session, "created_at", None)
+            return anchor is not None and (time.time() - float(anchor)) >= CODEX_UNTRUSTED_STARTUP_GRACE_SECONDS
+        return True
 
     @staticmethod
     def _tui_agent_active(screen_text: str) -> bool:
@@ -17783,7 +18131,15 @@ class HubSessionManager:
                 if banner_fallback:
                     ready["banner_fallback"] = True
 
-            if not typed and ready["ready"] and (now - start) >= startup_delay:
+            # P1-1: Codex 0.172.0 draws the composer on frame 1 and its folder-trust page seconds
+            # later. Typing the task into that first frame loses the typeahead and escalates the
+            # page to the parent, so a codex launch injects only once `_tui_startup_past_dialogs`
+            # proves the page is done (this watcher answered it, the folder is trusted, or the
+            # untrusted-startup grace elapsed). Every other engine's clean composer passes there.
+            if (not typed and ready["ready"] and (now - start) >= startup_delay
+                    and (str(getattr(session, "engine", "") or "").strip().lower() != "codex"
+                         or self._tui_startup_past_dialogs(
+                             screen_txt, input_line, session, start, trust_dismissed))):
                 if not self._tui_startup_session_current(session):
                     return
                 prior = None if rejected is None else dict(rejected, retyped=retypes)
@@ -17827,7 +18183,7 @@ class HubSessionManager:
                     )
                 )
                 if claimed_now or self._tui_startup_past_dialogs(
-                        screen_txt, input_line, session):
+                        screen_txt, input_line, session, start, trust_dismissed):
                     return
             if now >= deadline:
                 if not typed:
@@ -18718,6 +19074,34 @@ class HubSessionManager:
                           "prompt_identity": self._codex_mcp_identity(parsed),
                           "native_call_id": getattr(session, "_codex_last_tool_call_id", None)},
             )
+        if kind in _CODEX_OVERLAY_KINDS:
+            # 0.172.0's other approval_overlay.rs questions: sending input to a terminal, extra
+            # permissions, network access, and an MCP server's elicitation. Every row keeps the
+            # action its own shortcut means; `y` approves once and Esc cancels on all of them.
+            # A persisting row is never offered (the same rule as command/edit prompts).
+            overlay_titles = {
+                "write_stdin": "Codex Terminal Input Approval",
+                "permissions": "Codex Permission Approval",
+                "network": "Codex Network Approval",
+                "elicitation": "Codex MCP Server Approval",
+            }
+            opts = [dict(o) for o in parsed.get("options") or [] if o.get("action") != "persist"]
+            if not opts:
+                opts = list(parsed.get("options") or [])
+            lines = [str(parsed.get("header") or "")]
+            lines.extend(str(detail) for detail in parsed.get("details") or [] if str(detail).strip())
+            metadata: Dict[str, Any] = {
+                "codex_prompt": kind,
+                "codex_session_key": str(parsed.get("session_key") or ""),
+                "option_actions": [o["action"] for o in opts],
+            }
+            if kind == "elicitation":
+                metadata["server"] = str(parsed.get("server") or "")
+            return await self.register_pending_interaction(
+                session=session, kind="approval_request", title=overlay_titles[kind],
+                prompt="\n".join(lines), options=[o["label"] for o in opts],
+                source="codex_tui_screen_detector", metadata=metadata,
+            )
         opts = [o for o in parsed.get("options") or [] if o.get("action") != "persist"]
         offered = [o["label"] for o in opts]
         actions = [o["action"] for o in opts]
@@ -18760,16 +19144,19 @@ class HubSessionManager:
     ) -> Dict[str, Any]:
         """The Codex folder-trust page, surfaced to the parent once auto-dismiss gave up.
 
-        Approve/option 1 presses Enter ("Trust and continue"), deny/option 2 presses Esc
-        ("Back to Agent Command Center") -- the page's own `enter continue · esc back` footer.
+        Approve/option 1 presses Enter ("Trust and continue"), deny presses Esc ("Back to Agent
+        Command Center"), and any other option_index moves the list cursor to that row and presses
+        Enter: 0.172.0 adds rows ("Keep current directory", "Open restricted") that a blind Enter
+        on row 1 would silently answer as "trust".
         """
         folder = str(parsed.get("folder") or "")
         lines = ["Codex is asking whether to trust this folder before it accepts any input."]
         if folder:
             lines.append(f"Folder: {folder}")
         lines.append(
-            "approve (or option 1) sends Enter = Trust and continue; deny (or option 2) sends Esc = "
-            "Back to Agent Command Center."
+            "approve (or option 1) sends Enter = Trust and continue; deny sends Esc = Back to "
+            "Agent Command Center; any other option_index moves the list cursor down to that row "
+            "and presses Enter."
         )
         return await self.register_pending_interaction(
             session=session,
@@ -19804,6 +20191,14 @@ class HubSessionManager:
                 continue
             enabled_options.append(entry)
 
+        # P2-2: a hidden model (`visibility: "hide"`) is never in the picker, so it can never be
+        # selected -- but an explicit request or a profile pinned to one still launches it.
+        hidden_request = explicit_model or (str(prof.get('default_model') or '').strip() or None)
+        if hidden_request and all(str(m.get('id')) != hidden_request for m in enabled_options):
+            hidden_option = self._hidden_model_option(eng, hidden_request)
+            if hidden_option is not None:
+                enabled_options.append(hidden_option)
+
         option: Optional[Dict[str, Any]] = None
         if not options:
             if self.engines_catalog.get(eng) is not None and (
@@ -20044,7 +20439,11 @@ class HubSessionManager:
         mcp_settings = {}
         if mcp_config_active(mcp_config):
             check_mcp_arg_conflicts(eng, base_args, work_dir)
-            args.extend(build_mcp_args(eng, mcp_config))
+            # Codex merges -c into its own config tables, so the collision/disable decisions need the
+            # very layers this launch will read: the session env (CODEX_HOME), the resolved cwd (its
+            # .codex/config.toml once trusted) and the profile layer in the argv.
+            args.extend(build_mcp_args(
+                eng, mcp_config, cwd=work_dir, env=resolved_env, profile_args=list(base_args)))
             if eng == 'claude':
                 args, settings_base = merge_claude_settings(
                     args, work_dir, approval_path=claude_overlay_path(mode),
@@ -20056,6 +20455,11 @@ class HubSessionManager:
                 notes.append('本次豆包 MCP 配置将由 Hub 会话级连接池代理提供；连接、认证与工具发现按需执行')
             else:
                 notes.append('本次 MCP 配置已生成；连接、认证和工具发现由 Agent 启动后执行')
+
+        if eng == 'codex':
+            # Codex 0.172.0 attaches a TUI to one shared background app-server unless told not to.
+            # The Hub's session must stay its own process (its env, and its death, are its own).
+            args = _inject_codex_no_daemon(args, command)
 
         return {
             'profile_id': pid,
@@ -20162,6 +20566,10 @@ class HubSessionManager:
             )
         loop = asyncio.get_running_loop()
 
+        # P2-5: the first `codex --help` probe runs in a thread, never on this loop.
+        prof_hint = self.profiles.get((profile_id or "").strip()) or {}
+        if str(prof_hint.get("engine") or "").strip().lower() == "codex":
+            await _warm_codex_no_daemon_probe(str(prof_hint.get("command") or ""))
         launch = self.resolve_launch(profile_id, model=model, thinking_level=thinking_level, cwd=cwd, env=env,
                                      bypass_approvals=bypass_approvals, approval_mode=approval_mode,
                                      extra_args=extra_args, compaction_threshold=compaction_threshold,
