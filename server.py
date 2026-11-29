@@ -1066,13 +1066,17 @@ async def _respond_to_subagent_impl(
             custom_input=custom_input if custom_input is not None else answer,
             request_id=request_id,
         )
-    if not session.wait_handle:
-        wait = await _wait_contract([session_id], turn_ids={session_id: session.turn_id})
-        session.wait_handle = wait["wait_handle"]
-    else:
-        handle = _live_wait_handle(session) or session.wait_handle
+    # A Doubao auto-recovery replaces the session object under the same id while this answer was in
+    # flight, so the handle is read from the LIVE object first; only a session without any handle
+    # gets a new wait contract, and it is written to the live object the caller will poll.
+    live_session = hub.sessions.get(session_id) or session
+    handle = _live_wait_handle(live_session)
+    if handle:
         wait = {"wait_handle": handle, "wait_url": f"{hub_api_base_url()}/api/wait/{handle}"}
-    return {**_control_status(session, accepted=bool(action_result.get("ok", True))), **wait,
+    else:
+        wait = await _wait_contract([session_id], turn_ids={session_id: live_session.turn_id})
+        live_session.wait_handle = wait["wait_handle"]
+    return {**_control_status(live_session, accepted=bool(action_result.get("ok", True))), **wait,
             "response": {key: action_result.get(key) for key in RESPOND_REPLY_KEYS if key in action_result}}
 
 
@@ -1694,22 +1698,31 @@ async def api_telemetry_snapshot():
 
 @app.post("/api/sessions/{session_id}/respond")
 async def api_parent_respond(session_id: str, req: Request):
-    body = await req.json()
+    """Answer a pending request, or deliver ordinary feedback, with the same receipt MCP returns.
+
+    One implementation behind both transports: this delegates to `_respond_to_subagent_impl`, so an
+    HTTP caller gets accepted / session / turn identity, the opaque wait handle and the response
+    echo exactly as `respond_to_subagent` does. ``text`` stays an alias of ``answer`` for old callers.
+    """
     try:
-        session = hub.sessions.get(session_id)
-        if not session:
-            raise ValueError(f"Active session '{session_id}' not found.")
-        answer = body.get("answer", body.get("text"))
-        if answer is not None and not any(body.get(k) is not None for k in ("decision", "option_index", "custom_input")):
-            result = await hub.deliver_parent_message(session_id=session_id, text=answer, request_id=body.get("request_id"))
-        else:
-            result = await hub.respond_to_interaction(
-                session_id=session_id, decision=body.get("decision"), option_index=body.get("option_index"),
-                custom_input=body.get("custom_input", answer), request_id=body.get("request_id"),
-            )
-        return {**_control_status(session), "response": result}
+        body = await req.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="request body must be a JSON object")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="request body must be a JSON object")
+    try:
+        return await _respond_to_subagent_impl(
+            session_id=session_id,
+            answer=body.get("answer", body.get("text")),
+            decision=body.get("decision"),
+            option_index=body.get("option_index"),
+            custom_input=body.get("custom_input"),
+            request_id=body.get("request_id"),
+        )
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        # An unknown session stays a 404 (a delivered Hub answers that way); every other refusal is
+        # the caller's mistake and becomes a 400.
+        raise HTTPException(status_code=404 if session_id not in hub.sessions else 400, detail=str(e))
 
 
 # ---------------------------------------------------------------------------
