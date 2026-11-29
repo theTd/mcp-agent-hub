@@ -22,6 +22,18 @@ WAIT_HANDLE_HINT = (
     "cannot change that; report it instead of retrying), and 3 only after the waiter's own retry budget (default 300 s) "
     "is spent on 5xx, a cut or refused connection, an unreachable hub or a superseded poll. "
     "Do not call wait_for_hub instead. "
+    "Answering in the same command: on such a host, when an ask arrives while any task is still unfinished, prefer the "
+    "ONE-command respond-and-wait path so answering and re-arming happen in a single turn: "
+    f'python "{HUB_WAIT_CLI}" --respond-session <session_id> --request-id <request_id> --decision <approve|approve_session|deny> '
+    "(or --option-index N, --answer TEXT, --custom-input TEXT). For free text or several open asks pass "
+    '--respond-file <json_file> ("-" reads stdin) or --respond-json <json>: one object, a list of objects, or '
+    '{"responses": [...]}, at most 50. It submits the response(s) in order, checks every receipt, and then waits on the '
+    "wait_url that receipt confirmed. state=respond_error (exit 3) means a call failed and the waiter was NOT started: "
+    "read responses before acting, and never blindly resend an ambiguous or unconfirmed entry. "
+    "state=responded_multiple_handles (exit 0) means every answer landed across several handles: start one waiter per "
+    "wait_url in wait_urls. "
+    "MCP respond_to_subagent / respond_to_subagents still answer without waiting: use them on a host with no background "
+    "shell (wait_for_hub afterwards), or when you are not continuing to wait. "
     "Fallback only, for a host with no background shell or async tasks at all: call "
     "wait_for_hub(wait_handle, timeout_seconds=50), shorter if the MCP call itself is capped, repeating on each "
     "state=waiting. "
