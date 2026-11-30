@@ -1,0 +1,211 @@
+import asyncio
+import importlib
+import json
+import os
+from unittest.mock import patch
+
+from fastmcp import Client
+import httpx
+
+from approval_reviewer_backend import ReviewerBackend
+from approval_reviewer_config import serialize_config
+import test_approval_reviewer_integration as fixtures
+from session_manager import HubSessionManager
+
+
+class ReviewerApiTests(fixtures.IntegrationCase):
+    endpoint = "/api/approval-reviewer"
+    key = "fixture-review-key-a1b2"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.enterContext(patch.dict(os.environ, {
+            "HUB_DATA_DIR": str(self.hub.data_dir),
+            "HUB_REVIEWER_API_KEY": "",
+        }))
+        with patch.object(HubSessionManager, "_initial_discovery", lambda _: None):
+            self.server = importlib.import_module("server")
+        self.enterContext(patch.object(self.server, "hub", self.hub))
+        self.enterContext(patch("approval_reviewer_secrets.storage_supported", return_value=True))
+        self.enterContext(patch("approval_reviewer_secrets._dpapi",
+                                side_effect=lambda data, protect: bytes(value ^ 0xA5 for value in data)))
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.server.app), base_url="http://127.0.0.1"
+        ))
+
+    def config_payload(self):
+        return serialize_config(self.hub.approval_reviews.config)
+
+    async def update(self, payload, expected=200):
+        response = await self.client.put(self.endpoint, json=payload)
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json()
+
+    async def test_get_redacts_legacy_headers_and_put_validates_before_mutating(self):
+        doc = json.loads(self.hub.profiles_path.read_text(encoding="utf-8"))
+        legacy = "fixture-static-secret"
+        doc["approval_reviewer"]["backend"]["extra_headers"] = {"X-Private": legacy}
+        self.hub._write_profiles_file(doc)
+        self.hub.load_profiles(discovery={})
+        await asyncio.sleep(0)
+        saved = await self.update({**self.config_payload(), "api_key": self.key})
+        profile_before = self.hub.profiles_path.read_bytes()
+        secret_before = self.hub.reviewer_secrets.path.read_bytes()
+        response = await self.client.get(self.endpoint)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(legacy, response.text)
+        self.assertNotIn(self.key, response.text)
+        self.assertNotIn(self.key.encode(), profile_before)
+        self.assertEqual(saved["config"]["backend"]["extra_headers"], {"X-Private": {"redacted": True}})
+        self.assertEqual(saved["secret_status"]["active_key_source"], "saved")
+        self.assertEqual(json.loads(profile_before)["concurrency"], doc["concurrency"])
+        meta = {entry["engine"]: entry["supported"] for entry in saved["engines_meta"]}
+        self.assertEqual(meta, dict.fromkeys(("omp", "agy", "doubao", "codex", "claude", "kimi"), True))
+        self.assertTrue(all(saved["config"]["engines"].values()))
+        for entry in saved["engines_meta"]:
+            if entry["engine"] in ("claude", "codex"):
+                self.assertIn("approval_mode=ask", entry["reason"])
+
+        for mutation in (
+            {"max_inflight_total": 0, "clear_saved_key": True},
+            {"engines": {"claude": "true"}, "api_key": "replacement"},
+            {"api_key": None, "clear_saved_key": True},
+            {"backend": {**saved["config"]["backend"], "extra_headers": {"X-Private": "raw"}}},
+            {"backend": {**saved["config"]["backend"], "base_url": "https://other.invalid/v1"}},
+        ):
+            await self.update({**self.config_payload(), **mutation}, 400)
+            self.assertEqual(self.hub.profiles_path.read_bytes(), profile_before)
+            self.assertEqual(self.hub.reviewer_secrets.path.read_bytes(), secret_before)
+            self.assertEqual(self.hub.approval_reviews.authority_revision, saved["authority_revision"])
+
+        with patch.object(self.hub, "_write_profiles_file", side_effect=OSError("fixture")):
+            await self.update({**self.config_payload(), "api_key": "replacement"}, 500)
+        self.assertEqual(self.hub.reviewer_secrets.path.read_bytes(), secret_before)
+        self.assertEqual(self.hub.profiles_path.read_bytes(), profile_before)
+        self.assertEqual(self.hub.approval_reviews.authority_revision, saved["authority_revision"])
+
+    async def test_probe_uses_only_saved_endpoint_and_returns_fixed_error_shape(self):
+        saved = await self.update({**self.config_payload(), "api_key": self.key})
+        calls = []
+
+        def upstream(request):
+            calls.append(request)
+            return httpx.Response(401, text=f"arbitrary upstream error with {self.key}")
+
+        self.hub.approval_reviews.backend = ReviewerBackend(
+            secrets=self.hub.reviewer_secrets, transport=httpx.MockTransport(upstream)
+        )
+        expected_fields = {"ok", "latency_ms", "protocol", "model", "error_code"}
+        for field, value in {"base_url": "https://other.invalid", "use_env_proxy": False,
+                             "api_key_env": "OTHER_KEY", "extra_headers": {"X-Fake": "x"}}.items():
+            response = await self.client.post(self.endpoint + "/test", json={field: value})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(set(response.json()), expected_fields)
+            self.assertEqual(response.json()["error_code"], "invalid_request")
+        self.assertEqual(calls, [])
+
+        response = await self.client.post(self.endpoint + "/test", json={})
+        self.assertEqual(set(response.json()), expected_fields)
+        self.assertEqual(response.json()["error_code"], "auth_failed")
+        self.assertNotIn(self.key, response.text)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(str(calls[0].url), saved["config"]["backend"]["base_url"] + "/chat/completions")
+        self.assertEqual(calls[0].headers["Authorization"], "Bearer " + self.key)
+        self.assertEqual(set(json.loads(calls[0].content)), {"model", "messages"})
+
+    async def test_global_engine_and_key_updates_revoke_inflight(self):
+        initial = self.config_payload()
+        for mutation in ({"enabled": False}, {"engines": {"omp": False}},
+                         {"api_key": "second-fixture-key"}, {"clear_saved_key": True}):
+            with self.subTest(mutation=set(mutation)):
+                await self.update({**initial, "api_key": self.key})
+                self.backend.entered.clear()
+                self.backend.release.clear()
+                interaction = await self.omp(call_id="call-" + next(iter(mutation)))
+                await asyncio.wait_for(self.backend.entered.wait(), 2)
+                old = self.hub.approval_reviews.authority_revision
+                changed = await self.update({**initial, **mutation})
+                self.assertGreater(changed["authority_revision"], old)
+                self.assertEqual(interaction["waiting_on"], "parent")
+                self.backend.release.set()
+                await self.finish()
+                self.assertEqual(self.inputs(), [])
+                await self.hub.clear_pending_interaction(self.sess)
+                self.sess._prompt_quiet_until = 0
+                self.sess._open_transcript_tools.clear()
+
+    async def test_engine_switch_and_key_rotation_revoke_each_adapter(self):
+        initial = self.config_payload()
+        for engine in initial["engines"]:
+            for change in ("disable", "rotate"):
+                with self.subTest(engine=engine, change=change):
+                    sess = self.make_session(engine, f"{engine}-{change}")
+                    await self.update({**initial, "api_key": self.key})
+                    self.backend.entered.clear()
+                    self.backend.release.clear()
+                    inter = (await self.omp(session=sess, call_id=sess.session_id) if engine == "omp"
+                             else await getattr(self, engine)(sess))
+                    await asyncio.wait_for(self.backend.entered.wait(), 2)
+                    revision = self.hub.approval_reviews.authority_revision
+                    mutation = ({"engines": {**initial["engines"], engine: False}} if change == "disable"
+                                else {"api_key": "rotated-fixture-key"})
+                    updated = await self.update({**initial, **mutation})
+                    self.assertGreater(updated["authority_revision"], revision)
+                    self.backend.release.set()
+                    await self.finish(sess)
+                    self.assertEqual(inter["waiting_on"], "parent")
+                    self.assertEqual(len(self.approvals(sess)), 1)
+                    self.assertEqual(self.inputs(sess), [])
+
+    async def test_session_reopen_cannot_revive_cancelled_review_and_mcp_controls_same_switch(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        review = self.backend.review
+
+        async def late_verdict(*args):
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            return await review(*args)
+
+        route = f"/api/sessions/{self.sess.session_id}/approval-reviewer"
+        approvals_before = len(self.approvals())
+        with patch.object(self.backend, "review", side_effect=late_verdict):
+            interaction = await self.omp()
+            await asyncio.wait_for(entered.wait(), 2)
+            task = self.hub.approval_reviews.instances[self.sess.session_id].task
+            before = self.hub.approval_reviews.authority_revision
+            response = await self.client.put(route, json={"enabled": False})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["approval_reviewer_status"]["reason"], "not_opted_in")
+            self.assertGreater(self.hub.approval_reviews.authority_revision, before)
+            async with Client(self.server.mcp) as mcp:
+                result = await mcp.call_tool("set_subagent_approval_reviewer", {
+                    "session_id": self.sess.session_id, "enabled": True, "notes": "fixture",
+                })
+            self.assertFalse(result.is_error)
+            self.assertTrue(self.hub.approval_reviewer_status_view(self.sess)["active"])
+            release.set()
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(interaction["waiting_on"], "parent")
+        self.assertEqual(len(self.approvals()), approvals_before + 1)
+
+    async def test_actual_state_and_reasons(self):
+        cfg = self.config_payload()
+        status = self.hub.approval_reviewer_status_view
+        self.assertEqual(status(self.sess), {"requested": True, "active": True, "reason": "active"})
+        for mode, reason in (("bypass", "bypass_mode"), ("auto", "native_auto")):
+            self.sess.profile_snapshot["approval_mode"] = mode
+            self.assertEqual(status(self.sess)["reason"], reason)
+            self.assertFalse(self.hub.approval_reviews.supports(self.sess))
+        self.sess.profile_snapshot["approval_mode"] = "ask"
+        await self.update({**cfg, "engines": {"omp": False}})
+        self.assertEqual(status(self.sess)["reason"], "engine_disabled")
+        await self.update({**cfg, "enabled": False})
+        self.assertEqual(status(self.sess)["reason"], "global_disabled")
+        self.assertEqual(status(self.make_session("claude"))["reason"], "global_disabled")
+        await self.update(cfg)
+        self.hub.approval_reviews.backend = ReviewerBackend(secrets=self.hub.reviewer_secrets)
+        self.assertEqual(status(self.sess)["reason"], "missing_credentials")

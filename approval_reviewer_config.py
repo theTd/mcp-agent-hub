@@ -4,7 +4,10 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 PROTOCOL_PATHS = {"chat_completions": "/chat/completions", "responses": "/responses"}
-ENGINES = frozenset({"omp", "agy", "doubao"})
+SUPPORTED_ENGINES = ("omp", "agy", "doubao", "claude", "codex", "kimi")
+ENGINES = frozenset(SUPPORTED_ENGINES)
+NATIVE_AUTO_ENGINES = frozenset({"claude", "codex"})
+DEFAULT_ENGINES = {engine: True for engine in SUPPORTED_ENGINES}
 
 
 @dataclass(frozen=True)
@@ -20,7 +23,8 @@ class BackendConfig:
     @property
     def protected_env_names(self):
         return frozenset({self.api_key_env.upper(), "HUB_REVIEWER_API_KEY"} | {
-            value["env"].upper() for value in self.extra_headers.values() if isinstance(value, dict)
+            value["env"].upper() for value in self.extra_headers.values()
+            if isinstance(value, dict) and isinstance(value.get("env"), str)
         })
 
     @property
@@ -38,6 +42,7 @@ class BackendConfig:
 @dataclass(frozen=True)
 class ReviewerConfig:
     enabled: bool = False
+    engines: dict = field(default_factory=lambda: dict(DEFAULT_ENGINES))
     backend: BackendConfig = field(default_factory=BackendConfig)
     review_timeout_sec: float = 45
     queue_wait_sec: float = 20
@@ -76,10 +81,48 @@ def normalize_opt_in(raw):
     return asdict(opt)
 
 
-def validate_config(raw):
+def canonical_base_url(value):
+    """The endpoint a saved credential is bound to: scheme, host, port and path only."""
+    url = urlsplit(str(value or "").strip())
+    if url.scheme not in ("http", "https") or not url.hostname:
+        return ""
+    scheme = url.scheme.lower()
+    host = url.hostname.lower()
+    port = url.port
+    default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    netloc = host if port is None or default_port else f"{host}:{port}"
+    if ":" in host:
+        netloc = f"[{host}]" if port is None or default_port else f"[{host}]:{port}"
+    return urlunsplit((scheme, netloc, url.path.rstrip("/"), "", ""))
+
+
+def _validate_engines(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("approval_reviewer.engines must be an object")
+    engines = {}
+    for engine, enabled in raw.items():
+        name = str(engine).strip().lower()
+        if name in engines:
+            raise ValueError("Duplicate approval reviewer engine")
+        if name in ENGINES:
+            if type(enabled) is not bool:
+                raise ValueError(f"approval_reviewer.engines.{name} must be a boolean")
+            engines[name] = enabled
+        else:
+            raise ValueError("Unknown approval reviewer engine")
+    for engine in ("claude", "codex", "kimi"):
+        engines.setdefault(engine, True)
+    for engine in SUPPORTED_ENGINES:
+        engines.setdefault(engine, False)
+    return engines
+
+
+def validate_config(raw, *, strict_headers=False):
+    """Validate the saved section. `strict_headers` is the PUT contract: env references only."""
     fields = dict(_fields(raw, ReviewerConfig))
+    engines = _validate_engines(fields.pop("engines", DEFAULT_ENGINES))
     backend = BackendConfig(**_fields(fields.pop("backend", {}), BackendConfig))
-    cfg = ReviewerConfig(backend=backend, **fields)
+    cfg = ReviewerConfig(engines=engines, backend=backend, **fields)
     if type(cfg.enabled) is not bool or not all((
         _number(cfg.review_timeout_sec, 0.01, 300),
         _number(cfg.queue_wait_sec, 0.01, 300),
@@ -95,25 +138,32 @@ def validate_config(raw):
             or type(backend.use_env_proxy) is not bool
             or not isinstance(backend.extra_headers, dict)):
         raise ValueError("Invalid approval reviewer backend")
-    url = urlsplit(backend.base_url)
     try:
-        url.port
+        url = urlsplit(backend.base_url)
+        port = url.port
     except ValueError:
-        raise ValueError("Invalid approval reviewer endpoint port") from None
+        raise ValueError("Invalid approval reviewer endpoint") from None
     if backend.base_url and (
-        url.scheme not in ("http", "https") or not url.hostname or url.username or url.password
-        or url.query or url.fragment or any(ch.isspace() for ch in backend.base_url)
+        url.scheme not in ("http", "https") or not url.hostname or port == 0
+        or url.username is not None or url.password is not None
+        or any(ch in backend.base_url for ch in ("?", "#", chr(92)))
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in backend.base_url)
     ):
         raise ValueError("Invalid approval reviewer endpoint")
     if cfg.enabled and (not backend.base_url or not backend.model.strip()):
         raise ValueError("Enabled approval reviewer requires an endpoint and model")
+    header_names = set()
     for name, value in backend.extra_headers.items():
         env_value = isinstance(value, dict) and set(value) == {"env"} and isinstance(value["env"], str)
         if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name)
-                or name.lower() in {"authorization", "host", "content-length", "transfer-encoding"}
-                or not (isinstance(value, str) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                or name.lower() in header_names
+                or name.lower() in {"authorization", "host", "content-length", "transfer-encoding",
+                                    "proxy-authorization", "connection", "upgrade"}
+                or not (not strict_headers and isinstance(value, str)
+                        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
                         or env_value and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value["env"]))):
             raise ValueError("Invalid approval reviewer request header")
+        header_names.add(name.lower())
     return cfg
 
 
@@ -124,3 +174,22 @@ def load_config(raw_profiles):
         return validate_config(value)
     except (AttributeError, TypeError, ValueError):
         return ReviewerConfig()
+
+
+def serialize_config(cfg, *, redact_headers=True):
+    """The console's copy: static legacy headers are never echoed, only marked as redacted."""
+    data = asdict(cfg)
+    headers = {}
+    for name, value in cfg.backend.extra_headers.items():
+        headers[name] = {"redacted": True} if redact_headers and isinstance(value, str) else value
+    data["backend"]["extra_headers"] = headers
+    return data
+
+
+def engine_meta(cfg):
+    return [
+        {"engine": engine, "supported": True, "enabled": bool(cfg.engines.get(engine)),
+         **({"reason": "仅显式 approval_mode=ask 生效；默认原生 auto 的升级请求仍交回主 Agent"}
+            if engine in NATIVE_AUTO_ENGINES else {})}
+        for engine in SUPPORTED_ENGINES
+    ]

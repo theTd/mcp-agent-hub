@@ -311,6 +311,7 @@ def _control_status(session, *, accepted=True):
             "high_risk_approval": session.high_risk_approval,
             "approval_source": (session.profile_snapshot or {}).get("approval_source"),
         },
+        "approval_reviewer_status": hub.approval_reviewer_status_view(session),
     }
     if str(getattr(session, "status", "") or "") == "recovering":
         # The Doubao auto-recovery's own counters, so a poll can tell "coming back" from "stuck"
@@ -717,6 +718,39 @@ async def set_subagent_approval_rules(
         "accepted": True,
         "session_id": session_id,
         "rules_applied": result.get("rules_applied", True),
+    }
+    if session is not None:
+        response.update(_control_status(session))
+    return response
+
+
+@mcp.tool()
+async def set_subagent_approval_reviewer(
+    session_id: str,
+    enabled: bool,
+    notes: Optional[str] = None,
+    max_auto_approvals: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Turn the Hub's model approval reviewer on or off for one live session.
+
+    The same three layers decide whether it really reviews: the global switch, this engine's
+    permission, and this session's opt-in. Use ``get_subagent_status_and_trace`` (or the
+    ``approval_reviewer_status`` here) to read the effective state and reason; a checked box on a
+    disabled engine is reported as ``engine_disabled`` instead of silently doing nothing.
+
+    Turning it off cancels any in-flight review immediately and hands that request back to the
+    parent once. Turning it on applies to the next approval request; ``notes`` and
+    ``max_auto_approvals`` are optional and keep their previous values when omitted.
+    """
+    result = await hub.set_session_approval_reviewer(
+        session_id, enabled, notes=notes, max_auto_approvals=max_auto_approvals,
+    )
+    session = hub.sessions.get(session_id)
+    response = {
+        "accepted": True,
+        "session_id": session_id,
+        "approval_reviewer": result.get("approval_reviewer"),
+        "approval_reviewer_status": result.get("approval_reviewer_status"),
     }
     if session is not None:
         response.update(_control_status(session))
@@ -1663,6 +1697,55 @@ async def api_get_session_trace(session_id: str):
 @app.get("/api/sessions/{session_id}/approval-reviews")
 async def api_approval_reviews(session_id: str, limit: int = Query(50, ge=1, le=200)):
     return {"session_id": session_id, "reviews": await hub.db.list_approval_reviews(session_id, limit)}
+
+
+@app.get("/api/approval-reviewer")
+async def api_get_approval_reviewer():
+    return hub.approval_reviewer_payload()
+
+
+@app.put("/api/approval-reviewer")
+async def api_put_approval_reviewer(req: Request):
+    """Validate the whole document first, then commit the key and the profiles file."""
+    body = await _json_object_body(req)
+    if body is None:
+        return bad_request("请求体必须是 JSON 对象。")
+    try:
+        handoffs = hub.save_approval_reviewer_config(body)
+    except ValueError as e:
+        return bad_request(str(e))
+    except RuntimeError:
+        return JSONResponse({"ok": False, "detail": "Could not save approval reviewer settings"}, status_code=500)
+    payload = {**hub.approval_reviewer_payload(), "ok": True}
+    await hub.approval_reviews.publish_revocation(handoffs)
+    return payload
+
+
+@app.post("/api/approval-reviewer/test")
+async def api_test_approval_reviewer(req: Request):
+    """Probe the saved effective configuration; draft overrides are refused, never merged."""
+    body = await _json_object_body(req)
+    if body is None or body:
+        backend = hub.approval_reviews.config.backend
+        return JSONResponse({
+            "ok": False, "latency_ms": 0, "protocol": backend.protocol,
+            "model": backend.model, "error_code": "invalid_request",
+        }, status_code=400)
+    return await hub.approval_reviews.probe()
+
+
+@app.put("/api/sessions/{session_id}/approval-reviewer")
+async def api_set_session_approval_reviewer(session_id: str, req: Request):
+    body = await _json_object_body(req)
+    if body is None:
+        return bad_request("请求体必须是 JSON 对象。")
+    try:
+        return await hub.set_session_approval_reviewer(
+            session_id, body.get("enabled"),
+            notes=body.get("notes"), max_auto_approvals=body.get("max_auto_approvals"),
+        )
+    except ValueError as e:
+        return bad_request(str(e))
 
 
 @app.get("/api/sessions/{session_id}/final")

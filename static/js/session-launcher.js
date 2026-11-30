@@ -16,6 +16,8 @@ let preview = { status: 'idle', data: null, notice: '' };
 let previewSeq = 0;
 let previewTimer = 0;
 let currentLevel = '';
+let reviewerInfo = null;
+const REVIEWER_ENGINES = new Set(['omp', 'agy', 'doubao', 'claude', 'codex', 'kimi']);
 
 export function initSessionLauncher() {
   applyCollapsed(prefs.launcherCollapsed !== false);
@@ -45,7 +47,11 @@ export function initSessionLauncher() {
   $('#cwdInput').addEventListener('input', schedulePreview);
   // The task text is not part of the preview payload, so it only re-checks the capacity note.
   $('#taskInput').addEventListener('input', syncCapacityNote);
-  $('#approvalSelect').addEventListener('change', schedulePreview);
+  $('#approvalSelect').addEventListener('change', () => {
+    renderReviewerField();
+    schedulePreview();
+  });
+  $('#reviewerOptIn').addEventListener('change', syncReviewerDetails);
   $('#extraArgsInput').addEventListener('input', schedulePreview);
   $('#mcpServersInput').addEventListener('input', schedulePreview);
   $('#disabledMcpInput').addEventListener('input', schedulePreview);
@@ -65,12 +71,17 @@ export function initSessionLauncher() {
     renderProfileOptions({ reset: false });
     renderCwdPlaceholder();
   });
+  on('reviewer:changed', (payload) => {
+    reviewerInfo = payload;
+    renderReviewerField();
+  });
   on('hub:connection', (ok) => {
     syncLaunchButton();
     // A lost connection hides the preview line; refresh it once the hub is back.
     if (ok === true) schedulePreview();
   });
 
+  loadReviewerInfo();
   renderCwdHistory();
   renderCwdPlaceholder();
   syncLaunchButton();
@@ -130,6 +141,12 @@ function renderProfileDetails({ reset }) {
   if ($('#strictMcpField').hidden) $('#strictMcpInput').checked = false;
   $('#approvalField').hidden = !['codex', 'omp', 'kimi', 'claude', 'agy', 'doubao'].includes(p.engine);
   if (reset || $('#approvalField').hidden) $('#approvalSelect').value = '';
+  if (reset) {
+    $('#reviewerOptIn').checked = false;
+    $('#reviewerNotes').value = '';
+    $('#reviewerMax').value = '';
+  }
+  renderReviewerField();
   const models = engineModels(p.engine || '');
   // Engines without a model list (pwsh) get no model / thinking rows at all.
   const showModel = models.length > 0;
@@ -480,6 +497,70 @@ function sessionApprovalOverride() {
   return value === '' ? null : value;
 }
 
+async function loadReviewerInfo() {
+  try {
+    reviewerInfo = await hubApi.getApprovalReviewerConfig();
+  } catch {
+    reviewerInfo = null;
+  }
+  renderReviewerField();
+}
+
+function renderReviewerField() {
+  const p = currentProfile();
+  const engine = p.engine || '';
+  const tui = (p.kind || 'tui') === 'tui';
+  const supported = tui && REVIEWER_ENGINES.has(engine);
+  $('#reviewerField').hidden = !supported;
+  if (!supported) {
+    $('#reviewerOptIn').checked = false;
+    syncReviewerDetails();
+    return;
+  }
+  const config = reviewerInfo?.config || {};
+  const secret = reviewerInfo?.secret_status || {};
+  const reasons = [];
+  const mode = sessionApprovalOverride();
+  if (mode === 'bypass' || (mode === null && p.bypass_approvals === true)) {
+    reasons.push('当前为绕过审批模式');
+  } else if (mode !== 'ask' && ['claude', 'codex'].includes(engine)) {
+    $('#reviewerHint').textContent = '当前为原生自动审批（native_auto），升级请求交回主 Agent。请选择 ask 以使用 Hub 审批代理。';
+    syncReviewerDetails();
+    return;
+  }
+  if (!reviewerInfo) reasons.push('审批代理配置尚未加载');
+  else {
+    if (!config.enabled) reasons.push('全局审批代理未开启');
+    if (config.engines?.[engine] !== true) reasons.push(`引擎 ${engine.toUpperCase()} 未获许可`);
+    if (secret.active_key_source === 'none') reasons.push('缺少 API Key');
+    if (!secret.env_key_set && secret.saved_key_unreadable) reasons.push('已保存密钥无法解密');
+    if (!secret.env_key_set && secret.saved_key_endpoint_mismatch) reasons.push('已保存密钥与端点不匹配');
+  }
+  $('#reviewerHint').textContent = reasons.length
+    ? `当前不会生效：${reasons.join('；')}。可在「Profile 与模型 → 审批代理」中检查。`
+    : '当前全局与引擎均已开启、凭据可用；勾选后本会话的「批准一次」请求交给 Hub 模型审批。';
+  syncReviewerDetails();
+}
+
+function syncReviewerDetails() {
+  const checked = !$('#reviewerField').hidden && $('#reviewerOptIn').checked;
+  $('#reviewerNotesField').hidden = !checked;
+  $('#reviewerMaxField').hidden = !checked;
+}
+
+/** The create-session opt-in object; null means "do not send the key at all". */
+function sessionReviewerOptIn() {
+  if ($('#reviewerField').hidden || !$('#reviewerOptIn').checked) return null;
+  const notes = $('#reviewerNotes').value.trim();
+  const rawMax = $('#reviewerMax').value.trim();
+  const max = rawMax === '' ? null : Number(rawMax);
+  return {
+    enabled: true,
+    ...(notes ? { notes } : {}),
+    ...(Number.isFinite(max) ? { max_auto_approvals: max } : {}),
+  };
+}
+
 async function launchSession() {
   const btn = $('#launchBtn');
   if (btn.disabled) return;
@@ -492,6 +573,7 @@ async function launchSession() {
   const task = $('#taskInput').value.trim();
   const cwd = $('#cwdInput').value.trim();
   const env = ($('#envInput')?.value || '').trim();
+  const reviewerOpt = sessionReviewerOptIn();
   setBusy(btn, true);
   try {
     const data = await hubApi.createSession({
@@ -504,11 +586,16 @@ async function launchSession() {
       approval_mode: sessionApprovalOverride(),
       extra_args: sessionExtraArgs(),
       ...sessionMcpConfig(),
+      ...(reviewerOpt ? { approval_reviewer: reviewerOpt } : {}),
     });
     const session = data.session;
     if (!session) throw new Error('服务端没有返回会话信息');
     $('#taskInput').value = '';
     $('#approvalSelect').value = '';
+    $('#reviewerOptIn').checked = false;
+    $('#reviewerNotes').value = '';
+    $('#reviewerMax').value = '';
+    syncReviewerDetails();
     $('#extraArgsInput').value = '';
     resetMcpConfig();
     schedulePreview();

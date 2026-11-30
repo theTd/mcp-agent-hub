@@ -7,7 +7,7 @@ import unittest
 
 from approval_review_payload import POLICY_VERSION, SYSTEM_PROMPT, build_payload, parse_verdict
 from approval_review_policy import check_request, subject_hash
-from approval_reviewer_config import load_config, normalize_opt_in, validate_config
+from approval_reviewer_config import ENGINES, load_config, normalize_opt_in, validate_config
 
 
 class ConfigTests(unittest.TestCase):
@@ -28,6 +28,12 @@ class ConfigTests(unittest.TestCase):
         for value in (0, 1, "false", None, []):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 validate_config({"backend": {"use_env_proxy": value}})
+
+    def test_legacy_engine_map_keeps_choices_and_defaults_new_adapters_on(self):
+        self.assertEqual(validate_config({}).engines, dict.fromkeys(ENGINES, True))
+        upgraded = validate_config({"engines": {"omp": False, "agy": True, "doubao": False, "kimi": False}})
+        self.assertEqual(upgraded.engines, {"omp": False, "agy": True, "doubao": False,
+                                            "claude": True, "codex": True, "kimi": False})
 
 
 class PolicyTests(unittest.TestCase):
@@ -78,6 +84,34 @@ class PolicyTests(unittest.TestCase):
         ):
             with self.subTest(command=command, metadata=meta):
                 self.assertEqual(self.gate(command, **meta).reason, expected)
+
+    def test_binding_requires_exact_source_command_and_native_id(self):
+        for engine, source, tool, command_source, id_key in (
+            ("claude", "claude_permission_hook", "Bash", "hook", "call_id"),
+            ("codex", "codex_tui_screen_detector", "exec_command", "rollout", "call_id"),
+            ("kimi", "kimi_wire_jsonl_interaction_request", "Bash", "wire", "wire_id"),
+        ):
+            command = 'cat "a  b.txt"'
+            field = "cmd" if engine == "codex" else "command"
+            args = {field: command}
+            if engine == "codex":
+                args["workdir"] = str(self.cwd)
+            meta = {"tool": tool, "tool_input_json": args, "command": command,
+                    "command_source": command_source, "command_truncated": False, id_key: "native",
+                    "option_actions": ["approve_once", "deny"], "codex_prompt": "command"}
+            inter = {"source": source, "request_id": "native", "kind": "approval_request",
+                     "options": ["Approve", "Deny"]}
+            for overrides, reason in (
+                ({}, None),
+                ({"command": 'cat "a b.txt"'}, "insufficient_evidence"),
+                ({id_key: "other"}, "insufficient_evidence"),
+                ({"command_source": "display"}, "insufficient_evidence"),
+                ({"command_truncated": True}, "incomplete_command"),
+            ):
+                with self.subTest(engine=engine, changed=overrides):
+                    gate = check_request(engine, {**inter, "metadata": {**meta, **overrides}},
+                                         self.cwd, [], [], lambda _: False)
+                    self.assertEqual(gate.reason, reason)
 
     def test_doubao_allows_only_cards_with_a_unique_one_time_option(self):
         base = {"kind": "approval_request", "title": "Run command", "options": ["Allow once", "Reject"],

@@ -9,8 +9,11 @@ from typing import Protocol
 
 from approval_review_payload import POLICY_VERSION, Verdict, build_payload, parse_verdict
 from approval_review_policy import check_request, subject_hash
-from approval_reviewer_backend import BackendError, BackendTimeout, ReviewerBackend
-from approval_reviewer_config import ENGINES, ReviewerConfig
+from approval_reviewer_backend import (
+    BackendAuthError, BackendConnectionError, BackendError, BackendTimeout, MissingCredential,
+    ReviewerBackend, redact_text,
+)
+from approval_reviewer_config import ENGINES, NATIVE_AUTO_ENGINES, ReviewerConfig
 from hub_persistence import PersistenceUnavailable
 
 COOLDOWN_SEC = 60
@@ -27,11 +30,13 @@ class ReviewRequestSnapshot:
     subject_hash: str
     version: int
     generation: str
+    authority_revision: int = 0
 
 
 @dataclass
 class ReviewerInstance:
     session_obj_id: int
+    authority_revision: int = 0
     generation: str = field(default_factory=lambda: secrets.token_hex(8))
     config: ReviewerConfig = field(default_factory=ReviewerConfig)
     task: asyncio.Task | None = None
@@ -51,34 +56,71 @@ class ReviewHost(Protocol):
     async def review_stable_screen(self, snapshot: ReviewRequestSnapshot) -> bool: ...
     async def review_approve_once(self, snapshot: ReviewRequestSnapshot, review_id: str, recheck) -> str: ...
     async def review_escalate(self, snapshot: ReviewRequestSnapshot, review: dict): ...
+    def review_cancel_pending(self, session_id: str, reason_code: str): ...
+    async def review_publish_pending(self, session, interaction): ...
     async def review_event(self, session_id: str, event_type: str, data: dict): ...
     async def review_save(self, row: dict, *, durable: bool = False): ...
     async def record_answer(self, session_id: str, snapshot: ReviewRequestSnapshot, review_id: str): ...
     async def review_history(self, session_id: str): ...
 
 
+def _snapshot_approval_mode(engine, snapshot):
+    """Fallback for a standalone coordinator; the Hub passes resolve_session_approval instead."""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    mode = snapshot.get("approval_mode")
+    if mode in ("auto", "ask", "bypass"):
+        return mode
+    if snapshot.get("bypass_approvals") is True:
+        return "bypass"
+    return "auto" if engine in NATIVE_AUTO_ENGINES else "ask"
+
+
 class ApprovalReviewCoordinator:
-    def __init__(self, host: ReviewHost, backend=None):
+    def __init__(self, host: ReviewHost, backend=None, secrets=None, resolve_approval=None):
         self.host = host
-        self.backend = backend if backend is not None else ReviewerBackend()
+        self.secrets = secrets if secrets is not None else getattr(backend, "secrets", None)
+        self.backend = backend if backend is not None else ReviewerBackend(secrets=self.secrets)
+        self._resolve_approval = resolve_approval or _snapshot_approval_mode
         self.config = ReviewerConfig()
         self.instances = {}
+        self.authority_revision = 0
+        self._global_revision = 0
         self._inflight = 0
         self._capacity = asyncio.Event()
         self._background = set()
         self._finalizing = set()
 
-    def _launch(self, coro):
-        task = asyncio.create_task(coro)
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
-        return task
+    def bump_authority(self):
+        self.authority_revision += 1
+        return self.authority_revision
+
+    def _approval_mode(self, session):
+        snapshot = session.profile_snapshot if isinstance(session.profile_snapshot, dict) else {}
+        try:
+            return self._resolve_approval(session.engine, snapshot)
+        except (TypeError, ValueError):
+            return None
+
+    def credentials_available(self):
+        credential = getattr(self.backend, "credential", None)
+        if credential is None:
+            return True
+        try:
+            key, _ = credential(self.config.backend)
+        except Exception:
+            return False
+        return bool(key)
 
     def supports(self, session):
-        profile = session.profile_snapshot
+        profile = session.profile_snapshot if isinstance(session.profile_snapshot, dict) else {}
+        opt = profile.get("approval_reviewer") or {}
         return (self.config.enabled and session.engine in ENGINES and session.kind == "tui"
-                and (profile.get("approval_reviewer") or {}).get("enabled") is True
-                and profile.get("approval_mode") != "bypass" and not profile.get("bypass_approvals"))
+                and getattr(session, "ended_at", None) is None
+                and not getattr(session, "terminated_by_user", False)
+                and self.config.engines.get(session.engine) is True
+                and isinstance(opt, dict) and opt.get("enabled") is True
+                and self._approval_mode(session) == "ask"
+                and self.credentials_available())
 
     def start(self, session, interaction, request_ids):
         """Check ownership and create the single flight in one event-loop step."""
@@ -93,6 +135,7 @@ class ApprovalReviewCoordinator:
             instance = ReviewerInstance(id(session))
             self.instances[session.session_id] = instance
         self.cancel(session.session_id)
+        instance.authority_revision = self.authority_revision
         instance.config = self.config
         if instance.turn_id != session.turn_id:
             instance.turn_id = session.turn_id
@@ -100,13 +143,19 @@ class ApprovalReviewCoordinator:
         snapshot = ReviewRequestSnapshot(
             session.session_id, id(session), session.turn_id, interaction["request_id"],
             frozenset(request_ids), subject_hash(session.engine, session.cwd, interaction["metadata"]),
-            interaction.get("review_version", 0), instance.generation,
+            interaction.get("review_version", 0), instance.generation, self.authority_revision,
         )
         interaction["waiting_on"] = "reviewer"
         review_id = "rv_" + secrets.token_hex(12)
         instance.review_id = review_id
         instance.task = self._launch(self._run(instance, snapshot, review_id, created))
         return True
+
+    def _launch(self, coro):
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
 
     def cancel(self, session_id):
         instance = self.instances.get(session_id)
@@ -123,6 +172,67 @@ class ApprovalReviewCoordinator:
             del self.instances[session_id]
             self._launch(self._event(session_id, "approval_reviewer_retired"))
 
+    def invalidate(self, session_ids=None, reason_code="stale"):
+        """Invalidate affected flights and transfer ownership before yielding to the event loop."""
+        self.bump_authority()
+        if session_ids is None:
+            self._global_revision = self.authority_revision
+            lister = getattr(self.host, "review_reviewer_sessions", None)
+            targets = list(lister()) if lister is not None else list(self.instances)
+        else:
+            targets = [str(session_id) for session_id in session_ids]
+        for session_id in targets:
+            instance = self.instances.get(session_id)
+            if instance is not None:
+                instance.authority_revision = self.authority_revision
+            self.cancel(session_id)
+        return [handoff for sid in targets
+                if (handoff := self.host.review_cancel_pending(sid, reason_code)) is not None]
+
+    async def publish_revocation(self, handoffs):
+        for session, interaction in handoffs:
+            await self.host.review_publish_pending(session, interaction)
+
+    async def revoke(self, session_ids=None, reason_code="stale"):
+        await self.publish_revocation(self.invalidate(session_ids, reason_code))
+
+    async def probe(self):
+        """One zero-tool request with the saved, effective configuration only."""
+        cfg = self.config
+        result = {"ok": False, "latency_ms": 0, "protocol": cfg.backend.protocol,
+                  "model": cfg.backend.model, "error_code": "not_configured"}
+        if not cfg.backend.base_url or not cfg.backend.model.strip():
+            return result
+        probe = getattr(self.backend, "probe", None)
+        if probe is None:
+            return {**result, "error_code": "unsupported"}
+        timeout = min(float(cfg.review_timeout_sec), 20.0)
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(timeout):
+                await probe(cfg.backend, timeout)
+        except MissingCredential:
+            error = "missing_credentials"
+        except BackendAuthError:
+            error = "auth_failed"
+        except BackendTimeout:
+            error = "timeout"
+        except BackendConnectionError:
+            error = "connection_failed"
+        except asyncio.TimeoutError:
+            error = "timeout"
+        except Exception:
+            error = "upstream_error"
+        else:
+            error = "ok"
+        return {"ok": error == "ok", "latency_ms": int((time.monotonic() - started) * 1000),
+                "protocol": cfg.backend.protocol, "model": cfg.backend.model, "error_code": error}
+
+    def _authority_ok(self, snapshot):
+        instance = self.instances.get(snapshot.session_id)
+        return (instance is not None and instance.authority_revision == snapshot.authority_revision
+                and self._global_revision <= snapshot.authority_revision)
+
     async def close(self):
         for session_id in list(self.instances):
             self.retire(session_id)
@@ -138,7 +248,7 @@ class ApprovalReviewCoordinator:
     def owns(self, snapshot):
         instance = self.instances.get(snapshot.session_id)
         return bool(instance and instance.generation == snapshot.generation
-                    and instance.task is asyncio.current_task())
+                    and instance.task is asyncio.current_task() and self._authority_ok(snapshot))
 
     async def _event(self, session_id, event_type, **data):
         try:
@@ -181,9 +291,12 @@ class ApprovalReviewCoordinator:
                 await self._event(sid, "approval_reviewer_created", generation=snapshot.generation)
             await self.host.review_save(row)
             await self._event(sid, "approval_review_queued", review_id=review_id)
+            if not self._authority_ok(snapshot):
+                await self._escalate(instance, snapshot, row, Verdict("escalate", "stale"))
+                return
             reviewed_gate = await self._gate(snapshot)
             verdict = await self._evaluate(instance, snapshot, row, reviewed_gate)
-            if not self.host.review_target(snapshot):
+            if not self.host.review_target(snapshot) or not self._authority_ok(snapshot):
                 verdict = Verdict("escalate", "stale")
             if verdict.decision == "approve_once":
                 verdict = await self._approve(instance, snapshot, row, verdict, reviewed_gate)
@@ -216,7 +329,7 @@ class ApprovalReviewCoordinator:
 
     async def _evaluate(self, instance, snapshot, row, gate):
         target = self.host.review_target(snapshot)
-        if target is None or gate is None:
+        if target is None or gate is None or not self._authority_ok(snapshot):
             return Verdict("escalate", "stale")
         row["risk_tags_json"] = json.dumps(gate.risk_tags)
         if gate.reason:
@@ -238,7 +351,7 @@ class ApprovalReviewCoordinator:
         if used >= cap:
             return Verdict("escalate", "quota")
         same = [item for item in repeats if item["subject_hash"] == snapshot.subject_hash]
-        if session.engine == "doubao" and any(item["executed_state"] != "confirmed" for item in same):
+        if any(item["executed_state"] != "confirmed" for item in same):
             return Verdict("escalate", "unconfirmed_repeat")
         if sum(time.time() - (item["decided_at"] or 0) <= WINDOW_SEC for item in same) >= 3:
             return Verdict("escalate", "loop")
@@ -262,11 +375,14 @@ class ApprovalReviewCoordinator:
         except asyncio.TimeoutError:
             return Verdict("escalate", "queue_timeout")
         try:
-            if self.config != config or not self.host.review_target(snapshot):
+            if (self.config != config or not self.host.review_target(snapshot)
+                    or not self._authority_ok(snapshot)):
                 return Verdict("escalate", "stale")
             row["state"] = "reviewing"
             await self.host.review_save(row)
             await self._event(snapshot.session_id, "approval_review_started", review_id=row["review_id"])
+            if not self.host.review_target(snapshot) or not self._authority_ok(snapshot):
+                return Verdict("escalate", "stale")
             return await self._call_model(instance, snapshot, row, inter, context, gate, used, cap)
         finally:
             self._inflight -= 1
@@ -288,14 +404,19 @@ class ApprovalReviewCoordinator:
         config = instance.config
         started = time.monotonic()
         try:
-            text = await asyncio.wait_for(
-                self.backend.review(config.backend, payload, config.review_timeout_sec),
-                config.review_timeout_sec,
-            )
+            async with asyncio.timeout(config.review_timeout_sec):
+                text = await self.backend.review(config.backend, payload, config.review_timeout_sec)
+            if not self._authority_ok(snapshot) or not self.host.review_target(snapshot):
+                return Verdict("escalate", "stale")
             verdict = parse_verdict(text, nonce, snapshot.subject_hash, config.min_confidence)
-            verdict = replace(verdict, summary=ReviewerBackend.redact(config.backend, verdict.summary))
+            redact = getattr(self.backend, "redact", None)
+            summary = (redact(config.backend, verdict.summary) if redact is not None
+                       else redact_text(config.backend, verdict.summary, self.secrets))
+            verdict = replace(verdict, summary=summary)
         except (asyncio.TimeoutError, BackendTimeout):
             verdict = await self._failure(instance, snapshot, "review_timeout")
+        except MissingCredential:
+            verdict = Verdict("escalate", "missing_credentials")
         except BackendError:
             verdict = await self._failure(instance, snapshot, "backend_error")
         except (ValueError, TypeError, RecursionError):
@@ -307,6 +428,8 @@ class ApprovalReviewCoordinator:
                 instance.failures.clear()
                 await self._event(snapshot.session_id, "approval_reviewer_recovered")
         row["latency_ms"] = int((time.monotonic() - started) * 1000)
+        if not self._authority_ok(snapshot):
+            return Verdict("escalate", "stale")
         return verdict
 
     async def _failure(self, instance, snapshot, reason):
@@ -331,6 +454,7 @@ class ApprovalReviewCoordinator:
             gate = await self._gate(snapshot)
             target = self.host.review_target(snapshot)
             return bool(target and self.config == instance.config and self.supports(target[0])
+                        and self._authority_ok(snapshot)
                         and gate == reviewed_gate and not gate.reason)
 
         self._decide(row, verdict)

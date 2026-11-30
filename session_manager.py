@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import datetime
 import fnmatch
 import functools
@@ -24,8 +25,14 @@ from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedT
 
 from approval_review_coordinator import ApprovalReviewCoordinator
 from approval_review_host import HubApprovalReviewHost
-from approval_review_policy import contains_invisible_characters
-from approval_reviewer_config import BackendConfig, load_config as load_approval_reviewer_config, normalize_opt_in
+from approval_review_policy import REVIEW_SHELL_TOOLS, contains_invisible_characters
+from approval_reviewer_config import (
+    BackendConfig, ENGINES, NATIVE_AUTO_ENGINES, canonical_base_url, engine_meta,
+    load_config as load_approval_reviewer_config, normalize_opt_in, serialize_config, validate_config,
+)
+from approval_reviewer_secrets import (
+    SecretStorageError, SecretStorageUnsupported, ReviewerSecretStore,
+)
 from concurrency_policy import (
     CapacityError,
     ConcurrencyConfig,
@@ -1652,7 +1659,6 @@ OMP_APPROVAL_LOG_ENV = "HUB_OMP_APPROVAL_LOG"
 CLAUDE_APPROVAL_SETTINGS_NAME = "claude-approval.json"
 CLAUDE_AUTO_SETTINGS_NAME = "claude-auto-approval.json"
 APPROVAL_MODES = ("auto", "ask", "bypass")
-NATIVE_AUTO_APPROVAL_ENGINES = ("codex", "claude")
 # D5: agy's `--mode auto` falls back to `default` at launch (its check runs before sign-in ends);
 # `--settings` (this session only, never saved) applies agentMode after sign-in, before turn one.
 AGY_SESSION_SETTINGS: Dict[str, Any] = {"agentMode": "auto"}
@@ -1964,7 +1970,7 @@ def resolve_session_approval(engine: str, profile: Dict[str, Any], override: Opt
         requested, source = ("bypass" if override else "auto"), "session"
     else:
         requested, source = ("bypass" if profile_bypasses_approvals(profile) else "auto"), "profile"
-    mode = "ask" if requested == "auto" and engine not in NATIVE_AUTO_APPROVAL_ENGINES else requested
+    mode = "ask" if requested == "auto" and engine not in NATIVE_AUTO_ENGINES else requested
     return {
         "approval_mode": mode,
         "approval_mode_override": mode_override,
@@ -2252,25 +2258,24 @@ def screen_command_clipped(command: str) -> bool:
     return "…" in str(command or "")
 
 
-def _without_whitespace(text: Any) -> str:
-    return "".join(str(text or "").split())
-
-
 def tool_call_for_approval_box(
     tool: str, screen_command: str, calls: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
     """The open transcript tool call an approval box asks about, or None.
 
-    The box's command up to its first `…` must start the call's full command; whitespace is
-    ignored because the box wraps lines and the parser joins them. A box without a command (edit /
-    write boxes show `File:` rows) fits every call of its tool; a call of another tool never fits.
+    A clipped preview can recover the call for display. Match its rendered line breaks while
+    preserving spaces inside each line. An unclipped command has to match exactly. A box without
+    a command (edit / write boxes show `File:` rows) fits every call of its tool.
     When the box fits calls with different commands, it is unclear which one asks: None.
     """
-    prefix = _without_whitespace(str(screen_command or "").split("…", 1)[0]).removesuffix("[")
+    screen = str(screen_command or "").strip()
+    clipped = screen_command_clipped(screen)
+    prefix = screen.split("…", 1)[0].removesuffix("[").rstrip()
     fits = [
         call for call in calls
         if not (tool and call.get("tool_name") and str(call.get("tool_name")) != tool)
-        and (not prefix or _without_whitespace(call.get("command")).startswith(prefix))
+        and (not prefix or (" ".join(str(call.get("command") or "").strip().splitlines()).startswith(prefix) if clipped
+                            else str(call.get("command") or "").strip() == screen))
     ]
     if not fits or len({str(call.get("command") or "") for call in fits}) > 1:
         return None
@@ -2280,7 +2285,7 @@ def tool_call_for_approval_box(
 def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> Optional[str]:
     """The full command from agy's transcript when exactly one open call is this prompt's.
 
-    The screen text that is not cut must equal the call's command with whitespace ignored; a cut
+    The screen text that is not cut must equal the call's command; a cut
     copy must start exactly one open call. Two open calls of one planner response that both fit
     means the record cannot say which one asks, so the screen copy stays.
     """
@@ -2292,14 +2297,12 @@ def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> 
         if isinstance(call, dict) and str(call.get("command") or "").strip()
     ]
     if not screen_command_clipped(screen):
-        wanted = _without_whitespace(screen)
-        exact = [command for command in commands if _without_whitespace(command) == wanted]
-        return exact[0] if len({_without_whitespace(c) for c in exact}) == 1 else None
-    prefix = _without_whitespace(screen.split("…", 1)[0]).removesuffix("[")
+        return screen if commands.count(screen) == 1 else None
+    prefix = screen.split("…", 1)[0].removesuffix("[").rstrip()
     if not prefix:
         return None
-    fits = [command for command in commands if _without_whitespace(command).startswith(prefix)]
-    return fits[0] if len({_without_whitespace(c) for c in fits}) == 1 else None
+    fits = [command for command in commands if command.startswith(prefix)]
+    return fits[0] if len(fits) == 1 else None
 
 
 def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
@@ -2379,13 +2382,13 @@ _PROMPT_FIELD_PREFIXES = (
 )
 
 
-def _dollar_command(lines: List[str]) -> str:
-    """The command of the first `$ <command>` line, with its wrapped continuation lines joined.
+def _dollar_command_rows(lines: List[str]) -> List[str]:
+    """The command rows starting at the first `$ <command>` line.
 
     A long command wraps on screen (live check 2026-11-07: codex cut `Remove-Item … -LiteralPath`
     from its target on the next line); the continuation runs up to a blank line, the first numbered
-    option, or the prompt's next field. The TUIs wrap at word boundaries, so the pieces are joined
-    with one space.
+    option, or the prompt's next field. Display callers may join the rows. Reviewers can reject
+    any command whose original spacing cannot be verified from a single row.
     """
     parts: List[str] = []
     for raw in lines:
@@ -2397,7 +2400,11 @@ def _dollar_command(lines: List[str]) -> str:
         if not s or _OPTION_LINE_RE.match(s) or s.startswith(_PROMPT_FIELD_PREFIXES):
             break
         parts.append(s)
-    return " ".join(p for p in parts if p).strip()
+    return parts
+
+
+def _dollar_command(lines: List[str]) -> str:
+    return " ".join(_dollar_command_rows(lines)).strip()
 
 
 _CODEX_SHORTCUT_RE = re.compile(r"\(([A-Za-z]+)\)\s*$")
@@ -2561,8 +2568,17 @@ def parse_codex_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         if s.startswith("Destination:"):
             destination = s.split(":", 1)[1].strip()
     reason = " ".join(p for p in reason_parts if p).strip()
-    command = _dollar_command(lines[head + 1:])
+    command_rows = _dollar_command_rows(lines[head + 1:])
+    command = " ".join(command_rows)
     return {"prompt_kind": kind, "reason": reason, "command": command,
+            "screen_command_clipped": len(command_rows) != 1 or screen_command_clipped(command),
+            "review_modal": (
+                lines[head].strip().strip("│┃║").strip() == "Would you like to run the following command?"
+                and any(_CODEX_APPROVAL_FOOTER_RE.search(row) for row in lines[head + 1:])
+                and sum(row.strip().startswith("$ ") for row in lines[head + 1:]) == 1
+                and sum(bool(_OPTION_LINE_RE.fullmatch(row)) and row.lstrip().startswith(("›", "❯", ">"))
+                        for row in lines[head + 1:]) == 1
+            ),
             "destination": destination, "options": opts, "session_key": session_key}
 
 
@@ -2667,6 +2683,40 @@ def kimi_panel_command(screen: str) -> str:
     return _dollar_command(str(screen or "").splitlines())
 
 
+KIMI_APPROVAL_LABELS = ("Approve once", "Approve for this session", "Reject", "Reject with feedback")
+KIMI_APPROVAL_ACTIONS = ("approve_once", "approve_session", "deny", "deny_feedback")
+
+
+def parse_kimi_reviewer_panel(screen: str) -> Optional[Dict[str, Any]]:
+    # The focused dock draws both rules, a shell header, actual numbered rows and a key hint.
+    # Its unfocused preview and its feedback editor have different footers.
+    lines = screen.splitlines()
+    rules = [i for i, line in enumerate(lines) if re.fullmatch(r"─{10,}", line.strip())]
+    if len(rules) < 2:
+        return None
+    body = lines[rules[-2] + 1:rules[-1]]
+    header = re.fullmatch(r"\s*▶ (?:Run this command\?|Approve (Shell|PowerShell)\?)(?: {2,}.*)?",
+                          body[0], re.IGNORECASE) if body else None
+    if (not header or not any(re.fullmatch(r"↑/↓ select · 1/2/3/4 choose · ↵ confirm(?: · .*)?", row.strip())
+                       for row in body)):
+        return None
+    rows = [(i, match) for i, line in enumerate(body) if (match := _OPTION_LINE_RE.fullmatch(line))]
+    if [(m[1], m[2]) for _, m in rows] != list(zip("1234", KIMI_APPROVAL_LABELS)):
+        return None
+    if sum(body[i].lstrip().startswith("▶ ") for i, _ in rows) != 1:
+        return None
+    command_rows = body[1:rows[0][0]]
+    commands = [(i, row.strip()[2:]) for i, row in enumerate(command_rows) if row.strip().startswith("$ ")]
+    if len(commands) != 1:
+        return None
+    i, command = commands[0]
+    # The renderer indents wrapped command continuations under the dollar prefix.
+    if any(row.strip() and (row.startswith("    ") or row.strip().startswith("· "))
+           for row in command_rows[i + 1:]):
+        return None
+    return {"command": command, "header": body[0].strip(), "tool": header[1] or "Bash", "key": "1"}
+
+
 _CLAUDE_APPROVAL_HEADERS = (
     "Do you want to proceed?",
     "Do you want to make this edit",
@@ -2733,6 +2783,7 @@ def parse_claude_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
             else:
                 o["action"] = act
 
+    screen_options = [dict(option) for option in opts]
     # N1: tolerate partially rendered / clipped option lists when the header is already visible
     # (e.g. a 6-line wrapped option 2 pushes `3. No` onto the footer row on a 36-row terminal, or
     # cursor redraws overwrite `1. Yes` leaving only `2. No`).
@@ -2810,12 +2861,14 @@ def parse_claude_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         "header": header,
         "reason": reason,
         "command": command,
+        "screen_options": screen_options,
+        "screen_command_clipped": command not in {line for section in sections for line in section}
+                                  and _dollar_command_rows(region) != [command],
+        "shell_title": next((ln.strip().strip("│┃║").strip().lower() for ln in region
+                             if ln.strip().strip("│┃║").strip().lower()
+                             in ("bash command", "powershell command", "command")), ""),
         "options": opts,
     }
-
-
-def _collapsed(text: str) -> str:
-    return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
 def _one_line(text: Optional[str]) -> str:
@@ -3969,6 +4022,20 @@ class AgentSession:
             self.engine or snap.get("engine"), snap.get(BYPASS_APPROVALS_KEY) is True
         )
 
+    def reviewer_status(self) -> Dict[str, Any]:
+        """What the session's opt-in really means right now, not merely that it was requested."""
+        provider = getattr(self, "_reviewer_status_fn", None)
+        if provider is not None:
+            try:
+                return provider(self)
+            except Exception:
+                pass
+        snapshot = self.profile_snapshot if isinstance(self.profile_snapshot, dict) else {}
+        opt = snapshot.get("approval_reviewer") or {}
+        requested = isinstance(opt, dict) and opt.get("enabled") is True
+        return {"requested": requested, "active": False,
+                "reason": "global_disabled" if requested else "not_opted_in"}
+
     @property
     def launch_source(self) -> str:
         # Stored with the resolved launch so archive/resume keeps notification ownership.
@@ -3986,6 +4053,7 @@ class AgentSession:
             "completed", "exited", "crashed", "terminated", "interrupted", RECOVERING_STATUS
         ):
             self.status = "exited"
+        reviewer_status = self.reviewer_status()
         return {
             "session_id": self.session_id,
             "turn_id": self.turn_id,
@@ -4030,7 +4098,8 @@ class AgentSession:
             # for this launch, null = the engine has no hub approval (pwsh).
             "high_risk_approval": self.high_risk_approval,
             **resolve_session_approval_fields(self.profile_snapshot),
-            "approval_reviewer_enabled": bool((self.profile_snapshot.get("approval_reviewer") or {}).get("enabled")),
+            "approval_reviewer_enabled": reviewer_status["requested"],
+            "approval_reviewer_status": reviewer_status,
             "transcript_path": str(self.transcript_path) if self.transcript_path else "",
             "end_reason": self.end_reason,
             "archived_at": self.archived_at,
@@ -4138,6 +4207,9 @@ class QueuedLaunch:
         # empty group is a bucket too), so it is the honest "of N" in the activity line.
         position = view["position"]
         activity = f"排队中（第 {position} 位，共 {view['engine_queued']} 个）"
+        reviewer_status = hub._approval_reviewer_status(
+            self.engine, self.kind, self.profile_snapshot, available=False
+        )
         return {
             "session_id": self.session_id,
             "turn_id": self.turn_id,
@@ -4176,6 +4248,8 @@ class QueuedLaunch:
             "context_window": None,
             "high_risk_approval": self.high_risk_approval,
             **resolve_session_approval_fields(self.profile_snapshot),
+            "approval_reviewer_enabled": reviewer_status["requested"],
+            "approval_reviewer_status": reviewer_status,
             "transcript_path": "",
             "end_reason": None,
             "archived_at": None,
@@ -4191,6 +4265,14 @@ class QueuedLaunch:
             "spawned_by": self.spawned_by,
             "text": "",
         }
+
+
+def _serialize_profile_write(method):
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._profiles_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class HubSessionManager:
@@ -4215,13 +4297,20 @@ class HubSessionManager:
         self._mcp_bridge_secret: Optional[bytes] = None
 
         self.db = HubPersistence(self.data_dir / "hub_state.db")
+        self.reviewer_secrets = ReviewerSecretStore(self.data_dir)
+        self._profiles_lock = threading.RLock()
+        self._desired_reviewer_config = None
         self.review_host = HubApprovalReviewHost(
             self, parsers={"omp": parse_omp_approval_prompt, "agy": parse_agy_approval_prompt,
-                           "doubao": parse_doubao_prompt},
+                           "doubao": parse_doubao_prompt, "claude": parse_claude_approval_prompt,
+                           "codex": parse_codex_approval_prompt, "kimi": parse_kimi_reviewer_panel},
             clipped=screen_command_clipped,
             key_guards={"omp": OMP_PROMPT_KEY_GUARD_SEC, "doubao": DOUBAO_PROMPT_KEY_GUARD_SEC},
         )
-        self.approval_reviews = ApprovalReviewCoordinator(self.review_host)
+        self.approval_reviews = ApprovalReviewCoordinator(
+            self.review_host, secrets=self.reviewer_secrets,
+            resolve_approval=self._reviewer_approval_mode,
+        )
         self.wait_inbox = WaitInbox(self.data_dir / "wait_inbox.db")
         self._loop = None
         # §5.3/§6.6: one Core for the hub's lifetime, created by `start()`.
@@ -6175,13 +6264,14 @@ class HubSessionManager:
         """
         if discovery is None:
             discovery = self.model_discovery.discover_all(force_refresh=refresh_discovery)
-        self._cached_discovery = discovery or {"engines": {}}
-        data = self._read_profiles_for_load()
-        if data is None:
-            # Q6: the file is held by another program; keep the profiles already in memory instead of
-            # replacing them with {} (the console must never show an empty list because of a lock).
-            return
-        self._apply_profile_data(data, self._cached_discovery)
+        with self._profiles_lock:
+            self._cached_discovery = discovery or {"engines": {}}
+            data = self._read_profiles_for_load()
+            if data is None:
+                # Q6: the file is held by another program; keep the profiles already in memory instead of
+                # replacing them with {} (the console must never show an empty list because of a lock).
+                return
+            self._apply_profile_data(data, self._cached_discovery)
 
     def _read_profiles_for_load(self) -> Optional[Dict[str, Any]]:
         """Reads the profile file for the console; None means "locked, keep what is in memory"."""
@@ -6430,7 +6520,13 @@ class HubSessionManager:
         # Concurrency limits live in the same file. A broken section costs only the limits: the
         # normalizer never raises, it drops what it cannot read and keeps the rest.
         self.concurrency_config = normalize_concurrency_config(data.get("concurrency"))
-        self.approval_reviews.config = load_approval_reviewer_config(data)
+        reviewer_config = load_approval_reviewer_config(data)
+        if reviewer_config != self._desired_reviewer_config:
+            self._desired_reviewer_config = reviewer_config
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._apply_reviewer_config, reviewer_config)
+            else:
+                self.approval_reviews.config = reviewer_config
 
         file_profiles = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
         deleted_ids = {str(x) for x in (data.get("deleted_profiles") or [])}
@@ -6871,6 +6967,7 @@ class HubSessionManager:
         seen = [l for l in order if l in levels]
         return seen + [l for l in levels if l not in seen]
 
+    @_serialize_profile_write
     def set_engine_enabled(self, engine: str, enabled: bool, *,
                            _defer_queue_ops: bool = False) -> Dict[str, Any]:
         """Persists `engine_policies.<engine>.enabled`; model policy (disabled_models, notes) is untouched.
@@ -6923,6 +7020,7 @@ class HubSessionManager:
             policies[eng] = eng_pol
         return eng_pol
 
+    @_serialize_profile_write
     def toggle_engine_model(
         self,
         engine: str,
@@ -7028,6 +7126,7 @@ class HubSessionManager:
         write_targets = list(dict.fromkeys(write_targets))
         return options, write_targets
 
+    @_serialize_profile_write
     def toggle_engine_model_group(self, engine: str, group: str, enabled: bool, *,
                                   _defer_queue_ops: bool = False) -> Dict[str, Any]:
         """Enable or disable a whole aggregator group (`google`, `ollama-cloud`, ...) in one write.
@@ -7095,6 +7194,7 @@ class HubSessionManager:
             "engine_info": self.engines_catalog.get(eng),
         }
 
+    @_serialize_profile_write
     def toggle_engine_models_batch(self, engine: str, models: List[str], enabled: bool) -> Dict[str, Any]:
         """Enable or disable several models with ONE read + ONE write + ONE reload.
 
@@ -7212,6 +7312,7 @@ class HubSessionManager:
             "engine_info": self.engines_catalog.get(eng),
         }
 
+    @_serialize_profile_write
     def save_global_routing_instructions(self, instructions: str, **settings) -> str:
         """Persists global routing instructions for Parent Agents into agent_profiles.json."""
         raw_data = self._read_profiles_file()
@@ -7421,6 +7522,7 @@ class HubSessionManager:
             "queued": [entry.to_dict(self, counts) for entry in list(self.queued_launches.values())],
         }
 
+    @_serialize_profile_write
     def set_engine_concurrency(
         self,
         engine: str,
@@ -8281,6 +8383,7 @@ class HubSessionManager:
         if default_model and str(default_model) not in ids and not chosen:
             raise ValueError(f"模型「{default_model}」不在引擎「{eng}」的可用模型里。")
 
+    @_serialize_profile_write
     def save_or_update_profile(self, profile_data: Dict[str, Any]) -> Dict[str, Any]:
         """B5: persists one Profile as a launch recipe, dropping every enrichment key."""
         pid = str(profile_data.get("id") or "").strip()
@@ -8392,6 +8495,7 @@ class HubSessionManager:
         self._reload_after_write(raw_data)
         return self.profiles.get(pid, {})
 
+    @_serialize_profile_write
     def delete_profile(self, profile_id: str, *, _defer_queue_ops: bool = False) -> bool:
         """B5: deletes one Profile; an unknown id raises a Chinese ValueError.
 
@@ -9037,6 +9141,7 @@ class HubSessionManager:
         # Round 2: the resume ran with the profile's current switch; record that, not the old one.
         sess.profile_snapshot[BYPASS_APPROVALS_KEY] = bool(built.get("bypass_approvals"))
         sess.profile_snapshot.update(resolve_session_approval_fields(built))
+        sess._reviewer_status_fn = self.approval_reviewer_status_view
         sess.launch_notes = list(built.get("notes") or [])
         sess.conversation_ref = dict(ref)
         if engine == "doubao":
@@ -11228,6 +11333,13 @@ class HubSessionManager:
                 sess.high_risk_approval if sess else self._record_high_risk_approval(meta)
             ),
             **resolve_session_approval_fields(sess.profile_snapshot if sess else meta.get("profile_snapshot")),
+            "approval_reviewer_status": (
+                self.approval_reviewer_status_view(sess) if sess
+                else self._approval_reviewer_status(
+                    meta.get("engine"), meta.get("kind"),
+                    meta.get("profile_snapshot"), available=False,
+                )
+            ),
             "transcript_summary": transcript_summary,
         }
         # Only a turn that ended on an error / abort names it; an ordinary answer omits both.
@@ -11481,6 +11593,203 @@ class HubSessionManager:
         await self.persist_session(session, final=True)
         return {"session_id": session_id, "auto_approval_rules": normalized}
 
+    # ---- Hub approval reviewer: effective status, runtime opt-in, saved settings ----------
+    def _apply_reviewer_config(self, config):
+        if config is self._desired_reviewer_config and config != self.approval_reviews.config:
+            self.approval_reviews.config = config
+            handoffs = self.approval_reviews.invalidate()
+            if handoffs:
+                self._schedule(self.approval_reviews.publish_revocation(handoffs))
+
+    def _reviewer_approval_mode(self, engine, snapshot):
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        mode = snapshot.get("approval_mode")
+        if mode in APPROVAL_MODES:
+            return mode
+        try:
+            policy = resolve_session_approval(
+                str(engine or snapshot.get("engine") or "").strip().lower(), snapshot,
+                snapshot.get("bypass_approvals_override"), snapshot.get("approval_mode_override"),
+            )
+        except (TypeError, ValueError):
+            return None
+        return policy["approval_mode"]
+
+    def _approval_reviewer_status(self, engine, kind, snapshot, *, available=True):
+        if isinstance(snapshot, str):
+            try:
+                snapshot = json.loads(snapshot) if snapshot else {}
+            except (TypeError, ValueError):
+                snapshot = {}
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        opt = snapshot.get("approval_reviewer") or {}
+        requested = isinstance(opt, dict) and opt.get("enabled") is True
+        engine = str(engine or snapshot.get("engine") or "").strip().lower()
+        config = self.approval_reviews.config
+        mode = self._reviewer_approval_mode(engine, snapshot)
+        if engine in NATIVE_AUTO_ENGINES and mode == "auto" and str(kind or "tui") == "tui":
+            reason = "native_auto"
+        elif not requested:
+            reason = "not_opted_in"
+        elif engine not in ENGINES:
+            reason = "engine_unsupported"
+        elif not config.enabled:
+            reason = "global_disabled"
+        elif config.engines.get(engine) is not True:
+            reason = "engine_disabled"
+        elif str(kind or "tui") != "tui":
+            reason = "engine_unsupported"
+        elif not available:
+            reason = "session_inactive"
+        else:
+            if mode == "bypass":
+                reason = "bypass_mode"
+            elif mode == "auto":
+                reason = "native_auto"
+            elif mode != "ask":
+                reason = "engine_unsupported"
+            elif not self.approval_reviews.credentials_available():
+                reason = "missing_credentials"
+            else:
+                reason = "active"
+        return {"requested": requested, "active": reason == "active", "reason": reason}
+
+    def approval_reviewer_status_view(self, session) -> Dict[str, Any]:
+        return self._approval_reviewer_status(
+            getattr(session, "engine", None), getattr(session, "kind", "tui"),
+            getattr(session, "profile_snapshot", None),
+            available=(getattr(session, "ended_at", None) is None
+                       and not getattr(session, "terminated_by_user", False)),
+        )
+
+    def approval_reviewer_payload(self) -> Dict[str, Any]:
+        config = self.approval_reviews.config
+        return {
+            "config": serialize_config(config),
+            "secret_status": self.reviewer_secrets.status(config.backend),
+            "authority_revision": self.approval_reviews.authority_revision,
+            "engines_meta": engine_meta(config),
+        }
+
+    @staticmethod
+    def _preserve_redacted_headers(raw, current):
+        """Keep legacy static headers without echoing them; strict validation sees env forms only."""
+        backend = raw.get("backend")
+        if not isinstance(backend, dict):
+            return {}
+        headers = backend.get("extra_headers")
+        if not isinstance(headers, dict):
+            return {}
+        preserved = {}
+        for name, value in list(headers.items()):
+            if isinstance(value, dict) and set(value) == {"redacted"} and value["redacted"] is True:
+                headers.pop(name)
+                old = current.backend.extra_headers.get(name)
+                if not isinstance(old, str):
+                    raise ValueError("No saved static header for this redacted placeholder")
+                preserved[name] = old
+        return preserved
+
+    @_serialize_profile_write
+    def save_approval_reviewer_config(self, payload: Dict[str, Any]):
+        """Validate everything first, then commit the key and the profiles document.
+
+        A failure never clears or replaces the key or the previous configuration.
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        raw = copy.deepcopy(payload)
+        key_supplied = "api_key" in raw
+        api_key = raw.pop("api_key", None)
+        clear = raw.pop("clear_saved_key", False)
+        if type(clear) is not bool:
+            raise ValueError("clear_saved_key 必须是布尔值。")
+        if key_supplied and (
+            not isinstance(api_key, str) or not api_key or api_key != api_key.strip()
+            or len(api_key) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+        ):
+            raise ValueError("api_key 格式无效。")
+        if api_key is not None and clear:
+            raise ValueError("不能同时保存和清除已存密钥。")
+
+        current = self.approval_reviews.config
+        if not raw and (key_supplied or clear):
+            raw = serialize_config(current)
+        preserved = self._preserve_redacted_headers(raw, current)
+        new_config = validate_config(raw, strict_headers=True)
+        if preserved:
+            raw["backend"]["extra_headers"].update(preserved)
+            new_config = validate_config(raw)
+        if api_key is not None and not new_config.backend.base_url:
+            raise ValueError("保存密钥需要填写 base_url。")
+        old_base = canonical_base_url(current.backend.base_url)
+        new_base = canonical_base_url(new_config.backend.base_url)
+        saved = self.reviewer_secrets.status(current.backend)
+        if (new_base != old_base and saved["has_saved_key"]
+                and api_key is None and not clear):
+            raise ValueError("修改 base_url 后，请重新录入或清除已保存的密钥；旧密钥不会发送到新地址。")
+
+        raw_data = self._read_profiles_file()
+        raw_data["approval_reviewer"] = serialize_config(new_config, redact_headers=False)
+        try:
+            json.dumps(raw_data, ensure_ascii=False).encode("utf-8")
+        except (UnicodeError, ValueError):
+            raise ValueError("Invalid approval reviewer configuration encoding") from None
+
+        key_changed = api_key is not None or clear
+        try:
+            if key_changed:
+                snapshot = self.reviewer_secrets.snapshot()
+                if api_key is not None:
+                    self.reviewer_secrets.save_key(new_base, api_key)
+                else:
+                    self.reviewer_secrets.clear_key()
+            try:
+                self._write_profiles_file(raw_data)
+            except Exception:
+                if key_changed:
+                    self.reviewer_secrets.restore(snapshot)
+                raise
+        except (OSError, SecretStorageError) as exc:
+            raise RuntimeError("Could not persist approval reviewer settings") from exc
+        except SecretStorageUnsupported as exc:
+            raise ValueError(str(exc)) from None
+
+        self._desired_reviewer_config = new_config
+        self.approval_reviews.config = new_config
+        return self.approval_reviews.invalidate()
+
+    @logical_write
+    async def set_session_approval_reviewer(
+        self, session_id: str, enabled: bool, *, notes: Optional[str] = None,
+        max_auto_approvals: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        session = self.sessions.get(session_id)
+        if session is None:
+            raise ValueError(f"Session '{session_id}' not found in active sessions.")
+        if type(enabled) is not bool:
+            raise ValueError("enabled 必须是布尔值。")
+        engine = str(session.engine or "").strip().lower()
+        if enabled and (engine not in ENGINES or session.kind != "tui"):
+            raise ValueError(f"{engine or '该引擎'} 暂不支持 Hub 审批代理")
+        current = session.profile_snapshot.get("approval_reviewer")
+        current = dict(current) if isinstance(current, dict) else {}
+        normalized = normalize_opt_in({
+            "enabled": enabled,
+            "notes": current.get("notes", "") if notes is None else notes,
+            "max_auto_approvals": (current.get("max_auto_approvals")
+                                   if max_auto_approvals is None else max_auto_approvals),
+        })
+        if normalized != current:
+            session.profile_snapshot["approval_reviewer"] = normalized
+            await self.approval_reviews.revoke([session_id])
+            await self.persist_session(session, final=True)
+        return {
+            "session_id": session_id,
+            "approval_reviewer": normalized,
+            "approval_reviewer_status": self.approval_reviewer_status_view(session),
+        }
+
     @logical_write
     async def register_pending_interaction(
         self,
@@ -11531,6 +11840,7 @@ class HubSessionManager:
             interaction["origin"] = "screen"
             # D7: remembered until a machine record adopts it (also after it has been answered).
             session._unadopted_screen_interaction = interaction
+        await self.review_host.abandon_input(session)
         self.approval_reviews.cancel(session.session_id)
         session.pending_interaction = interaction
         session.pending_question_id = req_id
@@ -11552,9 +11862,12 @@ class HubSessionManager:
             self.pending_questions[req_id]["interaction"] = interaction
 
         auto_match = None
-        if kind == "approval_request":
+        native_auto = (session.engine in NATIVE_AUTO_ENGINES
+                       and self._reviewer_approval_mode(session.engine, session.profile_snapshot) == "auto")
+        if kind == "approval_request" and not native_auto:
             auto_match = self._consume_auto_approval_rule(session, interaction)
-        prefix = self._auto_approve_once_prefix_matches(session, interaction) if kind == "approval_request" else None
+        prefix = (self._auto_approve_once_prefix_matches(session, interaction)
+                  if kind == "approval_request" and not native_auto else None)
         if auto_match is None and prefix is None and self.approval_reviews.start(
             session, interaction, self._interaction_ids(interaction)
         ):
@@ -11594,7 +11907,7 @@ class HubSessionManager:
                 )
                 return interaction
 
-        if kind == "approval_request" and await self._auto_approve_once_prefix(session, interaction, req_id):
+        if prefix and await self._auto_approve_once_prefix(session, interaction, req_id):
             return interaction
 
         await self._emit_pending_interaction(session, interaction)
@@ -11677,6 +11990,19 @@ class HubSessionManager:
             ids.add(str(interaction["request_id"]))
         return ids
 
+    async def _confirm_review_native(self, session, id_field, native_id, *, confirmed=True):
+        if not isinstance(native_id, str) or not native_id:
+            return
+        pending = session.pending_interaction or {}
+        if pending.get("request_id") == native_id and pending["metadata"].get(id_field) == native_id:
+            await self.clear_pending_interaction(session, native_id, native_confirmed=confirmed)
+        elif confirmed:
+            resolved = getattr(session, "_resolved_interactions", {}).get(native_id) or {}
+            meta = resolved.get("metadata") or {}
+            if meta.get(id_field) == native_id and meta.get("review_id") and meta.get("response_state") == "unknown":
+                await self.db.mark_approval_execution(meta["review_id"], "confirmed")
+                meta["response_state"] = "confirmed"
+
     async def _adopt_screen_interaction(
         self,
         session: AgentSession,
@@ -11697,11 +12023,9 @@ class HubSessionManager:
         cand = getattr(session, "_unadopted_screen_interaction", None)
         if not cand or cand.get("kind") != kind:
             return None
-        record_cmd = _collapsed(metadata.get("command") or "")[:40]
-        screen_text = _collapsed(
-            f"{(cand.get('metadata') or {}).get('command') or ''} {cand.get('prompt') or ''}"
-        )
-        if record_cmd and record_cmd not in screen_text:
+        record_cmd = metadata.get("command")
+        screen_cmd = (cand.get("metadata") or {}).get("command")
+        if record_cmd and record_cmd != screen_cmd:
             return None
         pending = session.pending_interaction
         if pending is cand:
@@ -11741,7 +12065,9 @@ class HubSessionManager:
         return None
 
     @logical_write
-    async def clear_pending_interaction(self, session: AgentSession, request_id: Optional[str] = None):
+    async def clear_pending_interaction(
+        self, session: AgentSession, request_id: Optional[str] = None, *, native_confirmed: bool = False,
+    ):
         """Clears an active pending interaction when resolved via Parent response or native Transcript event."""
         if not session.pending_interaction:
             return
@@ -11751,9 +12077,13 @@ class HubSessionManager:
         if session.pending_interaction.get("waiting_on") == "reviewer":
             self.approval_reviews.cancel(session.session_id)
         metadata = session.pending_interaction.get("metadata") or {}
-        if metadata.get("review_id") and metadata.get("response_state") != "unknown":
-            await self.db.mark_approval_execution(metadata["review_id"], "confirmed")
-        if metadata.get("response_state") in ("sent", "unconfirmed"):
+        if metadata.get("review_id"):
+            if native_confirmed:
+                await self.db.mark_approval_execution(metadata["review_id"], "confirmed")
+                metadata["response_state"] = "confirmed"
+            else:
+                await self.review_host.abandon_input(session)
+        elif metadata.get("response_state") in ("sent", "unconfirmed"):
             metadata["response_state"] = "confirmed"
         resolved = getattr(session, "_resolved_interactions", {})
         for qid in ids:
@@ -14040,6 +14370,78 @@ class HubSessionManager:
         await self.persist_session(session)
         return True
 
+    @staticmethod
+    def _review_tool_call(session: AgentSession) -> Optional[Dict[str, Any]]:
+        """Advance the approval view of the owned transcript through its last complete record."""
+        state = getattr(session, "_review_tool_log", None)
+        if not state or state.get("invalid"):
+            return None
+        path, offset, calls = state["path"], state["offset"], state["calls"]
+        if session.transcript_path is not None and Path(session.transcript_path) != path:
+            return None
+        try:
+            info = path.stat()
+            fingerprint = (info.st_dev, info.st_ino)
+            if info.st_size < offset or state.setdefault("fingerprint", fingerprint) != fingerprint:
+                state["invalid"] = True
+                return None
+            lines, state["offset"] = read_complete_lines(path, offset)
+            for line in lines:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if session.engine == "claude":
+                    message = obj.get("message")
+                    content = message.get("content") if isinstance(message, dict) else None
+                    for part in content if isinstance(content, list) else ():
+                        if not isinstance(part, dict):
+                            continue
+                        if obj.get("type") == "assistant" and part.get("type") == "tool_use":
+                            tool, call_id = part.get("name"), part.get("id")
+                            if (isinstance(tool, str) and tool.casefold() in REVIEW_SHELL_TOOLS["claude"]
+                                    and isinstance(call_id, str) and call_id):
+                                call = {"call_id": call_id, "tool": tool,
+                                        "tool_input_json": part.get("input"), "cwd": obj.get("cwd")}
+                                if calls.setdefault(call_id, call) != call:
+                                    state["invalid"] = True
+                                    return None
+                        elif obj.get("type") == "user" and part.get("type") == "tool_result":
+                            calls.pop(part.get("tool_use_id"), None)
+                    if len(calls) > 64:
+                        state["invalid"] = True
+                        return None
+                    continue
+                payload = obj.get("payload") or {}
+                record = obj.get("type"), payload.get("type")
+                call_id = payload.get("call_id")
+                if record == ("response_item", "function_call") and payload.get("name") in REVIEW_SHELL_TOOLS["codex"]:
+                    if not isinstance(call_id, str) or not call_id or call_id in calls:
+                        state["invalid"] = True
+                        return None
+                    try:
+                        args = json.loads(payload["arguments"]) if isinstance(payload.get("arguments"), str) else payload.get("arguments")
+                    except ValueError:
+                        args = None
+                    calls[call_id] = {"call_id": call_id, "tool": payload["name"], "tool_input_json": args}
+                elif record in {("response_item", "function_call_output"), ("event_msg", "exec_command_begin"),
+                                ("event_msg", "exec_command_end")}:
+                    calls.pop(call_id, None)
+                elif record in {("event_msg", "task_started"), ("event_msg", "task_complete"),
+                                ("event_msg", "turn_started"), ("event_msg", "turn_aborted")}:
+                    calls.clear()
+                if len(calls) > 64:
+                    state["invalid"] = True
+                    return None
+            info = path.stat()
+            if (info.st_dev, info.st_ino) != fingerprint or info.st_size != state["offset"]:
+                return None
+        except OSError:
+            return None
+        except (AttributeError, TypeError, ValueError):
+            state["invalid"] = True
+            return None
+        return next(iter(calls.values())) if len(calls) == 1 else None
+
     async def _watch_codex_rollout(self, session: AgentSession, root: Optional[Path] = None):
         """Live tails the Codex rollout jsonl files for a spawned Codex session.
 
@@ -14060,7 +14462,8 @@ class HubSessionManager:
             if ref_path and os.path.isfile(ref_path):
                 target_file = Path(ref_path)
                 offset = int(session.attach_offset or 0)
-                await self._claim_transcript(session, target_file)
+                if not await self._claim_transcript(session, target_file):
+                    return
         else:
             while self._transcript_watch_alive(session):
                 await asyncio.sleep(self._transcript_scan_interval(time.time() - scan_start))
@@ -14116,6 +14519,11 @@ class HubSessionManager:
                         target_file = upgraded
                         offset = 0
             try:
+                state = getattr(session, "_review_tool_log", None)
+                if state is None or state["path"] != target_file:
+                    session._review_tool_log = {"path": target_file, "offset": offset, "calls": {}}
+                if self.approval_reviews.supports(session):
+                    self._review_tool_call(session)
                 lines, offset = read_complete_lines(target_file, offset)
                 for line in lines:
                     line = line.strip()
@@ -14129,6 +14537,11 @@ class HubSessionManager:
                     otype = obj.get("type")
                     payload = obj.get("payload") or {}
                     ptype = payload.get("type")
+
+                    if ((otype, ptype) in {("response_item", "function_call_output"),
+                                          ("event_msg", "exec_command_begin"),
+                                          ("event_msg", "exec_command_end")}):
+                        await self._confirm_review_native(session, "call_id", payload.get("call_id"))
 
                     if otype == "response_item":
                         if ptype in ("custom_tool_call", "function_call"):
@@ -14256,6 +14669,14 @@ class HubSessionManager:
                         # D7: codex 0.165 no longer writes these to the rollout (the screen detector
                         # catches its prompts); kept for older builds, with the current labels.
                         is_edit = ptype == "apply_patch_approval_request"
+                        if not is_edit and self.approval_reviews.supports(session):
+                            scr = session.read_screen(max_lines=session.rows).text
+                            parsed = parse_codex_approval_prompt(scr)
+                            call = self._review_tool_call(session)
+                            if (parsed and parsed.get("prompt_kind") == "command" and call
+                                    and call["call_id"] == payload.get("call_id")):
+                                await self._register_codex_screen_approval(session, parsed, scr)
+                                continue
                         await self.register_pending_interaction(
                             session=session,
                             kind="approval_request",
@@ -14379,6 +14800,7 @@ class HubSessionManager:
                 pass
             await asyncio.sleep(TRANSCRIPT_TAIL_INTERVAL_SEC)
 
+        session._review_tool_log = None
         if session.resume_attach and session.status in ("exited", "crashed"):
             # Research: an archived codex session refuses to resume; surface its own instruction.
             screen = session.read_screen(max_lines=40).text.lower()
@@ -14985,19 +15407,9 @@ class HubSessionManager:
             await self._sweep_omp_turn_ends()
 
     @staticmethod
-    def _kimi_resolved_interaction_ids(lines: List[str]) -> Set[str]:
+    def _kimi_resolved_interaction_ids(records: List[Dict[str, Any]]) -> Set[str]:
         """D7: ids of the `interaction.resolved` records in one read of kimi's wire.jsonl."""
-        ids: Set[str] = set()
-        for raw in lines:
-            if '"interaction.resolved"' not in raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except Exception:
-                continue
-            if obj.get("type") == "interaction.resolved" and obj.get("id"):
-                ids.add(str(obj["id"]))
-        return ids
+        return {str(obj["id"]) for obj in records if obj.get("type") == "interaction.resolved" and obj.get("id")}
 
     async def _drain_kimi_wire_interactions_once(self, session: AgentSession) -> Optional[Dict[str, Any]]:
         """Synchronously drains Kimi's wire.jsonl for interaction.request / interaction.resolved."""
@@ -15007,24 +15419,39 @@ class HubSessionManager:
         target_file = Path(tpath)
         if not target_file.is_file():
             return session.pending_interaction
-        offset = int(getattr(session, "_kimi_wire_interaction_offset", 0) or 0)
+        start = int(session.attach_offset or 0) if session.resume_attach else 0
+        offset = max(start, session._kimi_wire_interaction_offset)
         try:
+            if target_file.stat().st_size < offset:
+                return session.pending_interaction
             lines, session._kimi_wire_interaction_offset = read_complete_lines(target_file, offset)
             if not lines:
                 return session.pending_interaction
-            resolved_in_batch = self._kimi_resolved_interaction_ids(lines)
+            records = []
             for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
                 try:
                     obj = json.loads(line)
-                except Exception:
+                except ValueError:
                     continue
+                if isinstance(obj, dict):
+                    records.append(obj)
+            resolved_in_batch = self._kimi_resolved_interaction_ids(records)
+            opened = getattr(session, "_kimi_review_open", {})
+            session._kimi_review_open = opened
+            for obj in records:
+                wire_id = obj.get("id")
+                if not isinstance(wire_id, str) or not wire_id.strip():
+                    continue
+                if obj.get("type") == "interaction.request":
+                    opened[wire_id] = obj.get("request") if wire_id not in opened else None
+                elif obj.get("type") == "interaction.resolved":
+                    opened.pop(wire_id, None)
+            for obj in records:
                 if obj.get("type") == "interaction.request":
                     req_id = str(obj.get("id") or f"kimi-int-{uuid.uuid4().hex[:6]}")
                     ikind = obj.get("kind") or "question"
-                    req_obj = obj.get("request") or {}
+                    req_obj = obj.get("request")
+                    req_obj = req_obj if isinstance(req_obj, dict) else {}
                     if req_id in resolved_in_batch:
                         cand = getattr(session, "_unadopted_screen_interaction", None)
                         if cand and session.pending_interaction is not cand and cand.get("kind") == (
@@ -15033,22 +15460,31 @@ class HubSessionManager:
                             session._unadopted_screen_interaction = None
                         continue
                     if ikind == "approval":
-                        disp = req_obj.get("display") or {}
+                        disp = req_obj.get("display")
+                        disp = disp if isinstance(disp, dict) else {}
                         cmd_str = disp.get("command") or req_obj.get("description") or req_obj.get("action") or "action"
+                        wire_id, tool, command = obj.get("id"), req_obj.get("toolName"), disp.get("command")
+                        native_command = (isinstance(wire_id, str) and bool(wire_id.strip())
+                                          and isinstance(tool, str) and tool.casefold() in REVIEW_SHELL_TOOLS["kimi"]
+                                          and isinstance(command, str) and bool(command.strip())
+                                          and disp.get("kind", "command") == "command")
                         await self.register_pending_interaction(
                             session=session,
                             kind="approval_request",
                             title=f"Kimi Approval: {req_obj.get('toolName') or 'Shell'} ({req_obj.get('action') or 'run'})",
                             prompt=f"Command/Action requiring approval: {cmd_str}",
-                            options=[
-                                "Approve once",
-                                "Approve for this session",
-                                "Reject",
-                                "Reject with feedback",
-                            ],
+                            options=list(KIMI_APPROVAL_LABELS),
                             source="kimi_wire_jsonl_interaction_request",
                             request_id=req_id,
-                            metadata={"command": str(disp.get("command") or "")},
+                            metadata={
+                                "command": command if isinstance(command, str) else "",
+                                "tool": tool, "wire_id": wire_id,
+                                "command_source": "wire" if native_command else "display",
+                                "command_truncated": disp.get("command_truncated", False) if native_command else None,
+                                "execution_cwd": disp.get("cwd"),
+                                "tool_input_json": {"command": command, "description": disp.get("description")},
+                                "option_actions": list(KIMI_APPROVAL_ACTIONS),
+                            },
                         )
                     else:
                         qs = req_obj.get("questions") or []
@@ -15072,12 +15508,18 @@ class HubSessionManager:
                             source="kimi_wire_jsonl_interaction_request",
                             request_id=req_id,
                             metadata={
+                                "wire_id": obj.get("id"),
                                 "raw_options_count": len(opt_labels),
                                 "multi_select": bool(q0.get("multi_select", False)),
                             },
                         )
                 elif obj.get("type") == "interaction.resolved":
-                    await self.clear_pending_interaction(session, str(obj.get("id") or ""))
+                    wire_id = obj.get("id")
+                    pending = session.pending_interaction or {}
+                    if wire_id and pending.get("request_id") == str(wire_id) and not pending["metadata"].get("review_id"):
+                        await self.clear_pending_interaction(session, str(wire_id), native_confirmed=True)
+                    else:
+                        await self._confirm_review_native(session, "wire_id", wire_id)
         except PersistenceUnavailable:
             raise
         except Exception:
@@ -15107,7 +15549,8 @@ class HubSessionManager:
             if ref_path and os.path.isfile(ref_path):
                 target_file = Path(ref_path)
                 offset = int(session.attach_offset or 0)
-                await self._claim_transcript(session, target_file)
+                if not await self._claim_transcript(session, target_file):
+                    return
 
         while target_file is None and self._transcript_watch_alive(session):
             await asyncio.sleep(self._transcript_scan_interval(time.time() - scan_start))
@@ -15142,7 +15585,7 @@ class HubSessionManager:
         if not target_file:
             return
         session.transcript_path = target_file
-        session._kimi_wire_interaction_offset = offset
+        session._kimi_wire_interaction_offset = max(session._kimi_wire_interaction_offset, offset)
         await self.persist_session(session)
 
         latest_assistant_text: Optional[str] = None
@@ -15931,7 +16374,8 @@ class HubSessionManager:
             if ref_path and os.path.isfile(ref_path):
                 target_file = Path(ref_path)
                 offset = int(session.attach_offset or 0)
-                await self._claim_transcript(session, target_file)
+                if not await self._claim_transcript(session, target_file):
+                    return
 
         while target_file is None and self._transcript_watch_alive(session):
             await asyncio.sleep(self._transcript_scan_interval(time.time() - scan_start))
@@ -15977,8 +16421,11 @@ class HubSessionManager:
             r"[✻✽✢✳✶·]\s+([^\n(]{2,45}?)\s*\(([^)]*(?:tokens|thought|\ds\b)[^)]*)\)"
         )
 
+        session._review_tool_log = {"path": target_file, "offset": offset, "calls": {}}
         while self._transcript_watch_alive(session):
             try:
+                if self.approval_reviews.supports(session):
+                    self._review_tool_call(session)
                 await self._drain_claude_hook_events(session)
                 lines, offset = read_complete_lines(target_file, offset)
                 for line in lines:
@@ -16026,8 +16473,12 @@ class HubSessionManager:
                                 if not isinstance(b, dict) or b.get("type") != "tool_result":
                                     continue
                                 session._inflight_transcript_tool = None
-                                if session.pending_interaction is not None:
+                                pending = session.pending_interaction or {}
+                                if pending and (pending.get("source") != "claude_permission_hook"
+                                                or not pending["metadata"].get("call_id")):
                                     await self.clear_pending_interaction(session)
+                                await self._confirm_review_native(session, "call_id", b.get("tool_use_id"),
+                                                                  confirmed=b.get("is_error") is not True)
                                 res_content = b.get("content")
                                 if isinstance(res_content, list):
                                     res_content = "\n".join(
@@ -19050,6 +19501,7 @@ class HubSessionManager:
             **resolve_session_approval_fields(launch),
         })
         sess.profile_snapshot = snapshot
+        sess._reviewer_status_fn = self.approval_reviewer_status_view
         sess.launch_notes = list(launch.get("notes") or [])
         # A fresh conversation: the marker inside `prompt` is how the watcher finds its id again.
         sess.conversation_ref = {}
@@ -19240,6 +19692,16 @@ class HubSessionManager:
             )
         elif not session_key:
             lines.append("No session approval option is offered; approve_session approves once.")
+        command = parsed.get("command") or ""
+        evidence = {}
+        if (kind == "command" and parsed.get("review_modal") and not parsed.get("destination")
+                and command and not parsed.get("screen_command_clipped")):
+            call = self._review_tool_call(session)
+            args = (call or {}).get("tool_input_json")
+            field = "cmd" if (call or {}).get("tool") == "exec_command" else "command"
+            if isinstance(args, dict) and args.get(field) == command and args.get("workdir"):
+                evidence = {**call, "command_source": "rollout", "command_truncated": False,
+                            "review_screen": parsed}
         return await self.register_pending_interaction(
             session=session,
             kind="approval_request",
@@ -19247,11 +19709,15 @@ class HubSessionManager:
             prompt="\n".join(lines) if len(lines) > 1 else scr.strip()[-600:],
             options=offered,
             source="codex_tui_screen_detector",
+            request_id=evidence.get("call_id"),
             metadata={
                 "codex_prompt": kind,
-                "command": parsed.get("command") or "",
+                "command": command,
                 "codex_session_key": session_key,
                 "option_actions": actions,
+                "screen_command_clipped": parsed.get("screen_command_clipped"),
+                "approval_reason": parsed.get("reason"),
+                **evidence,
             },
         )
 
@@ -19536,7 +20002,7 @@ class HubSessionManager:
             return
         meta = pending.get("metadata") or {}
         if omp_approval_request_id(call_id) in self._interaction_ids(pending) or str(meta.get("call_id") or "") == call_id:
-            await self.clear_pending_interaction(session)
+            await self.clear_pending_interaction(session, native_confirmed=True)
 
     @staticmethod
     def _omp_box_shows_call(parsed: Dict[str, Any], tool: str, call: Optional[Dict[str, Any]]) -> bool:
@@ -19657,10 +20123,14 @@ class HubSessionManager:
 
     async def _register_claude_hook_approval(self, session: AgentSession, hook_ev: Dict[str, Any]):
         """Registers a Claude Code permission prompt directly from the native PermissionRequest hook."""
-        tname = str(hook_ev.get("tool_name") or "Tool").strip()
-        tinput = hook_ev.get("tool_input") if isinstance(hook_ev.get("tool_input"), dict) else {}
+        raw_name, raw_input = hook_ev.get("tool_name"), hook_ev.get("tool_input")
+        tname = str(raw_name or "Tool")
+        tinput = raw_input if isinstance(raw_input, dict) else {}
         inflight = getattr(session, "_inflight_transcript_tool", None) or {}
-        cmd = str(
+        raw_command = tinput.get("command")
+        shell_command = (tname.casefold() in REVIEW_SHELL_TOOLS["claude"]
+                         and isinstance(raw_command, str) and bool(raw_command.strip()))
+        cmd = raw_command if shell_command else str(
             tinput.get("command")
             or tinput.get("file_path")
             or tinput.get("path")
@@ -19724,23 +20194,32 @@ class HubSessionManager:
             )
         elif not has_session_opt:
             lines.append("No session approval option is offered; approve_session approves once.")
-        req_id = (
-            str(hook_ev.get("tool_use_id") or "").strip()
-            or f"claude-perm-{int(float(hook_ev.get('timestamp') or time.time()) * 1000)}"
-        )
+        raw_id = hook_ev.get("tool_use_id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else None
+        call = self._review_tool_call(session) if shell_command else None
+        if (not call_id and call and call["tool"] == raw_name and call["tool_input_json"] == raw_input
+                and (not call.get("cwd") or not hook_ev.get("cwd") or call["cwd"] == hook_ev["cwd"])):
+            call_id = call["call_id"]
+        req_id = call_id or f"claude-perm-{uuid.uuid4().hex}"
+        evidence = {
+            "tool": raw_name, "tool_name": raw_name, "tool_input_json": raw_input,
+            "tool_use_id": raw_id, "call_id": call_id, "execution_cwd": hook_ev.get("cwd") or (call or {}).get("cwd"),
+            "command": cmd, "command_source": "hook" if shell_command else "display",
+            "command_truncated": hook_ev.get("command_truncated", False) if shell_command else None,
+        }
+        session._claude_review_request = req_id, evidence
         return await self.register_pending_interaction(
             session=session,
             kind="approval_request",
             title=f"Claude Code Permission Prompt ({tname})",
             prompt="\n".join(lines),
             options=offered,
-            source="claude_permission_request_hook",
+            source="claude_permission_hook",
             request_id=req_id,
             metadata={
                 "claude_options": opts,
                 "option_actions": [o.get("action") for o in offered_opts],
-                "command": cmd,
-                "tool_name": tname,
+                **evidence,
                 "permission_suggestions": suggestions,
             },
         )
@@ -19752,8 +20231,9 @@ class HubSessionManager:
             return session.pending_interaction
         offset = int(getattr(session, "_claude_hook_offset", 0) or 0)
         try:
-            lines, session._claude_hook_offset = read_complete_lines(log_path, offset)
-            for raw in lines:
+            records, _ = read_complete_records(log_path, offset)
+            for _, end, raw in records:
+                session._claude_hook_offset = end
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -19897,8 +20377,7 @@ class HubSessionManager:
             if count < 2:
                 return
         if state in ("sent", "unconfirmed"):
-            # The keys went out; the card's absence (or replacement) is the native acknowledgement.
-            meta["response_state"] = "confirmed"
+            # The parent UI can release the card. Review history still requires native evidence.
             await self.clear_pending_interaction(session, rid)
             self._forget_doubao_card_state(session, rid)
             session._prompt_quiet_until = 0.0
@@ -19962,7 +20441,7 @@ class HubSessionManager:
             await self._drain_kimi_wire_interactions_once(session)
         elif eng == "omp":
             await self._drain_omp_approval_events(session)
-        if eng in ("omp", "agy"):
+        if eng in ("omp", "agy", "claude", "codex", "kimi"):
             await self.review_host.refresh_shell_confirmation(session)
         if await self._retry_pending_engine_error(session):
             # The held one-shot error was this turn's end; there is nothing left to report.
@@ -20590,6 +21069,10 @@ class HubSessionManager:
             # The Hub's session must stay its own process (its env, and its death, are its own).
             args = _inject_codex_no_daemon(args, command)
 
+        reviewer_opt = normalize_opt_in(approval_reviewer)
+        if reviewer_opt["enabled"] and eng not in ENGINES:
+            raise ValueError(f"{eng or '该引擎'} 暂不支持 Hub 审批代理")
+
         return {
             'profile_id': pid,
             'profile_name': name,
@@ -20602,7 +21085,7 @@ class HubSessionManager:
             **mcp_config,
             **mcp_settings,
             'extra_roots': roots,
-            'approval_reviewer': normalize_opt_in(approval_reviewer),
+            'approval_reviewer': reviewer_opt,
             'env': {key: value for key, value in resolved_env.items()
                     if key.upper() not in self.approval_reviews.config.backend.protected_env_names},
             'cwd': work_dir,
@@ -20930,6 +21413,7 @@ class HubSessionManager:
                 "bypass_approvals": bool(launch.get("bypass_approvals")),
                 **resolve_session_approval_fields(launch),
             }
+            sess._reviewer_status_fn = self.approval_reviewer_status_view
             sess.launch_notes = list(launch.get("notes") or [])
             if mcp_note_pending:
                 sess._pending_mcp_bridge_note = mcp_note

@@ -9,6 +9,7 @@ import {
 } from './ui-kit.js';
 import { renderEngineCatalog } from './engine-catalog.js';
 import { initRoutingGuide, refreshRoutingGuide, saveRoutingGuide, isRoutingDirty, discardRoutingChanges } from './routing-guide.js';
+import { initReviewerSettings, loadReviewerSettings, isReviewerDirty, discardReviewerChanges, saveReviewerSettings } from './reviewer-settings.js';
 
 const MODAL_ID = 'profileModal';
 
@@ -90,10 +91,12 @@ export function initProfileManager() {
       ev.preventDefault();
       if (activeTab === 'profiles') saveProfile();
       else if (activeTab === 'routing') saveRoutingGuide();
+      else if (activeTab === 'reviewer') saveReviewerSettings();
     }
   });
 
   initRoutingGuide();
+  initReviewerSettings();
   on('profiles:changed', () => {
     if (!isModalOpen(MODAL_ID)) return;
     renderProfileList();
@@ -120,6 +123,7 @@ function switchTab(tab) {
   activeTab = tab;
   $$(`#${MODAL_ID} [role="tab"]`).forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === tab)));
   $$(`#${MODAL_ID} [role="tabpanel"]`).forEach((p) => { p.hidden = p.dataset.panel !== tab; });
+  if (tab === 'reviewer') loadReviewerSettings();
 }
 
 function firstProfileId() {
@@ -624,7 +628,7 @@ function setDirty(value) {
 
 /** Close guard for the whole modal: one question covering every tab, flags cleared only if confirmed. */
 async function confirmDiscardAll() {
-  const parts = [dirty && '当前 Profile ', isRoutingDirty() && '路由总则'].filter(Boolean);
+  const parts = [dirty && '当前 Profile ', isRoutingDirty() && '路由总则', isReviewerDirty() && '审批代理'].filter(Boolean);
   if (!parts.length) return true;
   const ok = await confirmDialog({
     title: '放弃未保存的修改？',
@@ -635,6 +639,7 @@ async function confirmDiscardAll() {
   if (ok) {
     setDirty(false);
     discardRoutingChanges();
+    discardReviewerChanges();
   }
   return ok;
 }
