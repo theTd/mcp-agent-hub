@@ -159,8 +159,8 @@ def _path_module(path: str) -> Any:
 def normalize_codex_path(path: Any) -> str:
     """A comparison key for a Codex path: prefix stripped, ``~`` expanded, separators fixed.
 
-    On Windows the key is also case-folded, because the daemon reports ``C:\\Users\\cui\\.codex``
-    while a caller may hold ``c:\\users\\cui\\.codex``. Use it to compare homes, never to open a
+    On Windows the key is also case-folded, because the daemon reports ``C:\\Users\\alice\\.codex``
+    while a caller may hold ``c:\\users\\alice\\.codex``. Use it to compare homes, never to open a
     file 鈥?it can lower-case the name.
     """
     text = strip_extended_path_prefix(path)
@@ -197,7 +197,7 @@ def describe_codex_home(codex_home: Any = None) -> str:
 def format_codex_remote_unix_url(socket_path: Any) -> str:
     """The ``--remote`` value a Codex CLI accepts for this daemon socket.
 
-    ``codex --remote unix://C:\\Users\\cui\\.codex\\app-server-control\\app-server-control.sock``
+    ``codex --remote unix://C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock``
     is what a hand-off needs on Windows; the CLI reads everything after ``unix://`` as the
     filesystem path of the socket, so the path keeps its native separators and only the extended
     prefix is dropped (the CLI cannot resolve ``\\\\?\\`` inside a URL).

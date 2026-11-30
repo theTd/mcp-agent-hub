@@ -215,7 +215,7 @@ def daemon_version_json(socket_path, *, status="running", cli="0.172.0", app_ser
         {
             "status": status,
             "backend": "pid",
-            "managedCodexPath": "C:\\Users\\cui\\.codex\\packages/app-server-daemon/current/bin/codex.exe",
+            "managedCodexPath": "C:\\Users\\alice\\.codex\\packages/app-server-daemon/current/bin/codex.exe",
             "managedCodexVersion": "0.172.0",
             "socketPath": socket_path,
             "cliVersion": cli,
@@ -436,13 +436,13 @@ class HandshakeTests(unittest.TestCase):
 
 class PathTests(unittest.TestCase):
     def test_normalize_strips_extended_prefixes(self):
-        self.assertTrue(cdc.codex_paths_equal("C:\\Users\\cui\\.codex", "\\\\?\\C:\\Users\\cui\\.codex"))
-        normalized = cdc.normalize_codex_path("\\\\?\\C:\\Users\\cui\\.codex")
+        self.assertTrue(cdc.codex_paths_equal("C:\\Users\\alice\\.codex", "\\\\?\\C:\\Users\\alice\\.codex"))
+        normalized = cdc.normalize_codex_path("\\\\?\\C:\\Users\\alice\\.codex")
         self.assertNotIn("\\\\?\\", normalized)
         self.assertTrue(normalized.endswith(".codex"))
         self.assertEqual(
-            cdc.normalize_codex_path("\\\\?\\C:\\Users\\cui\\.codex"),
-            cdc.normalize_codex_path("C:\\Users\\cui\\.codex"),
+            cdc.normalize_codex_path("\\\\?\\C:\\Users\\alice\\.codex"),
+            cdc.normalize_codex_path("C:\\Users\\alice\\.codex"),
         )
         self.assertTrue(
             cdc.codex_paths_equal("\\\\?\\UNC\\server\\share\\home", "\\\\server\\share\\home")
@@ -451,20 +451,20 @@ class PathTests(unittest.TestCase):
     def test_windows_paths_compare_case_insensitively(self):
         if os.name != "nt":
             self.skipTest("case folding is a Windows rule")
-        self.assertTrue(cdc.codex_paths_equal("C:\\Users\\Cui\\.codex", "c:\\users\\cui\\.CODEX"))
+        self.assertTrue(cdc.codex_paths_equal("C:\\Users\\Alice\\.codex", "c:\\users\\alice\\.CODEX"))
 
     def test_different_homes_are_not_equal(self):
-        self.assertFalse(cdc.codex_paths_equal("C:\\Users\\cui\\.codex", "C:\\Users\\cui\\.codex-alt"))
+        self.assertFalse(cdc.codex_paths_equal("C:\\Users\\alice\\.codex", "C:\\Users\\alice\\.codex-alt"))
 
     def test_format_remote_url(self):
         url = cdc.format_codex_remote_unix_url(
-            "\\\\?\\C:\\Users\\cui\\.codex\\app-server-control\\app-server-control.sock"
+            "\\\\?\\C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock"
         )
         self.assertEqual(
-            url, "unix://C:\\Users\\cui\\.codex\\app-server-control\\app-server-control.sock"
+            url, "unix://C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock"
         )
         self.assertEqual(cdc.format_codex_remote_unix_url(url), url)
-        self.assertEqual(cdc.format_codex_remote_unix_url("/home/cui/.codex/x.sock"), "unix:///home/cui/.codex/x.sock")
+        self.assertEqual(cdc.format_codex_remote_unix_url("/home/alice/.codex/x.sock"), "unix:///home/alice/.codex/x.sock")
 
     def test_format_remote_url_rejects_empty(self):
         with self.assertRaises(cdc.CodexDaemonError) as caught:
@@ -474,13 +474,13 @@ class PathTests(unittest.TestCase):
     def test_socket_belongs_to_home(self):
         self.assertTrue(
             cdc.socket_belongs_to_codex_home(
-                "\\\\?\\C:\\Users\\cui\\.codex\\app-server-control\\app-server-control.sock",
-                "C:\\Users\\cui\\.codex",
+                "\\\\?\\C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock",
+                "C:\\Users\\alice\\.codex",
             )
         )
         self.assertFalse(
             cdc.socket_belongs_to_codex_home(
-                "C:\\Other\\.codex\\app-server-control\\app-server-control.sock", "C:\\Users\\cui\\.codex"
+                "C:\\Other\\.codex\\app-server-control\\app-server-control.sock", "C:\\Users\\alice\\.codex"
             )
         )
 
@@ -553,7 +553,7 @@ class DaemonLifecycleTests(unittest.TestCase):
             cdc.subprocess, "run", return_value=CompletedRun(stdout=daemon_version_json(self.socket_path))
         ):
             with self.assertRaises(cdc.CodexDaemonError) as caught:
-                cdc.ensure_daemon_ready("codex.exe", codex_home="C:\\Users\\cui\\.codex", timeout_sec=1.0)
+                cdc.ensure_daemon_ready("codex.exe", codex_home="C:\\Users\\alice\\.codex", timeout_sec=1.0)
         self.assertEqual(caught.exception.code, "codex_home_mismatch")
 
     def test_ensure_reports_a_version_mismatch(self):
@@ -642,7 +642,7 @@ class PidIdentityTests(unittest.TestCase):
 # --------------------------------------------------------------------------------------------
 
 
-DEFAULT_HOME = "C:\\Users\\cui\\.codex"
+DEFAULT_HOME = "C:\\Users\\alice\\.codex"
 
 
 class ClientTestCase(unittest.IsolatedAsyncioTestCase):
@@ -680,9 +680,9 @@ class ClientTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_codex_home_with_extended_prefix_matches(self):
         transport = self.make_transport()
-        transport.handlers["initialize"] = lambda params: initialize_result("\\\\?\\C:\\Users\\cui\\.codex")
+        transport.handlers["initialize"] = lambda params: initialize_result("\\\\?\\C:\\Users\\alice\\.codex")
         client, _ = self.attach(transport)
-        info = await client.connect("C:\\sock", expected_codex_home="c:\\users\\cui\\.codex", timeout_sec=2.0)
+        info = await client.connect("C:\\sock", expected_codex_home="c:\\users\\alice\\.codex", timeout_sec=2.0)
         self.assertEqual(info["codex_home"], DEFAULT_HOME)
         self.assertTrue(client.connected)
         await client.close()
@@ -756,7 +756,7 @@ class ClientTestCase(unittest.IsolatedAsyncioTestCase):
     # -- thread lifecycle ---------------------------------------------------------------
 
     async def test_thread_start_names_the_thread_to_flush_the_rollout(self):
-        rollout = "\\\\?\\C:\\Users\\cui\\.codex\\sessions\\2026\\roll.jsonl"
+        rollout = "\\\\?\\C:\\Users\\alice\\.codex\\sessions\\2026\\roll.jsonl"
 
         def start(params):
             return ok(
@@ -1225,7 +1225,7 @@ class ClientWiringTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_endpoint_resolver_supplies_the_socket_path(self):
         transport = FakeDaemonTransport({"initialize": lambda params: initialize_result(DEFAULT_HOME)})
-        resolved = cdc.DaemonEndpointInfo(socket_path="\\\\?\\C:\\Users\\cui\\.codex\\app-server-control\\app-server-control.sock")
+        resolved = cdc.DaemonEndpointInfo(socket_path="\\\\?\\C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock")
         client = cdc.CodexDaemonClient(
             transport_factory=lambda path: transport,
             endpoint_resolver=lambda: resolved,
