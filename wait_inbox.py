@@ -461,6 +461,8 @@ class WaitInbox:
             if kind in ("approval_request", "question"):
                 asks = await self._all_open_asks(handle)
                 if not asks:
+                    if not self._request_open(event, event.get("request_id")):
+                        continue
                     asks = [self._ask_entry(event)]
                 first = asks[0]
                 return {"state": "ask", "requests": asks,
@@ -572,7 +574,7 @@ class WaitInbox:
         if provider_state is not None:
             # A queued member is still waiting, but it is waiting in a line: carry its ticket
             # ("queue" for one session, "queued" for a group) so the parent can report the place.
-            waiting.update({key: provider_state[key] for key in ("queue", "queued") if key in provider_state})
+            waiting.update({key: provider_state[key] for key in ("queue", "queued", "under_review") if key in provider_state})
         return waiting
 
     @staticmethod
@@ -650,7 +652,7 @@ class WaitInbox:
                 # A queued member's ticket travels with every waiting answer, so a parent that
                 # timed out still learns its place in line (the snapshot may have been computed
                 # before the ticket existed, so it is not required to be there).
-                queued = {key: current[key] for key in ("queue", "queued") if key in current}
+                queued = {key: current[key] for key in ("queue", "queued", "under_review") if key in current}
                 remain = deadline - time.monotonic()
                 if remain <= 0:
                     return {"wait_handle": handle, "state": "waiting", **queued}

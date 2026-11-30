@@ -80,11 +80,13 @@ class HubPersistence:
         "get_recent_intermediate_messages", "get_recent_worker_events",
         "list_persisted_sessions", "list_queued_session_ids",
         "list_archived", "count_archived", "get_scrollback_blob", "list_session_ids",
+        "list_approval_reviews", "approval_review_usage",
     })
     WRITES = frozenset({
         "upsert_session", "add_tool_call", "complete_latest_tool_call",
         "add_intermediate_message", "insert_worker_event", "delete_session_record",
         "update_archive_fields", "update_archive_fields_bulk", "reset_session_after_resume",
+        "save_approval_review", "abandon_approval_reviews", "mark_approval_execution",
     })
 
     def __init__(self, db_path, *, max_units=4096, max_bytes=32 * 1024 * 1024,

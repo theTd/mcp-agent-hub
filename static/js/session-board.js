@@ -5,7 +5,7 @@ import { state, on, emit, prefs, savePrefs, setActiveSession } from './console-s
 import { $, $$, escapeHtml, icon } from './ui-kit.js';
 import { statusLabel, statusTone } from './session-status-text.js';
 import {
-  isLive, isQueued, engineKey, sessionTitle, formatRuntimeHms, cwdBase, modelLine, bypassBadgeHtml,
+  isLive, isQueued, engineKey, sessionTitle, formatRuntimeHms, cwdBase, modelLine, bypassBadgeHtml, reviewerBadgeHtml,
   activityText, idleText, pendingQuestionText, queueText, queueGroup,
 } from './session-card-fields.js';
 
@@ -177,6 +177,7 @@ function tileFor(s) {
   // so a tile is only rebuilt when its shape changes and keyboard focus inside it survives polls.
   const sig = [
     group, sessionTitle(s), s.status, s.process_alive, engineKey(s), s.high_risk_approval,
+    s.approval_reviewer_enabled, s.pending_interaction?.waiting_on,
     s.last_task, s.pending_question_id, group === 'waiting' ? pendingQuestionText(s) : '',
     s.final_response, s.cwd,
     // A queued tile's line and its place in line come from `queue`, not from the live fields below.
@@ -232,10 +233,11 @@ function tileHtml(s, group) {
   const closeTitle = queued ? '取消启动' : (live ? '终止会话' : '移除');
   return `
     <header class="bt-head">
-      <span class="status-dot" data-status="${escapeHtml(s.status)}" title="${escapeHtml(statusLabel(s.status))}"></span>
+      <span class="status-dot" data-status="${escapeHtml(s.status)}" title="${escapeHtml(statusLabel(s.status, s.pending_interaction))}"></span>
       <span class="bt-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
       <span class="engine-badge" data-engine="${escapeHtml(engineKey(s))}">${escapeHtml(engineKey(s))}</span>
       ${bypassBadgeHtml(s)}
+      ${reviewerBadgeHtml(s)}
       <button type="button" class="icon-btn sm danger bt-close" data-action="close"
         title="${closeTitle}" aria-label="${closeTitle}">${icon('x')}</button>
     </header>
@@ -244,7 +246,7 @@ function tileHtml(s, group) {
     ${middle}
     <footer class="bt-foot">
       <div class="bt-meta">
-        <span class="status-text" data-tone="${statusTone(s.status)}">${escapeHtml(statusLabel(s.status))}</span>
+        <span class="status-text" data-tone="${statusTone(s.status)}">${escapeHtml(statusLabel(s.status, s.pending_interaction))}</span>
         ${model ? `<span class="bt-model bt-sep" title="${escapeHtml(model)}">${escapeHtml(model)}</span>` : ''}
         <span data-ref="step"></span>
         <span data-ref="context"></span>

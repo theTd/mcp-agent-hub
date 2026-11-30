@@ -3,6 +3,12 @@ cwd_git_status.py
 loopback_request_guard.py
 agent_guidance.py
 concurrency_policy.py
+approval_reviewer_config.py
+approval_review_policy.py
+approval_review_payload.py
+approval_reviewer_backend.py
+approval_review_coordinator.py
+approval_review_host.py
 terminal_core.py
 desktop/portable/hub_terminal_core.pyd
 parent_waiting.py
@@ -36,6 +42,7 @@ engine_policies/claude_pre_tool_hook.py
 engine_policies/claude-approval.json
 engine_policies/claude-auto-approval.json
 engine_policies/omp-approval.yml
+engine_policies/approval-reviewer-system.md
 engine_policies/omp_approval_event_log.ts
 static/index.html
 static/css/hub-console.css

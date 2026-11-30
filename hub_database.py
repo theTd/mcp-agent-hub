@@ -174,6 +174,30 @@ class HubDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_msgs_session ON intermediate_messages(session_id, id);
 
+                CREATE TABLE IF NOT EXISTS approval_reviews (
+                    review_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    turn_id TEXT,
+                    request_id TEXT NOT NULL,
+                    subject_hash TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    decision TEXT,
+                    reason_code TEXT,
+                    risk_tags_json TEXT NOT NULL,
+                    summary TEXT,
+                    suggestion TEXT,
+                    backend_protocol TEXT,
+                    model TEXT,
+                    policy_version TEXT,
+                    latency_ms INTEGER,
+                    created_at REAL NOT NULL,
+                    decided_at REAL,
+                    executed_state TEXT NOT NULL,
+                    actor TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_reviews_session
+                    ON approval_reviews(session_id, created_at DESC);
+
                 CREATE TABLE IF NOT EXISTS worker_events (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT,
@@ -231,6 +255,73 @@ class HubDatabase:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_worker_events_session ON worker_events(session_id, seq)"
             )
+
+    _REVIEW_FIELDS = (
+        "review_id", "session_id", "turn_id", "request_id", "subject_hash", "state",
+        "decision", "reason_code", "risk_tags_json", "summary", "suggestion",
+        "backend_protocol", "model", "policy_version", "latency_ms", "created_at",
+        "decided_at", "executed_state", "actor",
+    )
+
+    def save_approval_review(self, row):
+        fields = ", ".join(self._REVIEW_FIELDS)
+        markers = ", ".join("?" for _ in self._REVIEW_FIELDS)
+        updates = ", ".join(
+            f"{key}=excluded.{key}" for key in self._REVIEW_FIELDS[5:] if key != "executed_state"
+        )
+        updates += (
+            ", executed_state=CASE WHEN approval_reviews.executed_state IN ('confirmed','unknown') "
+            "THEN approval_reviews.executed_state ELSE excluded.executed_state END"
+        )
+        with self._conn() as conn:
+            conn.execute(
+                f"INSERT INTO approval_reviews ({fields}) VALUES ({markers}) "
+                f"ON CONFLICT(review_id) DO UPDATE SET {updates}",
+                tuple(row.get(key) for key in self._REVIEW_FIELDS),
+            )
+
+    def list_approval_reviews(self, session_id, limit=50):
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM approval_reviews WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
+                (session_id, min(1000, max(1, limit))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def approval_review_usage(self, session_id, since):
+        with self._conn() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM approval_reviews WHERE session_id=? AND actor='approval_reviewer' "
+                "AND decision='approve_once' AND (state='approving' "
+                "OR executed_state IN ('sent','confirmed','unknown'))",
+                (session_id,),
+            ).fetchone()[0]
+            rows = conn.execute(
+                "SELECT subject_hash, CASE WHEN state='approving' THEN 'unknown' ELSE executed_state END "
+                "AS executed_state, decided_at FROM approval_reviews "
+                "WHERE session_id=? AND actor='approval_reviewer' AND decision='approve_once' "
+                "AND (state='approving' OR executed_state IN ('sent','unknown') "
+                "OR executed_state='confirmed' AND decided_at>=?)",
+                (session_id, since),
+            ).fetchall()
+        return count, [dict(row) for row in rows]
+
+    def mark_approval_execution(self, review_id, state):
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE approval_reviews SET executed_state=? WHERE review_id=? AND decision='approve_once' "
+                "AND executed_state<>'confirmed'",
+                (state, review_id),
+            )
+
+    def abandon_approval_reviews(self):
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE approval_reviews SET state='abandoned', "
+                "executed_state=CASE WHEN state='approving' THEN 'unknown' ELSE 'abandoned' END "
+                "WHERE state IN ('queued','reviewing','approving')"
+            )
+            conn.execute("UPDATE approval_reviews SET executed_state='unknown' WHERE executed_state='sent'")
 
     def get_max_seq(self) -> int:
         with self._conn() as conn:

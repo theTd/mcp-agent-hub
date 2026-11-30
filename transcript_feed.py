@@ -394,6 +394,8 @@ def interaction_view(interaction: Dict[str, Any]) -> Dict[str, Any]:
         "summary": interaction_summary(prompt),
         "prompt": prompt,
         "options": options,
+        **({"waiting_on": interaction["waiting_on"]} if interaction.get("waiting_on") else {}),
+        **({"review": interaction["review"]} if interaction.get("review") else {}),
     }
 
 

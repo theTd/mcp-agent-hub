@@ -31,7 +31,6 @@ from session_manager import (
     extract_model_group,
     hub_api_base_url,
     hub_port,
-    parent_interaction_view,
     parent_turn_outcome_fields,
     resolve_session_approval_fields,
 )
@@ -485,6 +484,7 @@ async def spawn_subagent(
     strict_mcp_config: bool = False,
     auto_approval_rules: Optional[List[Dict[str, Any]]] = None,
     auto_approve_once_prefixes: Optional[List[str]] = None,
+    approval_reviewer: bool | Dict[str, Any] | None = None,
     brief_markdown: Optional[str] = None,
     wait_seconds: float = 5.0,  # deprecated compatibility field; never blocks
     approval_mode: Optional[str] = None,
@@ -568,6 +568,7 @@ async def spawn_subagent(
             strict_mcp_config=strict_mcp_config,
             auto_approval_rules=auto_approval_rules,
             auto_approve_once_prefixes=auto_approve_once_prefixes,
+            approval_reviewer=approval_reviewer,
             brief_markdown=brief_markdown,
             extra_roots=extra_roots,
             task=task,
@@ -615,6 +616,7 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
 
     Each spec takes spawn_subagent's fields, leaf_worker (true or false) required in every spec;
     approval_mode follows the same default (auto). A spec may also carry
+    approval_reviewer (opt-in for one-time review on omp, agy and doubao),
     auto_approve_once_prefixes (omp and agy, approve once for a high-risk command starting with
     one), brief_markdown (a task description longer than a few lines, written to a file the hub
     deletes when the session closes), extra_roots (folders beyond cwd the worker may read and
@@ -772,7 +774,7 @@ async def get_subagent_status_and_trace(
         "turn_id": session.turn_id,
         "status": session.status,
         "current_activity": session.current_activity,
-        "pending_interaction": parent_interaction_view(session.pending_interaction),
+        "pending_interaction": hub.parent_pending_interaction(session),
         # A parent polling a full engine can tell a throttled session from a busy one.
         "group": extract_model_group(session.effective_model or ""),
         "turn_open": bool(getattr(session, "turn_open", False)),
@@ -1175,7 +1177,7 @@ async def read_subagent_screen(
             "status": session.status,
             "step_count": max(session.step_count, transcript_summary.get("step_count", 0)),
             "current_activity": session.current_activity,
-            "pending_question_id": session.pending_question_id,
+            "pending_question_id": (hub.parent_pending_interaction(session) or {}).get("request_id"),
             "final_response": session.final_response,
             "recent_events": hub.get_worker_events(session_id=session_id, after_seq=0)[-10:],
             "transcript_summary": transcript_summary,
@@ -1259,6 +1261,9 @@ async def list_active_sessions(
     active = []
     for session in hub.sessions.values():
         item = session.to_dict()
+        item["pending_interaction"] = hub.parent_pending_interaction(session)
+        if not item["pending_interaction"]:
+            item["pending_question_id"] = None
         item.setdefault("effective_model", getattr(session, "effective_model", None) or getattr(session, "model", None))
         snapshot_only = {"profile_snapshot": getattr(session, "profile_snapshot", None)}
         item["spawned_by"] = _spawned_by_view(snapshot_only)
@@ -1650,9 +1655,14 @@ app.add_middleware(LoopbackRequestGuard)
 @app.get("/api/sessions/{session_id}/trace")
 async def api_get_session_trace(session_id: str):
     try:
-        return await hub.get_subagent_status_and_trace(session_id)
+        return await hub.get_subagent_status_and_trace(session_id, console=True)
     except ValueError as e:
         return not_found(f"找不到会话 {session_id}")
+
+
+@app.get("/api/sessions/{session_id}/approval-reviews")
+async def api_approval_reviews(session_id: str, limit: int = Query(50, ge=1, le=200)):
+    return {"session_id": session_id, "reviews": await hub.db.list_approval_reviews(session_id, limit)}
 
 
 @app.get("/api/sessions/{session_id}/final")
@@ -2116,6 +2126,7 @@ async def api_launch_preview(req: Request):
             disabled_mcp_servers=body.get("disabled_mcp_servers"),
             strict_mcp_config=body.get("strict_mcp_config", False),
             extra_roots=body.get("extra_roots"),
+            **({"approval_reviewer": body["approval_reviewer"]} if "approval_reviewer" in body else {}),
         )
     except ValueError as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=200)
@@ -2181,6 +2192,7 @@ async def api_create_session(req: Request):
             strict_mcp_config=body.get("strict_mcp_config", False),
             auto_approval_rules=body.get("auto_approval_rules"),
             auto_approve_once_prefixes=body.get("auto_approve_once_prefixes"),
+            approval_reviewer=body.get("approval_reviewer"),
             brief_markdown=body.get("brief_markdown"),
             leaf_worker=body.get("leaf_worker", False),
             extra_roots=body.get("extra_roots"),
