@@ -1,6 +1,6 @@
 // What a session looks like in a list: its title, live state and the short texts shown on the
 // sidebar card and the session board tile. Shared so the two views never drift apart.
-import { formatDuration, firstLine } from './ui-kit.js';
+import { escapeHtml, formatDuration, firstLine } from './ui-kit.js';
 import { activityLabel } from './session-status-text.js';
 
 const LIVE_STATUSES = new Set(['starting', 'running', 'waiting_parent']);
@@ -131,10 +131,40 @@ export function bypassBadgeHtml(s) {
     : '';
 }
 
+/** Rebuild a card/pane badge when the effective reviewer state changes, not just the request flag. */
+export function reviewerStatusKey(s) {
+  const status = s.approval_reviewer_status;
+  if (!status || typeof status !== 'object') return s.approval_reviewer_enabled ? 'legacy:1' : '';
+  return `${status.requested ? 1 : 0}:${status.active ? 1 : 0}:${status.reason || ''}`;
+}
+
+const REVIEWER_REASON_LABELS = {
+  global_disabled: '全局审批代理已关闭',
+  engine_disabled: '该引擎未获许可',
+  engine_unsupported: '该引擎暂未开放',
+  bypass_mode: '当前为绕过审批模式',
+  not_opted_in: '本会话未启用',
+  missing_credentials: '缺少审批代理密钥',
+  session_inactive: '会话尚未运行或已经结束',
+};
+
+/** The console must show what really runs, not merely that the session asked for it. */
 export function reviewerBadgeHtml(s) {
-  return s.approval_reviewer_enabled
-    ? '<span class="approval-off-badge" title="此会话启用了审批代理">审批代理</span>'
-    : '';
+  const status = s.approval_reviewer_status;
+  if (!status || typeof status !== 'object') {
+    return s.approval_reviewer_enabled
+      ? '<span class="reviewer-badge tone-warn" title="已请求启用审批代理，实际状态未知">审批代理</span>'
+      : '';
+  }
+  if (status.reason === 'native_auto') {
+    return '<span class="reviewer-badge" title="升级请求交回主 Agent">原生自动审批（native_auto）</span>';
+  }
+  if (!status.requested) return '';
+  if (status.active) {
+    return '<span class="reviewer-badge tone-ok" title="Hub 模型正在审批本会话的「批准一次」请求">审批代理生效</span>';
+  }
+  const detail = REVIEWER_REASON_LABELS[status.reason] || status.reason || '未知原因';
+  return `<span class="reviewer-badge tone-warn" title="已请求启用审批代理，但未生效：${escapeHtml(detail)}">审批代理未生效</span>`;
 }
 
 export function activityText(s) {

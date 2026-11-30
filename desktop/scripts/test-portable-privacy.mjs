@@ -1,6 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scanContent, scanPeContent, checkPe } from './check-portable-privacy.mjs';
+import { scanContent, scanPeContent, checkPe, assertPayloadMemberAllowed } from './check-portable-privacy.mjs';
+
+test('rejects reviewer secret files and atomic temp files even with fake ciphertext', () => {
+  const fake = Buffer.from(JSON.stringify({ version: 1, bound_base_url: 'https://x.invalid', ciphertext: 'ZmFrZQ==' }));
+  assert.doesNotThrow(() => scanContent(fake, []));
+  for (const name of [
+    'data/approval_reviewer_secret.json',
+    'approval_reviewer_secret.json',
+    'data/approval_reviewer_secret.json.tmp1a2b',
+    'APPROVAL_REVIEWER_SECRET.JSON',
+  ]) {
+    assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);
+  }
+  assert.doesNotThrow(() => assertPayloadMemberAllowed('approval_reviewer_secrets.py'));
+});
 
 test('rejects private paths in UTF-8 and either UTF-16 alignment', () => {
   for (const text of ['C:\\Users\\release-test\\repo', 'C:/Users/release-test/repo']) {

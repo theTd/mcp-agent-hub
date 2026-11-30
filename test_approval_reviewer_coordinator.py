@@ -73,8 +73,10 @@ class CoordinatorTests(fixtures.IntegrationCase):
 
     async def test_fourth_identical_subject_goes_to_parent(self):
         for i in range(4):
-            await self.omp(call_id=f"repeat-{i}")
+            call_id = f"repeat-{i}"
+            await self.omp(call_id=call_id)
             await self.finish()
+            await self.hub._clear_omp_call_approval(self.sess, call_id)
             await self.reset_prompt()
         self.assertEqual(self.backend.calls, 3)
         self.assertEqual(self.inputs(), ["\x11"] * 3)

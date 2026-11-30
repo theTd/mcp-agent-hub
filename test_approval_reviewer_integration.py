@@ -19,6 +19,41 @@ import test_doubao_integration as doubao_fixtures
 from wait_inbox import WAKE_EVENT_TYPES
 
 
+CODEX_COMMAND_PANEL = """Would you like to run the following command?
+
+  $ {command}
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `git status` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+Press Enter to confirm or Esc to cancel"""
+
+CLAUDE_COMMAND_PANEL = """──────────────────────────────────
+ Bash command
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   {command}
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for: git status
+   3. No
+──────────────────────────────────"""
+
+KIMI_COMMAND_PANEL = """──────────────────────────────────────────────────
+  ▶ Run this command?
+
+  $ {command}
+
+  ▶ 1. Approve once
+    2. Approve for this session
+    3. Reject
+    4. Reject with feedback
+
+  ↑/↓ select · 1/2/3/4 choose · ↵ confirm
+──────────────────────────────────────────────────"""
+
+
 class FakeReviewer:
     def __init__(self, decision="approve_once", *, hold=False):
         self.entered = asyncio.Event()
@@ -89,6 +124,96 @@ class IntegrationCase(unittest.IsolatedAsyncioTestCase):
         session._open_transcript_tools[call_id] = call
         return await self.hub.poll_tui_screen_interactions_once(session)
 
+    @staticmethod
+    def append_record(path, record):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+
+    async def claude(self, session, call_id="toolu_1", command="git status", *, screen=None,
+                     hook=None, omit_id=False):
+        self.screen[session.session_id] = (screen if screen is not None else CLAUDE_COMMAND_PANEL.format(command=command))
+        args = {"command": command}
+        path = self.root / f"{session.session_id}.claude.jsonl"
+        if not path.exists():
+            session._review_tool_log = {"path": path, "offset": 0, "calls": {}}
+        self.append_record(path, {"type": "assistant", "cwd": str(self.work), "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "id": call_id, "input": args},
+        ]}})
+        log = self.root / f"{session.session_id}.hooks.jsonl"
+        session.profile_snapshot["env"] = {"HUB_CLAUDE_HOOK_LOG": str(log)}
+        self.append_record(log, {"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                 "tool_input": args, "cwd": str(self.work),
+                                 "tool_use_id": None if omit_id else call_id, **(hook or {})})
+        return await self.hub.poll_tui_screen_interactions_once(session)
+
+    async def codex(self, session, call_id="call_1", command="git status", *, screen=None, append_call=True):
+        self.screen[session.session_id] = screen if screen is not None else CODEX_COMMAND_PANEL.format(command=command)
+        if append_call:
+            path = self.root / f"{session.session_id}.codex.jsonl"
+            if not path.exists():
+                session._review_tool_log = {"path": path, "offset": 0, "calls": {}}
+            self.append_record(path, {"type": "response_item", "payload": {
+                "type": "function_call", "name": "exec_command", "call_id": call_id,
+                "arguments": json.dumps({"cmd": command, "workdir": str(self.work),
+                                         "sandbox_permissions": "require_escalated"}),
+            }})
+        return await self.hub.poll_tui_screen_interactions_once(session)
+
+    async def kimi(self, session, call_id="approval_1", command="git status", *, screen=None, request=None):
+        self.screen[session.session_id] = screen if screen is not None else KIMI_COMMAND_PANEL.format(command=command)
+        session.transcript_path = self.root / f"{session.session_id}.wire.jsonl"
+        self.append_record(session.transcript_path, {"type": "interaction.request", "id": call_id,
+                                                    "kind": "approval", "request": {
+            "toolName": "Bash", "display": {"kind": "command", "command": command}, **(request or {}),
+        }})
+        return await self.hub.poll_tui_screen_interactions_once(session)
+
+    async def agy(self, session):
+        self.screen[session.session_id] = (
+            "Requesting permission for command\nrm agy.txt\nRun this command?\n"
+            "1. Yes, run command\n4. No, cancel\n"
+        )
+        session._agy_response_tools = [{"tool_name": "run_command", "command": "rm agy.txt",
+                                        "args": {"CommandLine": "rm agy.txt"}}]
+        return await self.hub.poll_tui_screen_interactions_once(session)
+
+    async def doubao(self, session):
+        card = doubao_fixtures.CONFIRM_CARD_MODULE_5501
+        (self.work / "build").mkdir(exist_ok=True)
+        self.screen[session.session_id] = card if os.name == "nt" else card.replace(".\\build", "./build")
+        return await self.hub.poll_tui_screen_interactions_once(session)
+
+    async def native_tool_result(self, session, request_id):
+        path = session._review_tool_log["path"]
+        session.resume_attach = True
+        session.attach_offset = path.stat().st_size
+        if session.engine == "claude":
+            session.conversation_ref = {"transcript_path": str(path)}
+            records = [
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": call_id}]}}
+                for call_id in ("other", request_id)
+            ]
+            watch = self.hub._watch_claude_session
+        else:
+            session.conversation_ref = {"rollout_path": str(path)}
+            records = [
+                {"type": "response_item", "payload": {"type": "function_call_output", "call_id": call_id}}
+                for call_id in ("other", request_id)
+            ]
+            watch = self.hub._watch_codex_rollout
+        self.append_record(path, records[0])
+        task = asyncio.create_task(watch(session, root=self.root))
+        try:
+            await asyncio.sleep(0.35)
+            self.assertEqual(session.pending_interaction["request_id"], request_id)
+            self.append_record(path, records[1])
+            async with asyncio.timeout(3):
+                while session.pending_interaction is not None:
+                    await asyncio.sleep(0.05)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def task(self, session=None):
         return self.hub.approval_reviews.instances[(session or self.sess).session_id].task
 
@@ -107,6 +232,136 @@ class IntegrationCase(unittest.IsolatedAsyncioTestCase):
 
 
 class IntegrationTests(IntegrationCase):
+    async def test_three_native_panels_send_one_nonpersistent_key(self):
+        for engine, key in (("claude", "1"), ("codex", "y"), ("kimi", "1")):
+            with self.subTest(engine=engine):
+                sess = self.make_session(engine)
+                opts = {"omit_id": True} if engine == "claude" else {}
+                inter = await getattr(self, engine)(sess, **opts)
+                self.assertEqual(inter["waiting_on"], "reviewer")
+                await self.finish(sess)
+                self.assertEqual(self.inputs(sess), [key])
+                self.assertEqual((await self.hub.db.list_approval_reviews(sess.session_id))[0]["executed_state"], "sent")
+                self.screen[sess.session_id] = ""
+                await self.hub.poll_tui_screen_interactions_once(sess)
+                self.assertEqual((await self.hub.db.list_approval_reviews(sess.session_id))[0]["executed_state"], "sent")
+                if engine == "kimi":
+                    self.append_record(sess.transcript_path, {"type": "interaction.resolved", "id": "other"})
+                    await self.hub.poll_tui_screen_interactions_once(sess)
+                    self.assertIs(sess.pending_interaction, inter)
+                    self.append_record(sess.transcript_path, {"type": "interaction.resolved", "id": inter["request_id"]})
+                    await self.hub.poll_tui_screen_interactions_once(sess)
+                else:
+                    await self.native_tool_result(sess, inter["request_id"])
+                await self.hub.db.flush()
+                self.assertIsNone(sess.pending_interaction)
+                self.assertEqual((await self.hub.db.list_approval_reviews(sess.session_id))[0]["executed_state"], "confirmed")
+
+    async def test_native_auto_and_bypass_send_no_keys(self):
+        for engine in ("claude", "codex", "kimi"):
+            with self.subTest(engine=engine):
+                sess = self.make_session(engine)
+                if engine == "kimi":
+                    sess.profile_snapshot["approval_mode"] = "bypass"
+                else:
+                    del sess.profile_snapshot["approval_mode"]
+                self.assertFalse(self.hub.approval_reviews.supports(sess))
+                self.assertEqual(self.hub.approval_reviewer_status_view(sess)["reason"],
+                                 "bypass_mode" if engine == "kimi" else "native_auto")
+                inter = await getattr(self, engine)(sess)
+                self.assertEqual(inter["waiting_on"], "parent")
+                self.assertEqual(self.inputs(sess), [])
+        self.assertEqual(self.backend.calls, 0)
+
+    async def test_native_state_changes_while_model_reviews_block_the_key(self):
+        for engine in ("claude", "codex", "kimi"):
+            with self.subTest(engine=engine):
+                sess = self.make_session(engine)
+                self.backend.entered.clear()
+                self.backend.release.clear()
+                inter = await getattr(self, engine)(sess)
+                await asyncio.wait_for(self.backend.entered.wait(), 2)
+                self.assertEqual(inter["waiting_on"], "reviewer")
+                if engine == "claude":
+                    self.append_record(self.hub._claude_hook_log_path(sess), {
+                        "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                        "tool_input": {"command": "git status"}, "tool_use_id": "replacement",
+                    })
+                elif engine == "codex":
+                    self.append_record(sess._review_tool_log["path"], {"type": "response_item", "payload": {
+                        "type": "function_call_output", "call_id": inter["request_id"],
+                    }})
+                else:
+                    self.append_record(sess.transcript_path, {"type": "interaction.resolved", "id": inter["request_id"]})
+                self.backend.release.set()
+                await self.finish(sess)
+                self.assertEqual(inter["review"]["reason_code"], "screen_changed")
+                self.assertEqual(self.inputs(sess), [])
+                self.assertEqual(len(self.approvals(sess)), 1)
+
+    async def test_bad_native_and_screen_evidence_never_sends(self):
+        cases = [
+            ("claude", {"hook": {"tool_name": "Edit", "tool_input": {"file_path": "local.txt"}}}),
+            ("claude", {"hook": {"command_truncated": True}}),
+            ("claude", {"screen": CLAUDE_COMMAND_PANEL.format(command="git status").replace(" ❯ 1. Yes\n", "")}),
+            ("codex", {"append_call": False}),
+            ("codex", {"screen": CODEX_COMMAND_PANEL.format(command="git\n    status")}),
+            ("codex", {"screen": CODEX_COMMAND_PANEL.format(command="git status…")}),
+            ("codex", {"command": 'cat "a  b"', "screen": CODEX_COMMAND_PANEL.format(command='cat "a b"')}),
+            ("kimi", {"screen": "Approve once\nApprove for this session\nReject\nReject with feedback"}),
+            ("kimi", {"call_id": None}),
+            ("kimi", {"request": {"toolName": ""}}),
+            ("kimi", {"request": {"display": {}, "description": "git status"}}),
+        ]
+        fixtures = (
+            approval_fixtures.MODAL, approval_fixtures.WRITE_STDIN_MODAL,
+            approval_fixtures.PERMISSIONS_MODAL, approval_fixtures.NETWORK_MODAL,
+            approval_fixtures.ELICITATION_MODAL,
+            CODEX_COMMAND_PANEL.format(command="git status").replace(
+                "run the following command", "make the following edits"),
+        )
+        cases.extend(("codex", {"screen": screen}) for screen in fixtures)
+        for idx, (engine, opts) in enumerate(cases):
+            with self.subTest(engine=engine, options=opts):
+                sess = self.make_session(engine, f"{engine}-invalid-{idx}")
+                inter = await getattr(self, engine)(sess, **opts)
+                await self.finish(sess)
+                self.assertEqual(inter["waiting_on"], "parent")
+                self.assertEqual(len(self.approvals(sess)), 1)
+                self.assertEqual(self.inputs(sess), [])
+        self.assertEqual(self.backend.calls, 0)
+
+    async def test_screen_fallbacks_and_codex_trust_are_parent_only(self):
+        for engine, screen in (
+            ("claude", CLAUDE_COMMAND_PANEL.format(command="git status")),
+            ("kimi", KIMI_COMMAND_PANEL.format(command="git status")),
+            ("codex", "Folder access\nE:\\work\n1. Trust and continue\n2. Keep current directory\nEnter continue"),
+        ):
+            with self.subTest(engine=engine):
+                sess = self.make_session(engine)
+                self.screen[sess.session_id] = screen
+                inter = await self.hub.poll_tui_screen_interactions_once(sess)
+                await self.finish(sess)
+                self.assertEqual(inter["waiting_on"], "parent")
+                self.assertEqual(inter["review"]["reason_code"], "special_prompt")
+                self.assertEqual(self.inputs(sess), [])
+        self.assertEqual(self.backend.calls, 0)
+
+    async def test_native_screen_disappearance_times_out_unknown_without_resend(self):
+        for engine in ("claude", "codex", "kimi"):
+            with self.subTest(engine=engine):
+                sess = self.make_session(engine)
+                inter = await getattr(self, engine)(sess)
+                await self.finish(sess)
+                self.assertEqual(len(self.inputs(sess)), 1)
+                self.screen[sess.session_id] = ""
+                inter["metadata"]["review_sent_at"] -= 10
+                await self.hub.poll_tui_screen_interactions_once(sess)
+                await self.hub.db.flush()
+                self.assertEqual((await self.hub.db.list_approval_reviews(sess.session_id))[0]["executed_state"], "unknown")
+                self.assertIsNone(sess.pending_interaction)
+                self.assertEqual(len(self.inputs(sess)), 1)
+
     async def test_wait_hides_review_and_approval_uses_only_one_key(self):
         self.backend.release.clear()
         sid = self.sess.session_id
@@ -366,13 +621,7 @@ class IntegrationTests(IntegrationCase):
 
     async def test_agy_uses_matching_transcript_and_live_digit(self):
         sess = self.make_session("agy")
-        self.screen[sess.session_id] = (
-            "Requesting permission for command\nrm agy.txt\nRun this command?\n"
-            "1. Yes, run command\n4. No, cancel\n"
-        )
-        sess._agy_response_tools = [{"tool_name": "run_command", "command": "rm agy.txt",
-                                     "args": {"CommandLine": "rm agy.txt"}}]
-        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        inter = await self.agy(sess)
         self.assertEqual(inter["metadata"]["command_source"], "transcript")
         await self.finish(sess)
         self.assertEqual(self.inputs(sess), ["1"])

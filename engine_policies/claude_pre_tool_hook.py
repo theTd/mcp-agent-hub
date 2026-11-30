@@ -122,16 +122,16 @@ def evaluate_command(command: str) -> dict:
 
 def _record_permission_request(payload: dict) -> None:
     session_id = str(payload.get("session_id") or "").strip()
-    tool_name = str(payload.get("tool_name") or "").strip()
-    tool_input = payload.get("tool_input")
     suggestions = payload.get("permission_suggestions")
     record = {
         "timestamp": round(time.time(), 3),
         "hook_event_name": "PermissionRequest",
         "session_id": session_id,
-        "tool_use_id": str(payload.get("tool_use_id") or ""),
-        "tool_name": tool_name,
-        "tool_input": tool_input if isinstance(tool_input, dict) else {"raw": str(tool_input or "")},
+        "tool_use_id": payload.get("tool_use_id"),
+        "tool_name": payload.get("tool_name"),
+        "tool_input": payload.get("tool_input"),
+        "cwd": payload.get("cwd"),
+        "command_truncated": payload.get("command_truncated", False),
         "permission_suggestions": suggestions if isinstance(suggestions, list) else [],
     }
     line = json.dumps(record, ensure_ascii=False) + "\n"

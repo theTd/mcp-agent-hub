@@ -7,6 +7,7 @@ import time
 
 from approval_review_policy import approve_once_option, subject_hash
 from approval_review_payload import POLICY_VERSION
+from approval_reviewer_secrets import FILENAME, TEMP_PREFIX
 from hub_persistence import PersistenceUnavailable
 
 ANSWERED = frozenset({"sending", "sent", "unconfirmed", "confirmed"})
@@ -53,7 +54,8 @@ class HubApprovalReviewHost:
         hub = self.hub
         forbidden = [str(hub.runtime_configs_dir), str(hub.profiles_path),
                      str(hub.data_dir / "briefs"), str(hub.data_dir / "hub_state.db"),
-                     str(hub.data_dir / "wait_inbox.db")]
+                     str(hub.data_dir / "wait_inbox.db"),
+                     str(hub.data_dir / FILENAME), str(hub.data_dir / TEMP_PREFIX)]
         if hub.data_dir != hub.base_dir:
             forbidden.append(str(hub.data_dir))
         return {
@@ -101,14 +103,104 @@ class HubApprovalReviewHost:
             # WaitInbox's state provider can still collect the in-memory ask.
             pass
 
+    def review_reviewer_sessions(self):
+        return [session_id for session_id, session in self.hub.sessions.items()
+                if (session.pending_interaction or {}).get("waiting_on") == "reviewer"]
+
+    def review_cancel_pending(self, session_id, reason_code):
+        """Hand a request the reviewer no longer owns back to the parent exactly once."""
+        session = self.hub.sessions.get(session_id)
+        inter = session.pending_interaction if session is not None else None
+        if not inter or inter.get("waiting_on") != "reviewer":
+            return
+        if (inter.get("metadata") or {}).get("response_state") in ANSWERED:
+            return
+        inter["waiting_on"] = "parent"
+        inter["review"] = {"decision": "escalate", "reason_code": reason_code,
+                           "summary": "", "suggestion": None}
+        session.current_activity = "Waiting for parent approval"
+        return session, inter
+
+    async def review_publish_pending(self, session, inter):
+        if session.pending_interaction is not inter or inter.get("waiting_on") != "parent":
+            return
+        try:
+            await self.hub._emit_pending_interaction(session, inter)
+        except PersistenceUnavailable:
+            pass
+
     def _screen(self, session):
-        screen = session.read_screen(max_lines=max(38, session.rows)).text
+        screen = session.read_screen(max_lines=session.rows).text
         return self.parsers[session.engine](screen) if screen.strip() else None
+
+    @staticmethod
+    def _at_native_log_end(path, offset):
+        try:
+            return path is not None and Path(path).stat().st_size == offset
+        except OSError:
+            return False
+
+    def _native_prompt(self, session, inter, parsed):
+        meta = inter["metadata"]
+        command = meta["command"]
+        if (parsed.get("command") != command or parsed.get("screen_command_clipped")
+                or self.clipped(command) or not approve_once_option(inter)):
+            return None
+        if session.engine == "codex":
+            call = self.hub._review_tool_call(session)
+            if (not call or call["call_id"] != inter["request_id"]
+                    or any(call[field] != meta.get(field) for field in ("tool", "tool_input_json"))
+                    or parsed.get("prompt_kind") != "command" or not parsed.get("review_modal")
+                    or parsed.get("destination") or parsed != meta.get("review_screen")):
+                return None
+            rows = parsed["options"]
+            once = [row for row in rows if row["action"] == "approve_once"]
+            if (len(once) == 1 and once[0]["key"] == "1" and once[0]["shortcut"] == "y"
+                    and once[0]["label"].casefold() == "yes, proceed (y)"
+                    and sum(row["shortcut"] == "y" or row["key"] == "1" for row in rows) == 1
+                    and any(row["action"] == "deny" for row in rows)):
+                return parsed, "y"
+        elif session.engine == "claude":
+            request = getattr(session, "_claude_review_request", None)
+            if (not request or request[0] != inter["request_id"]
+                    or any(meta.get(field) != value for field, value in request[1].items())
+                    or parsed.get("header") != "Do you want to proceed?"
+                    or parsed.get("shell_title") not in ("command", f"{meta['tool'].lower()} command")):
+                return None
+            log = self.hub._claude_hook_log_path(session)
+            if log is not None and not self._at_native_log_end(log, getattr(session, "_claude_hook_offset", 0)):
+                return None
+            if getattr(session, "_review_tool_log", None) is not None:
+                call = self.hub._review_tool_call(session)
+                if (not call or call["call_id"] != meta["call_id"] or call["tool"] != meta["tool"]
+                        or call["tool_input_json"] != meta["tool_input_json"]
+                        or (call.get("cwd") and call["cwd"] != meta["execution_cwd"])):
+                    return None
+            rows = parsed["screen_options"]
+            once = [row for row in rows if row["action"] == "approve_once"]
+            if (rows == parsed["options"] and len(once) == 1
+                    and once[0] == {"key": "1", "label": "Yes", "action": "approve_once"}
+                    and sum(row["key"] == "1" for row in rows) == 1):
+                return parsed, "1"
+        elif session.engine == "kimi":
+            opened = getattr(session, "_kimi_review_open", {})
+            request = opened.get(inter["request_id"])
+            display = request.get("display") if isinstance(request, dict) else None
+            if (len(opened) == 1 and isinstance(display, dict)
+                    and request.get("toolName") == meta.get("tool")
+                    and parsed.get("tool", "").casefold() == meta["tool"].casefold()
+                    and display.get("command") == command and display.get("cwd") == meta.get("execution_cwd")
+                    and self._at_native_log_end(session.transcript_path, session._kimi_wire_interaction_offset)
+                    and parsed.get("key") == "1"):
+                return parsed, "1"
+        return None
 
     def _matching_prompt(self, session, inter):
         parsed = self._screen(session)
         if not parsed:
             return None
+        if session.engine in ("claude", "codex", "kimi"):
+            return self._native_prompt(session, inter, parsed)
         meta = inter["metadata"]
         command = str(parsed.get("command") or "").strip()
         full_command = meta["command"].strip()
@@ -155,12 +247,35 @@ class HubApprovalReviewHost:
 
     async def review_stable_screen(self, snapshot):
         target = self.review_target(snapshot)
-        if not target or not self._matching_prompt(*target):
+        if not target:
             return False
-        if target[0].engine != "doubao":
+        engine = target[0].engine
+        match = self._matching_prompt(*target)
+        if engine in ("claude", "kimi"):
+            # The native request is logged before the terminal draws its panel.
+            for _ in range(8):
+                if match:
+                    break
+                await asyncio.sleep(0.05)
+                target = self.review_target(snapshot)
+                if not target:
+                    return False
+                match = self._matching_prompt(*target)
+        if not match:
+            return False
+        if engine in ("omp", "agy"):
             return True
         await asyncio.sleep(0.05)
-        return bool(self.review_target(snapshot) and self._matching_prompt(*target))
+        target = self.review_target(snapshot)
+        if not target:
+            return False
+        current = self._matching_prompt(*target)
+        if engine == "doubao":
+            return bool(current)
+        if current != match:
+            return False
+        target[1]["metadata"]["review_live_prompt"] = match
+        return True
 
     async def review_approve_once(self, snapshot, review_id, recheck):
         target = self.review_target(snapshot)
@@ -174,6 +289,8 @@ class HubApprovalReviewHost:
             return "blocked"
         match = self._matching_prompt(session, inter)
         if not match:
+            return "blocked"
+        if session.engine in ("claude", "codex", "kimi") and match != inter["metadata"].get("review_live_prompt"):
             return "blocked"
         parsed, key = match
         if session.engine == "doubao":
@@ -229,8 +346,7 @@ class HubApprovalReviewHost:
         meta = (inter or {}).get("metadata") or {}
         if not meta.get("review_id") or meta.get("response_state") != "unconfirmed":
             return
-        # OMP has a native resolution event. AGY leaves the screen, so require
-        # repeated observations of its disappearance to avoid a mid-redraw ack.
+        # AGY can only signal disappearance. Debounce redraws before recording unknown.
         if session.engine == "agy" and not self._matching_prompt(session, inter):
             since = meta.setdefault("review_absent_at", time.monotonic())
             if time.monotonic() - since >= 0.15:

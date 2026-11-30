@@ -5,7 +5,7 @@ import { state, on, emit, prefs, savePrefs, setActiveSession } from './console-s
 import { $, $$, escapeHtml, icon } from './ui-kit.js';
 import { statusLabel, statusTone } from './session-status-text.js';
 import {
-  isLive, isQueued, engineKey, sessionTitle, formatRuntimeHms, cwdBase, modelLine, bypassBadgeHtml, reviewerBadgeHtml,
+  isLive, isQueued, engineKey, sessionTitle, formatRuntimeHms, cwdBase, modelLine, bypassBadgeHtml, reviewerBadgeHtml, reviewerStatusKey,
   activityText, idleText, pendingQuestionText, queueText, queueGroup,
 } from './session-card-fields.js';
 
@@ -177,7 +177,7 @@ function tileFor(s) {
   // so a tile is only rebuilt when its shape changes and keyboard focus inside it survives polls.
   const sig = [
     group, sessionTitle(s), s.status, s.process_alive, engineKey(s), s.high_risk_approval,
-    s.approval_reviewer_enabled, s.pending_interaction?.waiting_on,
+    reviewerStatusKey(s), s.pending_interaction?.waiting_on,
     s.last_task, s.pending_question_id, group === 'waiting' ? pendingQuestionText(s) : '',
     s.final_response, s.cwd,
     // A queued tile's line and its place in line come from `queue`, not from the live fields below.

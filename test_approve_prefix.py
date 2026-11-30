@@ -248,6 +248,8 @@ class AutoApproveOnceTests(HubCase):
     async def test_a_cut_start_row_goes_to_the_parent_with_the_clipped_note(self):
         """omp's start row alone: the call's command is a cut copy marked full by its source."""
         sess = self.session("omp", [PREFIX])
+        # Start the fixture before file creation at Windows filesystem clock precision.
+        sess.spawned_at = sess.created_at - 1.0
         work = self.root / "omp-cut-start"
         work.mkdir()
         path = work / "session.jsonl"

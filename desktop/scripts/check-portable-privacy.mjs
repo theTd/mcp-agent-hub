@@ -151,6 +151,14 @@ function hostMarkers() {
   ];
 }
 
+export function assertPayloadMemberAllowed(name) {
+  if (name.includes('..') || name.includes(':') || name.includes('\\') || /(?:^|\/)(?:config\.json|agent_profiles\.json)|\.(?:db|sqlite|log|exe|pdb)$/i.test(name)) throw new Error('Forbidden payload member');
+  // A DPAPI ciphertext is still the reviewer credential: it must never ship, even as a fixture.
+  if (/(?:^|\/)approval_reviewer_secret\.json(?:\.tmp[^/]*)?(?:\/|$)/i.test(name)) {
+    throw new Error('Forbidden payload member');
+  }
+}
+
 export function checkRelease(exe, report) {
   const markers = hostMarkers();
   const names = fs.readFileSync(path.join(root, 'desktop/portable/payload.txt'), 'utf8').trim().split(/\r?\n/);
@@ -158,7 +166,7 @@ export function checkRelease(exe, report) {
   const hashes = {};
   for (const name of sources) {
     if (process.env.PRIVACY_DEBUG) console.error(`Scanning ${name}`);
-    if (name.includes('..') || name.includes(':') || name.includes('\\') || /(?:^|\/)(?:config\.json|agent_profiles\.json)|\.(?:db|sqlite|log|exe|pdb)$/i.test(name)) throw new Error('Forbidden payload member');
+    assertPayloadMemberAllowed(name);
     const full = path.join(root, name);
     if (fs.lstatSync(full).isSymbolicLink()) throw new Error('Symbolic payload member');
     const bytes = fs.readFileSync(full);

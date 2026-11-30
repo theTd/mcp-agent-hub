@@ -8,12 +8,16 @@ import {
 import { statusLabel, statusTone, endReasonLabel } from './session-status-text.js';
 import {
   isLive, isQueued, engineKey, profileLabel, sessionTitle, formatRuntimeHms, cwdBase, modelLine,
-  bypassBadgeHtml, reviewerBadgeHtml, activityText, idleText, pendingQuestionText,
+  bypassBadgeHtml, reviewerBadgeHtml, reviewerStatusKey, activityText, idleText, pendingQuestionText,
   queueText, queuePositionText, queueGroup,
 } from './session-card-fields.js';
 import { createTranscriptView, createTranscriptUiState } from './transcript-view.js';
 
 const HISTORY_MODAL = 'historyModal';
+const REVIEW_HISTORY_MODAL = 'reviewHistoryModal';
+const REVIEWER_ENGINES = new Set(['omp', 'agy', 'doubao', 'claude', 'codex', 'kimi']);
+const reviewerUpdates = new Set();
+let reviewHistoryRequest = 0;
 const ARCHIVE_PAGE_SIZE = 50;
 const QUICK_KEYS = {
   enter: { text: '\r', label: '⏎', title: '发送 Enter' },
@@ -156,6 +160,7 @@ export function initSessionWorkspace() {
     archiveQuery = ev.target.value.trim();
     loadArchive(true);
   });
+  registerModal(REVIEW_HISTORY_MODAL, { afterClose: () => { reviewHistoryRequest++; } });
   registerModal(HISTORY_MODAL, {
     afterClose: () => {
       historyRecordId = null;
@@ -332,7 +337,7 @@ function renderSessionList() {
     const sig = [
       sessionTitle(s), s.status, s.process_alive, s.engine, s.kind,
       s.effective_model, s.effective_thinking_level, s.cwd, s.high_risk_approval,
-      s.approval_reviewer_enabled, s.pending_interaction?.waiting_on,
+      reviewerStatusKey(s), s.pending_interaction?.waiting_on,
       // Queue position and channel are baked into the card, so a move in line must rebuild it.
       isQueued(s) ? `${s.queue?.position ?? ''}|${queueGroup(s)}` : '',
     ].join('|');
@@ -671,6 +676,8 @@ function createPane(s) {
 function paneHeadHtml(s) {
   const live = isLive(s);
   const queued = isQueued(s);
+  const reviewerSupported = s.kind === 'tui' && REVIEWER_ENGINES.has(engineKey(s));
+  const reviewerRequested = s.approval_reviewer_status?.requested === true;
   const wsOpen = !!terminals.get(s.session_id)?.wsOpen;
   const view = transcriptViews.get(s.session_id)?.mode || 'transcript';
   const keys = Object.entries(QUICK_KEYS).map(([key, k]) => {
@@ -689,6 +696,8 @@ function paneHeadHtml(s) {
       ${queued ? `<span class="queue-tag" title="排队中：轮到时自动启动">排队中</span>` : ''}
     </div>
     <div class="pane-actions">
+      ${reviewerSupported && live && !queued ? `<button type="button" class="btn btn-ghost btn-sm" data-action="reviewer-toggle" aria-pressed="${reviewerRequested}">Hub 审批代理 ${reviewerRequested ? '开' : '关'}</button>` : ''}
+      ${reviewerSupported && !queued ? '<button type="button" class="btn btn-ghost btn-sm" data-action="reviewer-history">审批记录</button>' : ''}
       ${queued ? '' : `<div class="view-switch" role="group" aria-label="会话视图">
         <button type="button" data-action="view" data-view="transcript" aria-pressed="${view === 'transcript'}" title="结构化记录：消息、工具调用与审批（默认）">记录</button>
         <button type="button" data-action="view" data-view="tui" aria-pressed="${view === 'tui'}" title="原始 TUI 终端画面">TUI</button>
@@ -715,7 +724,7 @@ function pillsHtml(s) {
 function updatePane(pane, s) {
   const sig = [
     state.layoutMode, sessionTitle(s), s.status, s.process_alive, s.kind, s.engine,
-    s.effective_model, s.effective_thinking_level, s.high_risk_approval, s.approval_reviewer_enabled,
+    s.effective_model, s.effective_thinking_level, s.high_risk_approval, reviewerStatusKey(s),
     terminals.get(s.session_id)?.wsOpen ? '1' : '0', transcriptViews.get(s.session_id)?.mode || 'transcript',
   ].join('|');
   if (sig !== pane.headSig) {
@@ -1291,6 +1300,12 @@ async function onWorkspaceClick(ev) {
   const action = ev.target.closest('[data-action]');
   if (!action) return;
   switch (action.dataset.action) {
+    case 'reviewer-toggle':
+      await toggleSessionReviewer(id, action);
+      break;
+    case 'reviewer-history':
+      await openReviewerHistory(id);
+      break;
     case 'view':
       setPaneView(id, action.dataset.view);
       break;
@@ -1316,6 +1331,49 @@ async function onWorkspaceClick(ev) {
     }
     default:
       break;
+  }
+}
+
+async function toggleSessionReviewer(id, button) {
+  if (reviewerUpdates.has(id)) return;
+  reviewerUpdates.add(id);
+  setBusy(button, true);
+  try {
+    const result = await hubApi.setSessionApprovalReviewer(id, {
+      enabled: button.getAttribute('aria-pressed') !== 'true',
+    });
+    const current = state.sessions.find((session) => session.session_id === id);
+    if (current) upsertSession({ ...current, ...result });
+    emit('sessions:refresh-request');
+  } catch (err) {
+    toast(errorText(err), 'error');
+  } finally {
+    reviewerUpdates.delete(id);
+    setBusy(button, false);
+  }
+}
+
+async function openReviewerHistory(id) {
+  const output = $('#reviewHistoryList');
+  const request = ++reviewHistoryRequest;
+  output.textContent = '加载审批记录…';
+  openModal(REVIEW_HISTORY_MODAL);
+  try {
+    const { reviews } = await hubApi.getSessionApprovalReviews(id);
+    if (request !== reviewHistoryRequest) return;
+    if (!reviews?.length) {
+      output.textContent = '暂无审批记录';
+      return;
+    }
+    output.innerHTML = reviews.map((row) => `
+      <article class="review-history-entry">
+        <strong>${escapeHtml(row.decision || row.state || '')}</strong>
+        <time>${escapeHtml(formatWhen(row.created_at))}</time>
+        <div>${[row.actor, row.reason_code, row.executed_state].filter(Boolean).map(escapeHtml).join(' · ')}</div>
+        ${row.summary ? `<p>${escapeHtml(row.summary)}</p>` : ''}
+      </article>`).join('');
+  } catch (err) {
+    if (request === reviewHistoryRequest) output.textContent = errorText(err);
   }
 }
 

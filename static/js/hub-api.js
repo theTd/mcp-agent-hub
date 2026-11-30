@@ -99,6 +99,15 @@ export const hubApi = {
     subagent_idle_timeout_minutes: timeoutMinutes,
   }),
 
+  // Hub approval reviewer: the saved document, key status and the fixed-error probe.
+  getApprovalReviewerConfig: () => request('GET', '/api/approval-reviewer'),
+  saveApprovalReviewerConfig: (payload) => request('PUT', '/api/approval-reviewer', payload),
+  testApprovalReviewerConfig: () => request('POST', '/api/approval-reviewer/test', {}),
+  setSessionApprovalReviewer: (id, payload) =>
+    request('PUT', `/api/sessions/${enc(id)}/approval-reviewer`, payload),
+  getSessionApprovalReviews: (id, limit = 50) =>
+    request('GET', `/api/sessions/${enc(id)}/approval-reviews?limit=${encodeURIComponent(limit)}`),
+
   listSessions: () => request('GET', '/api/sessions', undefined, { timeoutMs: 10000 }),
   // Archive spec §6: the 归档 list, one record, its raw scrollback, revive and delete.
   listArchive: ({ limit = 50, offset = 0, q = '' } = {}) => {

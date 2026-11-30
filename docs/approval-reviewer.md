@@ -1,17 +1,26 @@
 # Approval reviewer
 
-The Hub can ask an independent model to approve a single shell operation for an opted-in OMP,
-AGY or Doubao worker. The default is off. Turn and engine capacity remain assigned to the worker.
+The Hub can ask an independent model to approve one shell operation for an opted-in OMP, AGY,
+Doubao, Claude, Codex or Kimi worker. The global switch defaults to off. Turn and engine capacity
+remain assigned to the worker.
 Each model call uses the current request, the supplied parent intent and up to eight structured
 entries from that session's review history.
 
-Add this section to the Hub's local `agent_profiles.json` and reload the profiles. Set the API key
-in the Hub process environment before enabling reviews.
+Open **Profile 与模型 → 审批代理** to configure the Hub. Reviews require the global switch, an
+engine permission, an explicit session opt-in, and an effective session approval mode of
+`ask`. Claude and Codex require an explicit `approval_mode: "ask"`. In their default native
+`auto` mode, escalated requests go to the parent and the Console shows `native_auto`.
+Kimi uses the reviewer with its effective `ask` mode (`-y`). Its bypass mode (`--auto`) leaves
+the reviewer inactive. Engine switches default to on for a new configuration. Older engine maps
+retain saved settings and enable Claude, Codex and Kimi when their keys are absent.
+
+The saved section in the local `agent_profiles.json` has this shape.
 
 ```json
 {
   "approval_reviewer": {
     "enabled": false,
+    "engines": { "omp": true, "agy": true, "doubao": true, "claude": true, "codex": true, "kimi": true },
     "backend": {
       "protocol": "chat_completions",
       "base_url": "",
@@ -34,14 +43,42 @@ Use either `chat_completions` or `responses` and a base URL or full endpoint. A 
 use an environment variable through a value such as `{"env": "REVIEWER_TENANT"}`.
 `use_env_proxy` defaults to `true` and honors `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`.
 Set it to `false` for a direct connection. Redirects are disabled in either mode.
+The Hub uses the configured process environment variable when it is nonempty. On Windows,
+the Console can also save a fallback API key in `approval_reviewer_secret.json` using
+current-user DPAPI. The fallback is bound to the normalized base URL. To save a different
+base URL while a fallback key exists, enter a replacement key or clear the saved key.
+After moving the file to an account or machine that cannot decrypt it, re-enter or clear the
+saved key. Other platforms use the environment variable. Keep the secret file and its
+`.tmp*` siblings out of releases.
+
+`GET /api/approval-reviewer` returns the effective configuration, key status, engine support
+and authority revision. Legacy static header values appear as `{"redacted": true}`.
+`PUT /api/approval-reviewer` accepts a full settings document with optional `api_key` or
+`clear_saved_key`. Header updates use `{"env": "VARIABLE_NAME"}` or the corresponding saved
+header's redacted placeholder. A request containing just `clear_saved_key: true` keeps the
+current configuration and clears the fallback key.
+
+**测试已保存配置** sends one small model request using the effective server configuration.
+Save any draft changes before testing. `POST /api/approval-reviewer/test` accepts an empty
+body or `{}` and returns `ok`, `latency_ms`, `protocol`, `model` and an `error_code`.
+The fixed codes are `ok`, `invalid_request`, `not_configured`, `unsupported`,
+`missing_credentials`, `auth_failed`, `connection_failed`, `timeout` and `upstream_error`.
+
 The model receives command text, workspace paths, a bounded task excerpt and the review notes.
 Choose an upstream approved to receive that data.
 
-Pass `approval_reviewer: true` to the create API or MCP spawn tool. To add notes or use a lower
-session limit, pass an object with `enabled`, `notes` and `max_auto_approvals`. The same value can
-be validated through launch preview. The Console shows requests during review and lets a person
-reply immediately. The review history is available at
-`GET /api/sessions/{session_id}/approval-reviews`.
+Opt in through the Console launcher or pass `approval_reviewer: true` to the create API or
+MCP spawn tool. To add notes or set a session limit, pass an object with `enabled`, `notes` and
+`max_auto_approvals`. The same value can be validated through launch preview.
+For a live session, use **Hub 审批代理** in the workspace, `PUT /api/sessions/{session_id}/approval-reviewer`,
+or the MCP tool `set_subagent_approval_reviewer`. List, detail and trace responses expose
+`approval_reviewer_status` with `requested`, `active` and the effective reason.
+
+Saving new settings or changing credentials invalidates in-flight reviews. Switching off a
+session revokes its current review and hands any request still waiting on the reviewer back to
+the parent once. Reopening the switch applies to the next request. The Console shows pending
+requests during review and lets a person reply immediately. Open **审批记录** in the workspace
+or call `GET /api/sessions/{session_id}/approval-reviews` for the review history.
 
 The Hub admits four groups of commands to model review. Passing the command and path checks
 starts a review.
@@ -66,4 +103,17 @@ A Doubao command card can include persistent or session-wide options alongside a
 “Allow once” button. The Hub checks the live card and cursor before pressing Enter on that
 button. Folder access cards, opaque commands, persistence-only cards, and ambiguous prompt
 matches go to the parent. The Hub records approval intent durably before sending a key.
-If it restarts before recording the result, the history records the execution as unknown.
+
+Claude requires the original shell command from its permission hook and a visible single-use
+approval row. When the hook omits the tool-use ID, the Hub binds it to a unique open tool call
+from the Claude transcript. Codex requires an unwrapped command prompt that exactly matches
+one unfinished shell call in the session's rollout, including its structured arguments and
+working directory. The Hub checks two consecutive reads and sends `y` for the visible
+single-use option. Kimi requires a wire request with a native ID, shell tool name and
+`display.command`, plus the focused approval panel with the displayed single-use option.
+Claude and Kimi use the verified `1` row. Special, clipped or uncorroborated prompts go to
+the parent.
+
+The review history records `confirmed` after a matching native result or resolution.
+Without native confirmation, screen dismissal, timeout or recovery after a restart can
+leave execution `unknown`. The Hub sends each reviewed answer once.

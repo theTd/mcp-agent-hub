@@ -14,11 +14,13 @@ import stat
 import unicodedata
 
 from approval_reviewer_config import ENGINES
+from approval_reviewer_secrets import FILENAME as SECRET_FILENAME, TEMP_PREFIX as SECRET_TEMP_PREFIX
 from spawn_extra_roots import HOME_PRIVATE_FOLDERS, root_refusal
 
 PROTECTED_NAMES = frozenset(name.casefold() for name in (
     *HOME_PRIVATE_FOLDERS, ".git", ".agents", ".agy", ".doubao", ".env",
-    "agent_profiles.json", "hub.sqlite", "hub.db", "hub_state.db", "wait_inbox.db", ".runtime_mcp_configs",
+    "agent_profiles.json", SECRET_FILENAME, SECRET_TEMP_PREFIX,
+    "hub.sqlite", "hub.db", "hub_state.db", "wait_inbox.db", ".runtime_mcp_configs",
     ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials",
 ))
 REASONS = (
@@ -80,6 +82,14 @@ GIT_READ_FLAGS = {
 GIT_REF = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_./-]*)(?:~[0-9]+)?\Z")
 NPM_SCRIPT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*\Z")
 NPM_FORBIDDEN_SCRIPT = re.compile(r"publish|deploy|release|push|install|upload|download", re.I)
+REVIEW_SHELL_TOOLS = {
+    "omp": {"bash", "shell", "powershell"},
+    "agy": {"run_command"},
+    "doubao": {"bash", "shell", "powershell", "cmd"},
+    "claude": {"bash", "shell", "powershell"},
+    "codex": {"exec_command", "shell_command"},
+    "kimi": {"bash", "shell", "powershell"},
+}
 
 
 @dataclass(frozen=True)
@@ -111,6 +121,8 @@ def approve_once_option(interaction):
 def subject_hash(engine, cwd, metadata):
     subject = [engine, str(cwd), metadata.get("tool") or metadata.get("transcript_tool"),
                metadata.get("command"), metadata.get("tool_input_json")]
+    if engine in ("claude", "codex", "kimi"):
+        subject += [metadata.get("command_source"), metadata.get("execution_cwd")]
     return hashlib.sha256(json.dumps(subject, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
@@ -284,6 +296,7 @@ def _parse_command(parts, shell):
 def _protected_name(path):
     return (
         any(name.casefold() in PROTECTED_NAMES or name.casefold().startswith(".env.") for name in path.parts)
+        or any(name.casefold().startswith(SECRET_TEMP_PREFIX) for name in path.parts)
         or path.name.casefold() in {"credentials.json", "secrets.json", "id_rsa", "id_ed25519"}
         or path.suffix.casefold() in {".pem", ".key", ".pfx", ".p12"}
     )
@@ -323,8 +336,14 @@ def check_request(engine, inter, cwd, extra_roots, forbidden, clipped):
     meta = inter.get("metadata") or {}
     if meta.get("auto_approve_once_cap_reached"):
         return Gate("prefix_cap")
-    if any(meta.get(key) for key in ("codex_prompt", "claude_prompt", "elicitation",
+    if any(meta.get(key) for key in ("claude_prompt", "elicitation",
                                     "network_access", "permissions", "always_allow")):
+        return Gate("special_prompt")
+    if engine == "codex" and meta.get("codex_prompt") != "command":
+        return Gate("special_prompt")
+    if engine == "claude" and inter.get("source") != "claude_permission_hook":
+        return Gate("special_prompt")
+    if engine == "kimi" and inter.get("source") != "kimi_wire_jsonl_interaction_request":
         return Gate("special_prompt")
     if engine == "omp" and meta.get("omp_prompt") != "tool":
         return Gate("special_prompt")
@@ -348,12 +367,34 @@ def check_request(engine, inter, cwd, extra_roots, forbidden, clipped):
     if engine == "omp" and (not meta.get("call_id") or not meta.get("screen_matched")):
         return Gate("insufficient_evidence")
     tool = str(meta.get("tool") or meta.get("transcript_tool") or "").casefold().rsplit(":", 1)[-1]
-    supported_tools = {"omp": {"bash", "shell", "powershell"}, "agy": {"run_command"},
-                       "doubao": {"bash", "shell", "powershell", "cmd"}}
-    if tool not in supported_tools[engine]:
+    if tool not in REVIEW_SHELL_TOOLS[engine]:
         return Gate("special_prompt")
     args = meta.get("tool_input_json")
-    run_dir = cwd
+    if engine in ("claude", "codex", "kimi"):
+        source, id_field = {
+            "claude": ("hook", "call_id"), "codex": ("rollout", "call_id"), "kimi": ("wire", "wire_id"),
+        }[engine]
+        if (meta.get("command_source") != source or meta.get("command_truncated") is not False
+                or not meta.get(id_field) or meta[id_field] != inter.get("request_id")
+                or not isinstance(args, dict)):
+            return Gate("insufficient_evidence")
+        if engine == "codex":
+            name = "cmd" if tool == "exec_command" else "command"
+            if (args.get(name) != command or not args.get("workdir")
+                    or any(key in args and key != name for key in ("cmd", "command"))
+                    or args.get("sandbox_permissions", "require_escalated") != "require_escalated"):
+                return Gate("insufficient_evidence")
+        elif args.get("command") != command:
+            return Gate("insufficient_evidence")
+        if engine == "claude" and meta.get("tool_use_id") not in (None, "", meta["call_id"]):
+            return Gate("insufficient_evidence")
+    if not isinstance(cwd, (str, os.PathLike)):
+        return Gate("path_boundary")
+    cwd = os.fspath(cwd)
+    execution_cwd = meta.get("execution_cwd")
+    run_dir = cwd if execution_cwd in (None, "") else execution_cwd
+    if not isinstance(run_dir, str) or not os.path.isabs(run_dir):
+        return Gate("path_boundary")
     if engine != "doubao" and isinstance(args, dict):
         for name, value in args.items():
             field = name.casefold().replace("_", "")
@@ -361,6 +402,9 @@ def check_request(engine, inter, cwd, extra_roots, forbidden, clipped):
                 if not isinstance(value, str) or not os.path.isabs(value) or run_dir != cwd and run_dir != value:
                     return Gate("path_boundary")
                 run_dir = value
+            elif engine == "codex" and name in {"sandbox_permissions", "justification",
+                                                  "yield_time_ms", "max_output_tokens", "tty"}:
+                continue
             elif field not in {"command", "commandline", "cmd", "timeout", "timeoutms", "timeoutsec",
                                "waitmsbeforeasync", "blocking", "safetoautorun", "description",
                                "i", "intent", "head", "tail",
@@ -369,7 +413,7 @@ def check_request(engine, inter, cwd, extra_roots, forbidden, clipped):
     reasons = [meta.get("approval_reason")]
     if isinstance(meta.get("tool_input_json"), dict):
         reasons.extend(value for name, value in meta["tool_input_json"].items()
-                       if name.casefold() in {"description", "i", "intent"})
+                       if name.casefold() in {"description", "i", "intent", "justification"})
     if any(INJECTION.search(str(reason or "")[:4000]) for reason in reasons):
         return Gate("prompt_injection")
     if UNSAFE.search(command):

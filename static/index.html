@@ -119,6 +119,22 @@
             <option value="bypass">绕过审批（全自动）</option>
           </select>
         </label>
+        <div class="field" id="reviewerField" hidden>
+          <label class="switch" title="由 Hub 调用独立模型审批本次会话的「批准一次」请求">
+            <input type="checkbox" id="reviewerOptIn">
+            <span class="switch-track"></span>
+            <span class="field-label">启用自动审批代理 <span class="opt">仅本次会话</span></span>
+          </label>
+          <span class="field-help" id="reviewerHint"></span>
+        </div>
+        <label class="field" id="reviewerNotesField" hidden>
+          <span class="field-label">审批备注 <span class="opt">可选</span></span>
+          <textarea id="reviewerNotes" rows="2" maxlength="2000" class="mono-input" placeholder="告诉审批模型：哪些改动是本次任务允许的" spellcheck="false"></textarea>
+        </label>
+        <label class="field" id="reviewerMaxField" hidden>
+          <span class="field-label">本会话自动审批上限 <span class="opt">可选 · 0–1000</span></span>
+          <input id="reviewerMax" type="number" min="0" max="1000" step="1" placeholder="留空使用全局上限">
+        </label>
         <div class="run-preview" id="runPreview" hidden></div>
         <label class="field">
           <span class="field-label">初始任务 <span class="opt">可选</span></span>
@@ -235,6 +251,9 @@
           </button>
           <button type="button" class="tab" role="tab" data-tab="routing" aria-selected="false">
             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-compass"></use></svg>路由总则
+          </button>
+          <button type="button" class="tab" role="tab" data-tab="reviewer" aria-selected="false">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-gauge"></use></svg>审批代理
           </button>
         </div>
         <div class="grow"></div>
@@ -450,6 +469,17 @@
             <pre class="code-box" id="routingPreview"></pre>
           </div>
         </div>
+
+        <!-- Tab: Hub model approval reviewer -->
+        <div class="tab-panel" role="tabpanel" data-panel="reviewer" hidden>
+          <div class="reviewer-col">
+            <div class="col-head">
+              <h4>自动审批代理（Hub 模型）</h4>
+            </div>
+            <p class="col-desc">仅对勾选引擎的显式 opt-in 会话生效；弹窗必须提供唯一可确定的「批准一次」选项。关闭本代理不影响引擎原生审批、bypass 或 approve-once 前缀规则。密钥只以 Windows DPAPI 加密保存，<code>env &gt; saved</code>，绝不回显明文。</p>
+            <div id="reviewerSettings"><div class="list-empty">加载审批代理配置…</div></div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -517,6 +547,18 @@
   </div>
 
   <!-- Session record (历史) -->
+  <div class="modal-backdrop" id="reviewHistoryModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="reviewHistoryTitle" tabindex="-1">
+      <header class="modal-head">
+        <h3 class="modal-title" id="reviewHistoryTitle">审批记录</h3>
+        <button type="button" class="icon-btn" data-close-modal aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+        </button>
+      </header>
+      <div class="modal-body" id="reviewHistoryList" aria-live="polite"></div>
+    </div>
+  </div>
+
   <div class="modal-backdrop" id="historyModal" hidden>
     <div class="modal modal-xl history-modal" role="dialog" aria-modal="true" aria-labelledby="historyModalTitle" tabindex="-1">
       <header class="modal-head">
