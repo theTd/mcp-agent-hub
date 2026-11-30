@@ -141,9 +141,16 @@ class EngineErrorTurnTests(unittest.IsolatedAsyncioTestCase):
         work = self.root / f"codex{suffix}"
         work.mkdir(exist_ok=True)
         path = work / "native.jsonl"
-        path.touch()
+        thread_id = f"codex-thread{suffix or '-0'}"
+        path.write_text(
+            json.dumps({
+                "type": "session_meta",
+                "payload": {"id": thread_id, "cwd": str(self.root)},
+            }) + "\n",
+            encoding="utf-8",
+        )
         sess.resume_attach = True
-        sess.conversation_ref = {"rollout_path": str(path), "session_file": str(path)}
+        sess.conversation_ref = {"session_id": thread_id, "rollout_path": str(path), "session_file": str(path)}
         return sess, path, self.hub._schedule(self.hub._watch_codex_rollout(sess, work))
 
     async def test_codex_task_complete_errors_are_errors_not_answers(self):

@@ -714,6 +714,153 @@ fn kill_tree_still_terminates_the_clients_descendants() {
     );
 }
 
+// ---- `KillTreeAllowBreakaway`: the Codex shape ------------------------------------------------------
+//
+// The session client has to create one child that stays in the job and one that leaves it with
+// `CREATE_BREAKAWAY_FROM_JOB`, and `cmd.exe` cannot be told to pass that flag. The test binary therefore
+// re-executes itself as the session's client: it starts both children, writes their pids to a report file,
+// and stays alive as the client the session kills. The session's job is assigned before the client runs
+// (`CREATE_SUSPENDED` in `conpty::spawn`), so no gate is needed here.
+
+/// A filter argument unique to the launcher, so the re-executed harness runs that case and nothing else.
+const BREAKAWY_LAUNCHER_FILTER: &str = "breakaway_launcher_for_the_session_lifecycle_case";
+const BREAKAWY_REPORT_ENV: &str = "CONPTY_TEST_BREAKAWAY_REPORT";
+const BREAKAWY_SLEEP_ENV: &str = "CONPTY_TEST_BREAKAWAY_SLEEP_MS";
+/// `CREATE_NO_WINDOW` (0x08000000): the plain child must not pop a console window.
+const PLAIN_CREATION_FLAGS: u32 = 0x0800_0000;
+/// `CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB`: no console window *and* out of the job — the shape of the global
+/// `codex.exe app-server --listen unix:// --managed-daemon`.
+const BREAKAWY_CREATION_FLAGS: u32 = 0x0800_0000 | 0x0100_0000;
+
+/// The re-executed client, inert in a normal run: without its report path it returns at once.
+#[test]
+fn breakaway_launcher_for_the_session_lifecycle_case() {
+    use std::os::windows::process::CommandExt;
+
+    let Some(report) = std::env::var_os(BREAKAWY_REPORT_ENV) else {
+        return;
+    };
+    let mut lines = Vec::new();
+    for (key, flags) in [("normal", PLAIN_CREATION_FLAGS), ("breakaway", BREAKAWY_CREATION_FLAGS)] {
+        let mut command = std::process::Command::new("ping.exe");
+        command.args(["-n", "30", "127.0.0.1"]);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(flags);
+        match command.spawn() {
+            Ok(child) => lines.push(format!("{key}={}", child.id())),
+            Err(error) => lines.push(format!("{key}-failed={error}")),
+        }
+    }
+    let _ = std::fs::write(std::path::PathBuf::from(report), format!("{}\n", lines.join("\n")));
+    let sleep = std::env::var(BREAKAWY_SLEEP_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(20_000);
+    std::thread::sleep(Duration::from_millis(sleep));
+}
+
+fn breakaway_scratch_report() -> std::path::PathBuf {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .expect("the crate sits inside the terminal-core workspace")
+        .join("target")
+        .join("test-scratch");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let dir = root.join(format!(
+        "conpty-session-breakaway-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("scratch dir {}: {error}", dir.display()));
+    dir.join("report.txt")
+}
+
+fn breakaway_report_pid(report: &[(String, String)], key: &str) -> u32 {
+    match report.iter().find(|(name, _)| name == key) {
+        Some((_, value)) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{key} is not a pid ({value:?}) in {report:?}")),
+        None => panic!("no {key} in {report:?}"),
+    }
+}
+
+/// `JobPolicy::KillTreeAllowBreakaway`: `kill` ends the client and its ordinary child, while the child the
+/// client created *with* `CREATE_BREAKAWAY_FROM_JOB` survives — the global Codex daemon outliving the session
+/// that cold-started it, which is what lets every later session reuse it.
+#[test]
+fn kill_tree_allow_breakaway_session_spares_an_explicit_breakaway_child() {
+    let _serial = serialized();
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    let report_path = breakaway_scratch_report();
+    let exe = std::env::current_exe().expect("the test binary's own path");
+    let exe = exe.to_string_lossy().into_owned();
+    let mut spawn = request_with_policy(
+        "allow-breakaway",
+        &[exe.as_str(), BREAKAWY_LAUNCHER_FILTER],
+        JobPolicy::KillTreeAllowBreakaway,
+    );
+    spawn.env.insert(
+        BREAKAWY_REPORT_ENV.to_string(),
+        report_path.to_string_lossy().into_owned(),
+    );
+    spawn.env.insert(BREAKAWY_SLEEP_ENV.to_string(), "20000".to_string());
+    let client = core.spawn(spawn).expect("spawn").pid;
+    assert_ne!(client, 0, "the session client did not start");
+
+    let report = wait_for_breakaway_report(&report_path, Duration::from_secs(20));
+    let normal = breakaway_report_pid(&report, "normal");
+    let breakaway = breakaway_report_pid(&report, "breakaway");
+    let _guard = KillChild(breakaway);
+    assert!(
+        job_tree_alive(normal) && job_tree_alive(breakaway),
+        "the launcher's children did not stay alive: {report:?}"
+    );
+
+    core.kill("allow-breakaway", Duration::from_millis(2000))
+        .expect("kill");
+    let end = Instant::now() + Duration::from_secs(3);
+    while (job_tree_alive(client) || job_tree_alive(normal)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!job_tree_alive(client), "the client {client} survived kill");
+    assert!(
+        !job_tree_alive(normal),
+        "the plain child {normal} outlived kill under KillTreeAllowBreakaway: the job no longer owns the tree"
+    );
+    // A member would already be gone; the settle window only keeps a dying process from reading alive.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        job_tree_alive(breakaway),
+        "the explicit breakaway child {breakaway} died with the session"
+    );
+}
+
+fn wait_for_breakaway_report(
+    path: &std::path::Path,
+    within: Duration,
+) -> Vec<(String, String)> {
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return text
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the session's launcher never wrote {}", path.display());
+}
+
 /// The session behind an id, for the tests that must put it in a state a real thread panic would. A
 /// `test-hooks` item: `session_for_test` only exists when the crate is built with that feature.
 #[cfg(feature = "test-hooks")]

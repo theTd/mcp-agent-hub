@@ -3,7 +3,6 @@ import asyncio
 import importlib
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,6 +11,7 @@ import httpx
 from fastmcp import Client
 
 import session_manager
+from fake_terminal_core import FakeTerminal
 from native_session_launch import normalize_extra_args
 from session_manager import AgentSession, HubSessionManager, OMP_APPROVAL_EXTENSION_NAME, OMP_APPROVAL_LOG_ENV
 
@@ -39,6 +39,7 @@ class SessionLaunchArgsTests(unittest.IsolatedAsyncioTestCase):
         profiles.write_text('{"profiles":{}}', encoding="utf-8")
         with patch.object(HubSessionManager, "_initial_discovery", lambda h: h._discovery_ready.set()):
             self.hub = HubSessionManager(profiles, base_dir=Path(__file__).parent, data_dir=self.root)
+        self.hub.core = FakeTerminal()
         await self.hub.start()
         with patch("session_manager.HubSessionManager", return_value=self.hub):
             self.server = importlib.import_module("server")
@@ -170,13 +171,12 @@ class HiddenModelLaunchTests(unittest.IsolatedAsyncioTestCase):
         await SessionLaunchArgsTests.asyncTearDown(self)
 
     async def test_hidden_model_is_not_offered_but_explicitly_launchable(self):
-        with patch("session_manager._codex_supports_no_daemon", return_value=False):
-            picker = [m["id"] for m in self.hub.engine_model_options("codex")]
-            self.assertNotIn("gpt-daybreak-blue-latest", picker)
-            self.assertNotIn("gpt-daybreak-blue-latest",
-                             self.hub.engines_catalog["codex"]["available_models"])
-            launch = self.hub.resolve_launch(
-                "codex", cwd=str(self.root), model="gpt-daybreak-blue-latest")
+        picker = [m["id"] for m in self.hub.engine_model_options("codex")]
+        self.assertNotIn("gpt-daybreak-blue-latest", picker)
+        self.assertNotIn("gpt-daybreak-blue-latest",
+                         self.hub.engines_catalog["codex"]["available_models"])
+        launch = self.hub.resolve_launch(
+            "codex", cwd=str(self.root), model="gpt-daybreak-blue-latest")
         self.assertEqual((launch["model"], launch["model_source"]),
                          ("gpt-daybreak-blue-latest", "explicit"))
         self.assertEqual(launch["args"][launch["args"].index("-m") + 1],
@@ -185,139 +185,43 @@ class HiddenModelLaunchTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_pinned_hidden_model_saves_and_launches(self):
         self.hub.profiles["codex"]["default_model"] = "gpt-daybreak-blue-latest"
         self.hub._validate_profile_input("codex", [], "tui", "gpt-daybreak-blue-latest", "medium")
-        with patch("session_manager._codex_supports_no_daemon", return_value=False):
-            launch = self.hub.resolve_launch("codex", cwd=str(self.root))
+        launch = self.hub.resolve_launch("codex", cwd=str(self.root))
         self.assertEqual((launch["model"], launch["model_source"]),
                          ("gpt-daybreak-blue-latest", "profile"))
         with self.assertRaisesRegex(ValueError, "不在引擎"):
             self.hub._validate_profile_input("codex", [], "tui", "no-such-model", None)
 
 
-class CodexNoDaemonProbeTests(unittest.TestCase):
-    """The capability probe is cached per executable file and fails closed on anything odd."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="hub-codex-probe-")
-        self.exe = Path(self.temp.name) / "codex.exe"
-        self.exe.write_bytes(b"stub")
-        session_manager._CODEX_NO_DAEMON_CACHE.clear()
-
-    def tearDown(self):
-        session_manager._CODEX_NO_DAEMON_CACHE.clear()
-        self.temp.cleanup()
-
-    def probe(self, *, which=None, run=None):
-        which = which if which is not None else (lambda name: str(self.exe))
-        with patch.object(session_manager.shutil, "which", which), \
-                patch.object(session_manager.subprocess, "run", run):
-            return session_manager._codex_supports_no_daemon("codex")
-
-    def test_advertised_flag_is_cached_until_the_executable_changes(self):
-        run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "--no-daemon\n", "")
-        self.assertTrue(self.probe(run=run))
-        # A cached answer never runs the executable again.
-        self.assertTrue(self.probe(run=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("re-probed"))))
-        # A newer Codex file (different size/mtime) is probed again.
-        self.exe.write_bytes(b"stub-upgraded")
-        self.assertTrue(self.probe(run=run))
-
-    def test_fail_closed_cases(self):
-        failing = lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "error: unexpected argument")
-        timed_out = lambda *a, **kw: (_ for _ in ()).throw(
-            subprocess.TimeoutExpired(cmd=[str(self.exe)], timeout=5))
-        os_error = lambda *a, **kw: (_ for _ in ()).throw(OSError("not executable"))
-        for label, run in (("exit 1", failing), ("timeout", timed_out), ("os error", os_error)):
-            with self.subTest(label=label):
-                session_manager._CODEX_NO_DAEMON_CACHE.clear()
-                self.assertFalse(self.probe(run=run))
-        session_manager._CODEX_NO_DAEMON_CACHE.clear()
-        self.assertFalse(self.probe(which=lambda name: None))
-        self.assertFalse(self.probe(which=lambda name: str(Path(self.temp.name) / "missing.exe")))
-
-    def test_transient_failures_are_not_cached(self):
-        """P2-3: one cold-disk timeout must not disable `--no-daemon` for this Hub's lifetime."""
-        timed_out = lambda *a, **kw: (_ for _ in ()).throw(
-            subprocess.TimeoutExpired(cmd=[str(self.exe)], timeout=5))
-        os_error = lambda *a, **kw: (_ for _ in ()).throw(OSError("not executable"))
-        for label, run in (("timeout", timed_out), ("os error", os_error)):
-            with self.subTest(label=label):
-                session_manager._CODEX_NO_DAEMON_CACHE.clear()
-                self.assertFalse(self.probe(run=run))
-                self.assertEqual(session_manager._CODEX_NO_DAEMON_CACHE, {})
-        # The next call re-probes and caches the definitive answer.
-        run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "--no-daemon\n", "")
-        self.assertTrue(self.probe(run=run))
-        self.assertTrue(self.probe(run=lambda *a, **kw: (_ for _ in ()).throw(
-            AssertionError("re-probed"))))
-
-
-class CodexNoDaemonLaunchTests(unittest.IsolatedAsyncioTestCase):
+class CodexSharedLaunchArgsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await SessionLaunchArgsTests.asyncSetUp(self)
-        self.hub.profiles["codex"]["command"] = "codex"
-        session_manager._CODEX_NO_DAEMON_CACHE.clear()
 
     async def asyncTearDown(self):
-        session_manager._CODEX_NO_DAEMON_CACHE.clear()
         await SessionLaunchArgsTests.asyncTearDown(self)
 
-    async def spawn_and_resume(self, **kwargs):
-        with patch.object(AgentSession, "start_pty"), \
-                patch.object(self.hub, "_schedule", lambda coro: coro.close()):
-            sess = await self.hub.create_session("codex", task="fixture", cwd=str(self.root), **kwargs)
-        await self.hub.db.flush()
-        record = await self.hub.db.get_session_record(sess.session_id)
-        record["conversation_ref"] = {"session_id": "fixture"}
-        return self.hub.build_resume_launch(record)
-
-    async def test_flag_is_injected_on_spawn_and_before_resume(self):
-        with patch("session_manager._codex_supports_no_daemon", return_value=True):
-            launch = self.hub.resolve_launch("codex", cwd=str(self.root))
-            resumed = await self.spawn_and_resume()
-        self.assertEqual(launch["args"][0], "--no-daemon")
-        # A global option goes before the subcommand: `codex --no-daemon resume …`.
-        self.assertEqual(resumed["args"][:2], ["--no-daemon", "resume"])
-        self.assertEqual(resumed["args"].count("--no-daemon"), 1)
-
-    async def test_older_cli_gets_no_flag(self):
-        with patch("session_manager._codex_supports_no_daemon", return_value=False):
-            launch = self.hub.resolve_launch("codex", cwd=str(self.root))
-            resumed = await self.spawn_and_resume()
-        self.assertNotIn("--no-daemon", launch["args"])
-        self.assertNotIn("--no-daemon", resumed["args"])
-
-    async def test_remote_and_existing_flag_are_respected(self):
-        with patch("session_manager._codex_supports_no_daemon", return_value=True):
-            for extra in (["--remote", "ws://127.0.0.1:1234"], ["--remote=ws://127.0.0.1:1234"]):
-                with self.subTest(extra=extra[0]):
-                    launch = self.hub.resolve_launch("codex", cwd=str(self.root), extra_args=extra)
-                    self.assertNotIn("--no-daemon", launch["args"])
-            self.hub.profiles["codex"]["args"] = ["--profile-arg", "--remote=ws://127.0.0.1:1234"]
-            try:
-                launch = self.hub.resolve_launch("codex", cwd=str(self.root))
-                self.assertNotIn("--no-daemon", launch["args"])
-            finally:
-                self.hub.profiles["codex"]["args"] = ["--profile-arg"]
-            launch = self.hub.resolve_launch("codex", cwd=str(self.root), extra_args=["--no-daemon"])
-            self.assertEqual(launch["args"].count("--no-daemon"), 1)
-            resumed = await self.spawn_and_resume(extra_args=["--no-daemon"])
-        self.assertEqual(resumed["args"].count("--no-daemon"), 1)
-
-    async def test_resume_drops_a_stale_no_daemon_flag_when_the_cli_lacks_it(self):
-        """P2-6: `codex resume` rejects a mid-argv `--no-daemon` this CLI never accepted."""
-        record = {
-            "engine": "codex", "profile_id": "codex",
-            "profile_snapshot": {
-                "engine": "codex", "profile_id": "codex", "command": "codex",
-                "args": ["--no-daemon", "--profile-arg"], "cwd": str(self.root), "env": {},
-            },
-            "conversation_ref": {"session_id": "fixture"},
-        }
-        with patch("session_manager._codex_supports_no_daemon", return_value=False):
-            resumed = self.hub.build_resume_launch(record)
-        self.assertNotIn("--no-daemon", resumed["args"])
+    async def test_preview_spawn_and_resume_strip_only_option_area_without_probing(self):
+        profile = self.hub.profiles["codex"]
+        profile["args"] = ["--no-daemon", "--profile-arg"]
+        extra = ["--no-daemon", "--", "--no-daemon", "-a", "literal"]
+        with patch("session_manager.subprocess.run", side_effect=AssertionError("unexpected CLI probe")):
+            launch = self.hub.resolve_launch("codex", cwd=str(self.root), extra_args=extra)
+            sess = await self.hub.create_session("codex", cwd=str(self.root), extra_args=extra)
+            stored = dict(sess.to_dict(), profile_snapshot=dict(sess.profile_snapshot),
+                          conversation_ref={"session_id": "fixture"})
+            stored["profile_snapshot"]["args"].insert(0, "--no-daemon")
+            resumed = self.hub.build_resume_launch(stored)
+        for args in (launch["args"], sess.args, resumed["args"]):
+            options, literal = session_manager._split_codex_args(args)
+            self.assertNotIn("--no-daemon", options)
+            self.assertEqual(literal, extra[1:])
         self.assertEqual(resumed["args"][:2], ["resume", "fixture"])
-        self.assertIn("--profile-arg", resumed["args"])
+        self.assertTrue(all(not hasattr(session_manager, name) for name in (
+            "_codex_supports_no_daemon", "_warm_codex_no_daemon_probe", "_inject_codex_no_daemon")))
+
+    async def test_websocket_remote_only_matches_before_separator(self):
+        for args in (["--remote", "ws://127.0.0.1:1234"], ["--remote=wss://example.invalid"]):
+            self.assertTrue(session_manager._codex_remote_url(args))
+            self.assertFalse(session_manager._codex_remote_url(["--", *args]))
 
 
 class CodexMcpContextTests(unittest.IsolatedAsyncioTestCase):

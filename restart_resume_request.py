@@ -53,6 +53,11 @@ RESULT_NAME = "resume_on_start.result.json"
 # "recovering" is a Doubao session the hub was bringing back after a shared-service drop when the
 # stop cut it off: its turn was unfinished too, so it comes back with the continuation message.
 UNFINISHED_TURN_STATUSES = frozenset({"starting", "running", "waiting_parent", "recovering"})
+# The only cancellation outcome that proves *this* stop cut the turn off. Anything else
+# ("timeout", "unconfirmed", "disconnected", "process_exited", "error") may mean the turn
+# already ended on its own, so an automatic continuation would be a guess about the session's
+# own transcript -- a Codex thread is resumed, then told to continue only on proof.
+CANCEL_CONFIRMED_STATE = "stopped"
 CONTINUE_TEXT = (
     "[Hub] The agent hub was restarted while you were working, so your previous turn was cut off: "
     "any command, script or approval prompt that was running has stopped. Check where you left off "
@@ -120,7 +125,7 @@ def _settings(raw: Dict[str, Any]) -> Dict[str, Any]:
     """Every optional field of the file, normalized, backward compatible with the old shape."""
     ids = raw.get("session_ids")
     cont = raw.get("continue_session_ids")
-    sessions: Dict[str, Dict[str, str]] = {}
+    sessions: Dict[str, Dict[str, Any]] = {}
     snapshot = raw.get("sessions")
     if isinstance(snapshot, dict):
         for sid, info in snapshot.items():
@@ -128,10 +133,19 @@ def _settings(raw: Dict[str, Any]) -> Dict[str, Any]:
             if not name:
                 continue
             meta = info if isinstance(info, dict) else {}
-            sessions[name] = {
+            entry: Dict[str, Any] = {
                 "engine": str(meta.get("engine") or "").strip().lower(),
                 "status": str(meta.get("status") or "").strip().lower(),
             }
+            # A Codex session also records what the stop did to its running turn. Older files
+            # (and every non-Codex session) simply lack these keys; nothing is invented here.
+            state = meta.get("cancel_state")
+            if isinstance(state, str) and state.strip():
+                entry["cancel_state"] = state.strip().lower()
+            unconfirmed = meta.get("cancel_unconfirmed")
+            if isinstance(unconfirmed, bool):
+                entry["cancel_unconfirmed"] = unconfirmed
+            sessions[name] = entry
     restart_id = raw.get("restart_id")
     requested_at = raw.get("requested_at")
     try:
@@ -162,7 +176,7 @@ class RestartResumeRequest:
     restart_id: Optional[str] = None
     requested_at: Optional[float] = None
     mode: Optional[str] = None
-    sessions: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    sessions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     resume_crashed: bool = False
 
     @classmethod
@@ -264,6 +278,10 @@ class RestartResumeRequest:
 
     def to_dict(self) -> Dict[str, Any]:
         """The request as the file holds it, for `restore`."""
+        sessions = {}
+        for sid, meta in (self.sessions or {}).items():
+            # A copy per session, so a restored file keeps its cancellation evidence verbatim.
+            sessions[str(sid)] = dict(meta) if isinstance(meta, dict) else meta
         return {
             "session_ids": sorted(self.session_ids) if self.session_ids is not None else None,
             "continue_unfinished_turns": self.continue_unfinished_turns,
@@ -273,7 +291,7 @@ class RestartResumeRequest:
             "restart_id": self.restart_id,
             "requested_at": self.requested_at,
             "mode": self.mode,
-            "sessions": dict(self.sessions or {}),
+            "sessions": sessions,
             "resume_crashed": self.resume_crashed,
         }
 
@@ -298,10 +316,44 @@ class RestartResumeRequest:
         """A crashed row is revived only when the caller asked for sessions by name or said so."""
         return self.session_ids is not None or self.resume_crashed
 
+    def is_continue_suppressed(self, session_id: str, engine: str,
+                               status_at_stop: str) -> Optional[str]:
+        """Why a Codex session must be reconnected without being told to continue, or None.
+
+        A Codex thread is a shared daemon thread, and a turn the stop did not provably cancel
+        may still have ended on its own (the daemon keeps running across a Hub restart). Text
+        sent on a guess would make the model answer its own last message or duplicate work, so
+        the message is withheld unless the stop is confirmed: `cancel_state == "stopped"` and
+        `cancel_unconfirmed is False`. The reasons are for `_resume_on_start` diagnostics.
+
+        Missing stop metadata, including after a hard kill, provides no cancellation proof.
+        """
+        if str(engine or "").strip().lower() != "codex":
+            return None
+        meta = self.sessions.get(session_id) or {}
+        if (status_at_stop not in UNFINISHED_TURN_STATUSES
+                and (self.continue_session_ids is None or session_id not in self.continue_session_ids)):
+            return "naturally_completed"
+        if meta.get("cancel_unconfirmed") is True:
+            return "cancel_unconfirmed"
+        state = meta.get("cancel_state")
+        if not state:
+            return "missing_cancel_state"
+        if state != CANCEL_CONFIRMED_STATE:
+            return f"cancel_{state}"
+        if meta.get("cancel_unconfirmed") is not False:
+            return "missing_cancel_confirmation"
+        return None
+
     def text_for(self, session_id: str, engine: str, status_at_stop: str) -> Optional[str]:
         """The message a resumed session gets: only a terminal agent whose turn the stop cut off."""
         if not self.continue_unfinished_turns:
             return None
+        if str(engine or "").strip().lower() == "codex":
+            # A confirmed stop is the only proof that the Hub's own restart is what ended the
+            # turn, so an unconfirmed one is reconnected silently instead of being continued.
+            if self.is_continue_suppressed(session_id, engine, status_at_stop) is not None:
+                return None
         if self.continue_session_ids is not None:
             return self.continue_text if session_id in self.continue_session_ids else None
         return self.continue_text if status_at_stop in UNFINISHED_TURN_STATUSES else None

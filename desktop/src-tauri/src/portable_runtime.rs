@@ -364,13 +364,21 @@ async fn wait_port_free(port: u16, timeout: Duration) -> bool {
 /// Stop a hub this portable installation started, gracefully when the record carries its shutdown
 /// token, then by terminating every captured process instance. Fails closed when the processes or
 /// the port survive: extraction must not overwrite a directory that is still in use.
+///
+/// The machine-wide Codex daemon (`codex.exe app-server --managed-daemon`, plus its updater) is never part
+/// of the residue, even though a session's tree leads to it: `live_process_identities` and
+/// `kill_process_tree` cut the instances named in `daemon.pid`/`daemon-updater.pid` out of their sets, and
+/// a protected process that outlives the hub on purpose does not turn a successful stop into "残留".
 async fn stop_hub(root_pid: u32, record: &LaunchRecord) -> Result<(), String> {
+    let protected = windows_process::codex_daemon_roots();
     let tree = windows_process::live_process_identities(root_pid).unwrap_or_default();
     let root_identity = tree
         .iter()
         .copied()
         .find(|identity| identity.pid == root_pid)
         .or_else(|| windows_process::process_identity(root_pid));
+    let root_protected = root_identity
+        .is_some_and(|identity| windows_process::is_protected_identity(identity, &protected));
     if let Some(token) = record.shutdown_token.as_deref() {
         let _ = HubApi::new(record.port).shutdown(token).await;
         if let Some(identity) = root_identity {
@@ -381,6 +389,7 @@ async fn stop_hub(root_pid: u32, record: &LaunchRecord) -> Result<(), String> {
     // longer links the survivors). Every captured identity is checked on its own.
     let survivors: Vec<ProcessIdentity> = tree
         .into_iter()
+        .filter(|identity| !windows_process::is_protected_identity(*identity, &protected))
         .filter(|identity| windows_process::process_is_alive(*identity))
         .collect();
     if !survivors.is_empty() {
@@ -391,7 +400,7 @@ async fn stop_hub(root_pid: u32, record: &LaunchRecord) -> Result<(), String> {
         let _ = windows_process::kill_process_tree(root_pid);
     }
     let deadline = Instant::now() + ORPHAN_STOP_WAIT;
-    while windows_process::process_identity(root_pid).is_some()
+    while (windows_process::process_identity(root_pid).is_some() && !root_protected)
         || survivors
             .iter()
             .any(|identity| windows_process::process_is_alive(*identity))

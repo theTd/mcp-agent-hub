@@ -13,6 +13,12 @@
 //! children alone — which is what a session whose client starts a machine-wide singleton
 //! (`doubao.exe --type=service`) needs, because killing that singleton ends every concurrent session of
 //! the same product.
+//!
+//! `KillTreeAllowBreakaway` is the Codex shape: the job keeps every ordinary child (`node.exe` and its
+//! `codex.exe` TUI) inside so a kill still ends the tree, but it also sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK`
+//! so a child the client creates *explicitly* with `CREATE_BREAKAWY_FROM_JOB` — the global
+//! `codex.exe app-server --managed-daemon` — can leave and outlive the session. The silent flag is
+//! deliberately absent: with it every child would leave, including the `codex.exe` TUI the session owns.
 
 use std::io;
 
@@ -23,7 +29,8 @@ use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicLimitInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 
 use crate::handles::OwnedHandle;
@@ -38,17 +45,37 @@ pub enum JobPolicy {
     /// of the job, so ending the session cannot reach a process the client shares with others (a
     /// machine-wide service singleton, for instance).
     ClientOnly,
+    /// The client and every child that stays in the job, while a child created with
+    /// `CREATE_BREAKAWAY_FROM_JOB` may leave: `JOB_OBJECT_LIMIT_BREAKAWAY_OK` without the silent flag.
+    /// A kill still ends the tree (the `node.exe` -> `codex.exe` TUI pair), but the global Codex daemon
+    /// the TUI starts explicitly outlives the session.
+    KillTreeAllowBreakaway,
 }
 
 impl JobPolicy {
     /// The `LimitFlags` this policy sets on the job: always kill-on-close (the client must not outlive the
-    /// last job handle), plus silent break-away for `ClientOnly`.
+    /// last job handle), plus silent break-away for `ClientOnly`, plus *explicit* break-away for
+    /// `KillTreeAllowBreakaway`.
     pub fn limit_flags(self) -> JOB_OBJECT_LIMIT {
         match self {
             Self::KillTree => JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             Self::ClientOnly => {
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
             }
+            // Never the silent flag here: it would let every child of the client leave the job, and the
+            // session's own `codex.exe` TUI would then survive the kill it is supposed to take.
+            Self::KillTreeAllowBreakaway => {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+            }
+        }
+    }
+
+    /// The name `flags["job_policy"]` uses, so the binding and its Python callers share one spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KillTree => "kill_tree",
+            Self::ClientOnly => "client_only",
+            Self::KillTreeAllowBreakaway => "kill_tree_allow_breakaway",
         }
     }
 }
@@ -66,7 +93,7 @@ impl JobObject {
     }
 
     /// CreateJobObjectW with the limit flags of `policy`: kill-on-close always, silent break-away for
-    /// [`JobPolicy::ClientOnly`].
+    /// [`JobPolicy::ClientOnly`], explicit-only break-away for [`JobPolicy::KillTreeAllowBreakaway`].
     pub fn new_kill_on_close_with(policy: JobPolicy) -> io::Result<Self> {
         // SAFETY: anonymous job with default security; the returned handle is owned by the wrapper.
         let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
@@ -160,6 +187,8 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use std::os::windows::process::CommandExt;
+
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
@@ -170,6 +199,13 @@ mod tests {
     fn silent_breakaway_set(job: &JobObject) -> bool {
         let flags = job.limit_flags().expect("QueryInformationJobObject");
         (flags.0 & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK.0) != 0
+    }
+
+    /// The explicit-only flag: a child created with `CREATE_BREAKAWAY_FROM_JOB` may leave the job, while a
+    /// plain child stays in it.
+    fn breakaway_set(job: &JobObject) -> bool {
+        let flags = job.limit_flags().expect("QueryInformationJobObject");
+        (flags.0 & JOB_OBJECT_LIMIT_BREAKAWAY_OK.0) != 0
     }
 
     /// Both policies keep kill-on-close: the client must never outlive the last job handle.
@@ -205,6 +241,27 @@ mod tests {
     #[test]
     fn the_policy_default_is_kill_tree() {
         assert_eq!(JobPolicy::default(), JobPolicy::KillTree);
+    }
+
+    /// The Codex policy, read back from the kernel: kill-on-close plus `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, and
+    /// *not* the silent flag — with it the session's own `codex.exe` TUI would leave the job and survive the
+    /// kill the session owes it.
+    #[test]
+    fn kill_tree_allow_breakaway_sets_kill_on_close_and_explicit_breakaway_only() {
+        let job = JobObject::new_kill_on_close_with(JobPolicy::KillTreeAllowBreakaway).expect("job");
+        assert_eq!(job.policy(), JobPolicy::KillTreeAllowBreakaway);
+        assert!(
+            breakaway_set(&job),
+            "KillTreeAllowBreakaway must allow CREATE_BREAKAWAY_FROM_JOB: {:?}",
+            job.limit_flags()
+        );
+        assert!(kill_on_close_set(&job), "KillTreeAllowBreakaway keeps kill-on-close");
+        assert!(
+            !silent_breakaway_set(&job),
+            "the silent flag would move every child of the client out of the job, the session's own \
+             codex.exe TUI included: {:?}",
+            job.limit_flags()
+        );
     }
 
     /// A `cmd.exe` client that starts one long-running child of its own, the way a real client starts the
@@ -344,5 +401,207 @@ mod tests {
             !process_alive(child),
             "the client's child {child} outlived the job under KillTree"
         );
+    }
+
+    /// `KillTreeAllowBreakaway`: the ordinary child is still a member, so terminating the job ends it with
+    /// the client — the half of the policy the Codex sessions rely on (`node.exe` -> `codex.exe` TUI).
+    #[test]
+    fn kill_tree_allow_breakaway_keeps_an_ordinary_child_in_the_job() {
+        let (job, mut client, client_pid, child) =
+            client_with_a_child_in(JobPolicy::KillTreeAllowBreakaway);
+        let _guard = KillOnDrop(vec![client_pid, child]);
+        assert!(
+            in_job(&job, child),
+            "KillTreeAllowBreakaway let the plain child {child} out of the job: a kill would not reach \
+             the session's own tree any more"
+        );
+        job.terminate(1).expect("TerminateJobObject");
+        let end = Instant::now() + SPAWN_DEADLINE;
+        while Instant::now() < end && (process_alive(client_pid) || process_alive(child)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = client.wait();
+        assert!(!process_alive(client_pid), "the client {client_pid} survived the job's termination");
+        assert!(
+            !process_alive(child),
+            "the client's plain child {child} outlived the job under KillTreeAllowBreakaway"
+        );
+    }
+
+    // ---- the explicit breakaway case -------------------------------------------------------------
+    //
+    // Only a program that calls `CreateProcessW(..., CREATE_BREAKAWAY_FROM_JOB)` can show the flag works,
+    // and that program has to be a *member* of the job at the moment of the call — which `cmd.exe` and
+    // `ping.exe` cannot be told to do. The test binary therefore re-executes itself as a launcher: it
+    // waits for a "go" file (so the assignment happens first, the order `CREATE_SUSPENDED` guarantees in
+    // production), starts one plain child and one breakaway child, writes their pids, and stays alive as
+    // the job's client.
+
+    /// The launcher's only selection handle: a filter argument unique to it, so the re-executed harness
+    /// runs that case and nothing else.
+    const LAUNCHER_FILTER: &str = "breakaway_launcher_for_the_job_policy_cases";
+    const LAUNCHER_REPORT_ENV: &str = "CONPTY_TEST_BREAKAWAY_REPORT";
+    const LAUNCHER_GO_ENV: &str = "CONPTY_TEST_BREAKAWAY_GO";
+    const LAUNCHER_SLEEP_ENV: &str = "CONPTY_TEST_BREAKAWAY_SLEEP_MS";
+    /// `CREATE_NO_WINDOW` (0x08000000): the plain child must not pop a console window.
+    const PLAIN_CREATION_FLAGS: u32 = 0x0800_0000;
+    /// `CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB`: the breakaway child keeps no console window, so
+    /// nothing but its job could reach it — the shape of `codex.exe app-server --managed-daemon`.
+    const BREAKAWAY_CREATION_FLAGS: u32 = 0x0800_0000 | 0x0100_0000;
+
+    /// The re-executed launcher, inert in a normal run: without its report path it returns at once.
+    #[test]
+    fn breakaway_launcher_for_the_job_policy_cases() {
+        let Some(report) = std::env::var_os(LAUNCHER_REPORT_ENV) else {
+            return;
+        };
+        let report = std::path::PathBuf::from(report);
+        if let Some(go) = std::env::var_os(LAUNCHER_GO_ENV) {
+            let go = std::path::PathBuf::from(go);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !go.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let mut lines = Vec::new();
+        match launcher_spawn(PLAIN_CREATION_FLAGS) {
+            Ok(pid) => lines.push(format!("normal={pid}")),
+            Err(error) => lines.push(format!("normal-failed={error}")),
+        }
+        match launcher_spawn(BREAKAWAY_CREATION_FLAGS) {
+            Ok(pid) => lines.push(format!("breakaway={pid}")),
+            Err(error) => lines.push(format!("breakaway-failed={error}")),
+        }
+        let text = format!("{}\n", lines.join("\n"));
+        let _ = std::fs::write(&report, text);
+        let sleep = std::env::var(LAUNCHER_SLEEP_ENV)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(20_000);
+        std::thread::sleep(Duration::from_millis(sleep));
+    }
+
+    /// One long-lived child (`ping -n 30`, output redirected so a console-less child never writes): the
+    /// launcher is a job member, so this child inherits the job unless the breakaway flag moves it out.
+    fn launcher_spawn(flags: u32) -> std::io::Result<u32> {
+        let mut command = Command::new("ping.exe");
+        command.args(["-n", "30", "127.0.0.1"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags);
+        let child = command.spawn()?;
+        Ok(child.id())
+    }
+
+    /// A directory of this case's own, so a parallel `cargo test` run cannot collide on the report file.
+    fn scratch_dir() -> std::path::PathBuf {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest
+            .parent()
+            .expect("the crate sits inside the terminal-core workspace")
+            .join("target")
+            .join("test-scratch");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let dir = root.join(format!("conpty-breakaway-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .unwrap_or_else(|error| panic!("scratch dir {}: {error}", dir.display()));
+        dir
+    }
+
+    /// The launcher's `key=value` lines, once it has written them.
+    fn wait_for_report(path: &std::path::Path, within: Duration) -> Vec<(String, String)> {
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text
+                    .lines()
+                    .filter_map(|line| line.split_once('='))
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the launcher never wrote {}", path.display());
+    }
+
+    fn report_pid(report: &[(String, String)], key: &str, context: &str) -> u32 {
+        match report.iter().find(|(name, _)| name == key) {
+            Some((_, value)) => value
+                .parse()
+                .unwrap_or_else(|_| panic!("{context}: {key} is not a pid ({value:?}) in {report:?}")),
+            None => panic!("{context}: no {key} in {report:?}"),
+        }
+    }
+
+    /// `KillTreeAllowBreakaway`: a child the client creates *with* `CREATE_BREAKAWAY_FROM_JOB` leaves the
+    /// job and outlives `terminate()`, while the same client's plain child dies with it. Without
+    /// `JOB_OBJECT_LIMIT_BREAKAWAY_OK` the breakaway spawn itself is refused (`ERROR_ACCESS_DENIED`), which
+    /// the launcher reports as `breakaway-failed=` and this case reads as a failure.
+    #[test]
+    fn kill_tree_allow_breakaway_lets_an_explicit_breakaway_child_outlive_the_job() {
+        let job = JobObject::new_kill_on_close_with(JobPolicy::KillTreeAllowBreakaway).expect("job");
+        let dir = scratch_dir();
+        let report_path = dir.join("report.txt");
+        let go_path = dir.join("go");
+        let exe = std::env::current_exe().expect("the test binary's own path");
+        let mut client = Command::new(exe)
+            .arg(LAUNCHER_FILTER)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env(LAUNCHER_REPORT_ENV, &report_path)
+            .env(LAUNCHER_GO_ENV, &go_path)
+            .env(LAUNCHER_SLEEP_ENV, "20000")
+            .spawn()
+            .expect("the launcher");
+        let client_pid = client.id();
+        let mut guard = KillOnDrop(vec![client_pid]);
+        // The assignment before the "go" file: the same order production gets from CREATE_SUSPENDED.
+        let handle = open_client(client_pid).expect("client handle");
+        job.assign(handle.get())
+            .unwrap_or_else(|error| panic!("AssignProcessToJobObject({client_pid}): {error}"));
+        assert!(
+            job.contains(handle.get()) && in_job(&job, client_pid),
+            "the launcher is not in its own job, so the case would prove nothing"
+        );
+        drop(handle);
+        std::fs::write(&go_path, b"go").expect("go file");
+        let report = wait_for_report(&report_path, SPAWN_DEADLINE);
+        let normal = report_pid(&report, "normal", "the launcher's plain child");
+        let breakaway = report_pid(&report, "breakaway", "the launcher's breakaway child");
+        guard.0.extend([normal, breakaway]);
+        assert!(
+            in_job(&job, normal),
+            "the plain child {normal} is not in the job, so the pair does not contrast"
+        );
+        assert!(
+            !in_job(&job, breakaway),
+            "the breakaway child {breakaway} is still a job member: JOB_OBJECT_LIMIT_BREAKAWAY_OK was \
+             ignored"
+        );
+
+        job.terminate(1).expect("TerminateJobObject");
+        let end = Instant::now() + SPAWN_DEADLINE;
+        while Instant::now() < end && (process_alive(client_pid) || process_alive(normal)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = client.wait();
+        assert!(!process_alive(client_pid), "the client {client_pid} survived the job's termination");
+        assert!(
+            !process_alive(normal),
+            "the plain child {normal} outlived the job, so the policy stopped owning the tree"
+        );
+        // A member would already be gone; the settle window only keeps a dying process from reading alive.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            process_alive(breakaway),
+            "the explicit breakaway child {breakaway} died with the job"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

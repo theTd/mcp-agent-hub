@@ -151,6 +151,7 @@ class IntegrationCase(unittest.IsolatedAsyncioTestCase):
         if append_call:
             path = self.root / f"{session.session_id}.codex.jsonl"
             if not path.exists():
+                self.append_record(path, {"type": "session_meta", "payload": {"id": session.session_id}})
                 session._review_tool_log = {"path": path, "offset": 0, "calls": {}}
             self.append_record(path, {"type": "response_item", "payload": {
                 "type": "function_call", "name": "exec_command", "call_id": call_id,
@@ -195,7 +196,7 @@ class IntegrationCase(unittest.IsolatedAsyncioTestCase):
             ]
             watch = self.hub._watch_claude_session
         else:
-            session.conversation_ref = {"rollout_path": str(path)}
+            session.conversation_ref = {"session_id": session.session_id, "rollout_path": str(path)}
             records = [
                 {"type": "response_item", "payload": {"type": "function_call_output", "call_id": call_id}}
                 for call_id in ("other", request_id)

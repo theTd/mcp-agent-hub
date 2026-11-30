@@ -445,9 +445,10 @@ class CrashedPolicyTests(_HubCase):
 
     async def test_a_plain_restart_resumes_only_what_was_live(self):
         await self.hard_stop([("codex-run", "codex", "running"),
-                              ("codex-boom", "codex", "crashed")])
+                              ("codex-boom", "codex", "crashed"),
+                              ("omp-run", "omp", "running")])
         hub, calls = await self.resumed({})
-        self.assertEqual(calls, [("codex-run", CONTINUE_TEXT)])
+        self.assertEqual(calls, [("codex-run", None), ("omp-run", CONTINUE_TEXT)])
         self.assertEqual(hub.restart_status()["phase"], "ready")
 
     async def test_resume_crashed_fetches_history_on_purpose(self):

@@ -45,7 +45,8 @@ pub struct ConPtyProcess {
     pub job: Arc<JobObject>,
     /// False when `AssignProcessToJobObject` was refused (nested jobs, §12.8). What `kill` then does
     /// depends on the policy the job was created with: under `JobPolicy::KillTree` it falls back to the
-    /// ToolHelp tree walk, while under `JobPolicy::ClientOnly` it terminates the client process only (it
+    /// ToolHelp tree walk, under `KillTreeAllowBreakaway` to the same walk with the Codex daemon's verified
+    /// subtree pruned, while under `JobPolicy::ClientOnly` it terminates the client process only (it
     /// reopens the single pid with `PROCESS_TERMINATE`) and never walks descendants, because a walk would
     /// reach the client's children that deliberately live outside the job.
     pub job_assigned: bool,
@@ -56,11 +57,12 @@ pub struct ConPtyProcess {
 /// Terminates a child that `CreateProcessW` created suspended and that must not run: the spawn path
 /// failed after the process existed (should-fix 1). The caller's handle closes with `OwnedHandle`.
 ///
-/// The fallback honours the session's `JobPolicy`: `KillTree` may walk the tree with ToolHelp, while
-/// `ClientOnly` must never walk it — the walk selects descendants by parent pid regardless of job
-/// membership, so it would terminate a child the client started outside the job (the machine-wide
-/// service singleton the policy exists to protect). `ClientOnly` therefore reopens the single client pid
-/// at most, a zero-tree-walk kill that reaches nothing but the client itself.
+/// The fallback honours the session's `JobPolicy`: the two kill-tree policies may walk the tree with
+/// ToolHelp — `KillTreeAllowBreakaway` with the guarded walk that spares the verified Codex daemon/updater
+/// instances and their subtrees — while `ClientOnly` must never walk it — the walk selects descendants by
+/// parent pid regardless of job membership, so it would terminate a child the client started outside the
+/// job (the machine-wide service singleton the policy exists to protect). `ClientOnly` therefore reopens the
+/// single client pid at most, a zero-tree-walk kill that reaches nothing but the client itself.
 fn terminate_suspended(process: &OwnedHandle, pid: u32, policy: JobPolicy) {
     // SAFETY: the process handle is owned by the caller and has PROCESS_TERMINATE.
     if unsafe { TerminateProcess(process.get(), 1) }.is_ok() {
@@ -71,6 +73,9 @@ fn terminate_suspended(process: &OwnedHandle, pid: u32, policy: JobPolicy) {
         // PROCESS_TERMINATE is the fallback `kill` uses as well.
         JobPolicy::KillTree => {
             crate::job_tree::terminate_tree(pid);
+        }
+        JobPolicy::KillTreeAllowBreakaway => {
+            crate::job_tree::terminate_tree_excluding_protected(pid);
         }
         // Client-only: reopen this one pid and terminate it; never enumerate, never recurse.
         JobPolicy::ClientOnly => {

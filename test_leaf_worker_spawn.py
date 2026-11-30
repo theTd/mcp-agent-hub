@@ -29,6 +29,8 @@ class LeafWorkerSpawnTests(unittest.IsolatedAsyncioTestCase):
         profiles.write_text('{"profiles":{}}', encoding="utf-8")
         with patch.object(HubSessionManager, "_initial_discovery", lambda h: h._discovery_ready.set()):
             self.hub = HubSessionManager(profiles, base_dir=Path(__file__).parent, data_dir=self.root)
+        from fake_terminal_core import FakeTerminal
+        self.hub.core = FakeTerminal()
         await self.hub.start()
         with patch("session_manager.HubSessionManager", return_value=self.hub):
             self.server = importlib.import_module("server")

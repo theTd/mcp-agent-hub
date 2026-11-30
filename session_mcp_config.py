@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
+from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 try:
     import tomllib
@@ -333,15 +335,8 @@ def _mcp_transport(spec):
     return "unknown"
 
 
-def read_codex_effective_mcp_servers(cwd=None, env=None, profile_args=None):
-    """{server_name: transport} that Codex 0.172.0 itself would see for this launch.
-
-    Layers in Codex merge order: $CODEX_HOME/config.toml, the active -p profile layer,
-    then the trusted Git project root's .codex/config.toml and, for a subdirectory, that
-    subdirectory's own .codex/config.toml. Codex deep-merges the server tables across
-    layers, so a partial override (`enabled = false`, a new `env` key) keeps the base
-    transport fields; transports are computed only after every layer is merged.
-    """
+def _codex_mcp_layers(cwd=None, env=None, profile_args=None):
+    """Every config file Codex reads for this launch, in its own merge order."""
     layers = _codex_config_layers(env, profile_args)
     if cwd is not None and str(cwd).strip() and is_codex_project_trusted(
             cwd, env=env, profile_args=profile_args):
@@ -351,6 +346,11 @@ def read_codex_effective_mcp_servers(cwd=None, env=None, profile_args=None):
             project = Path(os.path.abspath(
                 os.path.expanduser(os.path.expandvars(str(cwd)))))
             layers.append(project / ".codex" / "config.toml")
+    return layers
+
+
+def _merge_codex_mcp_specs(layers):
+    """The `[mcp_servers]` tables after Codex's deep merge, server name -> merged table."""
     merged_specs = {}
     for layer in layers:
         servers = _read_codex_toml(layer).get("mcp_servers")
@@ -366,7 +366,251 @@ def read_codex_effective_mcp_servers(cwd=None, env=None, profile_args=None):
                 # A non-table value replaces the merged table wholesale, as in Codex's own
                 # layer merge; it carries no transport fields, so it reads as unknown.
                 merged.clear()
-    return {name: _mcp_transport(spec) for name, spec in merged_specs.items()}
+    return merged_specs
+
+
+def read_codex_effective_mcp_servers(cwd=None, env=None, profile_args=None):
+    """{server_name: transport} that Codex 0.172.0 itself would see for this launch.
+
+    Layers in Codex merge order: $CODEX_HOME/config.toml, the active -p profile layer,
+    then the trusted Git project root's .codex/config.toml and, for a subdirectory, that
+    subdirectory's own .codex/config.toml. Codex deep-merges the server tables across
+    layers, so a partial override (`enabled = false`, a new `env` key) keeps the base
+    transport fields; transports are computed only after every layer is merged.
+    """
+    merged = _merge_codex_mcp_specs(_codex_mcp_layers(cwd, env, profile_args))
+    return {name: _mcp_transport(spec) for name, spec in merged.items()}
+
+
+DEFAULT_HUB_SERVER_NAME = "agent-hub"
+DEFAULT_HUB_CALLER_HEADER = "X-Agent-Hub-Caller-Token"
+DEFAULT_HUB_MCP_PATH = "/mcp"
+# Only these hosts may receive the caller token; anything else (or an alias Codex could resolve
+# elsewhere) is refused rather than trusted.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _codex_server_entry(spec):
+    """One merged Codex server table as the full record callers reason about.
+
+    `raw` keeps every native field (command/args/env, url, http_headers, enabled, ...) so an
+    override can be emitted without inventing or dropping keys; the flat fields are a
+    convenience view of the same table.
+    """
+    table = spec if isinstance(spec, dict) else {}
+    headers = table.get("http_headers")
+    env_headers = table.get("env_http_headers")
+    return {
+        "transport": _mcp_transport(table),
+        "enabled": table["enabled"] if isinstance(table.get("enabled"), bool) else True,
+        "url": table.get("url") if isinstance(table.get("url"), str) else None,
+        "command": table.get("command") if isinstance(table.get("command"), str) else None,
+        "http_headers": dict(headers) if isinstance(headers, dict) else {},
+        "env_http_headers": dict(env_headers) if isinstance(env_headers, dict) else {},
+        "raw": deepcopy(table),
+    }
+
+
+def read_codex_effective_mcp_server_configs(cwd=None, env=None, profile_args=None, *,
+                                            daemon_config=None):
+    """Every server Codex would see for this launch, with its full merged table.
+
+    `daemon_config` is the `config` object of the shared daemon's `config/read` answer. When
+    it is given it is authoritative: the daemon already merged $CODEX_HOME, the profile and
+    every trusted project layer for this thread, so re-reading files here could disagree
+    with the process that will actually start the thread. Without it the same layer merge
+    as :func:`read_codex_effective_mcp_servers` runs, and each name maps to the full record.
+    """
+    if daemon_config is not None:
+        if not isinstance(daemon_config, dict):
+            return {}
+        servers = daemon_config.get("mcp_servers")
+        if not isinstance(servers, dict):
+            # Also accept the whole `config/read` answer, not only its unwrapped `config`.
+            nested = daemon_config.get("config")
+            servers = nested.get("mcp_servers") if isinstance(nested, dict) else None
+        if not isinstance(servers, dict):
+            return {}
+        return {str(name): _codex_server_entry(spec)
+                for name, spec in servers.items() if isinstance(name, str)}
+    merged = _merge_codex_mcp_specs(_codex_mcp_layers(cwd, env, profile_args))
+    return {name: _codex_server_entry(spec) for name, spec in merged.items()}
+
+
+def _split_url(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return urlsplit(value.strip())
+    except ValueError:
+        return None
+
+
+def _split_port(parts):
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        return 443 if parts.scheme.lower() == "https" else 80
+    return port
+
+
+def is_hub_mcp_loopback_url(url, hub_url):
+    """Whether `url` is exactly the Hub's own MCP endpoint, so a token may travel to it.
+
+    Strict on purpose: plain `http` on a loopback host, no userinfo, the same port and the
+    same path as `hub_url` (whose path defaults to `/mcp`). A URL that differs in any part
+    could be another endpoint on the same port (a proxy, a redirector), which must never
+    receive the caller token.
+    """
+    target = _split_url(url)
+    hub = _split_url(hub_url)
+    if target is None or hub is None:
+        return False
+    if target.scheme.lower() != "http" or hub.scheme.lower() != "http":
+        return False
+    # Any userinfo at all is refused: `http://token@host` is neither loopback nor the Hub.
+    if target.username is not None or target.password is not None:
+        return False
+    if hub.username is not None or hub.password is not None:
+        return False
+    if (target.hostname or "").lower() not in LOOPBACK_HOSTS:
+        return False
+    if (hub.hostname or "").lower() not in LOOPBACK_HOSTS:
+        return False
+    target_port = _split_port(target)
+    hub_port = _split_port(hub)
+    if target_port is None or hub_port is None or target_port != hub_port:
+        return False
+    path = (target.path or "").rstrip("/")
+    hub_path = (hub.path or DEFAULT_HUB_MCP_PATH).rstrip("/")
+    return path == hub_path
+
+
+def _effective_transport(entry) -> Optional[str]:
+    """Transport of an effective-server record (full record, legacy string, or raw table)."""
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        transport = entry.get("transport")
+        if isinstance(transport, str) and transport:
+            return transport
+        raw = entry.get("raw")
+        if isinstance(raw, dict):
+            return _mcp_transport(raw)
+        return _mcp_transport(entry)
+    return None
+
+
+def _entry_table(entry) -> Dict[str, Any]:
+    """The Codex-native table of an effective-server record, for emitting an override."""
+    if not isinstance(entry, dict):
+        return {}
+    raw = entry.get("raw")
+    if isinstance(raw, dict) and raw:
+        table = deepcopy(raw)
+    else:
+        table = {}
+        if isinstance(entry.get("url"), str):
+            table["url"] = entry["url"]
+        if isinstance(entry.get("command"), str):
+            table["command"] = entry["command"]
+        headers = entry.get("http_headers")
+        if isinstance(headers, dict) and headers:
+            table["http_headers"] = deepcopy(headers)
+    if isinstance(entry.get("enabled"), bool):
+        table.setdefault("enabled", entry["enabled"])
+    return table
+
+
+def _header_conflict(headers, caller_header):
+    """The existing key that collides with `caller_header` case-insensitively, if any."""
+    wanted = str(caller_header).strip().lower()
+    for key in headers:
+        if str(key).strip().lower() == wanted:
+            return key
+    return None
+
+
+def build_codex_thread_mcp_config(mcp_config, *, effective_servers, hub_mcp_url=None,
+                                  caller_token=None,
+                                  caller_header=DEFAULT_HUB_CALLER_HEADER,
+                                  hub_server_name=DEFAULT_HUB_SERVER_NAME) -> Dict[str, Any]:
+    """The `config["mcp_servers"]` of a `thread/start` (or `thread/resume`) request.
+
+    The shared daemon starts threads for every Hub session on the machine, so the caller
+    token never goes into argv: it travels in this per-thread config. Only the Hub's own
+    server gets it, and only when every guard passes -- the name is not disabled by the
+    session or the config, the entry is still an enabled `http` server, and its URL is
+    provably the Hub's loopback MCP endpoint. Anything else returns the merged session
+    config without the token and names the reason.
+
+    Returns `{"mcp_servers", "caller_token_injected", "caller_token_reason"}`.
+    """
+    config = mcp_config if isinstance(mcp_config, dict) else {}
+    effective = effective_servers if isinstance(effective_servers, dict) else {}
+    servers: Dict[str, Dict[str, Any]] = {}
+    for name, spec in (config.get("mcp_servers") or {}).items():
+        native = {("http_headers" if key == "headers" else key): deepcopy(value)
+                  for key, value in spec.items()}
+        new_kind = "http" if "url" in spec else "stdio"
+        existing_kind = _effective_transport(effective.get(name))
+        if existing_kind in ("stdio", "http") and existing_kind != new_kind:
+            # Codex deep-merges this table into its own layers: a colliding name keeps the old
+            # transport fields and fails to start ("url is not supported for stdio", ...).
+            raise ValueError(
+                f"MCP「{name}」已存在于 Codex 配置中且传输方式不同"
+                f"（现有 {existing_kind}，本次 {new_kind}），"
+                f"Codex 无法覆盖不同传输方式，请更换服务器名称")
+        servers[name] = dict(native, enabled=True)
+    disabled = [str(name) for name in (config.get("disabled_mcp_servers") or [])]
+    for name in disabled:
+        # Disabling wins, and a name absent from Codex's own config is left out entirely:
+        # emitting `enabled = false` there fails with "invalid transport in mcp_servers.<name>".
+        if name in effective:
+            servers[name] = {"enabled": False}
+
+    def answer(reason: str, *, injected: bool = False) -> Dict[str, Any]:
+        return {"mcp_servers": servers, "caller_token_injected": injected,
+                "caller_token_reason": reason}
+
+    hub = str(hub_server_name)
+    if hub in disabled:
+        return answer("disabled_by_session")
+    token = caller_token if isinstance(caller_token, str) and caller_token.strip() else None
+    if token is None:
+        return answer("no_caller_token")
+    configured = effective.get(hub)
+    session_entry = servers.get(hub)
+    if isinstance(configured, dict) and configured.get("enabled") is False:
+        # A server the config disabled is never re-enabled for a token: the Hub stays optional.
+        if hub in servers:
+            servers[hub] = {"enabled": False}
+        return answer("disabled_in_config")
+    entry = session_entry if isinstance(session_entry, dict) else configured
+    if entry is None:
+        return answer("not_configured")
+    if _effective_transport(entry) != "http":
+        return answer("not_http")
+    entry_url = entry.get("url") if isinstance(entry, dict) else None
+    if not isinstance(entry_url, str) or not hub_mcp_url or not is_hub_mcp_loopback_url(
+            entry_url, hub_mcp_url):
+        return answer("url_mismatch")
+    final = _entry_table(entry)
+    headers = final.get("http_headers")
+    if not isinstance(headers, dict):
+        headers = {}
+    clash = _header_conflict(headers, caller_header)
+    if clash is not None:
+        # Overwriting a configured credential would silently change who the Hub thinks calls.
+        raise ValueError(f"MCP「{hub}」的 http_headers 已有「{clash}」，拒绝覆盖调用方令牌")
+    headers[str(caller_header)] = token
+    final["http_headers"] = headers
+    final.setdefault("url", entry_url)
+    final.setdefault("enabled", True)
+    servers[hub] = final
+    return answer("injected", injected=True)
 
 
 def _toml(value):

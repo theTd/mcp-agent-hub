@@ -7,6 +7,7 @@ import os
 import signal
 import time
 from datetime import datetime
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -26,6 +27,7 @@ import uvicorn
 from concurrency_policy import CapacityError, ConcurrencyValidationError
 from session_manager import (
     HubSessionManager,
+    MCP_CALLER_TOKEN_HEADER,
     QueuedLaunch,
     default_profiles_path,
     extract_model_group,
@@ -39,7 +41,8 @@ from mcp_session_pool import error_result as mcp_error_result
 from hub_persistence import PersistenceUnavailable
 from loopback_request_guard import LoopbackRequestGuard
 from agent_guidance import SERVER_INSTRUCTIONS
-from mcp_caller_identity import resolve_caller, same_caller
+from codex_daemon_client import daemon_protected_pids
+from mcp_caller_identity import peer_pid, resolve_caller, same_caller
 import windows_accept_guard
 
 BASE_DIR = Path(__file__).parent.resolve()
@@ -244,12 +247,47 @@ async def _mcp_caller() -> Optional[Dict[str, Any]]:
     client, server = request.client, request.scope.get("server")
     if not client or not server:
         return None
+    try:
+        if not ip_address(client.host).is_loopback:
+            return None
+    except ValueError:
+        return None
+
+    headers = request.headers.getlist(MCP_CALLER_TOKEN_HEADER)
+    if headers:
+        token = headers[0] if len(headers) == 1 else ""
+        owner = hub.resolve_mcp_caller_token(token)
+        if owner is not None:
+            try:
+                pid = await asyncio.to_thread(peer_pid, client.host, client.port, int(server[1]))
+            except (OSError, ValueError, AttributeError):
+                pid = None
+            # The incarnation might have exited or changed while we looked up the peer.
+            if hub.resolve_mcp_caller_token(token) is owner:
+                return {"pid": pid, "process": "codex-shared-daemon",
+                        "hub_session_id": owner.session_id, "hub_session_title": owner.title,
+                        "auth_source": "session_token"}
+        return {"pid": None, "process": "", "hub_session_id": None, "shared_daemon": True,
+                "auth_error": "invalid_or_revoked_token"}
+
     session_pids = {int(s.pid): sid for sid, s in hub.sessions.items() if getattr(s, "pid", None)}
-    caller = await asyncio.to_thread(resolve_caller, client.host, client.port, int(server[1]), session_pids)
+    def resolve_peer():
+        return resolve_caller(client.host, client.port, int(server[1]), session_pids,
+                              protected_daemon_pids=daemon_protected_pids())
+    caller = await asyncio.to_thread(resolve_peer)
     if caller and caller.get("hub_session_id"):
         owner = hub.sessions.get(str(caller["hub_session_id"]))
         caller["hub_session_title"] = owner.title if owner else None
     return caller
+
+
+def _shared_caller_without_session(caller: Optional[Dict[str, Any]]) -> bool:
+    return bool(caller and caller.get("shared_daemon") and not caller.get("hub_session_id"))
+
+
+async def _spawn_caller() -> Optional[Dict[str, Any]]:
+    caller = await _mcp_caller()
+    return None if _shared_caller_without_session(caller) else caller
 
 
 def _recorded_caller(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -558,7 +596,7 @@ async def spawn_subagent(
         session = await hub.create_session(
             profile_id=agent_type,
             launch_source="agent",
-            spawned_by=await _mcp_caller(),
+            spawned_by=await _spawn_caller(),
             bypass_approvals=bypass_approvals,
             approval_mode=approval_mode,
             compaction_threshold=compaction_threshold,
@@ -640,7 +678,7 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
             )
     sessions = []
     rejected = []
-    caller = await _mcp_caller()
+    caller = await _spawn_caller()
     for index, spec in enumerate(specs):
         item = dict(spec)
         item.pop("spawned_by", None)  # the hub records the caller itself; a spec cannot name one
@@ -1290,6 +1328,8 @@ async def list_active_sessions(
     if view not in {"compact", "full"}:
         raise ValueError("view must be compact or full")
     caller = await _mcp_caller() if mine else None
+    if mine and _shared_caller_without_session(caller):
+        raise ValueError("mine=true：共享 Codex 后端的 MCP 会话身份不可用")
     if mine and caller is None:
         raise ValueError("mine=true needs a caller the hub can identify (a loopback MCP connection on Windows)")
     active = []
@@ -1484,6 +1524,7 @@ async def _close_with_answer(session_id: str, closed: Optional[Dict[str, Any]] =
     return {
         "terminated": True,
         "session_id": session_id,
+        **({"codex_cancel": result["codex_cancel"]} if "codex_cancel" in result else {}),
         "was_alive": result.get("was_alive"),
         "status": result.get("status"),
         "persisted_in_sqlite": hub.db.status()["pending_writes"] == 0,
@@ -1540,6 +1581,7 @@ async def _terminate_mid_turn(session) -> Dict[str, Any]:
     return {
         "terminated": True,
         "session_id": session_id,
+        **({"codex_cancel": result["codex_cancel"]} if "codex_cancel" in result else {}),
         "was_alive": result.get("was_alive"),
         "status": result.get("status"),
         "persisted_in_sqlite": hub.db.status()["pending_writes"] == 0,
@@ -2410,6 +2452,7 @@ async def api_delete_session(session_id: str):
     return {
         "ok": True,
         "session_id": session_id,
+        **({"codex_cancel": result["codex_cancel"]} if "codex_cancel" in result else {}),
         "was_alive": result.get("was_alive"),
         "status": result.get("status"),
         # Absent for an ordinary close; true only for a queue ticket that was cancelled.

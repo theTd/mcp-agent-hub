@@ -94,6 +94,8 @@ class _ApiCase(unittest.IsolatedAsyncioTestCase):
                           lambda hub: hub._discovery_ready.set()):
             self.hub = HubSessionManager(self.profiles, base_dir=Path(__file__).parent,
                                          data_dir=self.root)
+            from fake_terminal_core import FakeTerminal
+            self.hub.core = FakeTerminal()
             self.hub._test_extra_tasks = self.extra_tasks
             await self.hub.start()
             self.hub.load_profiles(discovery=DISCOVERY)

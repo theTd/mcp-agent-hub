@@ -16,7 +16,7 @@ import socket
 import struct
 import sys
 from ctypes import wintypes as w
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Collection, Dict, Mapping, Optional, Tuple
 
 AF_INET, AF_INET6 = 2, 23
 TCP_TABLE_OWNER_PID_CONNECTIONS = 4
@@ -121,9 +121,58 @@ def owning_session(pid: int, processes: Mapping[int, Tuple[int, str]],
     return None
 
 
+def is_in_protected_subtree(pid: int, processes: Mapping[int, Tuple[int, str]],
+                            protected_roots: Collection[int]) -> bool:
+    """Whether `pid`, or any ancestor within MAX_ANCESTOR_DEPTH steps, is a protected root.
+
+    The roots are the shared Codex app-server daemon (and its updater). It serves every
+    Codex window on the machine, and the `codex-code-mode-host` / helper processes it spawns
+    are its children, not any one session's: attributing a request on that chain to the
+    session whose process happens to sit higher up would hand `mine=true` to the wrong
+    session. A missing parent, a recycled PID cycle, or a deeper chain all read as "not
+    protected" so the normal attribution still works.
+    """
+    roots = set()
+    for root in protected_roots or ():
+        try:
+            roots.add(int(root))
+        except (TypeError, ValueError):
+            continue
+    if not roots:
+        return False
+    try:
+        current = int(pid)
+    except (TypeError, ValueError):
+        return False
+    seen = set()
+    for _ in range(MAX_ANCESTOR_DEPTH + 1):
+        if current <= 0:
+            return False
+        if current in roots:
+            return True
+        if current in seen or current not in processes:
+            return False
+        seen.add(current)
+        try:
+            parent = int(processes[current][0])
+        except (TypeError, ValueError):
+            return False
+        if parent <= 0 or parent == current:
+            return False
+        current = parent
+    return False
+
+
 def resolve_caller(peer_host: str, peer_port: int, server_port: int,
-                   session_pids: Mapping[int, str]) -> Optional[Dict[str, object]]:
-    """{"pid", "process", "hub_session_id"} of the caller, or None when it cannot be told."""
+                   session_pids: Mapping[int, str],
+                   *, protected_daemon_pids: Optional[Collection[int]] = None
+                   ) -> Optional[Dict[str, object]]:
+    """{"pid", "process", "hub_session_id"} of the caller, or None when it cannot be told.
+
+    A request that arrives from the shared daemon's subtree is flagged `shared_daemon` with
+    no `hub_session_id`: the daemon serves every window, so naming the session whose process
+    happens to be an ancestor of it would be a guess, and a wrong one at cold start.
+    """
     if sys.platform != "win32":
         return None
     try:
@@ -133,6 +182,13 @@ def resolve_caller(peer_host: str, peer_port: int, server_port: int,
         processes = process_table()
     except (OSError, ValueError, AttributeError):
         return None
+    if protected_daemon_pids and is_in_protected_subtree(pid, processes, protected_daemon_pids):
+        return {
+            "pid": pid,
+            "process": processes.get(pid, (0, ""))[1],
+            "hub_session_id": None,
+            "shared_daemon": True,
+        }
     return {
         "pid": pid,
         "process": processes.get(pid, (0, ""))[1],
@@ -144,6 +200,11 @@ def same_caller(a: Optional[Mapping[str, object]], b: Optional[Mapping[str, obje
     """Two callers are the same parent: the same hub session, else the same external process."""
     if not a or not b:
         return False
+    for caller in (a, b):
+        # A shared-daemon request whose thread identity is not proven belongs to nobody: merging
+        # it by PID with another session's connection would answer `mine=true` across sessions.
+        if caller.get("shared_daemon") is True and not caller.get("hub_session_id"):
+            return False
     if a.get("hub_session_id") or b.get("hub_session_id"):
         return a.get("hub_session_id") == b.get("hub_session_id")
     return bool(a.get("pid")) and a.get("pid") == b.get("pid") and a.get("process") == b.get("process")
