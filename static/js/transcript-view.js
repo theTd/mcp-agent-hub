@@ -688,22 +688,25 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
       els.pending.dataset.sig = '';
       return;
     }
-    const sig = `${view.request_id}|${shortSig(view.prompt)}|${(view.options || []).join('\u0001')}`;
+    const sig = `${view.request_id}|${view.waiting_on || ''}|${shortSig(view.prompt)}|${(view.options || []).join('\u0001')}`;
     if (els.pending.dataset.sig === sig) return; // keep the reply being typed
     els.pending.dataset.sig = sig;
     const approval = view.kind === 'approval_request';
+    const reviewing = view.waiting_on === 'reviewer';
+    const awaitingConfirmation = view.waiting_on === 'confirmation';
     if (ui.draft.requestId !== view.request_id) ui.draft = { requestId: view.request_id, text: '' };
     const buttons = (view.options || []).map((option, index) => `<button type="button" class="tx-choice${approval && /reject|deny|拒绝/i.test(option) ? ' is-danger' : ''}" data-tx="option" data-index="${index + 1}">${escapeHtml(option)}</button>`).join('');
     els.pending.innerHTML = `<section class="tx-pending" data-request-id="${escapeHtml(view.request_id || '')}" data-kind="${approval ? 'approval' : 'question'}">
       <header class="tx-pending-head">
         <span class="tx-pending-dot"></span>
-        <span class="tx-pending-kind">${approval ? '需要审批' : '需要回答'}</span>
+        <span class="tx-pending-kind">${reviewing ? '审批代理评审中 · 可直接接管' : awaitingConfirmation ? '等待终端确认' : approval ? '需要审批' : '需要回答'}</span>
         <strong>${escapeHtml(view.title || '')}</strong>
         ${fmtTime(pending?.timestamp)}
       </header>
       ${view.prompt ? `<div class="tx-md tx-pending-prompt">${renderMarkdown(view.prompt)}</div>` : ''}
-      ${buttons ? `<div class="tx-choices">${buttons}</div>` : ''}
-      <div class="tx-reply">
+      ${view.review?.summary ? `<p>模型生成，请以原始命令为准：${escapeHtml(view.review.summary)}</p>` : ''}
+      ${!awaitingConfirmation && buttons ? `<div class="tx-choices">${buttons}</div>` : ''}
+      <div class="tx-reply" ${awaitingConfirmation ? 'hidden' : ''}>
         <input class="tx-reply-input" type="text" data-ref="reply" placeholder="${buttons ? '或输入自定义回复…' : '输入回复…'}" value="${escapeHtml(ui.draft.text)}" />
         <div class="tx-ctx" data-ref="pending-ctx" hidden></div>
         <button type="button" class="btn btn-sm btn-primary" data-tx="submit">发送</button>

@@ -62,6 +62,9 @@ const LIFECYCLE_EVENT_TYPES = new Set(['exited', 'terminated']);
 function cleanContent(ev) {
   // Render structured interactions for people; the event body contains English agent guidance.
   const interaction = ev?.interaction;
+  if (/^approval_review(?:er)?_/.test(ev?.type || '')) {
+    return [eventTypeLabel(ev.type), ev.data?.reason_code, ev.data?.review_id].filter(Boolean).join(' · ');
+  }
   if (interaction && ['question', 'approval_request'].includes(ev?.type)) {
     const lines = [
       ev.type === 'approval_request' ? '高风险操作审批请求' : '交互提问',
@@ -69,6 +72,9 @@ function cleanContent(ev) {
       `标题：${interaction.title || ''}`,
       `详情：${interaction.prompt || ''}`,
     ];
+    if (interaction.review?.summary) {
+      lines.push(`模型生成，请以原始命令为准：${interaction.review.summary}`);
+    }
     const options = Array.isArray(interaction.options) ? interaction.options : [];
     if (options.length) {
       lines.push('可选操作／选项：', ...options.map((option, index) => `  [${index + 1}] ${option}`));

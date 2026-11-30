@@ -34,7 +34,8 @@ const STATUS_TONES = {
   resumed: 'success',
 };
 
-export function statusLabel(status) {
+export function statusLabel(status, pendingInteraction) {
+  if (pendingInteraction?.waiting_on === 'reviewer') return '审批代理评审中';
   return STATUS_LABELS[status] || (status ? String(status) : '未知');
 }
 
@@ -54,6 +55,16 @@ export const EVENT_TYPE_LABELS = {
   error: '错误',
   crashed: '异常退出',
   resumed: '恢复',
+  approval_review_queued: '审批评审排队',
+  approval_review_started: '审批代理评审中',
+  approval_review_escalated: '审批转交主 Agent',
+  approval_review_failed: '审批评审失败',
+  approval_review_superseded: '审批评审已撤销',
+  approval_reviewer_created: '审批代理已启动',
+  approval_reviewer_degraded: '审批代理暂时停用',
+  approval_reviewer_recovered: '审批代理已恢复',
+  approval_reviewer_retired: '审批代理已结束',
+  approval_auto_resolved: '已自动批准一次',
 };
 
 const EVENT_TYPE_TONES = {
@@ -80,6 +91,7 @@ export function eventTypeTone(type) {
 // The server keeps writing English activity strings; translate the ones we know and pass
 // anything else through unchanged.
 const ACTIVITY_RULES = [
+  [/^Approval reviewer evaluating$/, () => '审批代理评审中'],
   [/^Interactive session running/i, () => '交互会话运行中'],
   [/^Session exited \(exit_code=(-?\d+)\)/i, (m) => `进程已退出（退出码 ${m[1]}）`],
   [/^Session crashed \(exit_code=(-?\d+)\)/i, (m) => `异常退出（退出码 ${m[1]}）`],

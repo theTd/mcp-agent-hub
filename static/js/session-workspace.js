@@ -8,7 +8,7 @@ import {
 import { statusLabel, statusTone, endReasonLabel } from './session-status-text.js';
 import {
   isLive, isQueued, engineKey, profileLabel, sessionTitle, formatRuntimeHms, cwdBase, modelLine,
-  bypassBadgeHtml, activityText, idleText, pendingQuestionText,
+  bypassBadgeHtml, reviewerBadgeHtml, activityText, idleText, pendingQuestionText,
   queueText, queuePositionText, queueGroup,
 } from './session-card-fields.js';
 import { createTranscriptView, createTranscriptUiState } from './transcript-view.js';
@@ -332,6 +332,7 @@ function renderSessionList() {
     const sig = [
       sessionTitle(s), s.status, s.process_alive, s.engine, s.kind,
       s.effective_model, s.effective_thinking_level, s.cwd, s.high_risk_approval,
+      s.approval_reviewer_enabled, s.pending_interaction?.waiting_on,
       // Queue position and channel are baked into the card, so a move in line must rebuild it.
       isQueued(s) ? `${s.queue?.position ?? ''}|${queueGroup(s)}` : '',
     ].join('|');
@@ -374,7 +375,7 @@ function sessionCardHtml(s) {
   const closeTitle = queued ? '取消启动' : (live ? '终止会话' : '移除');
   return `
     <div class="sc-row">
-      <span class="status-dot" data-status="${escapeHtml(s.status)}" title="${escapeHtml(statusLabel(s.status))}"></span>
+      <span class="status-dot" data-status="${escapeHtml(s.status)}" title="${escapeHtml(statusLabel(s.status, s.pending_interaction))}"></span>
       <span class="sc-title" title="${escapeHtml(sessionTitle(s))}">${escapeHtml(sessionTitle(s))}</span>
       <button type="button" class="icon-btn sm danger sc-close" data-action="close"
         title="${closeTitle}" aria-label="${closeTitle}">${icon('x')}</button>
@@ -384,7 +385,8 @@ function sessionCardHtml(s) {
       <span class="engine-badge" data-engine="${escapeHtml(engineKey(s))}">${escapeHtml(engineKey(s))}</span>
       ${group ? `<span class="queue-tag" title="模型分组 ${escapeHtml(group)}">${escapeHtml(group)}</span>` : ''}
       ${bypassBadgeHtml(s)}
-      <span class="status-text" data-tone="${statusTone(s.status)}">${escapeHtml(statusLabel(s.status))}</span>
+      ${reviewerBadgeHtml(s)}
+      <span class="status-text" data-tone="${statusTone(s.status)}">${escapeHtml(statusLabel(s.status, s.pending_interaction))}</span>
       ${modelMetaHtml(s)}
       <span data-ref="idle"></span>
     </div>
@@ -682,6 +684,7 @@ function paneHeadHtml(s) {
       <span class="engine-badge" data-engine="${escapeHtml(engineKey(s))}">${escapeHtml(engineKey(s))}</span>
       <strong title="${escapeHtml(sessionTitle(s))}">${escapeHtml(sessionTitle(s))}</strong>
       ${bypassBadgeHtml(s)}
+      ${reviewerBadgeHtml(s)}
       ${pillsHtml(s)}
       ${queued ? `<span class="queue-tag" title="排队中：轮到时自动启动">排队中</span>` : ''}
     </div>
@@ -712,7 +715,7 @@ function pillsHtml(s) {
 function updatePane(pane, s) {
   const sig = [
     state.layoutMode, sessionTitle(s), s.status, s.process_alive, s.kind, s.engine,
-    s.effective_model, s.effective_thinking_level, s.high_risk_approval,
+    s.effective_model, s.effective_thinking_level, s.high_risk_approval, s.approval_reviewer_enabled,
     terminals.get(s.session_id)?.wsOpen ? '1' : '0', transcriptViews.get(s.session_id)?.mode || 'transcript',
   ].join('|');
   if (sig !== pane.headSig) {
@@ -722,7 +725,7 @@ function updatePane(pane, s) {
   pane.el.dataset.status = s.status;
   pane.el.classList.toggle('focused', s.session_id === state.activeSessionId);
   pane.refs.dot.dataset.status = s.status;
-  pane.refs.status.textContent = statusLabel(s.status);
+  pane.refs.status.textContent = statusLabel(s.status, s.pending_interaction);
   pane.refs.status.dataset.tone = statusTone(s.status);
   pane.refs.step.textContent = s.step_count ? `第 ${s.step_count} 步` : '';
   pane.refs.activity.textContent = activityText(s);

@@ -22,6 +22,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
+from approval_review_coordinator import ApprovalReviewCoordinator
+from approval_review_host import HubApprovalReviewHost
+from approval_review_policy import contains_invisible_characters
+from approval_reviewer_config import BackendConfig, load_config as load_approval_reviewer_config, normalize_opt_in
 from concurrency_policy import (
     CapacityError,
     ConcurrencyConfig,
@@ -431,7 +435,8 @@ def parent_interaction_view(interaction: Optional[Dict[str, Any]]) -> Optional[D
         return interaction
     view = dict(interaction)
     metadata = dict(view.get("metadata") or {})
-    metadata.pop("selected_index", None)
+    for key in ("selected_index", "tool_input_json", "review_screen_command", "review_screen_header"):
+        metadata.pop(key, None)
     view["metadata"] = metadata
     return view
 
@@ -3388,6 +3393,8 @@ class AgentSession:
         env["COLORTERM"] = "truecolor"
         if env_overrides:
             env.update(env_overrides)
+        blocked = getattr(self, "_reviewer_env_names", BackendConfig().protected_env_names)
+        env = {key: value for key, value in env.items() if key.upper() not in blocked}
 
         # `cmd-shim-stays-python`: argv preparation is the hub's, once per spawn, off the output path.
         cmd_list = unwrap_windows_cmd_shim(self.command, list(self.args), env=env)
@@ -4023,6 +4030,7 @@ class AgentSession:
             # for this launch, null = the engine has no hub approval (pwsh).
             "high_risk_approval": self.high_risk_approval,
             **resolve_session_approval_fields(self.profile_snapshot),
+            "approval_reviewer_enabled": bool((self.profile_snapshot.get("approval_reviewer") or {}).get("enabled")),
             "transcript_path": str(self.transcript_path) if self.transcript_path else "",
             "end_reason": self.end_reason,
             "archived_at": self.archived_at,
@@ -4207,6 +4215,13 @@ class HubSessionManager:
         self._mcp_bridge_secret: Optional[bytes] = None
 
         self.db = HubPersistence(self.data_dir / "hub_state.db")
+        self.review_host = HubApprovalReviewHost(
+            self, parsers={"omp": parse_omp_approval_prompt, "agy": parse_agy_approval_prompt,
+                           "doubao": parse_doubao_prompt},
+            clipped=screen_command_clipped,
+            key_guards={"omp": OMP_PROMPT_KEY_GUARD_SEC, "doubao": DOUBAO_PROMPT_KEY_GUARD_SEC},
+        )
+        self.approval_reviews = ApprovalReviewCoordinator(self.review_host)
         self.wait_inbox = WaitInbox(self.data_dir / "wait_inbox.db")
         self._loop = None
         # §5.3/§6.6: one Core for the hub's lifetime, created by `start()`.
@@ -4402,6 +4417,8 @@ class HubSessionManager:
         # a terminal (and every test that injects a fake) never loads the extension (F14).
         try:
             await self.db.start()
+            await self.db.abandon_approval_reviews()
+            await self.db.flush(timeout=2.0)
             self.global_seq = await self.db.get_max_seq()
             # Owner decision 2026-11-15 (`dsh-purge-at-start`): the dropped engine's old data goes,
             # each half after its own backup, before restart-resume reads a row and before the
@@ -4721,9 +4738,18 @@ class HubSessionManager:
             return False
         inter = sess.pending_interaction
         if inter and request_id in self._interaction_ids(inter):
-            return (inter.get("metadata") or {}).get("response_state") not in APPROVAL_ANSWERED_STATES
+            return (
+                inter.get("waiting_on", "parent") == "parent"
+                and (inter.get("metadata") or {}).get("response_state") not in APPROVAL_ANSWERED_STATES
+            )
         entry = self.pending_questions.get(request_id)
         return bool(entry and not entry.get("answered") and sess.pending_question_id == request_id)
+
+    def parent_pending_interaction(self, session):
+        inter = getattr(session, "pending_interaction", None)
+        if inter and self._request_awaits_parent(session.session_id, inter.get("request_id")):
+            return parent_interaction_view(inter)
+        return None
 
     async def _wait_state_snapshot(self, session_ids: List[str]) -> Dict[str, Any]:
         """Compact state provider used by WaitInbox after a restart or a quiet turn."""
@@ -4771,6 +4797,7 @@ class HubSessionManager:
                         "request_id": view.get("request_id"),
                         "content": view.get("prompt") or "",
                         "interaction": view,
+                        **({"review": view["review"]} if "review" in view else {}),
                     }))
                 states.append({
                     "session_id": sid,
@@ -4843,6 +4870,12 @@ class HubSessionManager:
         ):
             return {"state": "failed", "error": "one or more sessions failed", "results": states}
         waiting: Dict[str, Any] = {"state": "waiting"}
+        under_review = sum(
+            (self.sessions[sid].pending_interaction or {}).get("waiting_on") == "reviewer"
+            for sid in session_ids if sid in self.sessions
+        )
+        if under_review:
+            waiting["under_review"] = under_review
         if queued_views:
             # Only queued members: the single-session shape carries its ticket under "queue", a
             # group carries every queued member's ticket under "queued".
@@ -6397,6 +6430,7 @@ class HubSessionManager:
         # Concurrency limits live in the same file. A broken section costs only the limits: the
         # normalizer never raises, it drops what it cannot read and keeps the rest.
         self.concurrency_config = normalize_concurrency_config(data.get("concurrency"))
+        self.approval_reviews.config = load_approval_reviewer_config(data)
 
         file_profiles = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
         deleted_ids = {str(x) for x in (data.get("deleted_profiles") or [])}
@@ -8092,6 +8126,7 @@ class HubSessionManager:
         extra_args: Optional[List[str]],
         auto_approval_rules: Any,
         auto_approve_once_prefixes: Any,
+        approval_reviewer: Any,
         brief_markdown: Any,
         approval_mode: Optional[str],
         compaction_threshold: Any,
@@ -8121,6 +8156,7 @@ class HubSessionManager:
             "strict_mcp_config": bool(mcp_config.get("strict_mcp_config")),
             "auto_approval_rules": auto_approval_rules,
             "auto_approve_once_prefixes": auto_approve_once_prefixes,
+            "approval_reviewer": approval_reviewer,
             "brief_markdown": brief_markdown,
             "approval_mode": approval_mode,
             "compaction_threshold": compaction_threshold,
@@ -8161,6 +8197,7 @@ class HubSessionManager:
             "args": list(launch.get("args") or []),
             "extra_args": list(launch.get("extra_args") or []),
             "extra_roots": list(launch.get("extra_roots") or []),
+            "approval_reviewer": launch.get("approval_reviewer"),
             **{key: launch[key] for key in ("mcp_servers", "disabled_mcp_servers", "strict_mcp_config")},
             "env": dict(launch.get("env") or {}),
             "model": launch.get("model"),
@@ -8583,6 +8620,7 @@ class HubSessionManager:
         # Concurrency: the session has stopped for good, so it holds no turn any more. This runs on
         # every ending (exit, terminate, archive), so the engine/group slot is freed exactly once.
         session.turn_open = False
+        self.approval_reviews.retire(session.session_id, id(session))
         # P1-3: an ending that never went through the revival (an ordinary crash, a termination, an
         # exhausted budget) also gives up the slot the death path had held for it.
         self._release_death_slot(session.session_id)
@@ -8628,6 +8666,7 @@ class HubSessionManager:
         resume right after the restart can read it again (the start that follows keeps it once
         more, then lets it go) and the stop records the id for that start.
         """
+        await self.review_host.abandon_input(session)
         self._prepare_final_row(session, end_reason=end_reason, snapshot=snapshot)
         await self.persist_session(session, force_scrollback=True, final=True, snapshot=snapshot)
         # A closed session (terminated, auto-cleaned or archived) no longer needs its brief file;
@@ -9620,7 +9659,10 @@ class HubSessionManager:
                 old = None
             # A7: install the new object before the spawn. A resume that dies immediately then reports
             # its own exit (the callback carries the object), never the old dead object's.
+            if old is not None:
+                self.approval_reviews.retire(session_id, id(old))
             self.sessions[session_id] = sess
+            sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
             resume_env = dict(built.get("env") or {})
             if engine == "claude":
                 hook_log = self._claude_hook_log_path(sess)
@@ -10061,6 +10103,7 @@ class HubSessionManager:
         was_recovering = False
         current = self.sessions.get(session_id)
         if current is not None:
+            self.approval_reviews.retire(session_id, id(current))
             was_recovering = str(current.status or "") == RECOVERING_STATUS
         await self._cancel_doubao_recovery(session_id)
         sess = self.sessions.get(session_id)
@@ -10384,6 +10427,10 @@ class HubSessionManager:
                 logger.exception("Shutdown could not drain the terminal core before stopping")
                 break
         self._shutting_down = True
+        try:
+            await asyncio.wait_for(self.approval_reviews.close(), timeout=0.3)
+        except asyncio.TimeoutError:
+            pass
         self.db.stop_accepting()
         if self._retry_timer is not None:
             self._retry_timer.cancel()
@@ -10783,6 +10830,7 @@ class HubSessionManager:
             str(sess.status or ""), bool(sess.final_response_from_previous_turn),
             str(sess.final_response or ""), str(sess.last_task or ""),
             str(pending.get("request_id") or ""), str(pending.get("prompt") or ""),
+            pending.get("waiting_on"), (pending.get("review") or {}).get("review_id"),
             context_window_signature(sess.context_window_snapshot()),
         )
         return hashlib.sha1(repr(parts).encode("utf-8", "replace")).hexdigest()[:16]
@@ -11032,9 +11080,14 @@ class HubSessionManager:
             data["interaction"] = transcript_interaction_view(payload["interaction"])
         if data:
             record["data"] = data
+        if data.get("review"):
+            record["review"] = data["review"]
         seq = await self.db.insert_worker_event(record)
         record["seq"] = seq
         if ev_type == "turn_completed":
+            record.setdefault("data", {})["approval_review_digest"] = self.approval_reviews.digest(
+                session_id, record["turn_id"]
+            )
             record["result_id"] = f"result:{session_id}:{record.get('turn_id') or seq}"
             undelivered = self._undelivered_view(sess) if sess else []
             if undelivered:
@@ -11110,6 +11163,8 @@ class HubSessionManager:
         session_id: str,
         recent_tools_limit: int = 15,
         recent_messages_limit: int = 10,
+        *,
+        console: bool = False,
     ) -> Dict[str, Any]:
         """Queries full live OR post-lifecycle telemetry, tool execution trace, intermediate messages, and CLI-specific transcript summary."""
         sess = self.sessions.get(session_id)
@@ -11148,10 +11203,13 @@ class HubSessionManager:
             "step_count": max(meta.get("step_count", 0), transcript_summary.get("step_count", 0), len(tools)),
             "current_activity": meta.get("current_activity", ""),
             "last_task": meta.get("last_task", ""),
-            "pending_question_id": meta.get("pending_question_id"),
+            "pending_question_id": (
+                meta.get("pending_question_id") if console or (sess and self.parent_pending_interaction(sess))
+                else None
+            ),
             "pending_interaction": (
-                parent_interaction_view(sess.pending_interaction) if sess
-                else parent_interaction_view(meta.get("pending_interaction"))
+                parent_interaction_view(meta.get("pending_interaction")) if console
+                else self.parent_pending_interaction(sess) if sess else None
             ),
             "recent_tool_calls": tools,
             "intermediate_messages": inter_msgs,
@@ -11376,7 +11434,7 @@ class HubSessionManager:
         command = str((interaction.get("metadata") or {}).get("command") or "")
         try:
             result = await self.respond_to_interaction(
-                session.session_id, decision="approve", request_id=request_id
+                session.session_id, decision="approve", request_id=request_id, actor="auto_rule"
             )
         except Exception:
             logger.exception("[%s] automatic prefix approval failed for %s", session.session_id, request_id)
@@ -11437,8 +11495,8 @@ class HubSessionManager:
     ) -> Dict[str, Any]:
         """
         Registers a structured high-risk approval request (`kind="approval_request"`) or interactive
-        multi-choice question (`kind="question"`) detected from Transcript JSONL or TUI screen,
-        transitions the session to `waiting_parent`, and emits a sequenced event to wake the Parent Agent.
+        multi-choice question (`kind="question"`) detected from Transcript JSONL or TUI screen.
+        Determine ownership before yielding. Only a parent-owned request wakes the parent.
         """
         req_id = request_id or f"int-{uuid.uuid4().hex[:8]}"
         resolved = getattr(session, "_resolved_interactions", {})
@@ -11467,11 +11525,13 @@ class HubSessionManager:
             "source": source,
             "created_at": round(time.time(), 3),
             "metadata": dict(metadata or {}),
+            "waiting_on": "parent",
         }
         if from_screen:
             interaction["origin"] = "screen"
             # D7: remembered until a machine record adopts it (also after it has been answered).
             session._unadopted_screen_interaction = interaction
+        self.approval_reviews.cancel(session.session_id)
         session.pending_interaction = interaction
         session.pending_question_id = req_id
         session.status = "waiting_parent"
@@ -11494,6 +11554,12 @@ class HubSessionManager:
         auto_match = None
         if kind == "approval_request":
             auto_match = self._consume_auto_approval_rule(session, interaction)
+        prefix = self._auto_approve_once_prefix_matches(session, interaction) if kind == "approval_request" else None
+        if auto_match is None and prefix is None and self.approval_reviews.start(
+            session, interaction, self._interaction_ids(interaction)
+        ):
+            session.current_activity = "Approval reviewer evaluating"
+            return interaction
         if auto_match is not None:
             interaction["auto_approval"] = auto_match
             try:
@@ -11501,6 +11567,7 @@ class HubSessionManager:
                     session.session_id,
                     decision="approve",
                     request_id=req_id,
+                    actor="auto_rule",
                 )
             except Exception:
                 logger.exception("[%s] automatic approval failed for %s", session.session_id, req_id)
@@ -11530,6 +11597,13 @@ class HubSessionManager:
         if kind == "approval_request" and await self._auto_approve_once_prefix(session, interaction, req_id):
             return interaction
 
+        await self._emit_pending_interaction(session, interaction)
+        return interaction
+
+    async def _emit_pending_interaction(self, session, interaction):
+        req_id = interaction["request_id"]
+        kind, title = interaction["kind"], interaction["title"]
+        prompt, source, options = interaction["prompt"], interaction["source"], interaction["options"]
         opts_lines = "\n".join(f"  [{i + 1}] {opt}" for i, opt in enumerate(options)) if options else "  (free-text reply)"
         ev_type = "approval_request" if kind == "approval_request" else "question"
         cap_note = ""
@@ -11558,6 +11632,14 @@ class HubSessionManager:
                 "worker to stay inside cwd with safe commands, switching to an engine that shows raw "
                 "commands, or escalating to the user."
             )
+        review = interaction.get("review")
+        review_note = ""
+        if review:
+            review_note = f"\n- Approval reviewer escalation ({review['reason_code']})."
+            if review.get("summary"):
+                review_note += f"\n- 模型生成，请以原始命令为准：{review['summary']}"
+            if review.get("suggestion") == "deny":
+                review_note += "\n- Reviewer suggestion: deny."
         formatted_content = (
             f"{'Approval request' if kind == 'approval_request' else 'Interactive question'}\n"
             f"- Engine: `{interaction['engine']}` (`{source}`) | request_id=`{req_id}`\n"
@@ -11570,7 +11652,7 @@ class HubSessionManager:
             "option_index=1..N for choices, or custom_input for free text. "
             "Free text alone denies an approval; approve_session may persist an engine allow rule. "
             f"{guidance}"
-            f"{cap_note}"
+            f"{cap_note}{review_note}"
         )
         await self.record_worker_event(
             session.session_id,
@@ -11581,9 +11663,9 @@ class HubSessionManager:
                 "request_id": req_id,
                 "content": formatted_content,
                 "interaction": interaction,
+                **({"data": {"review": review}} if review else {}),
             },
         )
-        return interaction
 
     @staticmethod
     def _interaction_ids(interaction: Optional[Dict[str, Any]]) -> Set[str]:
@@ -11631,6 +11713,7 @@ class HubSessionManager:
             cand["prompt"] = prompt or cand.get("prompt")
             cand["source"] = f"{source} (adopted {cand.get('source')})"
             cand["metadata"] = {**(cand.get("metadata") or {}), **metadata}
+            cand["review_version"] = cand.get("review_version", 0) + 1
             cand.pop("origin", None)
             session.pending_question_id = request_id
             if entry is not None:
@@ -11638,6 +11721,11 @@ class HubSessionManager:
                 entry["interaction"] = cand
                 self.pending_questions[request_id] = entry
             session._unadopted_screen_interaction = None
+            if cand.get("waiting_on") == "reviewer":
+                self.approval_reviews.cancel(session.session_id)
+                if not self.approval_reviews.start(session, cand, self._interaction_ids(cand)):
+                    cand["waiting_on"] = "parent"
+                    await self._emit_pending_interaction(session, cand)
             await self.persist_session(session)
             return cand
         if pending is None and (time.time() - float(cand.get("created_at") or 0)) <= SCREEN_ADOPT_WINDOW_SEC:
@@ -11660,7 +11748,11 @@ class HubSessionManager:
         ids = self._interaction_ids(session.pending_interaction)
         if request_id and request_id not in ids:
             return
+        if session.pending_interaction.get("waiting_on") == "reviewer":
+            self.approval_reviews.cancel(session.session_id)
         metadata = session.pending_interaction.get("metadata") or {}
+        if metadata.get("review_id") and metadata.get("response_state") != "unknown":
+            await self.db.mark_approval_execution(metadata["review_id"], "confirmed")
         if metadata.get("response_state") in ("sent", "unconfirmed"):
             metadata["response_state"] = "confirmed"
         resolved = getattr(session, "_resolved_interactions", {})
@@ -12678,6 +12770,8 @@ class HubSessionManager:
         option_index: Optional[int] = None,
         custom_input: Optional[str] = None,
         request_id: Optional[str] = None,
+        *,
+        actor: str = "parent",
     ) -> Dict[str, Any]:
         """
         Executes the Parent Agent's approval decision (`approve`, `approve_session`, `deny`) or
@@ -12694,7 +12788,10 @@ class HubSessionManager:
             return dict(sess._responded_request_ids[request_id], idempotent=True)
 
         eng = (sess.engine or self._infer_engine(sess.profile_id, {})).lower()
-        await self.poll_tui_screen_interactions_once(sess)
+        if (sess.pending_interaction or {}).get("waiting_on") != "reviewer":
+            await self.poll_tui_screen_interactions_once(sess)
+        if self.sessions.get(session_id) is not sess or sess.terminated_by_user:
+            raise ValueError("会话已关闭或替换；未发送按键")
         inter = sess.pending_interaction or {}
         if not inter:
             raise ValueError("没有待处理的审批或选择请求；未发送按键")
@@ -12772,6 +12869,12 @@ class HubSessionManager:
             loop = asyncio.get_running_loop()
         except Exception:
             loop = None
+
+        # The user and the reviewer share the same live interaction. Take it back
+        # after validating the response, before any engine path can yield or write.
+        if inter.get("waiting_on") == "reviewer":
+            inter["waiting_on"] = "parent"
+            self.approval_reviews.cancel(session_id)
 
         # ── Engine 1: Kimi CLI (`ApprovalPanelComponent` & `QuestionDialogComponent`) ──────────
         if eng == "kimi":
@@ -13107,13 +13210,18 @@ class HubSessionManager:
         })
         if response_state != "unconfirmed":
             await self.clear_pending_interaction(sess, target_qid)
+        if actor == "parent":
+            await self.review_host.parent_answer(
+                sess, inter, approval_action, "unknown" if response_state == "unconfirmed" else response_state,
+            )
         sess.current_activity = ("Awaiting native approval confirmation" if response_state == "unconfirmed"
                                  else f"Parent responded ({chosen_label[:50]})")
         await self._add_transcript_message(
             session_id,
             sess.step_count,
-            f"[Parent Delegated Response -> {chosen_label}] ({action_trace})",
-            source="parent_approval_proxy",
+            f"[{'Automatic Rule' if actor == 'auto_rule' else 'Parent Delegated Response'}"
+            f" -> {chosen_label}] ({action_trace})",
+            source="auto_rule_proxy" if actor == "auto_rule" else "parent_approval_proxy",
         )
         await self._record_tui_injection(
             sess,
@@ -13869,7 +13977,9 @@ class HubSessionManager:
                 continue
             if sess is not None and sess.kind == "tui" and sess.status in LIVE_STATUSES:
                 await self.poll_tui_screen_interactions_once(sess)
-            if sess is not None and sess.status == "waiting_parent" and sess.pending_interaction:
+            if sess is not None and sess.status == "waiting_parent" and sess.pending_interaction and (
+                self._request_awaits_parent(sid, str(sess.pending_interaction.get("request_id") or ""))
+            ):
                 item = dict(parent_interaction_view(sess.pending_interaction) or {})
                 item.setdefault("session_id", sid)
                 pending.append(item)
@@ -18330,6 +18440,7 @@ class HubSessionManager:
                 # F1/F2: a death the core gave no code for stays None; a code the death record
                 # lacked was already written by the late record, and never becomes a clean 0 here.
                 sess.exit_code = exit_code
+            await self.review_host.abandon_input(sess)
             self._finalize_session(sess, snapshot=snapshot)
             # A7: the object is the live one, so its status follows its own end state (the PTY reader
             # normally did this already; doing it here keeps the callback self-contained).
@@ -18557,6 +18668,8 @@ class HubSessionManager:
             # An approval/question card drawn before the crash belongs to a process that is gone; the
             # re-run raises a fresh one. Left in place, it would linger on the card and could be auto
             # approved against a call that no longer exists.
+            self.approval_reviews.retire(session_id, id(sess))
+            await self.review_host.abandon_input(sess)
             await self.clear_pending_interaction(sess)
         except PersistenceUnavailable:
             raise
@@ -18962,8 +19075,11 @@ class HubSessionManager:
             # The identity is bumped BEFORE the spawn so a retire still pending for the dead entry
             # cannot take the id away from the new incarnation.
             self._next_incarnation(session_id)
+            if old is not None:
+                self.approval_reviews.retire(session_id, id(old))
             self.sessions[session_id] = sess
             installed = True
+            sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
             await self._start_with_claim_retry(
                 sess.start_pty, loop, env_overrides=dict(launch.get("env") or {}) or None,
             )
@@ -19245,7 +19361,11 @@ class HubSessionManager:
                 "command": command,
                 "command_source": command_source,
                 "command_truncated": truncated,
+                "command_has_controls": contains_invisible_characters(str((matched or {}).get("command") or "")),
                 "transcript_tool": (matched or {}).get("tool_name"),
+                "tool_input_json": (matched or {}).get("args"),
+                "review_screen_command": screen_cmd,
+                "review_screen_header": header,
             },
         )
 
@@ -19315,12 +19435,17 @@ class HubSessionManager:
             "metadata": {
                 "omp_prompt": "tool",
                 "omp_options": box_options,
+                "option_actions": [classify_approval_label(option) for option in offered],
+                "screen_matched": parsed is not None and call is not None,
+                "review_screen_command": str(box.get("command") or "").strip(),
                 "selected_index": int(box.get("selected_index") or 0),
                 "session_label": box.get("session_label"),
                 "command": command,
                 "command_source": source,
                 "command_truncated": truncated,
+                "command_has_controls": contains_invisible_characters(str((call or {}).get("command") or "")),
                 "transcript_tool": (call or {}).get("tool_name"),
+                "tool_input_json": (call or {}).get("args"),
                 "call_id": (call or {}).get("call_id") or None,
             },
         }
@@ -19702,6 +19827,7 @@ class HubSessionManager:
             "[Doubao prompt response unconfirmed timeout; re-opening live card for parent]",
             source="parent_approval_proxy",
         )
+        await self.review_host.abandon_input(session)
         await self.clear_pending_interaction(session, request_id)
         self._forget_doubao_card_state(session, request_id)
         session._prompt_quiet_until = 0.0
@@ -19836,6 +19962,8 @@ class HubSessionManager:
             await self._drain_kimi_wire_interactions_once(session)
         elif eng == "omp":
             await self._drain_omp_approval_events(session)
+        if eng in ("omp", "agy"):
+            await self.review_host.refresh_shell_confirmation(session)
         if await self._retry_pending_engine_error(session):
             # The held one-shot error was this turn's end; there is nothing left to report.
             return None
@@ -20087,6 +20215,7 @@ class HubSessionManager:
         approval_mode: Optional[str] = None,
         compaction_threshold: Any = None,
         extra_roots: Any = None,
+        approval_reviewer: Any = None,
     ) -> Dict[str, Any]:
         """B6: the one place that turns (profile, model, thinking, cwd, env) into a real command line.
 
@@ -20473,7 +20602,9 @@ class HubSessionManager:
             **mcp_config,
             **mcp_settings,
             'extra_roots': roots,
-            'env': resolved_env,
+            'approval_reviewer': normalize_opt_in(approval_reviewer),
+            'env': {key: value for key, value in resolved_env.items()
+                    if key.upper() not in self.approval_reviews.config.backend.protected_env_names},
             'cwd': work_dir,
             'model': resolved_model,
             'model_source': model_source,
@@ -20522,6 +20653,7 @@ class HubSessionManager:
         strict_mcp_config: bool = False,
         auto_approval_rules: Any = None,
         auto_approve_once_prefixes: Any = None,
+        approval_reviewer: Any = None,
         brief_markdown: Any = None,
         approval_mode: Optional[str] = None,
         compaction_threshold: Any = None,
@@ -20573,7 +20705,7 @@ class HubSessionManager:
         launch = self.resolve_launch(profile_id, model=model, thinking_level=thinking_level, cwd=cwd, env=env,
                                      bypass_approvals=bypass_approvals, approval_mode=approval_mode,
                                      extra_args=extra_args, compaction_threshold=compaction_threshold,
-                                     extra_roots=extra_roots, **mcp_config)
+                                     extra_roots=extra_roots, approval_reviewer=approval_reviewer, **mcp_config)
 
         prof = self.profiles[profile_id]
         engine = launch['engine']
@@ -20628,6 +20760,7 @@ class HubSessionManager:
                             mcp_config=mcp_config, extra_args=extra_args,
                             auto_approval_rules=auto_approval_rules,
                             auto_approve_once_prefixes=auto_approve_once_prefixes,
+                            approval_reviewer=launch["approval_reviewer"],
                             brief_markdown=brief_markdown, approval_mode=approval_mode,
                             compaction_threshold=compaction_threshold, leaf_worker=leaf_worker,
                             spawned_by=spawned_by, extra_roots=extra_roots,
@@ -20782,6 +20915,7 @@ class HubSessionManager:
                 # Spawn-time approve-once prefixes and their per-session use count (a resume keeps both).
                 "auto_approve_once_prefixes": auto_approve_once_prefixes,
                 "auto_approve_once_uses": 0,
+                "approval_reviewer": launch["approval_reviewer"],
                 # Where the brief file lives, so a close/archive deletes the right one.
                 "brief_path": str(brief_path) if brief_path is not None else None,
                 # The exact first text, marker and notes included (Doubao auto-recovery replays it
@@ -20836,6 +20970,7 @@ class HubSessionManager:
                 # claude_trust); the startup watcher still answers any page this could not prevent.
                 self._pretrust_claude_folders(session_id, launch, prof.get("config_dir"))
 
+            sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
             sess.start_pty(loop, env_overrides=env_overrides or None)
             self.sessions[session_id] = sess
             # The session takes its slot over from the reservation in the same step it becomes

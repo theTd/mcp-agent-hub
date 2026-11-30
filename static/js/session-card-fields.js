@@ -131,6 +131,12 @@ export function bypassBadgeHtml(s) {
     : '';
 }
 
+export function reviewerBadgeHtml(s) {
+  return s.approval_reviewer_enabled
+    ? '<span class="approval-off-badge" title="此会话启用了审批代理">审批代理</span>'
+    : '';
+}
+
 export function activityText(s) {
   return activityLabel(s.current_activity);
 }
