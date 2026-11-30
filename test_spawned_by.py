@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from starlette.datastructures import Headers
+
 import mcp_caller_identity as identity
 from fake_terminal_core import FakeTerminal
 from session_manager import HubSessionManager
@@ -138,18 +140,56 @@ class SpawnedByListTests(unittest.IsolatedAsyncioTestCase):
         orchestrator = SimpleNamespace(pid=77, title="Lead")
         self.server.hub.sessions = {"codex-orch": orchestrator}
         request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1", port=50001),
-                                  scope={"server": ("127.0.0.1", 4444)})
+                                  scope={"server": ("127.0.0.1", 4444)}, headers=Headers())
         seen = {}
 
-        def fake_resolve(host, port, server_port, session_pids):
+        def fake_resolve(host, port, server_port, session_pids, *, protected_daemon_pids):
+            self.assertEqual(protected_daemon_pids, {123})
             seen.update(host=host, port=port, server_port=server_port, pids=session_pids)
             return {"pid": 90, "process": "codex.exe", "hub_session_id": "codex-orch"}
 
         with patch.object(self.server, "get_http_request", return_value=request), \
+             patch.object(self.server, "daemon_protected_pids", return_value={123}), \
              patch.object(self.server, "resolve_caller", side_effect=fake_resolve):
             caller = await self.server._mcp_caller()
         self.assertEqual(seen, {"host": "127.0.0.1", "port": 50001, "server_port": 4444, "pids": {77: "codex-orch"}})
         self.assertEqual(caller["hub_session_title"], "Lead")
+
+    async def test_session_header_takes_precedence_and_revocation_cannot_fall_back(self):
+        from session_manager import AgentSession
+        session = AgentSession("codex-a", "codex", "Codex", "tui", "Lead", self.tmp.name, "", [])
+        session._alive = True
+        self.hub.sessions[session.session_id] = session
+        token = self.hub.mint_mcp_caller_token(session.session_id, session.instance_id)
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1", port=50001),
+            scope={"server": ("127.0.0.1", 4444)},
+            headers=Headers({"X-Agent-Hub-Caller-Token": token}),
+        )
+        with patch.object(self.server, "get_http_request", return_value=request), \
+             patch.object(self.server, "peer_pid", return_value=45), \
+             patch.object(self.server, "resolve_caller") as resolve:
+            self.assertEqual(await self.server._mcp_caller(), {
+                "pid": 45, "process": "codex-shared-daemon", "hub_session_id": session.session_id,
+                "hub_session_title": "Lead", "auth_source": "session_token",
+            })
+            self.hub.revoke_mcp_caller_token(session.session_id)
+            self.assertEqual((await self.server._mcp_caller())["auth_error"], "invalid_or_revoked_token")
+            self.assertIsNone(await self.server._spawn_caller())
+            with self.assertRaisesRegex(ValueError, "身份不可用"):
+                await self.server.list_active_sessions(mine=True)
+            resolve.assert_not_called()
+
+    async def test_headerless_protected_daemon_has_no_spawn_identity(self):
+        request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1", port=50001),
+                                  scope={"server": ("127.0.0.1", 4444)}, headers=Headers())
+        with patch.object(self.server, "get_http_request", return_value=request), \
+             patch.object(self.server, "resolve_caller", return_value={
+                 "pid": 45, "process": "codex.exe", "hub_session_id": None, "shared_daemon": True,
+             }):
+            self.assertIsNone(await self.server._spawn_caller())
+            with self.assertRaisesRegex(ValueError, "身份不可用"):
+                await self.server.list_active_sessions(mine=True)
 
     async def test_no_http_request_means_unknown(self):
         self.assertIsNone(await self.server._mcp_caller())

@@ -9,6 +9,8 @@ import logging
 import math
 import os
 import re
+import secrets
+import tomllib
 import unicodedata
 import shutil
 import subprocess
@@ -19,7 +21,7 @@ import time
 import uuid
 import zlib
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
@@ -47,6 +49,10 @@ from concurrency_policy import (
 # §5.1: the hub's one terminal core. The wrapper turns a missing build into the build command, and
 # there is no Python PTY or parser behind it after step 3b.
 from terminal_core import Core
+from codex_daemon_client import (
+    CodexDaemonClient, CodexDaemonError, ensure_daemon_ready, format_codex_remote_unix_url,
+    normalize_codex_path,
+)
 
 from transcript_tail import TranscriptTail, read_complete_lines, read_complete_records
 from transcript_feed import (
@@ -65,6 +71,7 @@ from compaction_threshold import (
 from session_mcp_config import (
     normalize_mcp_config, mcp_config_active, validate_mcp_engine, check_mcp_arg_conflicts,
     build_mcp_args, merge_claude_settings, replace_claude_settings, is_codex_project_trusted,
+    build_codex_thread_mcp_config, codex_home_dir, read_codex_effective_mcp_server_configs,
 )
 from mcp_session_pool import PoolRegistry, error_result, spec_secrets, scrub_secrets
 from session_mcp_bridge import (
@@ -1550,7 +1557,7 @@ def _injected_flag_tokens(engine: str, args: List[str]):
     """Yields (index, flag label) for every argument the hub injects itself, for one engine."""
     eng = (engine or "").strip().lower()
     i = 0
-    total = len(args)
+    total = args.index("--") if eng == "codex" and "--" in args else len(args)
     while i < total:
         a = str(args[i])
         if eng == "omp":
@@ -1771,7 +1778,7 @@ def _is_claude_approval_settings_path(value: str) -> bool:
 def _approval_flag_tokens(engine: str, args: List[str]):
     """Yields (index, flag label) for every approval/bypass/mode argument of one engine (D1)."""
     eng = (engine or "").strip().lower()
-    total = len(args)
+    total = args.index("--") if eng == "codex" and "--" in args else len(args)
     i = 0
 
     def nxt(k: int) -> str:
@@ -2949,114 +2956,113 @@ def unwrap_windows_cmd_shim(
     return [cmd_str] + safe_args
 
 
-# Codex 0.172.0 starts one shared background app-server by default and attaches every TUI to it.
-# A Hub-spawned worker must stay its own process instead: the daemon would outlive the session and
-# share one environment across sessions. The flag is only injected where the CLI advertises it
-# (older Codex releases reject it), so the answer is probed once per executable file.
-_CODEX_NO_DAEMON_CACHE: Dict[Tuple[str, int, int], bool] = {}
-_CODEX_NO_DAEMON_CACHE_LOCK = threading.Lock()
+CODEX_BREAKAWAY_JOB_POLICY = "kill_tree_allow_breakaway"
+CODEX_BREAKAWAY_REQUIRED = (
+    "共享 Codex 后端需要支持 kill_tree_allow_breakaway 的终端核心。"
+    "请更新并重新编译 hub_terminal_core.pyd 与桌面壳后重试。"
+)
+MCP_CALLER_TOKEN_HEADER = "X-Agent-Hub-Caller-Token"
+CODEX_SHUTDOWN_CANCEL_SEC = 3.5
+CODEX_CANCEL_UNCONFIRMED_ACTIVITY = "已关闭终端（共享 Codex 后端轮次停止未确认）"
 
 
-def _codex_supports_no_daemon(executable: str) -> bool:
-    """Whether this codex executable accepts `--no-daemon`, cached by its file identity.
-
-    Fail-closed: a missing, unrunnable, failing or timed-out executable answers False, so a fake
-    command (a unit-test stub, a wrapper that is not codex) never receives a flag it would reject.
-    Only a completed probe is cached: a cold-disk timeout or a transient OSError says nothing about
-    the CLI, and caching that False would disable the flag for the rest of this Hub's life. The
-    cache key carries mtime and size, so a Codex upgrade re-probes by itself.
-    """
-    resolved = shutil.which(str(executable or ""))
-    if not resolved:
-        return False
-    try:
-        path = Path(resolved).resolve()
-        stat = path.stat()
-    except OSError:
-        return False
-    key = (str(path), int(stat.st_mtime_ns), int(stat.st_size))
-    with _CODEX_NO_DAEMON_CACHE_LOCK:
-        cached = _CODEX_NO_DAEMON_CACHE.get(key)
-    if cached is not None:
-        return cached
-    supported = False
-    definitive = False
-    try:
-        proc = subprocess.run(
-            [str(path), "--help"], capture_output=True, text=True, timeout=5,
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-        )
-        supported = proc.returncode == 0 and "--no-daemon" in (proc.stdout + proc.stderr)
-        definitive = True
-    except (OSError, subprocess.SubprocessError, ValueError):
-        supported = False
-    if definitive:
-        with _CODEX_NO_DAEMON_CACHE_LOCK:
-            _CODEX_NO_DAEMON_CACHE[key] = supported
-    return supported
+def _is_fake_terminal_core(core: Any) -> bool:
+    # The fake is a test seam and isn't part of the portable distribution.
+    fake = getattr(sys.modules.get("fake_terminal_core"), "FakeTerminal", None)
+    return fake is not None and isinstance(core, fake)
 
 
-async def _warm_codex_no_daemon_probe(executable: str) -> None:
-    """P2-5: run the `--no-daemon` capability probe in a worker thread, off the asyncio loop.
-
-    `resolve_launch` stays synchronous for its sync callers and tests, so the async entrypoints
-    warm the cache here first: a cold `codex --help` takes ~0.2 s (up to its 5 s timeout) and would
-    otherwise stall every other session's coroutine.
-    """
-    if not str(executable or "").strip():
-        return
-    await asyncio.to_thread(_codex_supports_no_daemon, executable)
+def _terminal_core_supports_codex_breakaway(core: Any) -> bool:
+    policies = getattr(sys.modules.get("hub_terminal_core"), "SUPPORTED_JOB_POLICIES", ())
+    return _is_fake_terminal_core(core) or CODEX_BREAKAWAY_JOB_POLICY in policies
 
 
-def _codex_args_use_remote(args: Iterable[str]) -> bool:
-    """`--remote`/`--remote=…` in a Codex argv: `--no-daemon` conflicts with a remote app server."""
-    return any(str(a) == "--remote" or str(a).startswith("--remote=") for a in args)
+def _split_codex_args(args: List[str]) -> Tuple[List[str], List[str]]:
+    """Separate the option area from opaque arguments starting with the '--' separator."""
+    end = args.index("--") if "--" in args else len(args)
+    return args[:end], args[end:]
 
 
-def _inject_codex_no_daemon(args: List[str], executable: str, *, reposition: bool = False) -> List[str]:
-    """The argv with `--no-daemon` in front when this Codex supports it and no `--remote` is set.
+def _strip_codex_no_daemon_args(args: List[str]) -> List[str]:
+    options, literal = _split_codex_args(args)
+    return [arg for arg in options if arg != "--no-daemon"] + literal
 
-    The flag is a global option, so the front of the argv is valid for a fresh launch and for
-    `resume` (`codex --no-daemon resume …`) alike. `reposition` moves a flag the spawn argv already
-    carries (the Hub's own) to that global position; when this CLI cannot take it, that stale flag
-    is dropped, because `codex resume` rejects it mid-argv. A user's flag (no `reposition`) is
-    never dropped.
-    """
-    if _codex_args_use_remote(args):
-        return list(args)
-    supported = _codex_supports_no_daemon(executable)
-    if "--no-daemon" in args:
-        if not reposition:
-            return list(args)
-        args = [a for a in args if a != "--no-daemon"]
-    if not supported:
-        return list(args)
-    return ["--no-daemon", *args]
+
+def _codex_config_arg(args: List[str], index: int) -> Tuple[Optional[str], int]:
+    arg = args[index]
+    if arg in ("-c", "--config") and index + 1 < len(args):
+        return args[index + 1], 2
+    if arg.startswith("--config="):
+        return arg.split("=", 1)[1], 1
+    if arg.startswith("-c") and len(arg) > 2:
+        return arg[2:].lstrip("="), 1
+    return None, 1
 
 
 def _strip_codex_mcp_table_args(args: List[str]) -> List[str]:
-    """Drop the `-c mcp_servers=<table>` override `build_mcp_args` emits, in every spelling.
+    options, literal = _split_codex_args(args)
+    kept = []
+    index = 0
+    while index < len(options):
+        value, width = _codex_config_arg(options, index)
+        key = value.split("=", 1)[0].strip().strip("\"'") if value is not None else ""
+        if key != "mcp_servers":
+            kept.extend(options[index:index + width])
+        index += width
+    return kept + literal
 
-    Only the whole table (`mcp_servers=…`) is dropped; a user's `-c mcp_servers.<name>=…` stays.
-    """
-    out: List[str] = []
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        value: Optional[str] = None
-        if arg in ("-c", "--config"):
-            value = args[i + 1] if i + 1 < len(args) else None
-        elif arg.startswith("--config="):
-            value = arg[len("--config="):]
-        elif arg.startswith("-c") and len(arg) > 2:
-            value = arg[2:].lstrip("=")
-        if value is not None and value.split("=", 1)[0].strip().replace('"', "").replace("'", "") == "mcp_servers":
-            i += 2 if arg in ("-c", "--config") else 1
+
+def _codex_remote_url(args: List[str]) -> str:
+    options, _ = _split_codex_args(args)
+    for index, arg in enumerate(options):
+        if arg.startswith("--remote="):
+            return arg.split("=", 1)[1]
+        if arg == "--remote" and index + 1 < len(options):
+            return options[index + 1]
+    return ""
+
+
+def _codex_daemon_launch_options(args: List[str]) -> Tuple[List[str], List[str], Dict[str, Any]]:
+    """Move backend options to thread config and keep independent TUI options in argv."""
+    options, literal = _split_codex_args(_strip_codex_mcp_table_args(_strip_codex_no_daemon_args(args)))
+    drop = {i for i, _ in _approval_flag_tokens("codex", options)}
+    drop.update(i for i, _ in _injected_flag_tokens("codex", options) if options[i] not in ("-c", "--config"))
+    config: Dict[str, Any] = {}
+    roots: List[str] = []
+    tui: List[str] = []
+    index = 0
+    while index < len(options):
+        arg = options[index]
+        key, equal, value = arg.partition("=")
+        override, width = _codex_config_arg(options, index)
+        if override is not None:
+            if index not in drop:
+                name, eq, _ = override.partition("=")
+                name = name.strip().strip("\"'")
+                if eq and name.startswith("mcp_servers."):
+                    raise ValueError("共享 Codex 请通过 mcp_servers 或 disabled_mcp_servers 设置 MCP")
+                if eq and name in ("approval_policy", "approvals_reviewer", "sandbox_mode",
+                                   "model", "model_reasoning_effort", CODEX_TOKEN_LIMIT_KEY):
+                    if name == CODEX_TOKEN_LIMIT_KEY:
+                        try:
+                            config[name] = tomllib.loads(override)[name]
+                        except (ValueError, KeyError):
+                            raise ValueError("无效的 Codex 自动压缩阈值") from None
+                else:
+                    tui.extend(options[index:index + width])
+            index += width
             continue
-        out.append(arg)
-        i += 1
-    return out
+        if key in ("-C", "--cd", "--remote", "--remote-auth-token-env", "--add-dir",
+                   "-m", "--model", "-a", "-s"):
+            width = 1 if equal or index + 1 >= len(options) else 2
+            if key == "--add-dir" and (equal or width == 2):
+                roots.append(value if equal else options[index + 1])
+            index += width
+            continue
+        if index not in drop and arg not in ("--last", "--yolo"):
+            tui.append(arg)
+        index += 1
+    return tui + literal, roots, config
 
 
 class TuiWriterClaim:
@@ -3235,6 +3241,17 @@ class AgentSession:
         # Round 2: the Chinese notes of the launch this object ran (resolve_launch / resume).
         self.launch_notes: List[str] = []
         self.conversation_ref: Dict[str, Any] = {}
+        self.instance_id = uuid.uuid4().hex
+        self.codex_thread_id: Optional[str] = None
+        self.codex_daemon_socket: Optional[str] = None
+        self.codex_active_turn_id: Optional[str] = None
+        self.codex_last_completed_turn_id: Optional[str] = None
+        self.codex_thread_status: Optional[Any] = None
+        self._codex_rollout_turn_id: Optional[str] = None
+        self._codex_daemon: Optional[CodexDaemonClient] = None
+        self._codex_subscribed = False
+        self._codex_cancel_unconfirmed = False
+        self._input_frozen: Optional[Callable[[], bool]] = None
         self.resume_count: int = 0
         self.last_resumed_at: Optional[float] = None
         self.resumable: Optional[bool] = None
@@ -3413,13 +3430,10 @@ class AgentSession:
             "history_rows": TERMINAL_HISTORY_ROWS,
             "raw_cap_bytes": RESUME_SCROLLBACK_MAX_BYTES,
             "raw_slack_bytes": HISTORY_TRIM_SLACK_BYTES,
-            # The core's job policy: a Doubao CLI keeps supervising a shared service the whole hub
-            # uses, so killing it (`kill_tree`) would take that service down with one session; it
-            # is killed as a client only. Every other engine kills its whole tree (D: a child
-            # `npx` an agent started must not outlive it). The old core ignores this unknown key,
-            # so a hub seamed to an older core keeps its previous behaviour.
-            "job_policy": "client_only" if (self.engine or "").strip().lower() == "doubao"
-            else "kill_tree",
+            "job_policy": {
+                "doubao": "client_only",
+                "codex": CODEX_BREAKAWAY_JOB_POLICY,
+            }.get((self.engine or "").strip().lower(), "kill_tree"),
         }
 
     def _wants_tool_line_scan(self) -> bool:
@@ -3438,6 +3452,8 @@ class AgentSession:
         `ws_prefix` is the resume separator for the sockets already attached to the id; both land
         inside the core's spawn, so neither depends on Python's timing after it.
         """
+        if self.codex_daemon_socket and not _terminal_core_supports_codex_breakaway(self._core()):
+            raise ValueError(CODEX_BREAKAWAY_REQUIRED)
         self._loop = loop
         env = os.environ.copy()
         # Prevent broken host PYTHONHOME from poisoning child agent shells (e.g. `py -3` inside Codex).
@@ -3650,13 +3666,15 @@ class AgentSession:
             except Exception:
                 logger.exception("tui tool-line callback failed for %s", self.session_id)
 
-    def write_input(self, text: str):
+    def write_input(self, text: str, *, during_cancel: bool = False):
         """`write` (§5.2): the whole text or nothing.
 
         One attempt. A full queue past the core's deadline raises `TimeoutError` with nothing
         queued; the call is reported as not written and the caller surfaces it (F9). A second
         blocking attempt would hold the loop for another deadline and is as likely to fail.
         """
+        if self._input_frozen is not None and self._input_frozen() and not during_cancel:
+            return False
         if self.has_process and self._alive:
             try:
                 self._core().write(self.session_id, text)
@@ -4279,7 +4297,15 @@ class HubSessionManager:
     """Central manager for Sub-Agent profiles, ConPTY sessions, 4-Layer Telemetry, and SQLite Post-Lifecycle Persistence."""
 
     def __init__(self, profiles_path: Optional[Path] = None, base_dir: Optional[Path] = None,
-                 data_dir: Optional[Path] = None):
+                 data_dir: Optional[Path] = None, *, codex_daemon: Any = None,
+                 codex_daemon_factory: Optional[Callable[[], CodexDaemonClient]] = None):
+        self._codex_daemon = codex_daemon
+        self._codex_daemon_factory = codex_daemon_factory
+        self._codex_daemon_clients: Dict[str, CodexDaemonClient] = {}
+        self._codex_daemon_connect_lock = asyncio.Lock()
+        self._codex_launch_controls: Set[asyncio.Task] = set()
+        self._mcp_caller_tokens: Dict[str, Tuple[str, str]] = {}
+        self._mcp_tokens_by_session: Dict[str, str] = {}
         self.base_dir = (base_dir or Path(__file__).parent).resolve()
         data_override = (os.environ.get("HUB_DATA_DIR") or "").strip()
         self.data_dir = (Path(data_dir) if data_dir is not None else
@@ -4362,7 +4388,7 @@ class HubSessionManager:
         # live sessions as they were *before* the stop killed them, so the archive can restore
         # their real status (`completed` idle vs `running` mid-turn) and keep them out of `crashed`.
         self._planned_restart: bool = False
-        self._stop_live_at: Dict[str, Dict[str, str]] = {}
+        self._stop_live_at: Dict[str, Dict[str, Any]] = {}
         # Names this start for `RestartResumeRequest.take`: a `.taken.json` this start stamped is
         # never taken twice, while one an earlier, hard-killed start left behind is taken again.
         self._start_token: str = f"{os.getpid()}:{uuid.uuid4().hex}"
@@ -4546,12 +4572,13 @@ class HubSessionManager:
             # says so), what a graceful stop recorded *before* it archived them (with their real
             # status at the stop), and what the request itself snapshotted when it was written.
             # Later pools never overwrite an earlier one: the closest to the truth wins.
-            merged_at_stop: Dict[str, Dict[str, str]] = {}
+            merged_at_stop: Dict[str, Dict[str, Any]] = {}
             for pool in (live_at_stop, kept.get("sessions") or {},
                          (request.sessions if request is not None else {})):
                 for sid, info in (pool or {}).items():
                     meta = info if isinstance(info, dict) else {}
                     merged_at_stop.setdefault(str(sid), {
+                        **meta,
                         "engine": str(meta.get("engine") or "").strip().lower(),
                         "status": str(meta.get("status") or "").strip().lower(),
                     })
@@ -4593,6 +4620,7 @@ class HubSessionManager:
                 repaired = 0
             if repaired:
                 logger.info("Resume-on-start: cleared %d stale hub_shutdown event(s)", repaired)
+            request = replace(request, sessions=merged_at_stop)
             targets = {sid: dict(info) for sid, info in merged_at_stop.items() if request.wants(sid)}
             # Owner decision `live_only_opt_in_crashed`: history's crashed rows are fetched only
             # when the caller named them or asked for them with `resume_crashed`; a plain restart
@@ -4731,7 +4759,9 @@ class HubSessionManager:
                                     "continued": False, "status_at_stop": status_at_stop}
                     self._restart_resumed_count += 1
                     continue
-                text = request.text_for(sid, str(info.get("engine") or ""), status_at_stop)
+                engine = str(info.get("engine") or "")
+                suppressed = request.is_continue_suppressed(sid, engine, status_at_stop)
+                text = request.text_for(sid, engine, status_at_stop)
                 try:
                     # A restart brings back what it interrupted: those sessions start at whatever
                     # engine/group load is left instead of being refused by the limits.
@@ -4758,6 +4788,11 @@ class HubSessionManager:
                         })
                     except Exception:
                         logger.exception("Resume-on-start: could not wake the parent of %s", sid)
+                if suppressed is not None:
+                    results[sid]["continue_suppressed_reason"] = suppressed
+                for key in ("cancel_state", "cancel_unconfirmed"):
+                    if key in info:
+                        results[sid][key] = info[key]
                 if results[sid].get("ok"):
                     self._restart_resumed_count += 1
                 else:
@@ -5043,6 +5078,8 @@ class HubSessionManager:
 
     def _exit_callback(self, session, exit_code):
         sid = session.session_id if isinstance(session, AgentSession) else str(session)
+        if isinstance(session, AgentSession) and session.engine == "codex":
+            self.revoke_mcp_caller_token(sid, instance_id=session.instance_id)
         task = self._schedule(self._on_session_exit(session, exit_code))
         if task is None:
             return
@@ -5071,6 +5108,205 @@ class HubSessionManager:
         return self._discovery_ready.wait(timeout)
 
     # ---- The terminal core (§5.1, §5.3, §6.6) -------------------------------------------
+
+    def mint_mcp_caller_token(self, session_id: str, instance_id: str) -> str:
+        self.revoke_mcp_caller_token(session_id)
+        token = secrets.token_urlsafe(32)
+        self._mcp_caller_tokens[token] = (session_id, instance_id)
+        self._mcp_tokens_by_session[session_id] = token
+        return token
+
+    def resolve_mcp_caller_token(self, token: str) -> Optional[AgentSession]:
+        owner = self._mcp_caller_tokens.get(token)
+        if owner is None:
+            return None
+        session_id, instance_id = owner
+        session = self.sessions.get(session_id)
+        if (session is not None and session.instance_id == instance_id
+                and not session.terminated_by_user and session.is_process_alive()):
+            return session
+        return None
+
+    def revoke_mcp_caller_token(self, session_id: str, *, instance_id: Optional[str] = None) -> None:
+        token = self._mcp_tokens_by_session.get(session_id)
+        if token is not None and (instance_id is None or
+                                  self._mcp_caller_tokens[token][1] == instance_id):
+            self._mcp_tokens_by_session.pop(session_id, None)
+            self._mcp_caller_tokens.pop(token, None)
+
+    def _uses_shared_codex(self, args: List[str]) -> bool:
+        if self._codex_daemon is not None or self._codex_daemon_factory is not None:
+            return True
+        remote = _codex_remote_url(args).lower()
+        return not _is_fake_terminal_core(self.core) and not remote.startswith(("ws://", "wss://"))
+
+    async def _connect_codex_daemon(
+        self, command: str, env: Dict[str, str]
+    ) -> Tuple[str, CodexDaemonClient]:
+        home = codex_home_dir(env).resolve()
+        # Serialize daemon startup and connection setup, then multiplex requests on the socket.
+        async with self._codex_daemon_connect_lock:
+            cli_env = {"CODEX_HOME": str(home)}
+            executable = shutil.which(command, path=env.get("PATH")) or command
+            endpoint = await asyncio.to_thread(ensure_daemon_ready, executable, env=cli_env, codex_home=home)
+            if (endpoint.cli_version and endpoint.app_server_version
+                    and endpoint.cli_version != endpoint.app_server_version):
+                raise CodexDaemonError("version_incompatible")
+            if self._session_input_frozen():
+                raise ValueError("Hub 正在关闭或重启")
+            socket_path = str(endpoint.socket_path)
+            key = normalize_codex_path(socket_path)
+            client = self._codex_daemon_clients.get(key)
+            if client is None or not client.connected:
+                factory = self._codex_daemon_factory or CodexDaemonClient
+                client = self._codex_daemon if self._codex_daemon is not None else factory()
+                await client.connect(socket_path, expected_codex_home=home)
+                self._codex_daemon_clients[key] = client
+            return socket_path, client
+
+    async def _prepare_shared_codex(
+        self, session: AgentSession, args: List[str], env: Dict[str, str], *,
+        prompt: Optional[str] = None, resume_ref: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if not self._uses_shared_codex(args):
+            return
+        if not _terminal_core_supports_codex_breakaway(session.core):
+            raise ValueError(CODEX_BREAKAWAY_REQUIRED)
+        task = asyncio.create_task(self._bind_shared_codex(
+            session, args, env, prompt=prompt, resume_ref=resume_ref))
+        self._codex_launch_controls.add(task)
+        try:
+            await task
+        finally:
+            self._codex_launch_controls.discard(task)
+
+    async def _bind_shared_codex(
+        self, session: AgentSession, args: List[str], env: Dict[str, str], *,
+        prompt: Optional[str], resume_ref: Optional[Dict[str, Any]],
+    ) -> None:
+        tui, roots, config = _codex_daemon_launch_options(args)
+        try:
+            socket_path, client = await self._connect_codex_daemon(session.command, env)
+            daemon_config = await client.config_read(session.cwd)
+        except CodexDaemonError as exc:
+            raise ValueError(f"无法连接共享 Codex 后端（{exc.code}）") from None
+        except Exception:
+            raise ValueError("无法连接共享 Codex 后端或读取其配置") from None
+
+        snapshot = session.profile_snapshot
+        mode = snapshot["approval_mode"]
+        if session.effective_thinking_level:
+            config["model_reasoning_effort"] = session.effective_thinking_level
+        if snapshot.get("compaction_threshold"):
+            config[CODEX_TOKEN_LIMIT_KEY] = snapshot["compaction_threshold"]["value"]
+        native_mcp = normalize_mcp_config(
+            snapshot.get("mcp_servers"), snapshot.get("disabled_mcp_servers"),
+            bool(snapshot.get("strict_mcp_config")),
+        )
+        if self._session_input_frozen():
+            raise ValueError("Hub 正在关闭或重启")
+        requested_thread = str((resume_ref or {}).get("session_id") or "")
+        requested_path = (resume_ref or {}).get("rollout_path") or None
+        if requested_path and self._codex_rollout_ownership_problem(
+            session, Path(requested_path), check_cwd=False
+        ):
+            if not (resume_ref or {}).get("daemon_bound"):
+                raise ValueError("无法验证 Codex 会话记录属于要恢复的线程")
+            # thread/resume can pick by path before looking at the ID. With an unverified path,
+            # let the daemon locate the authoritative ID instead.
+            requested_path = None
+
+        token = self.mint_mcp_caller_token(session.session_id, session.instance_id)
+        try:
+            effective_servers = read_codex_effective_mcp_server_configs(daemon_config=daemon_config)
+            mcp = build_codex_thread_mcp_config(
+                native_mcp, effective_servers=effective_servers,
+                hub_mcp_url=f"{hub_api_base_url().rstrip('/')}/mcp",
+                caller_token=token, caller_header=MCP_CALLER_TOKEN_HEADER,
+            )
+            if not mcp["caller_token_injected"]:
+                self.revoke_mcp_caller_token(session.session_id, instance_id=session.instance_id)
+            if mcp["mcp_servers"]:
+                config["mcp_servers"] = mcp["mcp_servers"]
+        except BaseException:
+            self.revoke_mcp_caller_token(session.session_id, instance_id=session.instance_id)
+            raise
+        expected_approval = {
+            "approval_policy": "never" if mode == "bypass" else "on-request",
+            "approvals_reviewer": "auto_review" if mode == "auto" else "user",
+            "sandbox": "danger-full-access" if mode == "bypass" else "workspace-write",
+        }
+        workspace_roots = list(dict.fromkeys(os.path.normpath(os.path.join(session.cwd, root))
+                                            for root in ["", *roots]))
+        params = dict(cwd=session.cwd, model=session.effective_model,
+                      runtime_workspace_roots=workspace_roots, config=config, **expected_approval)
+        session._codex_daemon = client
+        try:
+            if resume_ref is None:
+                reply = await client.thread_start(title=session.title or session.session_id, **params)
+            else:
+                reply = await client.thread_resume(requested_thread, path=requested_path, **params)
+            thread_id = str(reply.get("thread_id") or "")
+            if not thread_id or token in thread_id:
+                raise CodexDaemonError("invalid_thread_id")
+            if self._codex_session_id_claimed_by_another(thread_id, session):
+                raise CodexDaemonError("thread_id_already_bound")
+            session.codex_thread_id = thread_id
+            session._codex_subscribed = True
+            if requested_thread and requested_thread != thread_id:
+                raise CodexDaemonError("thread_id_mismatch")
+            session.codex_daemon_socket = socket_path
+            rollout_path = str(reply.get("rollout_path") or requested_path or "")
+            if token in rollout_path:
+                raise ValueError("共享 Codex 后端返回了无效的 rollout 路径")
+            session.conversation_ref = {
+                "session_id": thread_id, "rollout_path": rollout_path, "daemon_bound": True,
+            }
+            for field, attr in (("model", "effective_model"),
+                                ("reasoning_effort", "effective_thinking_level")):
+                value = reply.get(field)
+                if isinstance(value, str) and token not in value:
+                    setattr(session, attr, value)
+
+            def observe(_thread_id: str, _method: str, _params: Dict[str, Any]) -> None:
+                state = client.get_thread_state(thread_id)
+                session.codex_active_turn_id = state.get("active_turn_id")
+                session.codex_last_completed_turn_id = state.get("last_completed_turn_id")
+                session.codex_thread_status = state.get("thread_status")
+
+            client.subscribe_thread_events(thread_id, observe)
+            observe(thread_id, "", {})
+            session.args = [
+                "--remote", format_codex_remote_unix_url(socket_path),
+                "resume", thread_id, "-C", session.cwd, *tui,
+            ]
+            if prompt is not None:
+                if "--" not in tui and prompt.startswith("-"):
+                    session.args.append("--")
+                session.args.append(prompt)
+        except BaseException as exc:
+            await self._detach_codex_daemon(session, timeout_sec=0.25)
+            if not isinstance(exc, Exception):
+                raise
+            # Never include an RPC message or payload that could echo the thread's config.
+            error = "共享 Codex 线程恢复失败" if resume_ref is not None else "共享 Codex 线程启动失败"
+            if isinstance(exc, CodexDaemonError):
+                code = exc.code.replace(token, "<redacted>")
+                error += f"（{code}）"
+            raise ValueError(error) from None
+
+    async def _detach_codex_daemon(self, session: AgentSession, *, timeout_sec: float = 0.5) -> None:
+        self.revoke_mcp_caller_token(session.session_id, instance_id=session.instance_id)
+        client, thread_id = session._codex_daemon, session.codex_thread_id
+        if not client or not thread_id or not session._codex_subscribed:
+            return
+        session._codex_subscribed = False
+        client.unsubscribe_thread_events(thread_id)
+        if client.connected:
+            try:
+                await asyncio.wait_for(client.thread_unsubscribe(thread_id), timeout=timeout_sec)
+            except Exception:
+                logger.debug("[%s] shared Codex thread unsubscribe was not confirmed", session.session_id)
 
     def _ensure_core(self) -> Core:
         """The hub's one Core, created on first use and held for the hub's lifetime (§5.1)."""
@@ -5835,6 +6071,36 @@ class HubSessionManager:
         self._marker_scan_cache[key] = (size, frozenset(ids))
         return ids
 
+    @staticmethod
+    def _codex_user_marker_ids(path: Path) -> Set[str]:
+        """Read markers from complete Codex user-message records."""
+        ids: Set[str] = set()
+        try:
+            with path.open("rb") as stream:
+                chunk = stream.read(TRANSCRIPT_MARKER_SCAN_BYTES)
+        except OSError:
+            return ids
+        for line in chunk.split(b"\n")[:-1]:
+            try:
+                record = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+                continue
+            payload = record["payload"]
+            if record.get("type") == "event_msg" and payload.get("type") == "user_message":
+                texts = [payload.get("message")]
+            elif (record.get("type") == "response_item" and payload.get("type") == "message"
+                  and payload.get("role") == "user"):
+                texts = [part.get("text") for part in (payload.get("content") or [])
+                         if isinstance(part, dict)]
+            else:
+                continue
+            for value in texts:
+                if isinstance(value, str):
+                    ids.update(re.findall(r"\[Hub Session: session_id=([A-Za-z0-9_.-]+)\]", value))
+        return ids
+
     def _engine_transcript_lock(self, engine: str) -> asyncio.Lock:
         eng = (engine or "").strip().lower()
         with self._transcript_lock:
@@ -5866,7 +6132,7 @@ class HubSessionManager:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 for _ in range(20):
                     line = fh.readline()
-                    if not line:
+                    if not line.endswith("\n"):
                         break
                     line = line.strip()
                     if not line:
@@ -5913,34 +6179,28 @@ class HubSessionManager:
     def _codex_rollout_ownership_problem(
         self, session: AgentSession, path: Path, check_cwd: bool = True
     ) -> str:
-        """Why this rollout cannot be `session`'s own conversation ("" when nothing objects).
-
-        A rollout belongs to this session only when its `session_meta` says so: not a guardian review
-        or another session's subagent (thread_source / parent_thread_id / source.subagent), not a
-        different working folder, and not a session id another live session already owns. The task's
-        own rollout on disk at claim time may still be empty (meta not flushed): that is "unknown",
-        not a reason to reject it, so an empty payload passes.
-
-        `check_cwd=False` is for a rollout that already carries this session's own task marker: the
-        marker is direct evidence, while the folder is a heuristic (a junction or a different drive
-        spelling must not hide the session's own conversation).
-        """
+        """Verify a Codex rollout's session metadata before it can drive Hub state."""
         meta = self._codex_session_meta(Path(path))
         if not meta:
-            return ""
+            return "missing_session_meta"
         if str(meta.get("thread_source") or "").strip().lower() == "guardian_review":
             return "guardian_review"
         if str(meta.get("parent_thread_id") or "").strip():
             return "parent_thread_id"
         source = meta.get("source")
-        if isinstance(source, dict) and source.get("subagent"):
+        if (isinstance(source, dict) and "subagent" in source) or source in ("subagent", "guardian_review"):
             return "subagent_source"
+        rollout_id = str(meta.get("id") or meta.get("session_id") or "").strip()
+        expected_id = session.codex_thread_id
+        if not expected_id and session.resume_attach:
+            expected_id = str((session.conversation_ref or {}).get("session_id") or "")
+        if expected_id and rollout_id != expected_id:
+            return "thread_id_mismatch"
         cwd = str(meta.get("cwd") or "").strip()
         session_cwd = str(getattr(session, "cwd", "") or "").strip()
-        if (check_cwd and cwd and session_cwd
+        if (check_cwd and not session.codex_thread_id and cwd and session_cwd
                 and self._normalize_compare_path(cwd) != self._normalize_compare_path(session_cwd)):
             return "cwd_mismatch"
-        rollout_id = str(meta.get("id") or meta.get("session_id") or "").strip()
         if rollout_id and self._codex_session_id_claimed_by_another(rollout_id, session):
             return "session_id_taken"
         return ""
@@ -5976,7 +6236,11 @@ class HubSessionManager:
         return {}
 
     async def _claim_transcript(self, session: AgentSession, path: Path) -> bool:
-        """Claims one transcript file for this session; False when another live session owns it."""
+        """Claims one transcript file for this session; False when ownership cannot be verified."""
+        if session.engine == "codex" and self._codex_rollout_ownership_problem(
+            session, path, check_cwd=False
+        ):
+            return False
         key = self._transcript_key(path)
         with self._transcript_lock:
             owner = self._claimed_transcripts.get(key)
@@ -5990,6 +6254,8 @@ class HubSessionManager:
             # keys another path already established (`export_rows`, `cwd`, …) must survive a claim.
             merged = dict(session.conversation_ref) if isinstance(session.conversation_ref, dict) else {}
             merged.update(ref)
+            if session.codex_thread_id:
+                merged["session_id"] = session.codex_thread_id
             session.conversation_ref = merged
         await self.persist_session(session)
         return True
@@ -6024,11 +6290,17 @@ class HubSessionManager:
                 return False
             return True
 
+        if is_codex and session.codex_thread_id:
+            for path in paths:
+                if owns(path) and await self._claim_transcript(session, path):
+                    return path
+            return None
+
         marked_for_me: List[Path] = []
         unmarked: List[Path] = []
         for path in paths:
-            ids = self._transcript_marker_ids(path)
-            if session.session_id in ids:
+            ids = self._codex_user_marker_ids(path) if is_codex else self._transcript_marker_ids(path)
+            if (ids == {session.session_id} if is_codex else session.session_id in ids):
                 marked_for_me.append(path)
             elif ids:
                 # It names another hub session: never claim it, whatever its timestamps say.
@@ -6051,6 +6323,11 @@ class HubSessionManager:
                 s for s in list(self.sessions.values())
                 if (s.engine or "").strip().lower() == engine and s.is_process_alive()
             ]
+            if is_codex:
+                cwd = self._normalize_compare_path(session.cwd)
+                live = [s for s in live if self._normalize_compare_path(s.cwd) == cwd]
+                if len(live) > 1:
+                    return None
             live.sort(key=lambda s: (self._session_spawn_anchor(s), s.session_id))
             waiting = [s for s in live if not self._session_has_transcript(s)]
             if not waiting or waiting[0].session_id != session.session_id:
@@ -8756,6 +9033,8 @@ class HubSessionManager:
         """
         session.archived_at = time.time()
         self._finalize_session(session, end_reason=end_reason, snapshot=snapshot)
+        if session._codex_cancel_unconfirmed:
+            session.current_activity = CODEX_CANCEL_UNCONFIRMED_ACTIVITY
         # V5: an archived record must never report a live status; its end state is the truth.
         if session.end_reason:
             session.status = session.end_reason
@@ -8879,7 +9158,7 @@ class HubSessionManager:
             path = str(ref.get("rollout_path") or "")
             if not sid:
                 return False, "未记录到 codex 会话 ID，无法恢复"
-            if not path or not os.path.isfile(path):
+            if not ref.get("daemon_bound") and (not path or not os.path.isfile(path)):
                 return False, f"codex 会话记录已不存在：{path}"
         elif engine == "claude":
             sid = str(ref.get("session_id") or "")
@@ -8972,13 +9251,15 @@ class HubSessionManager:
                 snapshot.get("disabled_mcp_servers") or [],
                 bool(snapshot.get("strict_mcp_config")),
             )
-            if mcp_config_active(mcp_config):
+            base_args = _strip_codex_no_daemon_args(base_args)
+            if self._uses_shared_codex(base_args) or mcp_config_active(mcp_config):
                 base_args = _strip_codex_mcp_table_args(base_args)
-                base_args.extend(build_mcp_args(
-                    engine, mcp_config, cwd=cwd, env=env, profile_args=list(base_args)))
-            built["args"] = _inject_codex_no_daemon(
-                ["resume", str(ref.get("session_id")), "-C", cwd] + base_args, command,
-                reposition=True)
+            if not self._uses_shared_codex(base_args) and mcp_config_active(mcp_config):
+                options, literal = _split_codex_args(base_args)
+                base_args = options + build_mcp_args(
+                    engine, mcp_config, cwd=cwd, env=env, profile_args=list(base_args)
+                ) + literal
+            built["args"] = ["resume", str(ref.get("session_id")), "-C", cwd] + base_args
             built["message_mode"] = "positional"
         elif engine == "claude":
             prof_cur = self.profiles.get(profile_id) or {}
@@ -9139,6 +9420,11 @@ class HubSessionManager:
             list(snapshot.get("args") or []), self.runtime_configs_dir
         )
         # Round 2: the resume ran with the profile's current switch; record that, not the old one.
+        if engine == "codex":
+            for key in ("args", "extra_args"):
+                sess.profile_snapshot[key] = _strip_codex_no_daemon_args(
+                    list(sess.profile_snapshot.get(key) or [])
+                )
         sess.profile_snapshot[BYPASS_APPROVALS_KEY] = bool(built.get("bypass_approvals"))
         sess.profile_snapshot.update(resolve_session_approval_fields(built))
         sess._reviewer_status_fn = self.approval_reviewer_status_view
@@ -9155,7 +9441,7 @@ class HubSessionManager:
             or ref.get("rollout_path")
             or record.get("transcript_path")
         )
-        if known_tp and os.path.isfile(str(known_tp)):
+        if known_tp and engine != "codex" and os.path.isfile(str(known_tp)):
             sess.transcript_path = Path(str(known_tp))
         sess.resume_attach = True
         sess.attach_offset = int(built.get("attach_offset") or 0)
@@ -9238,6 +9524,8 @@ class HubSessionManager:
         session instead of being handed a canned `delivered: true`.
         Raises ValueError with the Chinese `resume_block_reason` when the record cannot be revived.
         """
+        if self._session_input_frozen():
+            raise ValueError("Hub 正在关闭或重启")
         sid = (session_id or "").strip()
         if not sid:
             raise ValueError("找不到会话 ")
@@ -9363,7 +9651,7 @@ class HubSessionManager:
         return self.data_dir / "briefs" / BRIEFS_KEPT_AT_STOP_FILE
 
     def _remember_briefs_kept_at_stop(self, session_ids: Iterable[str],
-                                      sessions_meta: Optional[Dict[str, Dict[str, str]]] = None) -> None:
+                                      sessions_meta: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
         """Records the ids whose briefs the stop kept, and how they looked just before it.
 
         `session_ids` stays the plain list the older readers expect; `sessions` adds the status
@@ -9373,13 +9661,14 @@ class HubSessionManager:
         ids = sorted({str(sid) for sid in session_ids if str(sid or "")})
         if not ids:
             return
-        meta: Dict[str, Dict[str, str]] = {}
+        meta: Dict[str, Dict[str, Any]] = {}
         for sid, info in (sessions_meta or {}).items():
             key = str(sid or "")
             if not key or key not in ids:
                 continue
             value = info if isinstance(info, dict) else {}
             meta[key] = {
+                **{name: value[name] for name in ("cancel_state", "cancel_unconfirmed") if name in value},
                 "engine": str(value.get("engine") or "").strip().lower(),
                 "status": str(value.get("status") or "").strip().lower(),
             }
@@ -9389,7 +9678,9 @@ class HubSessionManager:
             body: Dict[str, Any] = {"session_ids": ids}
             if meta:
                 body["sessions"] = meta
-            path.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, path)
         except OSError:
             logger.warning("could not record the briefs kept at stop (%s)", path)
 
@@ -9424,6 +9715,7 @@ class HubSessionManager:
                     continue
                 meta = info if isinstance(info, dict) else {}
                 result["sessions"][key] = {
+                    **{name: meta[name] for name in ("cancel_state", "cancel_unconfirmed") if name in meta},
                     "engine": str(meta.get("engine") or "").strip().lower(),
                     "status": str(meta.get("status") or "").strip().lower(),
                 }
@@ -9635,15 +9927,15 @@ class HubSessionManager:
         message already carries its `[Hub Session: ...]` marker (a replayed `initial_prompt`), so no
         second marker is appended.
         """
+        if self._session_input_frozen():
+            raise ValueError("Hub 正在关闭或重启")
         loop = asyncio.get_running_loop()
         snapshot = record.get("profile_snapshot") or {}
         ref = record.get("conversation_ref") or {}
         engine = str(snapshot.get("engine") or record.get("engine") or "").strip().lower()
-        if engine == "codex":
-            # P2-5: warm the `--no-daemon` probe off this loop before the sync launch builder.
-            await _warm_codex_no_daemon_probe(str(snapshot.get("command") or ""))
         built = self.build_resume_launch(record)
         built["attach_offset"] = self._resume_attach_offset(engine, ref)
+        codex_resume_args = built["args"][4:] if engine == "codex" else []
         message = str(text) if text is not None and str(text).strip() else None
 
         # Concurrency: a resume that sends a message opens a new turn, so it needs a slot exactly
@@ -9789,6 +10081,11 @@ class HubSessionManager:
                      "cwd": built.get("cwd")},
                     snapshot.get("config_dir"),
                 )
+            if engine == "codex":
+                await self._prepare_shared_codex(
+                    sess, codex_resume_args, resume_env, prompt=first_text, resume_ref=ref)
+            if self._session_input_frozen():
+                raise ValueError("Hub 正在关闭或重启")
             # A9: a failed spawn (bad command, missing binary) must leave the archived record exactly
             # as it was — no zombie row, and the old ended object back in the live list.
             await self._start_with_claim_retry(
@@ -9798,6 +10095,8 @@ class HubSessionManager:
                 ws_prefix=resume_banner(sess.resume_count) if old is not None else None,
             )
         except BaseException as e:
+            if sess is not None and engine == "codex":
+                await self._detach_codex_daemon(sess)
             # A resume that never installed its process leaves no slot reserved either.
             self._release_reservation(reservation_id)
             # Scheme B: the pool and bridge folder a failed resume just created are not leftovers.
@@ -10190,6 +10489,107 @@ class HubSessionManager:
             if acquired:
                 lock.release()
 
+    async def _cancel_codex_turn(
+        self, session: AgentSession, *, timeout_sec: float = 3.0, pre_close_status: Optional[str] = None
+    ) -> Dict[str, Any]:
+        thread_id = session.codex_thread_id
+        client = session._codex_daemon
+        if session.codex_daemon_socket and (client is None or not client.connected):
+            client = self._codex_daemon_clients.get(normalize_codex_path(session.codex_daemon_socket))
+        turn_id = session.codex_active_turn_id
+        if client and client.connected and thread_id:
+            try:
+                result = await asyncio.wait_for(
+                    client.interrupt_turn(thread_id, turn_id=turn_id, timeout_sec=timeout_sec),
+                    timeout=timeout_sec,
+                )
+            except asyncio.TimeoutError:
+                return {"state": "unconfirmed", "evidence": "interrupt_timeout"}
+            except Exception:
+                return {"state": "unconfirmed", "evidence": "control_connection_failed"}
+            state = result.get("state")
+            if state == "stopped" and (
+                result.get("thread_id") != thread_id or not result.get("turn_id")
+                or (turn_id and result.get("turn_id") != turn_id)
+            ):
+                return {"state": "unconfirmed", "evidence": "interrupt_target_mismatch"}
+            # Keep the diagnostics independent of any text returned by the daemon.
+            return {"state": state if state in ("stopped", "not_needed", "disconnected", "error")
+                    else "unconfirmed",
+                    "evidence": "daemon_interrupt",
+                    "thread_id": thread_id, "turn_id": turn_id or result.get("turn_id")}
+
+        effective_status = str(pre_close_status if pre_close_status is not None else session.status or "")
+        if not thread_id and not session.codex_daemon_socket and client is None:
+            if (not session.is_process_alive()
+                    or (effective_status in ("completed", "exited", "crashed")
+                        and not session.turn_open
+                        and not session.codex_active_turn_id
+                        and session.pending_interaction is None)):
+                return {"state": "not_needed", "evidence": "idle_or_unbound"}
+
+        if not session.is_process_alive():
+            return {"state": "unconfirmed", "evidence": "pty_exited"}
+        path = session.transcript_path
+        turn_id = turn_id or session._codex_rollout_turn_id
+        if not path or not turn_id or self._codex_rollout_ownership_problem(
+            session, path, check_cwd=False
+        ):
+            return {"state": "unconfirmed", "evidence": "no_owned_active_turn"}
+        with self._transcript_lock:
+            claimed = self._claimed_transcripts.get(self._transcript_key(path))
+        if claimed != session.session_id:
+            return {"state": "unconfirmed", "evidence": "no_owned_active_turn"}
+        if not session._has_core_grid() or self._core_calls_closed:
+            return {"state": "unconfirmed", "evidence": "pty_unavailable"}
+        screen = session.read_screen(max_lines=max(40, session.rows)).text
+        if (parse_codex_approval_prompt(screen)
+                or not self._tui_startup_past_dialogs(screen, self._tui_input_line(screen, "codex"), session)
+                or not self._tui_agent_active(screen)):
+            return {"state": "unconfirmed", "evidence": "unsafe_esc_target"}
+
+        try:
+            baseline = path.stat()
+            if not session.write_input("\x1b", during_cancel=True):
+                return {"state": "unconfirmed", "evidence": "esc_not_sent"}
+            deadline = time.monotonic() + timeout_sec
+            offset = baseline.st_size
+            while time.monotonic() < deadline:
+                current = path.stat()
+                if (current.st_dev, current.st_ino) != (baseline.st_dev, baseline.st_ino) or current.st_size < offset:
+                    break
+                lines, offset = read_complete_lines(path, offset)
+                for line in lines:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict) or record.get("type") != "event_msg":
+                        continue
+                    payload = record.get("payload")
+                    if (isinstance(payload, dict)
+                            and payload.get("type") in ("turn_aborted", "task_complete")
+                            and (payload.get("turn_id") or payload.get("turnId")) == turn_id
+                            and not self._codex_rollout_ownership_problem(session, path, check_cwd=False)):
+                        return {"state": "stopped", "evidence": "rollout_turn_ended", "turn_id": turn_id}
+                await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        except OSError:
+            pass
+        return {"state": "unconfirmed", "evidence": "no_matching_rollout_end"}
+
+    async def _record_codex_cancel(self, session: AgentSession, result: Dict[str, Any]) -> None:
+        state = result["state"]
+        await self.record_worker_event(session.session_id, {
+            "type": "codex_daemon_cancel",
+            "category": "lifecycle",
+            "status": f"codex_daemon_cancel:{state}",
+            "content": {
+                "not_needed": "共享 Codex 后端没有待停止的轮次",
+                "stopped": "共享 Codex 后端轮次已确认停止",
+            }.get(state, "共享 Codex 后端轮次停止未确认"),
+            "data": {"state": state, "evidence": result.get("evidence")},
+        })
+
     async def _close_session(self, session_id: str, source: str) -> Dict[str, Any]:
         """B9: removes a session from the live list without rewriting the status an ended process already earned.
 
@@ -10215,6 +10615,8 @@ class HubSessionManager:
         if not sess:
             return {"found": False, "was_alive": False, "status": None}
         was_alive = sess.is_process_alive()
+        if sess.engine == "codex":
+            self.revoke_mcp_caller_token(session_id, instance_id=sess.instance_id)
         # r4 #8: the archive's last row reads the screen, and that read is a core call; the close
         # takes the death path's worker snapshot first (the same reads the stop's `snapshot_all`
         # makes), so the archive writes every field without touching the core on the loop.
@@ -10224,13 +10626,28 @@ class HubSessionManager:
         # no TUI attached). This close is the one place that cancels it first; a resume's
         # predecessor, a planned stop, the link-loss watchdog and a cancelled recovery all kill
         # without it by design.
+        pre_close_status = str(sess.status or "")
         doubao_cancel: Dict[str, Any] = {}
+        codex_cancel: Dict[str, Any] = {}
         before_kill = None
+        if sess.engine == "codex":
+            async def _cancel_shared_turn(one: AgentSession) -> None:
+                codex_cancel.update(await self._cancel_codex_turn(one, pre_close_status=pre_close_status))
+
+            before_kill = _cancel_shared_turn
         if (sess.engine or "").strip().lower() == "doubao":
             async def _cancel_cloud_turn(one: AgentSession) -> None:
                 doubao_cancel.update(await self._cancel_doubao_turn(one))
             before_kill = _cancel_cloud_turn
-        terminated = await sess.terminate(before_kill=before_kill)
+        try:
+            if not was_alive and sess.engine == "codex":
+                codex_cancel.update(await self._cancel_codex_turn(sess, pre_close_status=pre_close_status))
+            terminated = await sess.terminate(before_kill=before_kill)
+        finally:
+            if sess.engine == "codex":
+                await self._detach_codex_daemon(sess)
+        if sess.engine == "codex" and not codex_cancel:
+            codex_cancel = {"state": "unconfirmed", "evidence": "cancel_failed"}
         if terminated:
             sess.end_reason = "terminated"
         cancel_state = str(doubao_cancel.get("state") or "")
@@ -10258,6 +10675,14 @@ class HubSessionManager:
             sess.current_activity = "Terminated by parent/user"
         if source == "auto_cleanup":
             sess.current_activity = TERMINATED_MESSAGES["auto_cleanup"]
+        if codex_cancel:
+            codex_state = str(codex_cancel.get("state") or "")
+            sess._codex_cancel_unconfirmed = codex_state not in ("not_needed", "stopped")
+            if codex_state and codex_state != "not_needed":
+                try:
+                    await self._record_codex_cancel(sess, codex_cancel)
+                except Exception:
+                    logger.exception("[%s] recording the shared Codex cancel event failed", session_id)
         await self._archive_session(sess, snapshot=archive_snapshot)
         if self.sessions.get(session_id) is sess:
             del self.sessions[session_id]
@@ -10309,6 +10734,8 @@ class HubSessionManager:
         # The id is closed for good: its recovery policy state (budget, crash context) has no reader.
         self._doubao_recovery.pop(session_id, None)
         result = {"found": True, "was_alive": bool(was_alive), "status": sess.status}
+        if codex_cancel:
+            result["codex_cancel"] = codex_cancel
         if doubao_cancel:
             # Additive diagnostic only: the MCP tool's own response schema is untouched.
             result["doubao_cancel"] = doubao_cancel
@@ -10444,6 +10871,41 @@ class HubSessionManager:
             self._shutdown_task = asyncio.create_task(self._shutdown(planned=planned))
         return await asyncio.shield(self._shutdown_task)
 
+    async def _cancel_codex_for_shutdown(self, deadline: float) -> None:
+        """Stop Codex turns in parallel and finish the control tasks before killing the PTYs."""
+        sessions = [sess for sess in self.sessions.values()
+                    if sess.engine == "codex" and sess.session_id in self._stop_live_at]
+        share = min(CODEX_SHUTDOWN_CANCEL_SEC, max(
+            0.0, deadline - time.monotonic() - SHUTDOWN_ARCHIVE_RESERVE_SEC - 0.5,
+        ))
+        for sess in sessions:
+            self.revoke_mcp_caller_token(sess.session_id, instance_id=sess.instance_id)
+            sess._codex_cancel_unconfirmed = True
+            self._stop_live_at[sess.session_id].update(
+                cancel_state="unconfirmed", cancel_unconfirmed=True)
+        if share <= 0:
+            return
+
+        async def cancel(session: AgentSession) -> None:
+            if session.codex_thread_id and session.is_process_alive():
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._close_terminal_sockets, session.session_id), timeout=0.15)
+                except Exception:
+                    logger.debug("[%s] could not close console sockets before cancellation", session.session_id)
+            result = await self._cancel_codex_turn(session, timeout_sec=max(0.05, share - 0.5))
+            session._codex_cancel_unconfirmed = result["state"] not in ("stopped", "not_needed")
+            self._stop_live_at[session.session_id].update(
+                cancel_state=result["state"], cancel_unconfirmed=session._codex_cancel_unconfirmed)
+            await self._detach_codex_daemon(session, timeout_sec=0.25)
+
+        jobs = [cancel(session) for session in sessions]
+        if jobs:
+            try:
+                await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), timeout=share)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out cancelling shared Codex turns during shutdown")
+
     async def _shutdown(self, *, planned: Optional[bool] = None) -> int:
         """graceful-budget, in §6.6's order: snapshot the screens, then kill, then archive and drain.
 
@@ -10470,6 +10932,7 @@ class HubSessionManager:
         # r4b F5/kimi 4: the budget starts here, so the reconcile drains spend it instead of running
         # before it; a reconciling drain is bounded by what is left, and a second one is skipped
         # when the first already spent its share.
+        deadline = time.monotonic() + SHUTDOWN_MAX_SEC
         if planned is None:
             # A restart writes `resume_on_start.json` before stopping the hub. Reading it (without
             # taking it) is what tells this stop apart from the user's final one, however the stop
@@ -10518,7 +10981,6 @@ class HubSessionManager:
                 self._stop_live_at.setdefault(sid, info)
         else:
             self._stop_live_at = snapshot
-        deadline = time.monotonic() + SHUTDOWN_MAX_SEC
         for attempt in range(SHUTDOWN_RECONCILE_DRAINS):
             if attempt:
                 remaining = deadline - time.monotonic() - SHUTDOWN_SNAPSHOT_MAX_SEC
@@ -10537,6 +10999,12 @@ class HubSessionManager:
         except asyncio.TimeoutError:
             pass
         self.db.stop_accepting()
+        launches = list(self._codex_launch_controls)
+        for task in launches:
+            task.cancel()
+        if launches:
+            await asyncio.gather(*launches, return_exceptions=True)
+        await self._cancel_codex_for_shutdown(deadline)
         if self._retry_timer is not None:
             self._retry_timer.cancel()
             self._retry_timer = None
@@ -10615,13 +11083,14 @@ class HubSessionManager:
         # would otherwise delete them with the session). The status recorded here is the one from
         # before the stop: the archived row calls every survivor `interrupted`.
         interrupted_ids = [sid for sid, reason in reasons.items() if reason == "interrupted"]
-        kept_meta: Dict[str, Dict[str, str]] = {}
+        kept_meta: Dict[str, Dict[str, Any]] = {}
         for sess in sessions:
             sid = sess.session_id
             if reasons.get(sid) != "interrupted":
                 continue
             before = self._stop_live_at.get(sid) if self._planned_restart else None
             kept_meta[sid] = {
+                **(before or {}),
                 "engine": str((before or {}).get("engine") or sess.engine or "").strip().lower(),
                 "status": str((before or {}).get("status") or "running").strip().lower(),
             }
@@ -10631,6 +11100,16 @@ class HubSessionManager:
             # would let a later start fetch sessions this stop has already settled.
             self._delete_kept_at_stop()
         snapshots: Dict[str, Dict[str, Any]] = {}
+        clients = list(self._codex_daemon_clients.values())
+        self._codex_daemon_clients.clear()
+        if clients:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(client.close() for client in clients), return_exceptions=True),
+                    timeout=max(0.01, min(0.25, deadline - time.monotonic() - SHUTDOWN_ARCHIVE_RESERVE_SEC)),
+                )
+            except asyncio.TimeoutError:
+                logger.debug("Timed out closing shared Codex control connections")
         core = self.core
         if core is not None:
             # §6.6: snapshot_all first, so the archive keeps what the kill can take away. It gets
@@ -13108,6 +13587,8 @@ class HubSessionManager:
         multi-choice selection (`option_index` 1-based, or `custom_input`) using the exact protocol
         verified for each CLI engine (`kimi`, `omp`, `codex`, `agy`, `claude`, `doubao`).
         """
+        if self._session_input_frozen():
+            raise ValueError("Hub 正在关闭或重启")
         sess = self.sessions.get(session_id)
         if not sess:
             raise ValueError(f"Active session '{session_id}' not found.")
@@ -13960,6 +14441,8 @@ class HubSessionManager:
         source: str = "parent",
     ) -> Dict[str, Any]:
         """`source` names the sender for the transcript: "parent" (an agent over MCP) or "console"."""
+        if self._session_input_frozen():
+            raise ValueError("Hub 正在关闭或重启")
         sess = self.sessions.get(session_id)
         if clear_input:
             if str(text).strip():
@@ -14449,50 +14932,49 @@ class HubSessionManager:
         ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl.
         """
         codex_root = Path(root) if root is not None else codex_sessions_root()
-        if not codex_root.exists():
-            return
+        if root is None and session.codex_thread_id and not os.environ.get("HUB_CODEX_SESSIONS_ROOT"):
+            codex_root = codex_home_dir(session.profile_snapshot.get("env")) / "sessions"
 
         target_file: Optional[Path] = None
         offset = 0
         scan_start = time.time()
+        ref_path = str((session.conversation_ref or {}).get("rollout_path") or "")
+        if (session.resume_attach or session.codex_thread_id) and ref_path:
+            known = Path(ref_path)
+            if known.is_file() and await self._claim_transcript(session, known):
+                target_file = known
+                if session.resume_attach:
+                    offset = int(session.attach_offset or 0)
 
-        if session.resume_attach and session.conversation_ref:
-            # Spec §4: attach directly to the known rollout (no discovery heuristic), tail from its end.
-            ref_path = str(session.conversation_ref.get("rollout_path") or "")
-            if ref_path and os.path.isfile(ref_path):
-                target_file = Path(ref_path)
-                offset = int(session.attach_offset or 0)
-                if not await self._claim_transcript(session, target_file):
-                    return
-        else:
-            while self._transcript_watch_alive(session):
-                await asyncio.sleep(self._transcript_scan_interval(time.time() - scan_start))
-                if not self._transcript_watch_alive(session):
+        while target_file is None and self._transcript_watch_alive(session):
+            await asyncio.sleep(self._transcript_scan_interval(time.time() - scan_start))
+            if not self._transcript_watch_alive(session):
+                break
+            candidates = []
+            if ref_path and (session.resume_attach or session.codex_thread_id):
+                known = Path(ref_path)
+                if known.is_file() and await self._claim_transcript(session, known):
+                    target_file = known
+                    if session.resume_attach:
+                        offset = int(session.attach_offset or 0)
                     break
-                candidates = []
-                date_dirs = [
-                    d for d in self._codex_date_dirs(
-                        codex_root, self._session_spawn_anchor(session), time.time()
-                    )
-                    if d.is_dir()
-                ]
-                rollout_iter = (
-                    (p for d in date_dirs for p in d.glob("rollout-*.jsonl"))
-                    if date_dirs
-                    else codex_root.rglob("rollout-*.jsonl")
-                )
-                for candidate in rollout_iter:
-                    try:
-                        # V2/Q2: only a rollout created after this session's process started. The marker
-                        # check and the launch-order fallback live in _claim_conversation.
-                        if not self._conversation_created_after(candidate, session):
-                            continue
-                        candidates.append(candidate)
-                    except OSError:
-                        continue
-                target_file = await self._claim_conversation(session, candidates, levels_up=0)
-                if target_file:
-                    break
+            if session.resume_attach and not session.codex_thread_id:
+                continue
+            date_dirs = [
+                d for d in self._codex_date_dirs(
+                    codex_root, self._session_spawn_anchor(session), time.time()
+                ) if d.is_dir()
+            ]
+            rollout_iter = (
+                (p for d in date_dirs for p in d.glob("rollout-*.jsonl"))
+                if date_dirs else codex_root.rglob("rollout-*.jsonl")
+            )
+            for candidate in rollout_iter:
+                if str(candidate) == ref_path:
+                    continue
+                if self._conversation_created_after(candidate, session):
+                    candidates.append(candidate)
+            target_file = await self._claim_conversation(session, candidates)
 
         if not target_file:
             return
@@ -14506,19 +14988,23 @@ class HubSessionManager:
             # The record is read every tick; the folder checks below at most once a second.
             if time.monotonic() >= rescan_at:
                 rescan_at = time.monotonic() + TRANSCRIPT_RESCAN_INTERVAL_SEC
-                if session.resume_attach:
+                if session.resume_attach or session.codex_thread_id:
                     # A resumed codex may start a new rollout for the same session id; accept it when
                     # it appears and tail it from the beginning (everything in it is new).
                     switched = await self._codex_resume_new_rollout(session, codex_root, target_file, scan_start)
                     if switched is not None:
                         target_file = switched
                         offset = 0
-                elif session.session_id not in self._transcript_marker_ids(target_file):
+                elif session.session_id not in self._codex_user_marker_ids(target_file):
                     upgraded = await self._codex_upgrade_to_marked_rollout(session, codex_root, target_file, scan_start)
                     if upgraded is not None:
                         target_file = upgraded
                         offset = 0
             try:
+                if self._codex_rollout_ownership_problem(session, target_file, check_cwd=False):
+                    session._review_tool_log = None
+                    await asyncio.sleep(TRANSCRIPT_TAIL_INTERVAL_SEC)
+                    continue
                 state = getattr(session, "_review_tool_log", None)
                 if state is None or state["path"] != target_file:
                     session._review_tool_log = {"path": target_file, "offset": offset, "calls": {}}
@@ -14537,6 +15023,14 @@ class HubSessionManager:
                     otype = obj.get("type")
                     payload = obj.get("payload") or {}
                     ptype = payload.get("type")
+                    if otype == "event_msg":
+                        native_turn = payload.get("turn_id") or payload.get("turnId")
+                        if ptype in ("task_started", "turn_started"):
+                            session._codex_rollout_turn_id = str(native_turn) if native_turn else None
+                        elif ptype in ("task_complete", "turn_aborted") and (
+                            not native_turn or str(native_turn) == session._codex_rollout_turn_id
+                        ):
+                            session._codex_rollout_turn_id = None
 
                     if ((otype, ptype) in {("response_item", "function_call_output"),
                                           ("event_msg", "exec_command_begin"),
@@ -14846,7 +15340,9 @@ class HubSessionManager:
                 try:
                     if candidate == Path(current) or not self._conversation_created_after(candidate, session):
                         continue
-                    if self._codex_session_id_from_rollout(candidate) != sid:
+                    if self._codex_rollout_ownership_problem(session, candidate, check_cwd=False):
+                        continue
+                    if not session.codex_thread_id and self._codex_session_id_from_rollout(candidate) != sid:
                         continue
                     candidates.append(candidate)
                 except OSError:
@@ -14857,8 +15353,6 @@ class HubSessionManager:
         chosen = candidates[-1]
         if not await self._claim_transcript(session, chosen):
             return None
-        session.conversation_ref = {"session_id": sid, "rollout_path": str(chosen)}
-        await self.persist_session(session)
         return chosen
 
     async def _codex_upgrade_to_marked_rollout(
@@ -14877,7 +15371,7 @@ class HubSessionManager:
                 try:
                     if candidate == Path(current) or not self._conversation_created_after(candidate, session):
                         continue
-                    if session.session_id not in self._transcript_marker_ids(candidate):
+                    if self._codex_user_marker_ids(candidate) != {session.session_id}:
                         continue
                     if self._codex_rollout_ownership_problem(session, candidate, check_cwd=False):
                         continue
@@ -18822,6 +19316,10 @@ class HubSessionManager:
                     self._user_terminated.discard(session_id)
             # Either a resume already owns this id or the session is gone: this exit is history.
             return
+        if sess is not None and sess.engine == "codex":
+            self.revoke_mcp_caller_token(session_id, instance_id=sess.instance_id)
+            if not sess.terminated_by_user:
+                await self._detach_codex_daemon(sess)
         final_snapshot = dict(EMPTY_SNAPSHOT)
         if sess is not None and not sess.terminated_by_user:
             # r3-kimi 4/7: the death's own snapshot, in a worker, before the transcript drain and
@@ -19070,6 +19568,10 @@ class HubSessionManager:
     def _wire_session_slot_hook(self, session: AgentSession) -> None:
         """Every session the manager registers can keep its slot across a recoverable death."""
         session.on_death_slot_hold = self._hold_death_slot
+        session._input_frozen = self._session_input_frozen
+
+    def _session_input_frozen(self) -> bool:
+        return self._shutting_down or self._recovery_frozen or self._core_calls_closed
 
     async def _doubao_recovery_exhausted_state(self, session_id: str, sess: AgentSession,
                                                link_loss: Optional[Dict[str, Any]]
@@ -20698,7 +21200,8 @@ class HubSessionManager:
     ) -> Dict[str, Any]:
         """B6: the one place that turns (profile, model, thinking, cwd, env) into a real command line.
 
-        Returns exactly what will run; raises a Chinese ValueError for invalid input. Spawns nothing.
+        Returns the validated launch settings and raises a Chinese ValueError for invalid input.
+        A shared Codex launch adds its daemon socket and thread ID when it starts.
         `extra_roots` (spawn_extra_roots) become one --add-dir=<folder> each, after the caller's argv;
         the snapshot keeps them in `args`, so a resume launches with them again.
         """
@@ -20720,11 +21223,18 @@ class HubSessionManager:
         command = str(prof.get('command') or '')
         base_args = strip_legacy_worker_bridge_args([str(a) for a in (prof.get('args') or [])], self.runtime_configs_dir)
         caller_args = normalize_extra_args(extra_args)
+        if eng == "codex" and "--" not in base_args:
+            caller_args = _strip_codex_no_daemon_args(caller_args)
         if caller_args and kind != 'tui':
             raise ValueError(f"{name} 不通过 TUI 命令行启动，不支持 extra_args")
         base_args.extend(caller_args)
         roots = normalize_extra_roots(extra_roots, forbidden=(str(self.data_dir), str(self.runtime_configs_dir)))
-        base_args.extend(extra_root_args(eng, kind, roots))
+        root_args = extra_root_args(eng, kind, roots)
+        if eng == "codex":
+            options, literal = _split_codex_args(_strip_codex_no_daemon_args(base_args))
+            base_args = options + root_args + literal
+        else:
+            base_args.extend(root_args)
         notes = []  # Chinese notes, e.g. substitutions
         ignored_model = injected_flags_in_args(eng, caller_args)
         if ignored_model:
@@ -21045,29 +21555,33 @@ class HubSessionManager:
             cli_model = f'{resolved_model}-{resolved_level}' if resolved_level else resolved_model
 
         mcp_settings = {}
+        shared_codex = eng == "codex" and self._uses_shared_codex(args)
+        if shared_codex:
+            notes.append("启动时由共享 Codex 后端创建线程，终端随后连接到该线程")
         if mcp_config_active(mcp_config):
-            check_mcp_arg_conflicts(eng, base_args, work_dir)
+            options = _split_codex_args(base_args)[0] if eng == "codex" else base_args
+            check_mcp_arg_conflicts(eng, options, work_dir)
             # Codex merges -c into its own config tables, so the collision/disable decisions need the
             # very layers this launch will read: the session env (CODEX_HOME), the resolved cwd (its
             # .codex/config.toml once trusted) and the profile layer in the argv.
-            args.extend(build_mcp_args(
-                eng, mcp_config, cwd=work_dir, env=resolved_env, profile_args=list(base_args)))
+            if not shared_codex:
+                options, literal = _split_codex_args(args) if eng == "codex" else (args, [])
+                args = options + build_mcp_args(
+                    eng, mcp_config, cwd=work_dir, env=resolved_env, profile_args=list(base_args)
+                ) + literal
             if eng == 'claude':
                 args, settings_base = merge_claude_settings(
                     args, work_dir, approval_path=claude_overlay_path(mode),
                     disabled=mcp_config['disabled_mcp_servers'])
                 mcp_settings['mcp_settings_base'] = settings_base
-            if eng == 'doubao':
+            if shared_codex:
+                notes.append("本次 MCP 配置将在启动时与共享 Codex 后端的实际配置合并")
+            elif eng == 'doubao':
                 # No MCP flag reaches doubao.exe: the Hub opens the connections and hands the
                 # worker a bridge note, so say that instead of implying a native connection.
                 notes.append('本次豆包 MCP 配置将由 Hub 会话级连接池代理提供；连接、认证与工具发现按需执行')
             else:
                 notes.append('本次 MCP 配置已生成；连接、认证和工具发现由 Agent 启动后执行')
-
-        if eng == 'codex':
-            # Codex 0.172.0 attaches a TUI to one shared background app-server unless told not to.
-            # The Hub's session must stay its own process (its env, and its death, are its own).
-            args = _inject_codex_no_daemon(args, command)
 
         reviewer_opt = normalize_opt_in(approval_reviewer)
         if reviewer_opt["enabled"] and eng not in ENGINES:
@@ -21160,6 +21674,8 @@ class HubSessionManager:
         spawn may wait -- a `QueuedLaunch` the caller can report at once. Empty console sessions
         (no task, no brief) open no turn, so they never take a slot and are never queued.
         """
+        if self._session_input_frozen():
+            raise ValueError("Hub 正在关闭或重启")
         if launch_source not in ("user", "agent"):
             raise ValueError("launch_source must be user or agent")
         if bypass_approvals is not None and type(bypass_approvals) is not bool:
@@ -21181,10 +21697,6 @@ class HubSessionManager:
             )
         loop = asyncio.get_running_loop()
 
-        # P2-5: the first `codex --help` probe runs in a thread, never on this loop.
-        prof_hint = self.profiles.get((profile_id or "").strip()) or {}
-        if str(prof_hint.get("engine") or "").strip().lower() == "codex":
-            await _warm_codex_no_daemon_probe(str(prof_hint.get("command") or ""))
         launch = self.resolve_launch(profile_id, model=model, thinking_level=thinking_level, cwd=cwd, env=env,
                                      bypass_approvals=bypass_approvals, approval_mode=approval_mode,
                                      extra_args=extra_args, compaction_threshold=compaction_threshold,
@@ -21300,6 +21812,7 @@ class HubSessionManager:
         mcp_note = ""
         mcp_note_pending = False
         bridge_created = False
+        sess: Optional[AgentSession] = None
         try:
             # From the bridge to the registration the launch may still fail: a DB/scrollback
             # read, a broken snapshot, a brief that cannot be written, a spawn that raises.
@@ -21455,6 +21968,12 @@ class HubSessionManager:
                 self._pretrust_claude_folders(session_id, launch, prof.get("config_dir"))
 
             sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
+            if engine == "codex":
+                positional = (self._task_with_session_marker(session_id, delivered_task)
+                              if delivered_task and task_mode == "codex_positional" else None)
+                await self._prepare_shared_codex(sess, launch_args, env_overrides, prompt=positional)
+            if self._session_input_frozen():
+                raise ValueError("Hub 正在关闭或重启")
             sess.start_pty(loop, env_overrides=env_overrides or None)
             self.sessions[session_id] = sess
             # The session takes its slot over from the reservation in the same step it becomes
@@ -21463,6 +21982,8 @@ class HubSessionManager:
             self._release_reservation(reservation_id)
             reservation_id = None
         except BaseException:
+            if sess is not None and engine == "codex":
+                await self._detach_codex_daemon(sess)
             # Nothing exists yet, so the brief must not outlive the refused launch, and the MCP
             # pool and its bridge file go with it (the worker would have nothing to talk to).
             if bridge_created:

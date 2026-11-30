@@ -69,7 +69,7 @@ class RequestTests(unittest.TestCase):
         (self.dir / REQUEST_NAME).write_text("{}", encoding="utf-8")
         request = RestartResumeRequest.take(self.dir)
         self.assertTrue(request.wants("anything"))
-        self.assertEqual(request.text_for("a", "codex", "running"), CONTINUE_TEXT)
+        self.assertIsNone(request.text_for("a", "codex", "running"))
         self.assertEqual(request.text_for("a", "claude", "waiting_parent"), CONTINUE_TEXT)
         self.assertEqual(request.text_for("a", "doubao", "running"), CONTINUE_TEXT)
         self.assertIsNone(request.text_for("a", "codex", "completed"))
@@ -77,7 +77,7 @@ class RequestTests(unittest.TestCase):
         self.assertIsNone(RestartResumeRequest.take(self.dir).text_for("a", "codex", "running"))
         (self.dir / REQUEST_NAME).write_text(json.dumps({"continue_session_ids": ["a", "d"]}), encoding="utf-8")
         request = RestartResumeRequest.take(self.dir)
-        self.assertEqual(request.text_for("a", "codex", "interrupted"), CONTINUE_TEXT)
+        self.assertIsNone(request.text_for("a", "codex", "interrupted"))
         self.assertIsNone(request.text_for("b", "codex", "running"))
 
     def test_a_session_the_stop_cut_off_mid_recovery_gets_the_message_too(self):
@@ -213,13 +213,14 @@ class HubStartTests(_HubCase):
         self.assertTrue(any("skipped 1 DSH session(s)" in line for line in logs.output), logs.output)
         self.assertEqual([c[0] for c in calls], ["claude-idle", "codex-run"])
         self.assertEqual(dict((c[0], c[1]) for c in calls),
-                         {"claude-idle": None, "codex-run": CONTINUE_TEXT})
+                         {"claude-idle": None, "codex-run": None})
         self.assertTrue(all(c[2] == "console" and not c[3] for c in calls))
         await asyncio.sleep(0.05)
         result = json.loads((self.root / RESULT_NAME).read_text(encoding="utf-8"))["sessions"]
         self.assertEqual(set(result), {"claude-idle", "codex-run"})
         self.assertFalse(result["claude-idle"]["ok"])
-        self.assertTrue(result["codex-run"]["continued"])
+        self.assertFalse(result["codex-run"]["continued"])
+        self.assertEqual(result["codex-run"]["continue_suppressed_reason"], "missing_cancel_state")
         self.assertEqual(result["codex-run"]["status_at_stop"], "running")
 
     async def test_listed_sessions_an_earlier_start_archived_are_resumed(self):
@@ -249,7 +250,7 @@ class HubStartTests(_HubCase):
         with patch.object(hub, "resume_subagent", side_effect=resume),                 patch("session_manager.wait_for_port", new_callable=AsyncMock, return_value=True):
             await hub.start()
             await asyncio.wait_for(hub.restart_resume_gate._open.wait(), 5)
-        self.assertEqual(sorted(calls), [("codex-run", CONTINUE_TEXT), ("kimi-idle", None)])
+        self.assertEqual(sorted(calls), [("codex-run", None), ("kimi-idle", None)])
 
     async def test_start_without_request_leaves_the_gate_open(self):
         await self.stopped_hard([("codex-run", "codex", "running")])
@@ -304,14 +305,16 @@ class PlannedRestartTests(_HubCase):
         await self.live_session(hub, "claude-idle", "claude", "completed")
         await self.live_session(hub, "kimi-start", "kimi", "starting", alive=False)
         await self.live_session(hub, "codex-old", "codex", "exited", alive=False)
-        self.assertEqual(await hub.archive_all_sessions_on_shutdown(planned=True), 4)
+        with patch.object(hub, "_cancel_codex_turn", new=AsyncMock(return_value={"state": "stopped"})):
+            self.assertEqual(await hub.archive_all_sessions_on_shutdown(planned=True), 4)
         self.assertTrue(hub._planned_restart)
         self.assertEqual(self.manifest()["session_ids"],
                          ["claude-idle", "codex-run", "kimi-start"])
         self.assertEqual(self.manifest()["sessions"]["claude-idle"],
                          {"engine": "claude", "status": "completed"})
         self.assertEqual(self.manifest()["sessions"]["codex-run"],
-                         {"engine": "codex", "status": "running"})
+                         {"engine": "codex", "status": "running", "cancel_state": "stopped",
+                          "cancel_unconfirmed": False})
 
         # No session_ids in the request, and no live rows left: the manifest alone must drive it.
         (self.root / REQUEST_NAME).write_text("{}", encoding="utf-8")
@@ -349,7 +352,7 @@ class PlannedRestartTests(_HubCase):
                 patch("session_manager.wait_for_port", new_callable=AsyncMock, return_value=True):
             await hub.start()
             await asyncio.wait_for(hub.restart_resume_gate._open.wait(), 5)
-        self.assertEqual(calls, {"codex-run": CONTINUE_TEXT})
+        self.assertEqual(calls, {"codex-run": None})
         result = json.loads((self.root / RESULT_NAME).read_text(encoding="utf-8"))
         self.assertEqual(result["restart_id"], "r7")
 
@@ -411,7 +414,7 @@ class PlannedRestartTests(_HubCase):
                 patch("session_manager.wait_for_port", new_callable=AsyncMock, return_value=True):
             await hub.start()
             await asyncio.wait_for(hub.restart_resume_gate._open.wait(), 5)
-        self.assertEqual(calls.get("codex-dead"), CONTINUE_TEXT)
+        self.assertEqual(calls, {"codex-run": None, "codex-dead": None})
 
     async def test_an_engine_without_a_revive_recipe_is_skipped_not_failed(self):
         hub = self.make_hub()
@@ -426,7 +429,7 @@ class PlannedRestartTests(_HubCase):
                 patch("session_manager.wait_for_port", new_callable=AsyncMock, return_value=True):
             await hub.start()
             await asyncio.wait_for(hub.restart_resume_gate._open.wait(), 5)
-        self.assertEqual(calls, {"codex-run": CONTINUE_TEXT})
+        self.assertEqual(calls, {"codex-run": None})
         result = json.loads((self.root / RESULT_NAME).read_text(encoding="utf-8"))
         self.assertEqual(result["skipped"], {"pwsh-shell": "引擎「pwsh」不支持自动恢复"})
         self.assertEqual(result["sessions"]["pwsh-shell"]["ok"], True)
@@ -592,7 +595,7 @@ class PlannedRestartTests(_HubCase):
                 patch("session_manager.wait_for_port", new_callable=AsyncMock, return_value=True):
             await hub.start()
             await asyncio.wait_for(hub.restart_resume_gate._open.wait(), 5)
-        self.assertEqual(calls, {"codex-a": CONTINUE_TEXT})
+        self.assertEqual(calls, {"codex-a": None})
         # The pass died inside b: the manifest and the request both stay for the next start.
         self.assertTrue((self.root / KEPT_AT_STOP).exists())
         self.assertTrue((self.root / REQUEST_NAME).is_file(), "the request goes back")

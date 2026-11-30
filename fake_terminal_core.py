@@ -195,6 +195,9 @@ class FakeTerminal:
               env: Optional[Dict[str, str]] = None, cols: int = 80, rows: int = 24,
               flags: Optional[Dict[str, Any]] = None, seed_history: Optional[str] = None,
               ws_prefix: Optional[str] = None) -> Dict[str, Any]:
+        job_policy = (flags or {}).get("job_policy", "kill_tree")
+        if job_policy not in ("kill_tree", "client_only", "kill_tree_allow_breakaway"):
+            raise ValueError(f"unsupported job policy: {job_policy}")
         previous = self.sessions.get(session_id)
         if previous is not None and previous.alive:
             raise ValueError(f"session {session_id} is already running in the core")

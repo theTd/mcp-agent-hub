@@ -14,6 +14,7 @@ terminal_core.py
 desktop/portable/hub_terminal_core.pyd
 parent_waiting.py
 session_manager.py
+codex_daemon_client.py
 hub_database.py
 hub_persistence.py
 retired_engine_purge.py

@@ -24,9 +24,11 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicLimitInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW,
@@ -36,6 +38,13 @@ use windows_sys::Win32::System::Threading::{
 
 /// A Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when the last handle closes (this app
 /// exits, crashes or is killed), Windows kills every process in it.
+///
+/// It also carries `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, because the hub inside it starts Codex sessions whose
+/// jobs are nested in this one, and each of those sets the same flag: a Windows job chain only lets a child
+/// created with `CREATE_BREAKAWAY_FROM_JOB` leave when *every* layer allows it. The flag does nothing by
+/// itself — a plain child stays in the job and is still killed with the app — so the kill-on-close guarantee
+/// is intact. `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` is deliberately absent: it would let every child of a
+/// job member leave silently, the hub's own hub_terminal_core sessions and their `codex.exe` TUIs included.
 pub struct HubJob {
     handle: HANDLE,
 }
@@ -71,9 +80,9 @@ impl HubJob {
             return Err(io::Error::last_os_error());
         }
         let job = HubJob { handle };
-        // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid; we set one flag.
+        // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid; we set the flags.
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = kill_on_close_flags();
         // SAFETY: the pointer and size describe `info`.
         let ok = unsafe {
             SetInformationJobObject(
@@ -89,6 +98,27 @@ impl HubJob {
         Ok(job)
     }
 
+    /// The `LimitFlags` Windows reports for this job, which the unit test asserts on instead of trusting
+    /// the value written above.
+    #[cfg(test)]
+    fn limit_flags(&self) -> io::Result<u32> {
+        // SAFETY: `info` is a valid out pointer with the size the class expects; the handle is owned.
+        let mut info: JOBOBJECT_BASIC_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicLimitInformation,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.LimitFlags)
+    }
+
     /// Kill every process still in the job (the hub and anything it started).
     pub fn terminate(&self) {
         // SAFETY: valid job handle owned by self.
@@ -96,6 +126,12 @@ impl HubJob {
             TerminateJobObject(self.handle, 1);
         }
     }
+}
+
+/// The flags every `HubJob` carries: kill-on-close, plus explicit-only breakaway so a nested session job
+/// that also allows it can let the shared Codex daemon out. Never the silent flag.
+fn kill_on_close_flags() -> u32 {
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
 }
 
 impl Drop for HubJob {
@@ -291,6 +327,99 @@ pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 /// Whether the exact process instance `identity` still exists.
 pub fn process_is_alive(identity: ProcessIdentity) -> bool {
     creation_time(identity.pid) == Some(identity.creation_time)
+}
+
+// ---- the official Codex daemon and updater, protected from any tree kill ---------------------------
+//
+// The hub shares this machine's global Codex daemon (`codex.exe app-server --listen unix://
+// --managed-daemon`) across sessions, so no cleanup path may end it or anything it started
+// (`pid-update-loop`, `codex-code-mode-host.exe`). The daemon and its updater name themselves in
+// `<codex_home>\app-server-daemon\daemon.pid` / `daemon-updater.pid` as `{"pid": N, "processStartTime":
+// "<FILETIME>"}`; a live process counts as that root only while its creation time is exactly the recorded
+// one, since Windows reuses pids. The match is never a command-line substring: a sibling `codex.exe` the
+// user started by hand is not this instance and stays killable.
+
+/// A protected root: the official Codex daemon or updater, as the process instance the pid file describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedRoot {
+    pub pid: u32,
+    pub creation_time: u64,
+}
+
+/// `<codex_home>`: `CODEX_HOME` when it is set and not blank (the official client's own rule), else
+/// `%USERPROFILE%\.codex`.
+pub fn codex_home() -> Option<PathBuf> {
+    let explicit = std::env::var_os("CODEX_HOME")
+        .filter(|value| !value.to_string_lossy().trim().is_empty());
+    if let Some(value) = explicit {
+        return Some(PathBuf::from(value));
+    }
+    let profile = std::env::var_os("USERPROFILE")
+        .filter(|value| !value.to_string_lossy().trim().is_empty())?;
+    Some(PathBuf::from(profile).join(".codex"))
+}
+
+/// `(pid, process start time)` out of a pid file's JSON. The start time is the 64-bit decimal Windows
+/// `FILETIME` `GetProcessTimes` reports for `lpCreationTime`, written as a string (the official client's
+/// form) or as a JSON number. A missing, malformed or zero value is `None`: a broken file must never widen
+/// a kill or protect an unrelated process.
+pub fn parse_codex_pid_file(text: &str) -> Option<(u32, u64)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let pid = value.get("pid").and_then(serde_json::Value::as_u64)?;
+    if pid == 0 || pid > u32::MAX as u64 {
+        return None;
+    }
+    let creation_time = match value.get("processStartTime")? {
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok()?,
+        serde_json::Value::Number(number) => number.as_u64()?,
+        _ => return None,
+    };
+    (creation_time != 0).then_some((pid as u32, creation_time))
+}
+
+/// The verified protected roots under `home`: a pid file counts only while the process it names is alive
+/// and its creation time is exactly the recorded one. Missing, unreadable or corrupt files contribute
+/// nothing, so a broken file can only ever make the daemon killable, never an unrelated process spared.
+pub fn protected_roots_in(home: Option<&Path>, created: &dyn Fn(u32) -> Option<u64>) -> Vec<ProtectedRoot> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let directory = home.join("app-server-daemon");
+    let mut roots = Vec::new();
+    for name in ["daemon.pid", "daemon-updater.pid"] {
+        let Ok(text) = std::fs::read_to_string(directory.join(name)) else {
+            continue;
+        };
+        let Some((pid, expected)) = parse_codex_pid_file(&text) else {
+            continue;
+        };
+        if created(pid) == Some(expected) {
+            roots.push(ProtectedRoot {
+                pid,
+                creation_time: expected,
+            });
+        }
+    }
+    roots
+}
+
+/// The protected roots of this machine's Codex installation, re-read live for every kill.
+pub fn codex_daemon_roots() -> Vec<ProtectedRoot> {
+    protected_roots_in(codex_home().as_deref(), &creation_time)
+}
+
+/// Whether `identity` is one of `protected` as the same instance.
+pub fn is_protected_identity(identity: ProcessIdentity, protected: &[ProtectedRoot]) -> bool {
+    protected
+        .iter()
+        .any(|root| root.pid == identity.pid && root.creation_time == identity.creation_time)
+}
+
+/// Whether `pid` is one of `protected` as the process instance that exists now.
+fn is_protected_pid(pid: u32, protected: &[ProtectedRoot], created: &dyn Fn(u32) -> Option<u64>) -> bool {
+    protected
+        .iter()
+        .any(|root| root.pid == pid && created(pid) == Some(root.creation_time))
 }
 
 #[repr(C)]
@@ -506,13 +635,29 @@ pub fn process_tree(
     procs: &[ProcessEntry],
     created: &dyn Fn(u32) -> Option<u64>,
 ) -> Vec<u32> {
+    process_tree_excluding(root, procs, created, &[])
+}
+
+/// [`process_tree`] with each protected root and its whole subtree cut out: a protected instance is
+/// neither collected nor expanded, so everything the Codex daemon started (`pid-update-loop`,
+/// `codex-code-mode-host.exe`) survives with it. A protected `root` yields nothing at all.
+pub fn process_tree_excluding(
+    root: u32,
+    procs: &[ProcessEntry],
+    created: &dyn Fn(u32) -> Option<u64>,
+    protected: &[ProtectedRoot],
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    if root == 0 || is_protected_pid(root, protected, created) {
+        return out;
+    }
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for p in procs {
         if p.pid != p.parent_pid {
             children.entry(p.parent_pid).or_default().push(p.pid);
         }
     }
-    let mut out = vec![root];
+    out.push(root);
     let mut seen: HashSet<u32> = HashSet::from([root]);
     let mut i = 0;
     while i < out.len() {
@@ -526,10 +671,15 @@ pub fn process_tree(
                 (Some(p), Some(c)) => c >= p,
                 _ => false,
             };
-            if newer {
-                seen.insert(child);
-                out.push(child);
+            if !newer {
+                continue;
             }
+            // The cut: a protected child and everything under it stay out of the set entirely.
+            if is_protected_pid(child, protected, created) {
+                continue;
+            }
+            seen.insert(child);
+            out.push(child);
         }
         i += 1;
     }
@@ -551,29 +701,55 @@ pub fn live_process_tree(root: u32) -> io::Result<Vec<ProcessEntry>> {
 /// Identities of `root` and its live descendants. Capture this before a graceful stop: a child the
 /// hub spawned can outlive (and be reparented after) its parent, so PID ancestry is no longer
 /// enough once the root has exited.
+///
+/// The official Codex daemon/updater and their subtrees are not part of the set: this app shares that
+/// daemon with every session, and a portable upgrade must not end it.
 pub fn live_process_identities(root: u32) -> io::Result<Vec<ProcessIdentity>> {
     let procs = list_processes()?;
-    let tree = process_tree(root, &procs, &creation_time);
-    Ok(tree.into_iter().filter_map(process_identity).collect())
+    let protected = codex_daemon_roots();
+    let tree = process_tree_excluding(root, &procs, &creation_time, &protected);
+    Ok(tree
+        .into_iter()
+        .filter_map(process_identity)
+        .filter(|identity| !is_protected_identity(*identity, &protected))
+        .collect())
 }
 
 /// Terminate exactly the process instances in `identities` that still exist. A PID that was
 /// reused by an unrelated process is skipped, not killed.
+///
+/// The check runs on the handle the termination uses, not on a second `OpenProcess`: the creation time
+/// read from that very handle decides whether this is still the instance the caller captured.
 pub fn kill_identities(identities: &[ProcessIdentity]) -> usize {
     let mut killed = 0;
     for identity in identities {
         if !process_is_alive(*identity) {
             continue;
         }
-        // SAFETY: terminate-only handle, closed right after use.
+        // SAFETY: terminate-and-query handle, closed right after use.
         unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, identity.pid);
-            if !h.is_null() {
+            let mut h = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                identity.pid,
+            );
+            if h.is_null() {
+                // A process that refuses the query cannot be identity-checked; the alive check above is
+                // then the only guard, which is the behaviour this function had before.
+                h = OpenProcess(PROCESS_TERMINATE, 0, identity.pid);
+                if h.is_null() {
+                    continue;
+                }
                 if TerminateProcess(h, 1) != 0 {
                     killed += 1;
                 }
                 CloseHandle(h);
+                continue;
             }
+            if live_creation_time(h) == Some(identity.creation_time) && TerminateProcess(h, 1) != 0 {
+                killed += 1;
+            }
+            CloseHandle(h);
         }
     }
     killed
@@ -833,5 +1009,172 @@ mod tests {
         assert_zombie_handle_is_open(pid);
         assert_eq!(creation_time(pid), None, "the exit FILETIME, not the code, decides");
         drop(child);
+    }
+
+    // ---- the outer job's flags, and the Codex daemon subtree protection --------------------------
+
+    /// The outer layer of the Codex job chain. A nested session job may only let a
+    /// `CREATE_BREAKAWAY_FROM_JOB` child out when every layer above it also sets
+    /// `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, and the kill-on-close guarantee must survive the change.
+    #[test]
+    fn the_hub_job_allows_explicit_breakaway_and_never_the_silent_one() {
+        let job = HubJob::new_kill_on_close().expect("job");
+        let flags = job.limit_flags().expect("QueryInformationJobObject");
+        assert!(
+            flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,
+            "the hub must still die with the app: flags {flags:#x}"
+        );
+        assert!(
+            flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0,
+            "without BREAKAWAY_OK here a nested Codex session job cannot let the shared daemon out: \
+             flags {flags:#x}"
+        );
+        assert_eq!(
+            flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            0,
+            "the silent flag would let every child of a job member leave, the hub's own sessions \
+             included: flags {flags:#x}"
+        );
+    }
+
+    /// A scratch `<codex_home>` of this case's own, inside `desktop/src-tauri/target` (gitignored): the pid
+    /// files are real files, but no directory of the machine's Codex installation is touched.
+    fn scratch_codex_home(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let home = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-scratch")
+            .join(format!("codex-{label}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(home.join("app-server-daemon"))
+            .unwrap_or_else(|error| panic!("scratch codex home {}: {error}", home.display()));
+        home
+    }
+
+    fn write_pid_file(home: &Path, name: &str, pid: u32, creation_time: u64) {
+        let text = format!(
+            "{{\"pid\": {pid}, \"processStartTime\": \"{creation_time}\", \"startedAt\": \"2026-11-30T09:12:16Z\"}}"
+        );
+        std::fs::write(home.join("app-server-daemon").join(name), text).expect("pid file");
+    }
+
+    #[test]
+    fn codex_pid_file_parsing_reads_the_pid_and_the_start_time() {
+        assert_eq!(
+            parse_codex_pid_file(
+                r#"{"pid": 65532, "processStartTime": "134404353639204337", "listen": "unix://x"}"#
+            ),
+            Some((65532, 134404353639204337))
+        );
+        assert_eq!(
+            parse_codex_pid_file(r#"{"pid": 7, "processStartTime": 134404353639204337}"#),
+            Some((7, 134404353639204337))
+        );
+        assert_eq!(parse_codex_pid_file(r#"{"pid": 7}"#), None, "a pid without a start time proves nothing");
+        assert_eq!(parse_codex_pid_file(r#"{"pid": 0, "processStartTime": "13"}"#), None);
+        assert_eq!(parse_codex_pid_file(r#"{"pid": 7, "processStartTime": "0"}"#), None);
+        assert_eq!(parse_codex_pid_file(r#"{"pid": 7, "processStartTime": "x"}"#), None);
+        assert_eq!(parse_codex_pid_file("{ truncated"), None);
+    }
+
+    #[test]
+    fn protected_roots_match_only_the_recorded_instance() {
+        let home = scratch_codex_home("match");
+        write_pid_file(&home, "daemon.pid", 65532, 134404353639204337);
+        write_pid_file(&home, "daemon-updater.pid", 65600, 134404353639204400);
+        let created = |pid: u32| match pid {
+            65532 => Some(134404353639204337),
+            65600 => Some(134404353639204400),
+            _ => None,
+        };
+        assert_eq!(
+            protected_roots_in(Some(home.as_path()), &created),
+            vec![
+                ProtectedRoot {
+                    pid: 65532,
+                    creation_time: 134404353639204337,
+                },
+                ProtectedRoot {
+                    pid: 65600,
+                    creation_time: 134404353639204400,
+                },
+            ]
+        );
+        // A reused pid is another process: the file then names nothing on this machine.
+        let reused = |pid: u32| match pid {
+            65532 => Some(134404353639204338),
+            65600 => None,
+            _ => None,
+        };
+        assert!(protected_roots_in(Some(home.as_path()), &reused).is_empty());
+    }
+
+    #[test]
+    fn missing_or_corrupt_pid_files_protect_nothing() {
+        let home = scratch_codex_home("broken");
+        let created = |_pid: u32| Some(134404353639204337u64);
+        assert!(protected_roots_in(Some(home.as_path()), &created).is_empty());
+        std::fs::write(home.join("app-server-daemon").join("daemon.pid"), "{ truncated")
+            .expect("corrupt pid file");
+        std::fs::write(home.join("app-server-daemon").join("daemon-updater.pid"), "")
+            .expect("empty pid file");
+        assert!(protected_roots_in(Some(home.as_path()), &created).is_empty());
+        // No home at all (neither CODEX_HOME nor USERPROFILE) is not a root either.
+        assert!(protected_roots_in(None, &created).is_empty());
+    }
+
+    #[test]
+    fn the_tree_walk_cuts_the_daemon_out_with_its_whole_subtree() {
+        // 100 (hub) -> 200 (a session's client) -> 300 -> 400 (daemon) -> 500, 600 (what it started);
+        // 700 is an ordinary sibling and must still be killed.
+        let procs = vec![
+            entry(200, 100),
+            entry(300, 200),
+            entry(400, 300),
+            entry(500, 400),
+            entry(600, 400),
+            entry(700, 100),
+        ];
+        let created = |pid: u32| Some(pid as u64);
+        let protected = vec![ProtectedRoot {
+            pid: 400,
+            creation_time: 400,
+        }];
+        let mut walked = process_tree_excluding(100, &procs, &created, &protected);
+        walked.sort_unstable();
+        assert_eq!(
+            walked,
+            vec![100, 200, 300, 700],
+            "the daemon 400 and everything under it (500, 600) must be cut, the rest kept"
+        );
+        // A protected root as the walk's own root: nothing at all, subtree included.
+        assert!(process_tree_excluding(400, &procs, &created, &protected).is_empty());
+        // An unprotected table walks the same nodes `process_tree` does.
+        let mut plain = process_tree(100, &procs, &created);
+        plain.sort_unstable();
+        assert_eq!(plain, vec![100, 200, 300, 400, 500, 600, 700]);
+    }
+
+    #[test]
+    fn the_tree_walk_does_not_protect_a_reused_pid() {
+        let procs = vec![entry(200, 100), entry(300, 200)];
+        let protected = vec![ProtectedRoot {
+            pid: 200,
+            creation_time: 42,
+        }];
+        // The pid 200 that exists now was created at 101 (after its parent, so it is a real child) and not
+        // at the recorded 42: another process, so it and its subtree stay in the kill.
+        let created = |pid: u32| Some(if pid == 200 { 101 } else { pid as u64 });
+        let mut walked = process_tree_excluding(100, &procs, &created, &protected);
+        walked.sort_unstable();
+        assert_eq!(
+            walked,
+            vec![100, 200, 300],
+            "a reused pid must never inherit the daemon's protection"
+        );
+        assert!(!is_protected_pid(200, &protected, &created));
+        assert!(is_protected_pid(200, &protected, &|_pid: u32| Some(42u64)));
     }
 }

@@ -802,6 +802,9 @@ impl Session {
             let fallback = match job.policy() {
                 JobPolicy::ClientOnly => "kill will terminate the client process only",
                 JobPolicy::KillTree => "kill will walk the tree with ToolHelp",
+                JobPolicy::KillTreeAllowBreakaway => {
+                    "kill will walk the tree with ToolHelp, sparing the Codex daemon and its updater"
+                }
             };
             spawn_log.push(format!(
                 "session {id}: job assignment failed, {fallback}: {error}"
@@ -1589,6 +1592,14 @@ impl Session {
     /// `KillTree` keeps the original two-step: `TerminateJobObject` when the client is in the job, the
     /// ToolHelp walk when the assignment was refused, and the walk again when the job call fails.
     ///
+    /// `KillTreeAllowBreakaway` takes the same two steps with a guarded walk. `TerminateJobObject` reaches
+    /// the client and every child that stayed in the job (`node.exe` and the `codex.exe` TUI it started);
+    /// the global Codex daemon the client started with `CREATE_BREAKAWAY_FROM_JOB` already left the job and
+    /// is not its to kill. The ToolHelp fallback selects by parent pid regardless of job membership, so it
+    /// would reach that daemon after all: it therefore runs as
+    /// [`job_tree::terminate_tree_excluding_protected`], which cuts the instances named in
+    /// `daemon.pid`/`daemon-updater.pid` and every process they started out of the kill.
+    ///
     /// `ClientOnly` never walks the tree. Its descendants are outside the job by design
     /// (`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` in `job.rs`), and `job_tree::terminate_tree` selects by
     /// parent pid regardless of job membership, so the walk would still terminate the client's children —
@@ -1596,7 +1607,8 @@ impl Session {
     /// client is terminated through its own handle (or a reopen by pid) instead, and that is the only
     /// fallback: not even "`job_assigned == false`" or "`TerminateJobObject` failed" is a reason to walk.
     fn terminate_processes(&self, resources: &Resources) -> (&'static str, std::io::Result<()>) {
-        if resources.job.policy() == JobPolicy::ClientOnly {
+        let policy = resources.job.policy();
+        if policy == JobPolicy::ClientOnly {
             if resources.job_assigned {
                 // Only the client is in the job (its children broke away when they were created), so
                 // terminating the job cannot reach a grandchild.
@@ -1623,13 +1635,31 @@ impl Session {
                         "session {}: TerminateJobObject failed ({}), falling back to the tree walk",
                         self.id, error
                     ));
-                    job_tree::terminate_tree(self.pid);
+                    self.walk_tree_fallback(policy);
                     ("TerminateJobObject", Ok(()))
                 }
             }
         } else {
-            job_tree::terminate_tree(self.pid);
+            self.walk_tree_fallback(policy);
             ("ToolHelp tree kill", Ok(()))
+        }
+    }
+
+    /// The ToolHelp fallback of the two kill-tree policies: `KillTree` ends the whole subtree, while
+    /// `KillTreeAllowBreakaway` does the same except for the verified Codex daemon/updater roots and
+    /// everything under them. `ClientOnly` never gets here.
+    fn walk_tree_fallback(&self, policy: JobPolicy) {
+        if policy == JobPolicy::KillTreeAllowBreakaway {
+            let killed = job_tree::terminate_tree_excluding_protected(self.pid);
+            self.log(&format!(
+                "session {}: tree walk ended {} processes, the Codex daemon and its updater spared",
+                self.id,
+                killed.len()
+            ));
+            return;
+        }
+        if policy == JobPolicy::KillTree {
+            job_tree::terminate_tree(self.pid);
         }
     }
 
@@ -1649,7 +1679,8 @@ impl Session {
         // the termination can overwrite it (see `record_exit_code_if_exited`).
         self.record_exit_code_if_exited();
         // The policy lives on the job, so `kill` cannot walk a tree that belongs to someone else by
-        // accident: only `KillTree` reaches `job_tree::terminate_tree` (see `terminate_processes`).
+        // accident: only the two kill-tree policies reach the ToolHelp walk, and only
+        // `KillTreeAllowBreakaway` uses the guarded one (see `terminate_processes`).
         let (method, result) = self.terminate_processes(&resources);
         if let Err(error) = &result {
             // Only a `ClientOnly` session can reach this line: its fallback is the client itself, and a
