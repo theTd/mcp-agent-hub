@@ -2292,7 +2292,9 @@ def tool_call_for_approval_box(
 def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> Optional[str]:
     """The full command from agy's transcript when exactly one open call is this prompt's.
 
-    The screen text that is not cut must equal the call's command; a cut
+    The screen text that is not cut must equal the call's command. agy's prompt shows one command
+    per row, so a call recorded across rows is compared with its rows joined by one space (the
+    same fold `tool_call_for_approval_box` uses; spaces inside a row are never dropped). A cut
     copy must start exactly one open call. Two open calls of one planner response that both fit
     means the record cannot say which one asks, so the screen copy stays.
     """
@@ -2304,12 +2306,283 @@ def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> 
         if isinstance(call, dict) and str(call.get("command") or "").strip()
     ]
     if not screen_command_clipped(screen):
-        return screen if commands.count(screen) == 1 else None
+        if commands.count(screen) == 1:
+            return screen
+        folded = [command for command in commands if " ".join(command.splitlines()).strip() == screen]
+        return folded[0] if len(folded) == 1 and folded[0] != screen else None
     prefix = screen.split("…", 1)[0].removesuffix("[").rstrip()
     if not prefix:
         return None
     fits = [command for command in commands if command.startswith(prefix)]
     return fits[0] if len(fits) == 1 else None
+
+
+# agy's own tool names (behind `default_api:` in its planner rows): the ones whose prompt names a
+# file, and the MCP bridge. Only these can be matched from a non-command permission prompt.
+AGY_FILE_TOOLS = frozenset({
+    "read_file", "write_file", "edit_file", "list_dir", "read_files", "read_multiple_files",
+    "create_file", "apply_patch",
+})
+AGY_NON_COMMAND_TOOLS = AGY_FILE_TOOLS | {"call_mcp_tool"}
+# agy names a file call's target `Path` (a create may use `TargetFile`); `StartLine`/`EndLine` bound
+# the range an edit covers.
+_AGY_PATH_KEYS = ("Path", "path", "TargetFile", "target_file", "FilePath", "file_path",
+                  "NotebookPath")
+# The subject row above a file prompt says what the worker will do with the path.
+_AGY_FILE_ACTION_RE = re.compile(
+    r"^(?:read|write|edit|create|list|access|add|modify|delete|new file|read file|write file|"
+    r"edit file)\s*[:：]\s*(.+)$",
+    re.I,
+)
+_AGY_SEPARATOR_CHARS = set("─━-═")
+# Rows that end an agy command block besides a blank line or the first numbered option.
+_AGY_COMMAND_BLOCK_STOPS = (
+    "Run this command?", "Reason:", "esc to cancel", "ctrl+g", "Press enter", "Would you like",
+)
+# How many rows of a prompt's subject block are kept (the question is above them, `Reason:` aside).
+_AGY_SUBJECT_MAX_ROWS = 8
+
+
+def _agy_simple_tool(name: Any) -> str:
+    """agy's tool name without its `default_api:` prefix, lowercased."""
+    return str(name or "").strip().casefold().rsplit(":", 1)[-1]
+
+
+def _agy_path_key(value: Any) -> str:
+    """A path as agy's screen and its transcript can both spell it (slashes folded, case on Windows)."""
+    text = str(value or "").strip().strip('"').strip()
+    if not text:
+        return ""
+    text = text.replace("\\", "/")
+    return text.casefold() if os.name == "nt" else text
+
+
+def _agy_token_key(value: Any) -> str:
+    """A `server/tool` or tool name for a substring search in the prompt's subject."""
+    return str(value or "").strip().replace("\\", "/").casefold()
+
+
+def _agy_arg(args: Any, *names: str) -> Any:
+    """The first non-empty argument among `names` (agy writes them with its own casing)."""
+    if not isinstance(args, dict):
+        return None
+    for name in names:
+        if name in args and args[name] not in (None, ""):
+            return args[name]
+        folded = name.casefold()
+        for key, value in args.items():
+            if str(key).casefold() == folded and value not in (None, ""):
+                return value
+    return None
+
+
+def _agy_flag(args: Any, name: str) -> bool:
+    """A boolean argument agy may write as JSON text (`"true"`) rather than a bool."""
+    value = _agy_arg(args, name)
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().casefold() == "true"
+
+
+def _agy_call_path(args: Any) -> str:
+    for key in _AGY_PATH_KEYS:
+        value = _agy_arg(args, key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _agy_subject_path(subject: str) -> str:
+    """The path (or the subject itself) a non-command prompt shows above its question."""
+    for raw in str(subject or "").splitlines():
+        line = raw.strip().strip("│┃║").strip()
+        if not line or set(line) <= _AGY_SEPARATOR_CHARS:
+            continue
+        match = _AGY_FILE_ACTION_RE.match(line)
+        text = (match.group(1) if match else line).strip()
+        return re.sub(r"\s*\((?:lines?|L)\s*[^)]*\)$", "", text, flags=re.I).strip()
+    return ""
+
+
+def _agy_token_in(text: str, token: str) -> bool:
+    token = _agy_token_key(token)
+    if not token or not text:
+        return False
+    return re.search(rf"(?<![0-9a-z_.\-/]){re.escape(token)}(?![0-9a-z_.\-])", text) is not None
+
+
+def _agy_file_tool_call(
+    subject: str, calls: List[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """The one open file call an `Allow access/creation …?` or `Accept this file edit` asks about."""
+    files = [call for call in calls if _agy_simple_tool(call.get("tool_name")) in AGY_FILE_TOOLS]
+    if not files:
+        return None
+    path_key = _agy_path_key(_agy_subject_path(subject))
+    if path_key:
+        fits = [call for call in files if _agy_path_key(_agy_call_path(call.get("args"))) == path_key]
+        if len(fits) == 1:
+            return fits[0]
+        if fits:
+            return None
+    # A diff or a wrapped block never spells the path on one row: a call whose own path appears
+    # inside the block is the only one that can be asking.
+    block = _agy_path_key(subject)
+    inside = [call for call in files
+              if (call_path := _agy_path_key(_agy_call_path(call.get("args")))) and call_path in block]
+    if len(inside) == 1:
+        return inside[0]
+    # The prompt's subject could not be read at all: a single open file call is still unambiguous.
+    return files[0] if len(files) == 1 and not path_key and not inside else None
+
+
+def _agy_mcp_tool_call(
+    subject: str, calls: List[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """The one open `call_mcp_tool` an `Allow calling this tool?` asks about."""
+    mcp = [call for call in calls if _agy_simple_tool(call.get("tool_name")) == "call_mcp_tool"]
+    if not mcp:
+        return None
+    block = _agy_token_key(subject)
+    fits: List[Dict[str, Any]] = []
+    for call in mcp:
+        args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        server = str(_agy_arg(args, "ServerName") or "").strip()
+        tool = str(_agy_arg(args, "ToolName") or "").strip()
+        keys = [f"{server}/{tool}"] if server and tool else []
+        if tool:
+            keys.append(tool)
+        if any(_agy_token_in(block, key) for key in keys):
+            fits.append(call)
+    if len(fits) == 1:
+        return fits[0]
+    # The subject names no server/tool the record knows: a single open MCP call is unambiguous.
+    return mcp[0] if len(mcp) == 1 and not fits else None
+
+
+def _agy_bypass_tool_call(calls: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The one open `run_command` an `Allow sandbox bypass …?` asks about."""
+    run = [call for call in calls if _agy_simple_tool(call.get("tool_name")) == "run_command"]
+    bypass = [call for call in run if _agy_flag(call.get("args"), "BypassSandbox")]
+    if len(bypass) == 1:
+        return bypass[0]
+    if bypass:
+        return None
+    return run[0] if len(run) == 1 else None
+
+
+def agy_transcript_tool_call(
+    header: str, screen_subject: str, calls: List[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """The open transcript call an agy file / MCP / sandbox-bypass prompt asks about, or None.
+
+    agy's non-command prompts name their subject above the question (a `Read: <path>` row, a
+    `server/tool`, the command a sandbox bypass would run). The screen copy is short and can wrap,
+    so the record is better evidence — but only when exactly one open call fits: a prompt that
+    could be either of two calls keeps the screen copy and stays with the parent.
+    """
+    head = str(header or "").strip()
+    subject = str(screen_subject or "").strip()
+    open_calls = [call for call in calls or [] if isinstance(call, dict)]
+    if not open_calls:
+        return None
+    if head.startswith("Allow calling this tool"):
+        return _agy_mcp_tool_call(subject, open_calls)
+    if head.startswith("Allow sandbox bypass"):
+        return _agy_bypass_tool_call(open_calls)
+    if head.startswith(("Allow access to", "Allow creation of", "Accept this file edit")):
+        return _agy_file_tool_call(subject, open_calls)
+    if head.startswith("Allow ") and head.endswith("?"):
+        # A prompt worded differently still names a file or a tool; only a unique fit is used.
+        return _agy_file_tool_call(subject, open_calls) or _agy_mcp_tool_call(subject, open_calls)
+    return None
+
+
+def _agy_arguments_preview(value: Any, limit: int = 600) -> str:
+    """A compact JSON summary of a `call_mcp_tool` call's arguments (agy writes JSON text)."""
+    if value in (None, ""):
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
+        except ValueError:
+            pass
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            text = str(value)
+    text = " ".join(text.split())
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def _agy_line_range_note(args: Any) -> str:
+    """` (lines 10-40)` for a file call that names its range."""
+    start = _agy_arg(args, "StartLine")
+    end = _agy_arg(args, "EndLine")
+
+    def as_line(value: Any) -> str:
+        text = str(value or "").strip()
+        return text if text.isdigit() else ""
+
+    first, last = as_line(start), as_line(end)
+    if first and last:
+        return f" (lines {first}-{last})"
+    if first:
+        return f" (from line {first})"
+    if last:
+        return f" (to line {last})"
+    return ""
+
+
+def agy_calls_after_generic(row: Dict[str, Any], calls: Any) -> List[Dict[str, Any]]:
+    """The open agy tool calls a `GENERIC` row leaves unfinished.
+
+    agy writes one GENERIC row per finished call, in the order it issued them. The row may name
+    the call it finished (`call_id` / `tool_call_id` / `id`); failing that, the call finished is
+    the earliest one still open. A planner response with a single call keeps the old rule: it is
+    done, so the list empties and any prompt it raised is cleared with it. With several calls
+    open only the finished one leaves: the rest may still ask for approval, and their transcript
+    record is the evidence that makes the request answerable.
+    """
+    open_calls = [call for call in calls or [] if isinstance(call, dict)]
+    if not open_calls:
+        return []
+    named = ""
+    for key in ("call_id", "tool_call_id", "id"):
+        value = row.get(key) if isinstance(row, dict) else None
+        if isinstance(value, str) and value.strip():
+            named = value.strip()
+            break
+    if named:
+        matches = [call for call in open_calls if str(call.get("call_id") or "") == named]
+        if len(matches) == 1:
+            return [call for call in open_calls if call is not matches[0]]
+    if len(open_calls) == 1:
+        return []
+    return open_calls[1:]
+
+
+def _agy_prompt_subject(lines: List[str]) -> List[str]:
+    """The subject block above agy's question, read back to its rule line.
+
+    A frame row separates the prompt's sections, so everything above it belongs to an earlier
+    screen. `Reason:` rows are the prompt's own field (parsed separately) and are never part of
+    the subject; without that, a reason was joined into `command` and shown twice in the prompt.
+    """
+    rows: List[str] = []
+    for line in reversed(lines):
+        s = line.strip().strip("│┃║").strip()
+        if s and set(s) <= _AGY_SEPARATOR_CHARS:
+            break
+        if s.startswith("Reason:"):
+            continue
+        if s:
+            if len(rows) >= _AGY_SUBJECT_MAX_ROWS:
+                break
+            rows.insert(0, s)
+    return rows
 
 
 def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
@@ -2322,7 +2595,7 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     text = "\n".join(lines)
     head = None
     for idx, line in enumerate(lines):
-        s = line.strip()
+        s = line.strip().strip("│┃║").strip()
         # Round 3: agy's other prompt questions (its string table): `Allow calling this tool?`
         # (MCP tools not covered by an allow rule, 6 options), `Allow access to this file?`,
         # `Allow creation of this file?`, `Allow sandbox bypass for command execution?`, ...
@@ -2335,7 +2608,7 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         if "esc to cancel" not in text or "Question 1/" in text:
             return None
         head = 0
-    opts = _numbered_options(lines[head:])
+    opts = _numbered_options([row.strip().strip("│┃║").strip() for row in lines[head:]])
     if not opts and "Yes, allow" in text and "No, deny" in text:
         # The older two-row prompt without numbers: Enter takes the first row, Down+Enter the second.
         opts = [{"key": "\r", "label": "Yes, allow"}, {"key": "\x1b[B\r", "label": "No, deny"}]
@@ -2349,30 +2622,28 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     command_lines: List[str] = []
     collecting = False
     for line in lines:
-        s = line.strip()
+        # agy draws its prompt inside a box; the frame characters are not part of any field.
+        s = line.strip().strip("│┃║").strip()
         if s.startswith("Reason:"):
             reason = s.split(":", 1)[1].strip()
+            collecting = False
         elif s.startswith("Requesting permission for"):
             collecting = True
             command_lines = []
         elif collecting:
-            if not s or s.startswith("Run this command?"):
+            # The command block ends at the question, its own field labels, the numbered options
+            # or the key hints — never let `Reason:` or an option row into the command text.
+            if (not s or s.startswith(_AGY_COMMAND_BLOCK_STOPS) or _OPTION_LINE_RE.match(s)):
                 collecting = False
             else:
                 command_lines.append(s)
-    header = lines[head].strip() if lines else ""
+    header = lines[head].strip().strip("│┃║").strip() if lines else ""
     command = " ".join(command_lines).strip()
-    if not command and header.startswith("Allow ") and header.endswith("?"):
+    if not command and header.startswith(("Allow ", "Accept this file edit")):
         # The subject of an `Allow …?` prompt is the block between the section's rule line and the
         # question: the MCP tool (`server/tool`) or the file path (captured 2026-11-07, agy2\run6).
-        subject: List[str] = []
-        for line in reversed(lines[:head]):
-            s = line.strip()
-            if (s and set(s) <= set("─━-═")) or len(subject) >= 4:
-                break
-            if s:
-                subject.insert(0, s)
-        command = " ".join(subject).strip()
+        # An edit prompt shows a diff there; the file path is its first row.
+        command = " ".join(_agy_prompt_subject(lines[:head])).strip()
     return {
         "header": header,
         "reason": reason,
@@ -11977,7 +12248,8 @@ class HubSessionManager:
         transcript. A cut-off copy never matches, whether it came off the screen or is omp's own
         start row cut at 200 characters + `…` (the flag alone is not trusted: a caller that builds
         the metadata by hand must not get past the cut text either). Shell composition is refused
-        even when the prefix fits (`;`, `|`, `&`, redirection, a backtick, `$(` or a newline).
+        even when the prefix fits (`;`, `|`, `&`, redirection, a backtick, `$(` or a newline). An
+        AGY sandbox bypass or a file / MCP prompt is never a shell call and never matches.
         """
         snapshot = session.profile_snapshot if isinstance(session.profile_snapshot, dict) else {}
         prefixes = snapshot.get("auto_approve_once_prefixes") or []
@@ -11990,6 +12262,11 @@ class HubSessionManager:
         # Only an explicit False says the command is complete; a record without the flag is not
         # trusted with an automatic approval.
         if metadata.get("command_source") != "transcript" or metadata.get("command_truncated") is not False:
+            return None
+        # A sandbox bypass runs the command outside the sandbox the session was given, and a file or
+        # MCP prompt is not a shell call at all: a prefix never approves either.
+        if metadata.get("sandbox_bypass") or _agy_simple_tool(metadata.get("tool")) in (
+                AGY_NON_COMMAND_TOOLS):
             return None
         command = str(metadata.get("command") or "").strip()
         if not command:
@@ -16459,9 +16736,13 @@ class HubSessionManager:
                             self.begin_new_turn(session, status="running")
                         continue
                     if obj.get("type") == "GENERIC":
-                        session._inflight_transcript_tool = None
-                        session._agy_response_tools = []
-                        if session.pending_interaction is not None:
+                        # One row finishes one tool call. A planner response that issued several
+                        # calls (in parallel) must keep the ones still open: clearing them here
+                        # dropped every later approval of the same batch.
+                        remaining = agy_calls_after_generic(obj, session._agy_response_tools)
+                        session._agy_response_tools = remaining
+                        session._inflight_transcript_tool = remaining[-1] if remaining else None
+                        if not remaining and session.pending_interaction is not None:
                             await self.clear_pending_interaction(session)
                         gen_content = str(obj.get("content") or "").strip()
                         # A long command agy moved to its own background runner: the row that
@@ -16527,6 +16808,12 @@ class HubSessionManager:
                                     or (targs if isinstance(targs, str) else "")
                                     or ""
                                 )
+                                if not tc_cmd and _agy_simple_tool(tname) == "call_mcp_tool":
+                                    # The MCP bridge call has no command or path: its readable subject
+                                    # is the server and tool it forwards to (`kb/get_status`).
+                                    server = str(_agy_arg(parsed_tc_args, "ServerName") or "").strip()
+                                    tool = str(_agy_arg(parsed_tc_args, "ToolName") or "").strip()
+                                    tc_cmd = f"{server}/{tool}" if server and tool else tool
                                 session._inflight_transcript_tool = {
                                     "tool_name": str(tname),
                                     "command": tc_cmd,
@@ -20261,9 +20548,12 @@ class HubSessionManager:
     async def _register_agy_screen_approval(self, session: AgentSession, parsed: Dict[str, Any], scr: str):
         """D7: agy's options are offered by label; the one that persists to settings.json never is.
 
-        agy cuts a long command on its prompt. The full command comes from the last tool call in
+        agy cuts a long command on its prompt, so the full command comes from the tool call in
         agy's own transcript when the screen text is its cut copy (command_source=transcript);
         otherwise the screen text is kept and marked cut, so the parent never approves it blind.
+        The file / MCP / sandbox-bypass prompts are matched the same way, and the fields the parent
+        needs (tool, path, server/tool, arguments) are carried in the view so nobody has to read
+        the screen again.
         """
         opts = [dict(o) for o in parsed.get("options") or []]
         # Round 3: the conversation-wide deny rule (`No, and always deny … in this conversation`) is
@@ -20272,7 +20562,9 @@ class HubSessionManager:
         offered = [o["label"] for o in offered_opts]
         header = str(parsed.get("header") or "")
         screen_cmd = str(parsed.get("command") or "").strip()
+        reason = str(parsed.get("reason") or "").strip()
         is_command_prompt = header.startswith(("Requesting permission for", "Run this command?"))
+        is_bypass = header.startswith("Allow sandbox bypass")
 
         def open_calls() -> List[Dict[str, Any]]:
             calls = [c for c in (getattr(session, "_agy_response_tools", None) or [])
@@ -20283,35 +20575,82 @@ class HubSessionManager:
                     calls = [inflight]
             return calls
 
+        def resolve(calls: List[Dict[str, Any]]):
+            """(full command, its call) for a command prompt, (None, its call) for any other."""
+            if is_command_prompt:
+                full = agy_transcript_command(screen_cmd, calls)
+                matched = next(
+                    (c for c in calls if str(c.get("command") or "").strip() == full), None
+                ) if full is not None else None
+                return full, matched
+            return None, agy_transcript_tool_call(header, screen_cmd, calls)
+
         calls = open_calls()
-        full_cmd = agy_transcript_command(screen_cmd, calls) if is_command_prompt else None
-        if full_cmd is None and is_command_prompt and screen_command_clipped(screen_cmd):
-            # The watcher may not have read the call yet; the prompt shows a cut copy, so wait for
-            # the record rather than hand the parent a command that cannot be approved blind.
+        full_cmd, matched = resolve(calls)
+        # The screen poll can read the prompt before the transcript tail has appended its call (the
+        # two run on their own schedules), so an unmatched prompt waits briefly for the record.
+        # A session with no transcript to wait for returns at once: there is nothing to wait for.
+        if matched is None and (session.transcript_path is not None
+                                or screen_command_clipped(screen_cmd)):
             deadline = time.monotonic() + AGY_BOX_CALL_WAIT_SEC
             while time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
                 calls = open_calls()
-                full_cmd = agy_transcript_command(screen_cmd, calls)
-                if full_cmd is not None:
+                full_cmd, matched = resolve(calls)
+                if matched is not None:
                     break
-        matched = next((c for c in calls if str(c.get("command") or "").strip() == full_cmd), None)
+        tool_name = str((matched or {}).get("tool_name") or "").strip()
+        simple_tool = _agy_simple_tool(tool_name)
+        args = (matched or {}).get("args")
+        if not isinstance(args, dict):
+            args = {}
         if full_cmd is not None:
             command, command_source = full_cmd, "transcript"
-            # The record is the full command; a record that itself carries the cut mark
-            # is still cut, and the matcher refuses it too.
+            # The record is the full command; a record that itself carries the cut mark is still cut,
+            # and the matcher refuses it too.
             truncated = screen_command_clipped(full_cmd)
-        else:
+        elif is_command_prompt:
             command, command_source = screen_cmd, "screen"
             # A command prompt shows a cut copy; a record that is missing, ambiguous or names
             # another call leaves only that copy, which the parent has to treat as cut.
             truncated = screen_command_clipped(screen_cmd) or bool(screen_cmd and is_command_prompt)
+        elif is_bypass and matched is not None:
+            # The bypass prompt only names the intent; the command it would run is in the record.
+            command, command_source = str(_agy_arg(args, "CommandLine") or screen_cmd).strip(), "transcript"
+            truncated = screen_command_clipped(command)
+        else:
+            command, command_source = screen_cmd, "screen"
+            truncated = screen_command_clipped(screen_cmd)
+        tool_summary = str(_agy_arg(args, "toolSummary") or "").strip()[:240]
+        target_path = _agy_call_path(args) if simple_tool in AGY_FILE_TOOLS else ""
+        mcp_server = mcp_tool = arguments_preview = ""
+        if simple_tool == "call_mcp_tool":
+            mcp_server = str(_agy_arg(args, "ServerName") or "").strip()
+            mcp_tool = str(_agy_arg(args, "ToolName") or "").strip()
+            arguments_preview = _agy_arguments_preview(_agy_arg(args, "Arguments"))
         lines: List[str] = []
-        if parsed.get("reason"):
-            lines.append(f"Reason: {parsed['reason']}")
-        if command:
-            what = "MCP tool" if header.startswith("Allow calling this tool") else "Requesting permission for"
-            lines.append(f"{what}: {command}")
+        if simple_tool:
+            lines.append(f"Tool: {simple_tool}" + (f" — {tool_summary}" if tool_summary else ""))
+        elif tool_name:
+            lines.append(f"Tool: {tool_name}")
+        bypass = bool(matched is not None and _agy_flag(args, "BypassSandbox"))
+        if command and (is_bypass or is_command_prompt):
+            lines.append(f"Command: {command}")
+            if bypass:
+                lines.append("BypassSandbox: true")
+        elif simple_tool == "call_mcp_tool":
+            if mcp_server and mcp_tool:
+                lines.append(f"MCP tool: {mcp_server}/{mcp_tool}")
+            elif mcp_server or mcp_tool:
+                lines.append(f"MCP tool: {mcp_server or mcp_tool}")
+            if arguments_preview:
+                lines.append(f"Arguments: {arguments_preview}")
+        elif target_path:
+            lines.append(f"Path: {target_path}{_agy_line_range_note(args)}")
+        elif command:
+            lines.append(f"Requesting permission for: {command}")
+        if reason:
+            lines.append(f"Reason: {reason}")
         if header:
             lines.append(header)
         if truncated:
@@ -20319,7 +20658,8 @@ class HubSessionManager:
         return await self.register_pending_interaction(
             session=session,
             kind="approval_request",
-            title="AGY TUI Permission Prompt",
+            title=(f"AGY Permission: {simple_tool}" if simple_tool
+                   else "AGY TUI Permission Prompt"),
             prompt="\n".join(lines) if lines else scr.strip()[-600:],
             options=offered,
             source="agy_tui_screen_detector",
@@ -20329,8 +20669,17 @@ class HubSessionManager:
                 "command": command,
                 "command_source": command_source,
                 "command_truncated": truncated,
-                "command_has_controls": contains_invisible_characters(str((matched or {}).get("command") or "")),
-                "transcript_tool": (matched or {}).get("tool_name"),
+                "command_has_controls": contains_invisible_characters(str((matched or {}).get("command") or command or "")),
+                "transcript_tool": tool_name or None,
+                "tool": tool_name or None,
+                "call_id": str((matched or {}).get("call_id") or "") or None,
+                "approval_reason": reason or None,
+                "tool_summary": tool_summary or None,
+                "target_path": target_path or None,
+                "mcp_server": mcp_server or None,
+                "mcp_tool": mcp_tool or None,
+                "arguments_preview": arguments_preview or None,
+                "sandbox_bypass": True if is_bypass else None,
                 "tool_input_json": (matched or {}).get("args"),
                 "review_screen_command": screen_cmd,
                 "review_screen_header": header,
