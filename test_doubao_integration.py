@@ -19,6 +19,7 @@ from doubao_session_record import (
     detect_doubao_error,
     doubao_card_submitting,
     doubao_has_idle_composer,
+    doubao_screen_reply_after_user_prompt,
     export_doubao_session,
     extract_doubao_screen_reply,
     find_doubao_session_by_marker,
@@ -189,6 +190,55 @@ CONFIRM_CARD_WRAPPED_50 = (
     "\n"
     "  ↑↓ navigate | Enter /\n"
     "  shortcut confirm | Esc stop\n"
+)
+# Online captures of Doubao 2.37.2's persistent status chrome below the card: a single
+# `truncate-end` queued-message row, then (`marginTop: 1`) an active-agent block. The narrow
+# terminal clips the queued prompt at `…` and may clip `Ctrl+T view agents` too.
+QUEUED_ROW_ONLINE = (
+    "  1 queued · 不要探测外部临时目录。跑 pytest 时请直接在 cwd 内设 TMP/TEMP 到当前目录下的 "
+    ".pytest_tmp 或直接运行…"
+)
+QUEUED_ROW_PAUSED = "  Queue paused · 2 queued · 再跑一遍集成测试 · Ctrl+Q manage"
+ACTIVE_AGENTS_ONE = "  1 active agent · Ctrl+T view agents"
+ACTIVE_AGENTS_ONE_WITH_SUMMARY = (
+    "  1 active agent · Ctrl+T view agents\n"
+    "  修复 doubao 卡片 footer · running"
+)
+ACTIVE_AGENTS_THREE = (
+    "  3 active agents · Ctrl+T view agents\n"
+    "  fix-doubao-queued-footer · running\n"
+    "  test-doubao-integration · running\n"
+    "  … 1 more"
+)
+ACTIVE_AGENTS_LOADING = "  Loading agents… · Ctrl+T view agents"
+ACTIVE_AGENTS_FAILED = "  load_failed: 无法加载子 Agent 列表 · Ctrl+T view agents"
+ACTIVE_AGENTS_TRUNCATED = "  3 active agents · Ctrl+T view ag…"
+# The exact online confirmation card: the question rows, then the card footer, then the queue row.
+CONFIRM_CARD_ONLINE_QUEUED = (
+    "──────────────────────────────────────────\n"
+    "\n"
+    "  是否允许使用 pip 将 pydantic 安装到临时目录？\n"
+    "❯ Allow once\n"
+    "  Reject\n"
+    "  Reject and stop\n"
+    "\n"
+    "\n"
+    "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
+    + QUEUED_ROW_ONLINE + "\n"
+)
+# A 3-row wrapped footer (the parser's maximum), directly followed by the queue row.
+CONFIRM_CARD_WRAPPED_3 = (
+    "◇ 是否允许删除 X？\n"
+    "\n"
+    "─────────────────────────────\n"
+    "\n"
+    "  是否允许删除 X？\n"
+    "❯ Allow once\n"
+    "  Reject\n"
+    "\n"
+    "  ↑↓ navigate |\n"
+    "  Enter / shortcut\n"
+    "  confirm | Esc stop\n"
 )
 # A one-option card: the rule anchor, the visible Ink cursor and the real footer carry it.
 CONFIRM_CARD_ONE_OPTION = (
@@ -722,6 +772,260 @@ class DoubaoSessionRecordTests(TempCase):
         self.assertEqual(confirm["kind"], "approval_request")
         self.assertEqual(confirm["options"], ["Allow once", "Reject"])
         self.assertEqual(confirm["esc_action"], "stop")
+
+    def test_queued_message_row_below_the_footer_is_chrome(self):
+        """The live card parses identically with or without the queued-message row."""
+        base = parse_doubao_prompt(CONFIRM_CARD_WIDE)
+        self.assertIsNotNone(base)
+        for queued in (QUEUED_ROW_ONLINE, QUEUED_ROW_PAUSED):
+            for gap in ("", "\n"):
+                with self.subTest(queued=queued, gap=gap):
+                    parsed = parse_doubao_prompt(CONFIRM_CARD_WIDE + gap + queued + "\n")
+                    self.assertIsNotNone(parsed)
+                    self.assertEqual(parsed["kind"], "approval_request")
+                    for key in ("signature", "title", "prompt", "options", "selected_index",
+                                "option_actions", "command", "tool", "esc_action"):
+                        self.assertEqual(parsed[key], base[key], key)
+        question_base = parse_doubao_prompt(QUESTION_CARD)
+        for queued in (QUEUED_ROW_ONLINE, QUEUED_ROW_PAUSED):
+            parsed = parse_doubao_prompt(QUESTION_CARD + queued + "\n")
+            self.assertIsNotNone(parsed)
+            for key in ("signature", "title", "prompt", "options", "selected_index",
+                        "option_actions", "actions", "action_decisions", "nav_rows", "esc_action"):
+                self.assertEqual(parsed[key], question_base[key], key)
+
+    def test_the_exact_online_queued_screenshot_parses_the_card(self):
+        parsed = parse_doubao_prompt(CONFIRM_CARD_ONLINE_QUEUED)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["kind"], "approval_request")
+        self.assertEqual(parsed["options"], ["Allow once", "Reject", "Reject and stop"])
+        self.assertEqual(parsed["option_actions"], ["approve_once", "deny", "deny_feedback"])
+        self.assertEqual(parsed["selected_index"], 1)
+        self.assertEqual(parsed["esc_action"], "stop")
+        self.assertEqual(parsed["title"], "是否允许使用 pip 将 pydantic 安装到临时目录？")
+        self.assertNotIn("queued", parsed["prompt"].lower())
+        self.assertNotIn("queued", parsed["signature"])
+
+    def test_a_queued_prompt_quoting_a_card_footer_never_becomes_the_footer(self):
+        """The queue row is stripped as a whole, even when its prompt text quotes a footer."""
+        base = parse_doubao_prompt(CONFIRM_CARD_WIDE)
+        queued = [
+            "  2 queued · ↑↓ navigate | Enter / shortcut confirm | Esc stop · Ctrl+Q manage",
+            "  1 queued · Ctrl+S submit | Space/Enter select | ↑↓ move | Esc skip · Ctrl+Q manage",
+            "  1 queued · 按 Esc stop 取消，然后 Ctrl+Q manage…",
+        ]
+        for row in queued:
+            with self.subTest(row=row):
+                parsed = parse_doubao_prompt(CONFIRM_CARD_WIDE + row + "\n")
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed["kind"], "approval_request")
+                self.assertEqual(parsed["signature"], base["signature"])
+                self.assertEqual(parsed["options"], base["options"])
+                self.assertNotIn("queued", parsed["prompt"].lower())
+
+    def test_active_agent_block_below_the_footer_is_chrome(self):
+        """Every active-agent header/summary shape leaves the real footer and card intact."""
+        base_confirm = parse_doubao_prompt(CONFIRM_CARD_WIDE)
+        base_question = parse_doubao_prompt(QUESTION_CARD)
+        blocks = (
+            ACTIVE_AGENTS_ONE,
+            ACTIVE_AGENTS_ONE_WITH_SUMMARY,
+            ACTIVE_AGENTS_THREE,
+            ACTIVE_AGENTS_LOADING,
+            ACTIVE_AGENTS_FAILED,
+            ACTIVE_AGENTS_TRUNCATED,
+        )
+        for card, base, kind in ((CONFIRM_CARD_WIDE, base_confirm, "approval_request"),
+                                 (QUESTION_CARD, base_question, "question")):
+            for block in blocks:
+                with self.subTest(block=block):
+                    parsed = parse_doubao_prompt(card + block + "\n")
+                    self.assertIsNotNone(parsed)
+                    self.assertEqual(parsed["kind"], kind)
+                    self.assertEqual(parsed["signature"], base["signature"])
+                    self.assertEqual(parsed["options"], base["options"])
+                    self.assertEqual(parsed["selected_index"], base["selected_index"])
+
+    def test_queued_row_and_active_agent_block_together_are_chrome(self):
+        base = parse_doubao_prompt(CONFIRM_CARD_WIDE)
+        for block in (ACTIVE_AGENTS_ONE, ACTIVE_AGENTS_ONE_WITH_SUMMARY,
+                      ACTIVE_AGENTS_THREE, ACTIVE_AGENTS_LOADING, ACTIVE_AGENTS_FAILED):
+            for queued in (QUEUED_ROW_ONLINE, QUEUED_ROW_PAUSED):
+                # `marginTop: 1` on the agent block leaves one blank row under the queue row.
+                for gap in ("", "\n"):
+                    with self.subTest(block=block, queued=queued, gap=gap):
+                        parsed = parse_doubao_prompt(
+                            CONFIRM_CARD_WIDE + queued + "\n" + gap + block + "\n"
+                        )
+                        self.assertIsNotNone(parsed)
+                        self.assertEqual(parsed["signature"], base["signature"])
+                        self.assertEqual(parsed["selected_index"], base["selected_index"])
+                        self.assertEqual(parsed["command"], base["command"])
+
+    def test_wrapped_footer_below_status_chrome_still_joins(self):
+        for card, kind, esc in ((CONFIRM_CARD_WRAPPED_50, "approval_request", "stop"),
+                                (CONFIRM_CARD_WRAPPED_3, "approval_request", "stop"),
+                                (QUESTION_CARD_WRAPPED_50, "question", "skip")):
+            for chrome in (QUEUED_ROW_ONLINE + "\n", ACTIVE_AGENTS_ONE + "\n",
+                           QUEUED_ROW_ONLINE + "\n" + ACTIVE_AGENTS_THREE + "\n"):
+                with self.subTest(card=card.splitlines()[0], chrome=chrome):
+                    parsed = parse_doubao_prompt(card + chrome)
+                    self.assertIsNotNone(parsed)
+                    self.assertEqual(parsed["kind"], kind)
+                    self.assertEqual(parsed["esc_action"], esc)
+        three = parse_doubao_prompt(CONFIRM_CARD_WRAPPED_3 + QUEUED_ROW_ONLINE + "\n")
+        self.assertEqual(three["options"], ["Allow once", "Reject"])
+        self.assertNotIn("queued", three["prompt"].lower())
+
+    def test_status_chrome_never_changes_card_identity(self):
+        """The queue row appearing/disappearing must not look like a different approval."""
+        card = CONFIRM_CARD_WIDE
+        signatures = {
+            parse_doubao_prompt(card)["signature"],
+            parse_doubao_prompt(card + QUEUED_ROW_ONLINE + "\n")["signature"],
+            parse_doubao_prompt(card + QUEUED_ROW_PAUSED + "\n")["signature"],
+            parse_doubao_prompt(card + ACTIVE_AGENTS_THREE + "\n")["signature"],
+            parse_doubao_prompt(card + QUEUED_ROW_ONLINE + "\n\n" + ACTIVE_AGENTS_THREE + "\n")["signature"],
+        }
+        self.assertEqual(len(signatures), 1)
+        question = QUESTION_CARD
+        question_signatures = {
+            parse_doubao_prompt(question)["signature"],
+            parse_doubao_prompt(question + QUEUED_ROW_ONLINE + "\n")["signature"],
+            parse_doubao_prompt(question + QUEUED_ROW_PAUSED + "\n" + ACTIVE_AGENTS_ONE + "\n")["signature"],
+        }
+        self.assertEqual(len(question_signatures), 1)
+
+    def test_history_card_above_the_idle_composer_is_still_scrollback_with_status_chrome(self):
+        """A card the CLI already replaced with the composer is never the live prompt."""
+        idle = "❯  Ask Doubao to do anything\nAuto · high · E:\\work\n"
+        chrome_variants = (
+            QUEUED_ROW_ONLINE + "\n",
+            ACTIVE_AGENTS_ONE + "\n",
+            ACTIVE_AGENTS_THREE + "\n",
+            QUEUED_ROW_ONLINE + "\n\n" + ACTIVE_AGENTS_THREE + "\n",
+            QUEUED_ROW_PAUSED + "\n" + ACTIVE_AGENTS_LOADING + "\n",
+        )
+        for card in (CONFIRM_CARD_WIDE, QUESTION_CARD, CONFIRM_CARD_WRAPPED_3):
+            for chrome in chrome_variants:
+                with self.subTest(card=card.splitlines()[0], chrome=chrome):
+                    screen = card + idle + chrome
+                    self.assertIsNone(parse_doubao_prompt(screen))
+                    self.assertTrue(doubao_has_idle_composer(screen))
+        # A historical card that also scrolled above the composer, with the queue row below it.
+        self.assertIsNone(parse_doubao_prompt(CONFIRM_CARD_WIDE + idle + QUEUED_ROW_ONLINE + "\n"))
+
+    def test_a_card_quoted_in_an_answer_with_status_chrome_is_never_the_live_card(self):
+        quoted = (
+            "◆ The card looks like this:\n"
+            "\n"
+            "```text\n"
+            "──────────\n"
+            "\n"
+            "  Allow access to these directories?\n"
+            "❯ Allow once\n"
+            "  Reject\n"
+            "\n"
+            "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
+            "```\n"
+        )
+        for chrome in (QUEUED_ROW_ONLINE + "\n", ACTIVE_AGENTS_THREE + "\n",
+                       QUEUED_ROW_ONLINE + "\n\n" + ACTIVE_AGENTS_ONE + "\n"):
+            self.assertIsNone(parse_doubao_prompt(quoted + chrome))
+        # Prose with the card above the idle composer and the queue row at the bottom is still prose.
+        prose = (
+            "◆ 需要你确认时，CLI 会画出卡片：\n"
+            "  是否允许删除 X？\n"
+            "❯ Allow once\n"
+            "  Reject\n"
+            "  ↑↓ navigate | Enter / shortcut confirm | Esc stop\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work\n"
+        )
+        self.assertIsNone(parse_doubao_prompt(prose + QUEUED_ROW_ONLINE + "\n"))
+        self.assertIsNone(parse_doubao_prompt(prose + QUEUED_ROW_ONLINE + "\n\n" + ACTIVE_AGENTS_ONE + "\n"))
+
+    def test_idle_composer_and_busy_footer_stay_recognized_with_status_chrome(self):
+        idle = (
+            "◆ hi\n"
+            "\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work\n"
+            + QUEUED_ROW_ONLINE + "\n"
+            + ACTIVE_AGENTS_THREE + "\n"
+        )
+        self.assertTrue(doubao_has_idle_composer(idle))
+        busy = (
+            "◆ hi\n"
+            "\n"
+            "  Submitting, waiting for confirmation… | Esc skip\n"
+            + QUEUED_ROW_ONLINE + "\n\n"
+            + ACTIVE_AGENTS_ONE + "\n"
+        )
+        self.assertTrue(doubao_card_submitting(busy))
+        self.assertIsNone(parse_doubao_prompt(busy))
+        # Neither region is a card, and neither region fakes the idle composer on its own.
+        self.assertFalse(doubao_has_idle_composer(QUEUED_ROW_ONLINE + "\n" + ACTIVE_AGENTS_THREE + "\n"))
+
+    def test_status_chrome_rows_alone_are_never_a_card(self):
+        for screen in (
+            QUEUED_ROW_ONLINE,
+            QUEUED_ROW_PAUSED,
+            ACTIVE_AGENTS_ONE,
+            ACTIVE_AGENTS_THREE,
+            ACTIVE_AGENTS_LOADING,
+            ACTIVE_AGENTS_FAILED,
+            QUEUED_ROW_ONLINE + "\n\n" + ACTIVE_AGENTS_THREE,
+        ):
+            with self.subTest(screen=screen):
+                self.assertIsNone(parse_doubao_prompt(screen + "\n"))
+
+    def test_organizer_agent_glyph_in_active_agents_block_does_not_mask_live_ui(self):
+        """Doubao draws organizer sub-agents with `◆`; that chrome row is not an assistant turn."""
+        organizer_block = (
+            "1 active agent · Ctrl+T view agents\n"
+            "◆ planner · Running · checking files\n"
+        )
+        base = parse_doubao_prompt(CONFIRM_CARD_WIDE)
+        self.assertIsNotNone(base)
+        parsed = parse_doubao_prompt(CONFIRM_CARD_WIDE + "\n" + organizer_block)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["signature"], base["signature"])
+        parsed_with_queue = parse_doubao_prompt(
+            CONFIRM_CARD_WIDE + QUEUED_ROW_ONLINE + "\n\n" + organizer_block
+        )
+        self.assertIsNotNone(parsed_with_queue)
+        self.assertEqual(parsed_with_queue["signature"], base["signature"])
+
+        idle = (
+            "◆ hi\n\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work\n\n"
+            + organizer_block
+        )
+        self.assertTrue(doubao_has_idle_composer(idle))
+        busy = (
+            "◆ hi\n\n"
+            "  Submitting, waiting for confirmation… | Esc stop\n\n"
+            + organizer_block
+        )
+        self.assertTrue(doubao_card_submitting(busy))
+        self.assertFalse(
+            doubao_screen_reply_after_user_prompt(
+                ("▍ run the tests\n\n" + organizer_block).splitlines()
+            )
+        )
+
+    def test_non_chrome_load_failed_and_queued_prose_are_not_stripped(self):
+        """Other UI errors (skills picker) or prose containing `queued` fail closed."""
+        self.assertIsNone(
+            parse_doubao_prompt(
+                CONFIRM_CARD_WIDE + "  load_failed: 无法加载技能，请使用 /skills 重试。\n"
+            )
+        )
+        self.assertIsNone(
+            parse_doubao_prompt(CONFIRM_CARD_WIDE + "  1 queued item failed\n")
+        )
 
     def test_a_card_quoted_in_a_code_fence_is_never_the_live_card(self):
         quoted = (

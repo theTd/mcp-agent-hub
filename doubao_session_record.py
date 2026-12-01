@@ -127,6 +127,17 @@ _DOUBAO_NEGATION_TOKENS = (
 )
 # Ink wraps the card footer at narrow widths: at most this many trailing rows are one footer.
 _DOUBAO_FOOTER_MAX_LINES = 3
+# Below the live card (or the idle composer) Doubao 2.37.2 draws two persistent status regions: a
+# single queued-message row, then an active-agent block (`marginTop: 1`) of a header plus at most
+# three contiguous summary rows. Both wrap `truncate-end`, so a narrow terminal cuts their tail
+# (`Ctrl+Q manage` becomes `…`, `Ctrl+T view agents` may be clipped); only the prefix is reliable.
+_DOUBAO_QUEUED_ROW_RE = re.compile(
+    r"^\s*(?:Queue paused\s*·\s*)?\d+\s+queued(?:\s*·|\s*…|$)", re.IGNORECASE
+)
+_DOUBAO_AGENTS_HEAD_RE = re.compile(
+    r"^\s*(?:\d+\s+active\s+agents?|Loading agents(?:…|\.\.\.)|load_failed:\s*无法加载子\s*Agent\s*列表)(?:\s*·|\s*…|$)",
+    re.IGNORECASE,
+)
 _CURSOR_GLYPHS = ("❯", "›")
 # One rendered card row: an optional Ink cursor, then nothing else this parser owns.
 _CURSOR_PREFIX_RE = re.compile(r"^(?P<cursor>[❯›>])[ ]?(?P<rest>.*)$")
@@ -1110,14 +1121,102 @@ def _doubao_footer_kind(text: str) -> str:
     return ""
 
 
+def _doubao_card_owned_row(text: str) -> bool:
+    """A row a live card (or the idle composer / busy footer) owns, never part of status chrome."""
+    text = str(text or "").strip()
+    return (
+        not text
+        or bool(_RULE_ROW_RE.match(text))
+        or text[:1] in _CURSOR_GLYPHS
+        or bool(_RADIO_MARK_RE.match(text))
+        or bool(_CHECKBOX_MARK_RE.match(text))
+        or _doubao_confirm_row(text) is not None
+        or _doubao_action_decision(text) is not None
+        or DOUBAO_COMPOSER_PLACEHOLDER in text
+        or bool(_doubao_footer_kind(text))
+        or DOUBAO_SUBMITTING_TEXT.lower() in text.lower()
+    )
+
+
+def _doubao_trailing_agents_block_start(lines: List[str], indexes: List[int]) -> Optional[int]:
+    """Index in `indexes` where a trailing active-agent status block begins, or None."""
+    end = len(indexes) - 1
+    for start in range(max(0, end - 3), end + 1):
+        block = indexes[start:end + 1]
+        if not _DOUBAO_AGENTS_HEAD_RE.match(lines[block[0]].strip()):
+            continue
+        if any(block[pos + 1] - block[pos] != 1 for pos in range(len(block) - 1)):
+            continue
+        if any(_doubao_card_owned_row(lines[i]) for i in block):
+            continue
+        return start
+    return None
+
+
+def _doubao_without_trailing_agents_block(lines: List[str]) -> List[str]:
+    """Drop the bottom `k.FU` active-agent block before scanning for `◆` assistant blocks.
+
+    Doubao 2.37.2 renders an organizer sub-agent row prefixed with `◆` (`ASSISTANT_GLYPH`)
+    directly below the `N active agent(s) · Ctrl+T view agents` header. Leaving it in `lines`
+    makes `_assistant_block_mask()` treat that chrome row as the newest assistant message,
+    hiding the live card, idle composer, or submitting footer above it — and makes
+    `doubao_screen_reply_after_user_prompt()` mistake it for a real assistant reply.
+    """
+    indexes = [i for i, row in enumerate(lines) if row.strip()]
+    start = _doubao_trailing_agents_block_start(lines, indexes)
+    if start is None:
+        return lines
+    head_line = indexes[start]
+    in_fence = False
+    for row in lines[:head_line]:
+        if _FENCE_RE.match(row):
+            in_fence = not in_fence
+    if in_fence:
+        return lines
+    return lines[:head_line]
+
+
+def _doubao_trim_status_chrome(lines: List[str], active: List[int]) -> List[int]:
+    """`active` without the status chrome Doubao draws below the live card / idle composer.
+
+    Verified against `doubao` 2.37.2 (`entry-cli-router/main.js`): the `conversation` container
+    renders, AFTER the card (or the input box), a queued-message row
+
+        {Queue paused · }{N} queued · {oldest prompt} · Ctrl+Q manage
+
+    and, directly below it (`marginTop: 1`), an active-agent block: a header (`N active agent(s)
+    · Ctrl+T view agents`, `Loading agents… · Ctrl+T view agents`, `load_failed: 无法加载子 Agent
+    列表 · Ctrl+T view agents`) followed by 0–2 summary rows and, for more than two agents,
+    `… {n - 2} more` — no blank rows inside the block, at most three rows under the header. Both
+    regions are drawn with `truncate-end`, so a narrow terminal leaves only their prefix intact.
+
+    `_doubao_footer()` reads the BOTTOM of the region: left in place, either region would be taken
+    for the card's footer, hide the real one and make `parse_doubao_prompt()` return None while the
+    CLI is still waiting for an answer. The block is anchored by its header and rejected when any
+    row inside it belongs to a real card (footer, rule, cursor, option or action row), so a real
+    footer is never swallowed.
+    """
+    indexes = [i for i in active if lines[i].strip()]
+    end = len(indexes) - 1
+    # The active-agent block is the lowest region; the queued row, when present, sits above it.
+    agents_start = _doubao_trailing_agents_block_start(lines, indexes)
+    if agents_start is not None:
+        end = agents_start - 1
+    if end >= 0 and _DOUBAO_QUEUED_ROW_RE.match(lines[indexes[end]].strip()):
+        end -= 1
+    return indexes[:end + 1]
+
+
 def _doubao_footer(lines: List[str], active: List[int]) -> Tuple[Optional[int], str]:
     """`(first row of the footer, joined footer text)` for the bottom of the active region.
 
     Ink wraps the footer at narrow widths (`↑↓ navigate | Enter / shortcut confirm` /
     `| Esc stop`), so the last 1..3 contiguous non-empty rows are joined; a blank row, a card row,
     a rule, the idle composer or a row that is already a whole footer above them ends the footer.
+    The CLI's own queued-message and active-agent regions below the card are stripped first
+    (`_doubao_trim_status_chrome`), so they are never mistaken for the footer.
     """
-    indexes = [i for i in active if lines[i].strip()]
+    indexes = _doubao_trim_status_chrome(lines, active)
     if not indexes:
         return None, ""
     end = len(indexes) - 1
@@ -1144,9 +1243,10 @@ def _doubao_footer(lines: List[str], active: List[int]) -> Tuple[Optional[int], 
 
 def _doubao_active_lines(lines: List[str]) -> List[int]:
     """Rows below the newest `◆`/`▍` block: the region the CLI draws its live UI in."""
-    mask = _assistant_block_mask(lines)
-    last_content = max((i for i in range(len(lines)) if mask[i]), default=-1)
-    return [i for i in range(last_content + 1, len(lines)) if not mask[i]]
+    trimmed = _doubao_without_trailing_agents_block(lines)
+    mask = _assistant_block_mask(trimmed)
+    last_content = max((i for i in range(len(trimmed)) if mask[i]), default=-1)
+    return [i for i in range(last_content + 1, len(trimmed)) if not mask[i]]
 
 
 def doubao_card_submitting(screen_text: str) -> bool:
@@ -1258,14 +1358,19 @@ def parse_doubao_prompt(screen_text: str) -> Optional[Dict[str, Any]]:
     The footer must be the bottom row of the active region (below the last `◆`/`▍` block): a card
     that scrolled above the idle composer, a half-drawn frame, assistant prose quoting a card and
     the numbered `/permissions` menu all fail that anchor and return None. A footer Ink wrapped
-    over 2–3 rows at a narrow width is joined before it is matched.
+    over 2–3 rows at a narrow width is joined before it is matched, and the CLI's queued-message /
+    active-agent rows BELOW the card are treated as chrome, never as the footer.
     """
     if not str(screen_text or "").strip():
         return None
-    lines = [line.rstrip() for line in str(screen_text).splitlines()]
+    lines = _doubao_without_trailing_agents_block(
+        [line.rstrip() for line in str(screen_text).splitlines()]
+    )
     mask = _assistant_block_mask(lines)
     last_content = max((i for i in range(len(lines)) if mask[i]), default=-1)
-    active = [i for i in range(last_content + 1, len(lines)) if not mask[i]]
+    active = _doubao_trim_status_chrome(
+        lines, [i for i in range(last_content + 1, len(lines)) if not mask[i]]
+    )
     if not active:
         return None
     footer_line, footer = _doubao_footer(lines, active)
@@ -1288,7 +1393,7 @@ def parse_doubao_prompt(screen_text: str) -> Optional[Dict[str, Any]]:
 
 def doubao_screen_reply_after_user_prompt(lines: Any) -> bool:
     """True when the screen's newest `◆` block was drawn below its newest `▍` user prompt."""
-    rows = _screen_lines(lines)
+    rows = _doubao_without_trailing_agents_block(_screen_lines(lines))
     last_user = -1
     last_assistant = -1
     for index, row in enumerate(rows):
