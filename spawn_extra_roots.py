@@ -8,6 +8,8 @@ worker a drive root, the user's home, system or credential folders, or the hub's
 import os
 from typing import Any, Iterable, List, Optional
 
+from windows_paths import canonical_windows_path
+
 EXTRA_ROOT_ENGINES = ("claude", "codex", "omp", "kimi", "agy")
 EXTRA_ROOTS_MAX = 8
 # Credential and engine-config folders directly under the user's home: never a root, nor inside one.
@@ -73,7 +75,9 @@ def normalize_extra_roots(value: Any, *, forbidden: Iterable[str] = (), home: Op
     Each entry must be an absolute path to an existing folder that is not reached through a link or
     junction, and is none of: a drive or share root, the user's home or a folder holding it, a folder
     inside HOME_PRIVATE_FOLDERS, a system or application folder (inside it or holding it), or a
-    `forbidden` folder (the hub's data folder), inside it or holding it.
+    `forbidden` folder (the hub's data folder), inside it or holding it. The drive letter is
+    spelled the way the engines spell it (see `windows_paths`), so the `--add-dir` value and agy's
+    own tool path name one folder rather than two.
     """
     if value is None:
         return []
@@ -89,7 +93,7 @@ def normalize_extra_roots(value: Any, *, forbidden: Iterable[str] = (), home: Op
         text = raw.strip()
         if not text or "\x00" in text or not os.path.isabs(text):
             raise ValueError(f"extra_roots entry {raw!r} is not an absolute path")
-        path = os.path.abspath(text)
+        path = canonical_windows_path(os.path.abspath(text))
         if not os.path.isdir(path):
             raise ValueError(f"extra_roots entry {path} is not an existing folder")
         if _norm(os.path.realpath(path)) != _norm(path):

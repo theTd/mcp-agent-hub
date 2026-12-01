@@ -17,6 +17,7 @@ from session_manager import AgentSession, HubSessionManager, ScreenRead, omp_app
 import test_session_approvals as approval_fixtures
 import test_doubao_integration as doubao_fixtures
 from wait_inbox import WAKE_EVENT_TYPES
+from test_windows_drive_paths import lowercase_drive
 
 
 CODEX_COMMAND_PANEL = """Would you like to run the following command?
@@ -176,6 +177,49 @@ class IntegrationCase(unittest.IsolatedAsyncioTestCase):
         )
         session._agy_response_tools = [{"tool_name": "run_command", "command": "rm agy.txt",
                                         "args": {"CommandLine": "rm agy.txt"}}]
+        return await self.hub.poll_tui_screen_interactions_once(session)
+
+    # The live `outside workspace` edit prompt (int-16471d59): a boxed diff headed by `Pending edit`
+    # and the file's diff stats, then the question and agy's own option rows.
+    AGY_EDIT_OPTIONS = ("1. Yes, accept this change",
+                        "2. Yes, and always allow non-workspace access",
+                        "3. No, reject this change")
+
+    def agy_edit_screen(self, path, *, reason="outside workspace", header="Accept this file edit?",
+                        options=None):
+        return "\n".join((
+            "╭──────────────────────────────────────────────────────────────────────╮",
+            "│ Pending edit                                                         │",
+            f"│ {path}  +2 -1",
+            "│  @@ -12,7 +12,7 @@",
+            "│  12  uniform sampler2D uDepth;",
+            "│  13 -  float light = computeLight(uv);",
+            "│  13 +  float light = computeLight(uv, normal);",
+            "╰──────────────────────────────────────────────────────────────────────╯",
+            f"Reason: {reason}",
+            header,
+            *(options or self.AGY_EDIT_OPTIONS),
+            "esc to cancel",
+        ))
+
+    async def agy_edit(self, session, target=None, *, path_spelling=None, reason="outside workspace",
+                       header="Accept this file edit?", record=True):
+        """Draw the edit prompt for `target` and open the `edit_file` call that asks for it."""
+        target = Path(target) if target is not None else self.work / "src" / "cvt_light.fsh"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.write_text("void main() {}\n", encoding="utf-8")
+        self.screen[session.session_id] = self.agy_edit_screen(
+            path_spelling or str(target).replace("\\", "/"), reason=reason, header=header)
+        if record:
+            session._agy_response_tools = [{
+                "tool_name": "default_api:edit_file", "command": str(target),
+                "args": {"Path": str(target), "StartLine": 12, "EndLine": 14,
+                         "toolSummary": "Change the light term"},
+                "call_id": "call-edit-1",
+            }]
+        else:
+            session._agy_response_tools = []
         return await self.hub.poll_tui_screen_interactions_once(session)
 
     async def doubao(self, session):
@@ -747,6 +791,94 @@ class IntegrationTests(IntegrationCase):
         self.assertIn("Command: rm agy.txt", inter2["prompt"])
         self.assertIn("BypassSandbox: true", inter2["prompt"])
         self.assertEqual(self.inputs(sess2), [])
+
+    async def test_agy_edit_inside_the_workspace_is_approved_without_a_model(self):
+        # int-16471d59: agy spells the tool path `E:/…` and compared it with a workspace root it was
+        # handed as `e:\…`, so every edit inside the worktree asked `outside workspace`.
+        sess = self.make_session("agy")
+        inter = await self.agy_edit(sess)
+        self.assertEqual(inter["waiting_on"], "reviewer")
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(self.backend.calls, 0)
+        review = (await self.hub.db.list_approval_reviews(sess.session_id))[0]
+        self.assertEqual((review["decision"], review["reason_code"], review["actor"]),
+                         ("approve_once", "approved", "approval_reviewer"))
+        # The digit is sent; the prompt stays until the screen redraws without it, as for a command.
+        self.assertEqual(review["executed_state"], "sent")
+
+    async def test_agy_edit_spelling_the_cwd_lower_case_still_matches(self):
+        sess = self.make_session("agy", sid="agy-legacy-cwd")
+        # A row (or a caller) that spelled the drive lower-case before the launch canonicalised it.
+        sess.cwd = lowercase_drive(str(self.work))
+        target = self.work / "src" / "cvt_light.fsh"
+        inter = await self.agy_edit(sess, target, path_spelling=str(target).replace("\\", "/").upper())
+        self.assertEqual(inter["waiting_on"], "reviewer")
+        self.assertEqual(inter["metadata"]["target_path"], str(target))
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(self.backend.calls, 0)
+
+    async def test_agy_edit_outside_the_workspace_stays_with_the_parent(self):
+        sess = self.make_session("agy", sid="agy-outside")
+        outside = self.root / "elsewhere" / "cvt_light.fsh"
+        inter = await self.agy_edit(sess, outside)
+        await self.finish(sess)
+        self.assertEqual(inter["waiting_on"], "parent")
+        self.assertEqual(inter["review"]["reason_code"], "path_boundary")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertEqual(self.backend.calls, 0)
+
+    async def test_agy_edit_of_a_folder_sharing_the_cwd_prefix_is_outside(self):
+        sess = self.make_session("agy", sid="agy-prefix")
+        sibling = self.root / (self.work.name + "-other") / "cvt_light.fsh"
+        inter = await self.agy_edit(sess, sibling)
+        await self.finish(sess)
+        self.assertEqual(inter["review"]["reason_code"], "path_boundary")
+        self.assertEqual(self.inputs(sess), [])
+
+    async def test_agy_edit_with_no_record_shows_the_path_and_sends_no_key(self):
+        sess = self.make_session("agy", sid="agy-no-record")
+        inter = await self.agy_edit(sess, record=False)
+        await self.finish(sess)
+        self.assertEqual(inter["waiting_on"], "parent")
+        self.assertEqual(inter["review"]["reason_code"], "insufficient_evidence")
+        # The prompt's own section named the file, so the parent sees which one it is.
+        self.assertIn(f"Path: {str(self.work / 'src' / 'cvt_light.fsh').replace(chr(92), '/')}",
+                      inter["prompt"])
+        self.assertEqual(self.inputs(sess), [])
+
+    async def test_agy_edit_whose_screen_changed_sends_no_key(self):
+        sess = self.make_session("agy", sid="agy-screen-changed")
+        with patch.object(self.hub.review_host, "review_stable_screen", AsyncMock(return_value=False)):
+            inter = await self.agy_edit(sess)
+            await self.finish(sess)
+        self.assertEqual(inter["review"]["reason_code"], "screen_changed")
+        self.assertEqual(self.inputs(sess), [])
+
+    async def test_agy_edit_whose_screen_names_another_file_is_ambiguous(self):
+        sess = self.make_session("agy", sid="agy-other-file")
+        other = self.work / "src" / "other.fsh"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("void main() {}\n", encoding="utf-8")
+        inter = await self.agy_edit(sess, path_spelling=str(other).replace("\\", "/"))
+        await self.finish(sess)
+        # The prompt names a file no open call owns: it is never taken as the single call's answer.
+        self.assertEqual(inter["waiting_on"], "parent")
+        self.assertEqual(inter["review"]["reason_code"], "insufficient_evidence")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertEqual(self.backend.calls, 0)
+
+    async def test_agy_file_read_and_another_reason_keep_the_parent(self):
+        for index, (reason, header) in enumerate((("requires confirmation", "Accept this file edit?"),
+                                                  ("outside workspace", "Allow access to this file?"))):
+            with self.subTest(reason=reason, header=header):
+                sess = self.make_session("agy", f"agy-keep-{index}")
+                inter = await self.agy_edit(sess, reason=reason, header=header)
+                await self.finish(sess)
+                self.assertEqual(inter["waiting_on"], "parent")
+                self.assertEqual(self.inputs(sess), [])
+                self.assertEqual(self.backend.calls, 0)
 
     async def test_start_abandons_incomplete_reviews(self):
         for state in ("queued", "reviewing", "approving"):

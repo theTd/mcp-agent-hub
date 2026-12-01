@@ -170,6 +170,26 @@ class PrefixMatchTests(unittest.TestCase):
 
 
 AGY_BOX = "────────────────────────────────────────"
+# The live `outside workspace` prompt (int-16471d59): agy heads its diff with a bare label, names
+# the file with its diff stats on the next row, and asks again below the box.
+AGY_PENDING_EDIT = "\n".join((
+    "╭────────────────────────────────────────────────────────────────────────╮",
+    "│ Pending edit                                                           │",
+    "│ E:/work/shaders/glsl/cvt_light.fsh  +2 -1",
+    "│  @@ -12,7 +12,7 @@",
+    "│  12  uniform sampler2D uDepth;",
+    "│  13 -  float light = computeLight(uv);",
+    "│  13 +  float light = computeLight(uv, normal);",
+    "│  14  gl_FragColor = vec4(light);",
+    "╰────────────────────────────────────────────────────────────────────────╯",
+    "Reason: outside workspace",
+    "Accept this file edit?",
+    "1. Yes, accept this change",
+    "2. Yes, and always allow non-workspace access",
+    "3. No, reject this change",
+    "esc to cancel",
+))
+AGY_PENDING_FILE = "E:/work/shaders/glsl/cvt_light.fsh"
 
 
 class AgyPromptParseTests(unittest.TestCase):
@@ -296,6 +316,91 @@ class AgyPromptParseTests(unittest.TestCase):
         # At most eight rows, joined into one line, nearest the question first.
         self.assertEqual(parsed["command"], " ".join(f"Diff row {i}" for i in range(4, 12)))
 
+    def test_a_pending_edit_prompt_names_its_file_from_the_diff_head(self):
+        # int-16471d59: the heading names no file, the row under it does, and the diff between it
+        # and the question pushes both out of the bounded subject block.
+        parsed = parse_agy_approval_prompt(AGY_PENDING_EDIT)
+        self.assertEqual(parsed["header"], "Accept this file edit?")
+        self.assertEqual(parsed["reason"], "outside workspace")
+        self.assertEqual(parsed["prompt_kind"], "file_edit")
+        self.assertEqual(parsed["path"], AGY_PENDING_FILE)
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "persist", "deny"])
+
+    def test_a_pending_creation_prompt_names_the_file_it_would_create(self):
+        screen = "\n".join((
+            "Pending creation",
+            "E:/work/notes/new.md  +12",
+            "Reason: outside workspace",
+            "Allow creation of this file?",
+            "1. Yes, create this file",
+            "2. Yes, and always allow creating files in this conversation",
+            "3. No, deny",
+            "esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["prompt_kind"], "file_create")
+        self.assertEqual(parsed["path"], "E:/work/notes/new.md")
+
+    def test_a_diff_body_row_never_becomes_the_path(self):
+        # A context row in a shader diff starts with `//`; it is a comment, not an absolute path.
+        screen = "\n".join((
+            "Pending edit",
+            "  // light accumulation",
+            "  // global uniform",
+            "Accept this file edit?",
+            "1. Yes, accept this change",
+            "2. No, reject this change",
+            "esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["prompt_kind"], "file_edit")
+        self.assertEqual(parsed["path"], "")
+
+    def test_a_newer_action_row_beats_an_older_pending_edit_in_scrollback(self):
+        screen = "\n".join((
+            "Pending edit",
+            "E:/work/old.fsh  +1 -1",
+            "Completed edit.",
+            "Read: E:/work/new.txt",
+            "Reason: outside workspace",
+            "Allow access to this file?",
+            "1. Yes, allow once",
+            "2. No, deny",
+            "esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["prompt_kind"], "file_access")
+        self.assertEqual(parsed["path"], "E:/work/new.txt")
+
+    def test_a_numbered_list_in_the_output_is_not_a_permission_prompt(self):
+        # int-97539512's other half: a worker streamed a numbered list while agy sat idle, and its
+        # `No …` row plus the TUI's status hint made it look like an approval prompt.
+        for screen in (
+            "\n".join(("Plan:", "1. Read the shader", "2. No changes needed", "3. Done",
+                       "esc to cancel")),
+            "\n".join(("1. Fix the light term", "2. Rerun the render", "esc to cancel")),
+            "\n".join(("Would this work?", "1. Check the shader", "2. No changes needed",
+                       "esc to cancel")),
+            "\n".join(("Which module?", "Question 1/2", "1. Yes", "2. No", "esc to cancel")),
+        ):
+            with self.subTest(screen=screen.splitlines()[:2]):
+                self.assertIsNone(parse_agy_approval_prompt(screen))
+
+    def test_a_prompt_whose_question_row_is_unknown_is_still_read(self):
+        # Never under-report a real prompt: a question this code does not know, with agy's hint and
+        # Yes/No rows under a row ending in `?`, is still one.
+        screen = "\n".join((
+            AGY_BOX,
+            "  Delete the build directory?",
+            "  1. Yes, delete it",
+            "  2. No, keep it",
+            "  esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["header"], "Delete the build directory?")
+        self.assertEqual([o["action"] for o in parsed["options"]], ["approve_once", "deny"])
+
 
 class AgyTranscriptMatchTests(unittest.TestCase):
     """The record behind agy's non-command prompts, and what a finished call leaves open."""
@@ -331,6 +436,21 @@ class AgyTranscriptMatchTests(unittest.TestCase):
             "+  new line",
         ))
         self.assertIs(agy_transcript_tool_call("Accept this file edit", subject, [edit, read]), edit)
+
+    def test_the_screen_path_matches_a_call_the_bounded_block_no_longer_names(self):
+        # int-16471d59: the path row sits above the diff, so the prompt's bounded subject block is
+        # only diff rows. The path the prompt itself named is what ties it to the record.
+        first = self.call("edit_file", call_id="e1", **{"Path": r"E:\work\a.fsh"})
+        second = self.call("edit_file", call_id="e2", **{"Path": r"E:\work\b.fsh"})
+        block = " ".join(("uniform sampler2D uDepth;", "-  float light = f(uv);",
+                          "+  float light = f(uv, n);"))
+        self.assertIs(agy_transcript_tool_call(
+            "Accept this file edit?", block, [first, second], r"E:/WORK/a.fsh"
+        ), first)
+        # A path no open call owns is never taken as the single open call's answer.
+        self.assertIsNone(agy_transcript_tool_call(
+            "Accept this file edit?", block, [first, second], r"E:/work/c.fsh"
+        ))
 
     def test_an_unreadable_subject_falls_back_to_a_single_file_call(self):
         read = self.call("read_file", **{"Path": r"C:\work\a.txt"})
@@ -806,6 +926,58 @@ class AgyApprovalDetailTests(HubCase):
         self.assertEqual(interaction["metadata"]["target_path"], self.FILE)
         self.assertEqual(interaction["title"], "AGY Permission: edit_file")
         self.assertIn(f"Path: {self.FILE} (lines 12-12)", interaction["prompt"])
+
+    def pending_edit(self, path=r"E:/work/shaders/glsl/cvt_light.fsh"):
+        return {
+            "header": "Accept this file edit?",
+            "reason": "outside workspace",
+            "command": "",                      # the framed diff leaves no bounded subject block
+            "prompt_kind": "file_edit",
+            "path": path,
+            "options": [{"key": "1", "label": "Yes, accept this change", "action": "approve_once"},
+                        {"key": "2", "label": "Yes, and always allow non-workspace access",
+                         "action": "persist"},
+                        {"key": "3", "label": "No, reject this change", "action": "deny"}],
+        }
+
+    async def test_a_pending_edit_shows_its_path_even_before_the_record_lands(self):
+        sess = self.session("agy")
+        interaction = await self.hub._register_agy_screen_approval(sess, self.pending_edit(), "screen")
+        meta = interaction["metadata"]
+        self.assertIsNone(meta["tool"])
+        self.assertIsNone(meta["call_id"])
+        self.assertEqual(meta["approval_reason"], "outside workspace")
+        self.assertEqual(meta["approval_prompt_kind"], "file_edit")
+        self.assertEqual(meta["screen_path"], r"E:/work/shaders/glsl/cvt_light.fsh")
+        self.assertEqual(meta["target_path"], r"E:/work/shaders/glsl/cvt_light.fsh")
+        self.assertEqual(interaction["title"], "AGY Permission: file edit")
+        self.assertEqual(interaction["options"], ["Yes, accept this change", "No, reject this change"])
+        self.assertEqual(interaction["prompt"].splitlines(), [
+            "Path: E:/work/shaders/glsl/cvt_light.fsh",
+            "Reason: outside workspace",
+            "Accept this file edit?",
+        ])
+        # The reviewer is never handed an empty subject for a prompt that named a file.
+        self.assertEqual(meta["command"], r"E:/work/shaders/glsl/cvt_light.fsh")
+        self.assertFalse(meta["command_truncated"])
+
+    async def test_a_pending_edit_carries_the_record_and_the_screen_spelling(self):
+        sess = self.session("agy")
+        sess._agy_response_tools = [{
+            "tool_name": "default_api:edit_file", "command": r"e:\work\shaders\glsl\cvt_light.fsh",
+            "args": {"Path": r"e:\work\shaders\glsl\cvt_light.fsh", "StartLine": 12, "EndLine": 14,
+                     "toolSummary": "Change the light term"},
+            "call_id": "call-edit",
+        }]
+        interaction = await self.hub._register_agy_screen_approval(sess, self.pending_edit(), "screen")
+        meta = interaction["metadata"]
+        self.assertEqual(meta["tool"], "default_api:edit_file")
+        self.assertEqual(meta["call_id"], "call-edit")
+        self.assertEqual(meta["target_path"], r"e:\work\shaders\glsl\cvt_light.fsh")
+        self.assertEqual(meta["tool_summary"], "Change the light term")
+        self.assertEqual(interaction["title"], "AGY Permission: edit_file")
+        self.assertTrue(interaction["prompt"].startswith("Tool: edit_file — Change the light term\n"
+                                                         "Path: e:\\work\\shaders\\glsl\\cvt_light.fsh"))
 
     async def test_an_mcp_prompt_carries_the_server_tool_and_its_arguments(self):
         sess = self.session("agy")
