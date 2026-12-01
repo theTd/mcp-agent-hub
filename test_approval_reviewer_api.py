@@ -10,7 +10,7 @@ import httpx
 from approval_reviewer_backend import ReviewerBackend
 from approval_reviewer_config import serialize_config
 import test_approval_reviewer_integration as fixtures
-from session_manager import HubSessionManager
+from session_manager import AgentSession, HubSessionManager
 
 
 class ReviewerApiTests(fixtures.IntegrationCase):
@@ -191,6 +191,60 @@ class ReviewerApiTests(fixtures.IntegrationCase):
         self.assertEqual(self.inputs(), [])
         self.assertEqual(interaction["waiting_on"], "parent")
         self.assertEqual(len(self.approvals()), approvals_before + 1)
+
+    async def test_default_enabled_survives_get_put_and_key_only_saves(self):
+        saved = await self.update({**self.config_payload(), "default_enabled": True, "api_key": self.key})
+        self.assertIs(saved["config"]["default_enabled"], True)
+        stored = json.loads(self.hub.profiles_path.read_text(encoding="utf-8"))["approval_reviewer"]
+        self.assertIs(stored["default_enabled"], True)
+        response = await self.client.get(self.endpoint)
+        self.assertEqual(response.status_code, 200)
+        self.assertIs(response.json()["config"]["default_enabled"], True)
+
+        # A key-only save rebuilds the document from the current configuration, so the flag stays.
+        cleared = await self.update({"clear_saved_key": True})
+        self.assertIs(cleared["config"]["default_enabled"], True)
+        self.assertFalse(cleared["secret_status"]["has_saved_key"])
+        stored = json.loads(self.hub.profiles_path.read_text(encoding="utf-8"))["approval_reviewer"]
+        self.assertIs(stored["default_enabled"], True)
+
+        before = self.hub.profiles_path.read_bytes()
+        for value in (0, 1, "true", None, []):
+            with self.subTest(value=value):
+                await self.update({**self.config_payload(), "default_enabled": value}, 400)
+                self.assertEqual(self.hub.profiles_path.read_bytes(), before)
+
+    async def test_default_enabled_reaches_console_preview_and_mcp_spawns(self):
+        await self.update({**self.config_payload(), "default_enabled": True, "api_key": self.key})
+        preview = await self.client.post("/api/launch-preview", json={"profile_id": "omp"})
+        body = preview.json()
+        self.assertTrue(body["ok"], preview.text)
+        self.assertIs(body["approval_reviewer"]["enabled"], True)
+        optout = await self.client.post("/api/launch-preview", json={
+            "profile_id": "omp", "approval_reviewer": {"enabled": False},
+        })
+        self.assertIs(optout.json()["approval_reviewer"]["enabled"], False)
+
+        with patch.object(AgentSession, "start_pty"), patch.object(self.hub, "_schedule", lambda coro: coro.close()):
+            response = await self.client.post("/api/sessions", json={"profile_id": "kimi"})
+            self.assertEqual(response.status_code, 200, response.text)
+            session = self.hub.sessions[response.json()["session"]["session_id"]]
+            self.assertIs(session.profile_snapshot["approval_reviewer"]["enabled"], True)
+
+            # An engine the reviewer does not support stays closed and the launch still succeeds.
+            response = await self.client.post("/api/sessions", json={"profile_id": "pwsh"})
+            self.assertEqual(response.status_code, 200, response.text)
+            session = self.hub.sessions[response.json()["session"]["session_id"]]
+            self.assertIs(session.profile_snapshot["approval_reviewer"]["enabled"], False)
+
+            async with Client(self.server.mcp) as mcp:
+                result = await mcp.call_tool("spawn_subagent", {
+                    "agent_type": "kimi", "leaf_worker": True, "task": "fixture default opt-in",
+                })
+            data = result.data if result.data is not None else json.loads(result.content[0].text)
+            spawned = self.hub.sessions[data["session_id"]]
+            self.assertIs(spawned.profile_snapshot["approval_reviewer"]["enabled"], True)
+            self.assertFalse(result.is_error)
 
     async def test_actual_state_and_reasons(self):
         cfg = self.config_payload()

@@ -17,6 +17,9 @@ let previewSeq = 0;
 let previewTimer = 0;
 let currentLevel = '';
 let reviewerInfo = null;
+// True once the person ticked or unticked the box themselves: their choice outranks the global
+// default for the rest of this form until the form is reset (profile switch, reviewer change, launch).
+let reviewerOptInTouched = false;
 const REVIEWER_ENGINES = new Set(['omp', 'agy', 'doubao', 'claude', 'codex', 'kimi']);
 
 export function initSessionLauncher() {
@@ -51,7 +54,11 @@ export function initSessionLauncher() {
     renderReviewerField();
     schedulePreview();
   });
-  $('#reviewerOptIn').addEventListener('change', syncReviewerDetails);
+  $('#reviewerOptIn').addEventListener('change', () => {
+    reviewerOptInTouched = true;
+    syncReviewerDetails();
+    schedulePreview();
+  });
   $('#extraArgsInput').addEventListener('input', schedulePreview);
   $('#mcpServersInput').addEventListener('input', schedulePreview);
   $('#disabledMcpInput').addEventListener('input', schedulePreview);
@@ -73,7 +80,9 @@ export function initSessionLauncher() {
   });
   on('reviewer:changed', (payload) => {
     reviewerInfo = payload;
+    applyReviewerDefault();
     renderReviewerField();
+    schedulePreview();
   });
   on('hub:connection', (ok) => {
     syncLaunchButton();
@@ -142,10 +151,11 @@ function renderProfileDetails({ reset }) {
   $('#approvalField').hidden = !['codex', 'omp', 'kimi', 'claude', 'agy', 'doubao'].includes(p.engine);
   if (reset || $('#approvalField').hidden) $('#approvalSelect').value = '';
   if (reset) {
-    $('#reviewerOptIn').checked = false;
+    reviewerOptInTouched = false;
     $('#reviewerNotes').value = '';
     $('#reviewerMax').value = '';
   }
+  applyReviewerDefault(p);
   renderReviewerField();
   const models = engineModels(p.engine || '');
   // Engines without a model list (pwsh) get no model / thinking rows at all.
@@ -301,6 +311,7 @@ async function runPreview() {
     syncLaunchButton();
     return;
   }
+  const reviewerOptPreview = sessionReviewerOptIn();
   const body = {
     profile_id: profileId,
     model: $('#modelSelect').value || null,
@@ -308,6 +319,7 @@ async function runPreview() {
     cwd: $('#cwdInput').value.trim() || null,
     env: ($('#envInput')?.value || '').trim() || null,
     approval_mode: sessionApprovalOverride(),
+    ...(reviewerOptPreview ? { approval_reviewer: reviewerOptPreview } : {}),
   };
   try {
     try {
@@ -371,6 +383,9 @@ function renderPreview() {
   const mcpSummary = added.length || disabled.length || d.strict_mcp_config
     ? `<div class="preview-note">MCP · ${d.strict_mcp_config ? '仅加载本次指定集合' : '保留其他配置来源'} · 新增：${escapeHtml(added.join('、') || '无')} · 禁用：${escapeHtml(disabled.join('、') || '无')}</div>`
     : '';
+  const reviewerNote = d.approval_reviewer?.enabled
+    ? `<div class="preview-note">审批代理 · 本次会话已开启，仅对可唯一确定「批准一次」的弹窗生效</div>`
+    : '';
   const args = Array.isArray(d.args) ? d.args : [];
   const commandLine = [d.command || '', ...args].map(quoteArg).join(' ').trim();
   const env = Object.entries(d.env || {}).map(([key, value]) => `${key}=${value}`).join('\n');
@@ -383,6 +398,7 @@ function renderPreview() {
     <div class="preview-head">${head}</div>
     ${notes}
     ${mcpSummary}
+    ${reviewerNote}
     ${capacityNote}
     <details class="run-command">
       <summary>完整命令</summary>
@@ -503,7 +519,29 @@ async function loadReviewerInfo() {
   } catch {
     reviewerInfo = null;
   }
+  applyReviewerDefault();
   renderReviewerField();
+  schedulePreview();
+}
+
+/**
+ * Mirrors session_manager.resolve_launch: without an explicit value the hub opts a new session in
+ * only when the reviewer is on, its default switch is on, and this TUI engine is permitted.
+ */
+function shouldDefaultOptIn(profile) {
+  const p = profile || {};
+  const config = reviewerInfo?.config;
+  return (p.kind || 'tui') === 'tui'
+    && REVIEWER_ENGINES.has(p.engine || '')
+    && config?.enabled === true
+    && config?.default_enabled === true
+    && config?.engines?.[p.engine] === true;
+}
+
+/** Re-applies the global default unless the person changed the box for this form. */
+function applyReviewerDefault(profile) {
+  if (reviewerOptInTouched) return;
+  $('#reviewerOptIn').checked = shouldDefaultOptIn(profile || currentProfile());
 }
 
 function renderReviewerField() {
@@ -538,7 +576,9 @@ function renderReviewerField() {
   }
   $('#reviewerHint').textContent = reasons.length
     ? `当前不会生效：${reasons.join('；')}。可在「Profile 与模型 → 审批代理」中检查。`
-    : '当前全局与引擎均已开启、凭据可用；勾选后本会话的「批准一次」请求交给 Hub 模型审批。';
+    : shouldDefaultOptIn(p)
+      ? '已按全局设置默认开启；取消勾选可仅对本次会话关闭。'
+      : '当前全局与引擎均已开启、凭据可用；勾选后本会话的「批准一次」请求交给 Hub 模型审批。';
   syncReviewerDetails();
 }
 
@@ -548,9 +588,14 @@ function syncReviewerDetails() {
   $('#reviewerMaxField').hidden = !checked;
 }
 
-/** The create-session opt-in object; null means "do not send the key at all". */
+/** The create-session opt-in value; null means "do not send the key at all". */
 function sessionReviewerOptIn() {
-  if ($('#reviewerField').hidden || !$('#reviewerOptIn').checked) return null;
+  if ($('#reviewerField').hidden) return null;
+  if (!$('#reviewerOptIn').checked) {
+    // A default-on Hub opts new sessions in by itself: say so explicitly, or the omitted field
+    // would turn the reviewer back on for the very session the person just switched off.
+    return shouldDefaultOptIn(currentProfile()) ? { enabled: false } : null;
+  }
   const notes = $('#reviewerNotes').value.trim();
   const rawMax = $('#reviewerMax').value.trim();
   const max = rawMax === '' ? null : Number(rawMax);
@@ -592,10 +637,11 @@ async function launchSession() {
     if (!session) throw new Error('服务端没有返回会话信息');
     $('#taskInput').value = '';
     $('#approvalSelect').value = '';
-    $('#reviewerOptIn').checked = false;
+    reviewerOptInTouched = false;
+    applyReviewerDefault(p);
     $('#reviewerNotes').value = '';
     $('#reviewerMax').value = '';
-    syncReviewerDetails();
+    renderReviewerField();
     $('#extraArgsInput').value = '';
     resetMcpConfig();
     schedulePreview();

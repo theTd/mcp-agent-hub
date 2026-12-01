@@ -476,7 +476,7 @@
             <div class="col-head">
               <h4>自动审批代理（Hub 模型）</h4>
             </div>
-            <p class="col-desc">仅对勾选引擎的显式 opt-in 会话生效；弹窗必须提供唯一可确定的「批准一次」选项。关闭本代理不影响引擎原生审批、bypass 或 approve-once 前缀规则。密钥只以 Windows DPAPI 加密保存，<code>env &gt; saved</code>，绝不回显明文。</p>
+            <p class="col-desc">对勾选引擎的会话生效，可手动为单次会话开启，也可在开启「新建会话自动开启审批代理」后由新建会话（控制台启动与 MCP 派发）自动开启、并按会话显式关闭；Claude / Codex 仅显式 ask 模式生效。弹窗必须提供唯一可确定的「批准一次」选项。关闭本代理不影响引擎原生审批、bypass 或 approve-once 前缀规则。密钥只以 Windows DPAPI 加密保存，<code>env &gt; saved</code>，绝不回显明文。</p>
             <div id="reviewerSettings"><div class="list-empty">加载审批代理配置…</div></div>
           </div>
         </div>

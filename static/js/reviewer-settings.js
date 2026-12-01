@@ -128,6 +128,13 @@ function render() {
           <span>启用自动审批代理（Hub 模型）</span>
         </label>
         <span class="field-help">该开关只控制 Hub 的模型审批代理：关闭后不影响引擎自带审批、bypass 模式或 approve-once 前缀规则。要求审批弹窗存在唯一可确定的「批准一次」选项。</span>
+
+        <label class="switch" title="全局默认：新建会话自动开启，除非该会话显式关闭">
+          <input type="checkbox" id="rvDefaultEnabled" ${config.default_enabled ? 'checked' : ''}>
+          <span class="switch-track"></span>
+          <span>新建会话自动开启审批代理</span>
+        </label>
+        <span class="field-help">当总开关与对应引擎许可均开启时，新建会话（控制台启动与 MCP 派发）自动启用 Hub 审批代理，除非该会话显式关闭；Claude / Codex 默认原生 auto 仍保持 native_auto，仅显式 ask 模式生效。</span>
       </section>
 
       <section class="form-section">
@@ -234,6 +241,7 @@ function payload() {
   const apiKey = $('#rvApiKey')?.value || '';
   return {
     enabled: $('#rvEnabled').checked,
+    default_enabled: $('#rvDefaultEnabled').checked,
     engines,
     backend: {
       protocol: $('#rvProtocol').value,

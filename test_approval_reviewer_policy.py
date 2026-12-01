@@ -7,7 +7,7 @@ import unittest
 
 from approval_review_payload import POLICY_VERSION, SYSTEM_PROMPT, build_payload, parse_verdict
 from approval_review_policy import check_request, subject_hash
-from approval_reviewer_config import ENGINES, load_config, normalize_opt_in, validate_config
+from approval_reviewer_config import ENGINES, load_config, normalize_opt_in, serialize_config, validate_config
 
 
 class ConfigTests(unittest.TestCase):
@@ -34,6 +34,19 @@ class ConfigTests(unittest.TestCase):
         upgraded = validate_config({"engines": {"omp": False, "agy": True, "doubao": False, "kimi": False}})
         self.assertEqual(upgraded.engines, {"omp": False, "agy": True, "doubao": False,
                                             "claude": True, "codex": True, "kimi": False})
+
+    def test_default_enabled_is_off_for_legacy_documents_and_requires_a_boolean(self):
+        saved = {"enabled": True, "backend": {"base_url": "https://stub.invalid/v1", "model": "review-test"}}
+        # A document written before the switch existed reads as off, never as inherited from enabled.
+        self.assertIs(validate_config(saved).default_enabled, False)
+        self.assertIs(load_config({"approval_reviewer": saved}).default_enabled, False)
+        self.assertIs(validate_config({}).default_enabled, False)
+        self.assertIs(validate_config({**saved, "default_enabled": True}).default_enabled, True)
+        for value in (0, 1, "true", None, [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate_config({**saved, "default_enabled": value})
+        # The console and the saved file both carry the flag.
+        self.assertIs(serialize_config(validate_config({**saved, "default_enabled": True}))["default_enabled"], True)
 
 
 class PolicyTests(unittest.TestCase):

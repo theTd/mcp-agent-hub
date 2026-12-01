@@ -21583,7 +21583,18 @@ class HubSessionManager:
             else:
                 notes.append('本次 MCP 配置已生成；连接、认证和工具发现由 Agent 启动后执行')
 
-        reviewer_opt = normalize_opt_in(approval_reviewer)
+        # A caller that passes nothing inherits the global default: only a supported TUI engine that
+        # the global switch and its own engine permission both allow is opted in. Anything the caller
+        # states explicitly wins, so a default-on Hub can still be turned off for one session.
+        if approval_reviewer is None:
+            config = self.approval_reviews.config
+            default_opt_in = bool(
+                config.enabled and config.default_enabled and eng in ENGINES and kind == "tui"
+                and config.engines.get(eng) is True
+            )
+            reviewer_opt = normalize_opt_in(True if default_opt_in else None)
+        else:
+            reviewer_opt = normalize_opt_in(approval_reviewer)
         if reviewer_opt["enabled"] and eng not in ENGINES:
             raise ValueError(f"{eng or '该引擎'} 暂不支持 Hub 审批代理")
 

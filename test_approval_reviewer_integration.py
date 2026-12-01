@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from approval_reviewer_config import validate_config
+from approval_reviewer_config import normalize_opt_in, validate_config
 from fake_terminal_core import FakeTerminal
 from hub_persistence import PersistenceUnavailable
 from session_manager import AgentSession, HubSessionManager, ScreenRead, omp_approval_request_id
@@ -463,6 +463,74 @@ class IntegrationTests(IntegrationCase):
         self.assertEqual(queued.profile_snapshot["approval_reviewer"], opt)
         self.assertEqual(queued.launch_kwargs["approval_reviewer"], opt)
         self.assertTrue(validate_config(self.config).enabled)
+
+    def default_on(self, **overrides):
+        """The saved section with the new-session default switched on."""
+        self.hub.approval_reviews.config = validate_config({
+            **self.config, "default_enabled": True, **overrides,
+        })
+
+    async def test_default_enabled_matrix_applies_only_when_every_condition_holds(self):
+        self.default_on()
+        for engine in ("omp", "agy", "doubao", "claude", "codex", "kimi"):
+            with self.subTest(engine=engine):
+                self.assertIs(self.hub.resolve_launch(engine)["approval_reviewer"]["enabled"], True)
+        # No supported engine, no error either: pwsh simply stays closed.
+        self.assertIs(self.hub.resolve_launch("pwsh")["approval_reviewer"]["enabled"], False)
+        with self.assertRaises(ValueError):
+            self.hub.resolve_launch("pwsh", approval_reviewer=True)
+        # A non-TUI profile never inherits the default.
+        self.hub.profiles["omp-pty"] = {"name": "omp pty", "engine": "omp", "kind": "pty",
+                                        "command": "unused", "args": [], "enabled": True}
+        self.assertIs(self.hub.resolve_launch("omp-pty")["approval_reviewer"]["enabled"], False)
+        for overrides in ({"enabled": False}, {"engines": {"omp": False}}):
+            with self.subTest(overrides=overrides):
+                self.default_on(**overrides)
+                self.assertIs(self.hub.resolve_launch("omp")["approval_reviewer"]["enabled"], False)
+
+        self.default_on()
+        for explicit in (False, {"enabled": False}):
+            with self.subTest(explicit=explicit):
+                launch = self.hub.resolve_launch("omp", approval_reviewer=explicit)
+                self.assertIs(launch["approval_reviewer"]["enabled"], False)
+        # The default stays off when unset, and an explicit true still turns the session on.
+        self.hub.approval_reviews.config = validate_config(self.config)
+        self.assertIs(self.hub.resolve_launch("omp")["approval_reviewer"]["enabled"], False)
+        self.assertIs(self.hub.resolve_launch("omp", approval_reviewer=True)["approval_reviewer"]["enabled"], True)
+
+    async def test_default_enabled_native_auto_engines_stay_native_auto_until_ask(self):
+        self.default_on()
+        auto = self.hub.resolve_launch("claude")
+        self.assertIs(auto["approval_reviewer"]["enabled"], True)
+        self.assertEqual(auto["approval_mode"], "auto")
+        sess = self.make_session("claude", sid="claude-default-on")
+        sess.profile_snapshot = {"approval_reviewer": auto["approval_reviewer"],
+                                 "approval_mode": auto["approval_mode"]}
+        self.assertEqual(self.hub.approval_reviewer_status_view(sess),
+                         {"requested": True, "active": False, "reason": "native_auto"})
+
+        ask = self.hub.resolve_launch("claude", approval_mode="ask")
+        sess.profile_snapshot = {"approval_reviewer": ask["approval_reviewer"],
+                                 "approval_mode": ask["approval_mode"]}
+        self.assertEqual(self.hub.approval_reviewer_status_view(sess),
+                         {"requested": True, "active": True, "reason": "active"})
+
+    async def test_default_enabled_reaches_live_and_queued_create_session(self):
+        self.default_on()
+        with patch.object(AgentSession, "start_pty"), patch.object(self.hub, "_schedule", lambda coro: coro.close()):
+            live = await self.hub.create_session("kimi", cwd=str(self.work))
+        self.assertIs(live.profile_snapshot["approval_reviewer"]["enabled"], True)
+        self.assertEqual(live.profile_snapshot["approval_reviewer"],
+                         normalize_opt_in(True))
+
+        # The omp bucket is full (the fixture session holds its only slot), so this one queues;
+        # the queued launch carries the same resolved opt-in for whoever starts it later.
+        queued = await self.hub.create_session(
+            profile_id="omp", cwd=str(self.work), task="queued default opt-in", launch_source="agent",
+        )
+        self.assertEqual(queued.launch_kwargs["approval_reviewer"], normalize_opt_in(True))
+        self.assertEqual(queued.profile_snapshot["approval_reviewer"], normalize_opt_in(True))
+
 
     async def test_adoption_cancels_old_snapshot_and_restarts(self):
         self.backend.release.clear()
