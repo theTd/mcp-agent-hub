@@ -695,6 +695,59 @@ class IntegrationTests(IntegrationCase):
         await self.finish(sess)
         self.assertEqual(self.inputs(sess), ["1"])
 
+    async def test_agy_realistic_args_approved_and_sandbox_bypass_escalated(self):
+        sess = self.make_session("agy", sid="agy-real-args")
+        self.screen[sess.session_id] = (
+            "Requesting permission for command\nrm agy.txt\nRun this command?\n"
+            "1. Yes, run command\n4. No, cancel\n"
+        )
+        sess._agy_response_tools = [{
+            "tool_name": "run_command",
+            "command": "rm agy.txt",
+            "call_id": "call-real-1",
+            "args": {
+                "CommandLine": "rm agy.txt",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Remove temporary test file",
+                "NotificationTimeoutSeconds": 30,
+                "BypassSandbox": False,
+                "IsDaemon": False,
+            },
+        }]
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertEqual(inter["metadata"]["command_source"], "transcript")
+        self.assertEqual(inter["metadata"]["tool"], "run_command")
+        self.assertEqual(inter["metadata"]["tool_summary"], "Remove temporary test file")
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+
+        sess2 = self.make_session("agy", sid="agy-bypass")
+        self.screen[sess2.session_id] = (
+            "Command\n────────────────────\nReason: outside sandbox\n"
+            "Allow sandbox bypass for command execution?\n"
+            "1. Yes, allow once\n2. No, deny\n"
+        )
+        sess2._agy_response_tools = [{
+            "tool_name": "run_command",
+            "command": "rm agy.txt",
+            "call_id": "call-bypass-1",
+            "args": {
+                "CommandLine": "rm agy.txt",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Bypass sandbox",
+                "BypassSandbox": True,
+            },
+        }]
+        calls_before = self.backend.calls
+        inter2 = await self.hub.poll_tui_screen_interactions_once(sess2)
+        await self.finish(sess2)
+        self.assertEqual(inter2["waiting_on"], "parent")
+        self.assertEqual(self.backend.calls, calls_before)
+        self.assertTrue(inter2["metadata"]["sandbox_bypass"])
+        self.assertIn("Command: rm agy.txt", inter2["prompt"])
+        self.assertIn("BypassSandbox: true", inter2["prompt"])
+        self.assertEqual(self.inputs(sess2), [])
+
     async def test_start_abandons_incomplete_reviews(self):
         for state in ("queued", "reviewing", "approving"):
             await self.hub.db.save_approval_review({

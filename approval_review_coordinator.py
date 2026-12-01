@@ -392,7 +392,9 @@ class ApprovalReviewCoordinator:
         meta = inter["metadata"]
         facts = {
             "engine": inter["engine"], "source": inter["source"], "prompt_type": inter["kind"],
-            "tool": meta.get("tool") or meta.get("transcript_tool"), "command_complete": True,
+            "tool": meta.get("tool") or meta.get("transcript_tool"),
+            "command_complete": not bool(meta.get("command_truncated"))
+            and not bool(meta.get("command_has_controls")),
             "cwd": context["cwd"], "extra_roots": context["extra_roots"], "paths": gate.paths,
             "subject_hash": snapshot.subject_hash, "risk_tags": gate.risk_tags,
             "quota": {"used": used, "limit": cap}, "recent_decisions": list(instance.recent),

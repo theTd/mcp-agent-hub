@@ -405,15 +405,42 @@ def check_request(engine, inter, cwd, extra_roots, forbidden, clipped):
             elif engine == "codex" and name in {"sandbox_permissions", "justification",
                                                   "yield_time_ms", "max_output_tokens", "tty"}:
                 continue
+            elif engine == "agy" and field == "toolsummary":
+                # agy's own one-line label for the call; it is injected text like any description,
+                # so it is also added to the injection scan below.
+                if isinstance(value, (dict, list)) or (value is not None and not isinstance(value, str)):
+                    return Gate("unsupported_command")
+                continue
+            elif engine == "agy" and field == "notificationtimeoutseconds":
+                if value is not None and (isinstance(value, bool)
+                                          or not isinstance(value, (int, float))
+                                          or value != value or not 0 <= value <= 3600):
+                    return Gate("unsupported_command")
+                continue
+            elif engine == "agy" and field == "bypasssandbox":
+                # Running outside the sandbox the session was given is never auto-approved: only an
+                # absent or false flag lets the command be reviewed at all.
+                if value is None or value is False:
+                    continue
+                return Gate("high_risk")
+            elif engine == "agy" and field == "isdaemon":
+                # A daemon outlives the turn and keeps running unobserved; the Hub cannot bind it.
+                if value is None or value is False:
+                    continue
+                return Gate("unsupported_command")
             elif field not in {"command", "commandline", "cmd", "timeout", "timeoutms", "timeoutsec",
                                "waitmsbeforeasync", "blocking", "safetoautorun", "description",
                                "i", "intent", "head", "tail",
                                "cwd", "workdir", "workingdirectory", "workingdir", "directory"}:
                 return Gate("unsupported_command")
+    if engine == "agy" and meta.get("sandbox_bypass"):
+        # The screen prompt was a sandbox bypass whatever its arguments say: never reviewed.
+        return Gate("high_risk")
     reasons = [meta.get("approval_reason")]
     if isinstance(meta.get("tool_input_json"), dict):
         reasons.extend(value for name, value in meta["tool_input_json"].items()
-                       if name.casefold() in {"description", "i", "intent", "justification"})
+                       if name.casefold() in {"description", "i", "intent", "justification",
+                                              "toolsummary"})
     if any(INJECTION.search(str(reason or "")[:4000]) for reason in reasons):
         return Gate("prompt_injection")
     if UNSAFE.search(command):

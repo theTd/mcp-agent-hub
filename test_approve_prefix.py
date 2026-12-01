@@ -13,13 +13,19 @@ from unittest.mock import AsyncMock, patch
 
 from fake_terminal_core import FakeTerminal
 from session_manager import (
+    AGY_NON_COMMAND_TOOLS,
     AUTO_APPROVE_ONCE_MAX_USES,
     CLIPPED_COMMAND_NOTE,
     AgentSession,
     HubSessionManager,
+    agy_calls_after_generic,
+    agy_transcript_command,
+    agy_transcript_tool_call,
     command_starts_with_prefix,
     normalize_brief_markdown,
     normalize_auto_approve_once_prefixes,
+    parent_interaction_view,
+    parse_agy_approval_prompt,
 )
 
 PREFIX = r"C:\tools\adb.exe shell"
@@ -145,6 +151,296 @@ class PrefixMatchTests(unittest.TestCase):
         self.assertIsNone(HubSessionManager._auto_approve_once_prefix_matches(
             session, self.interaction(r"D:\other\adb.exe shell getprop")
         ))
+
+    def test_agy_sandbox_bypass_and_file_prompts_never_match(self):
+        session = self.session()
+        session.engine = "agy"
+        for extra in ({"sandbox_bypass": True}, {"tool": "read_file"}, {"tool": "call_mcp_tool"}):
+            with self.subTest(extra=extra):
+                interaction = self.interaction()
+                interaction["metadata"].update(extra)
+                self.assertIsNone(
+                    HubSessionManager._auto_approve_once_prefix_matches(session, interaction)
+                )
+        interaction = self.interaction()
+        interaction["metadata"]["tool"] = "run_command"
+        self.assertEqual(
+            HubSessionManager._auto_approve_once_prefix_matches(session, interaction), PREFIX
+        )
+
+
+AGY_BOX = "────────────────────────────────────────"
+
+
+class AgyPromptParseTests(unittest.TestCase):
+    """agy's permission prompts as its TUI draws them: a framed command, and its other questions."""
+
+    RUN_OPTIONS = (
+        "│ 1. Yes, run command │",
+        "│ 2. Yes, and always allow in this conversation │",
+        "│ 4. No, cancel │",
+    )
+
+    def test_a_framed_command_is_read_without_its_box_characters(self):
+        screen = "\n".join((
+            AGY_BOX,
+            "Requesting permission for",
+            r"│ py -3 C:\work\remote.py --task CASTAWAYL │",
+            "│ --limit 10 │",
+            "Run this command?",
+            "Reason: fetch the board listing",
+            *self.RUN_OPTIONS,
+            "esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["header"], "Run this command?")
+        self.assertEqual(parsed["reason"], "fetch the board listing")
+        # The rows join with one space and no frame character survives.
+        self.assertEqual(parsed["command"],
+                         r"py -3 C:\work\remote.py --task CASTAWAYL --limit 10")
+        self.assertEqual([o["key"] for o in parsed["options"]], ["1", "2", "4"])
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_session", "deny"])
+
+    def test_reason_and_option_rows_never_join_the_command(self):
+        screen = "\n".join((
+            "Requesting permission for",
+            "rm -rf .\\dist",
+            "Reason: the build directory is disposable",
+            "Run this command?",
+            *self.RUN_OPTIONS,
+            "esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["command"], "rm -rf .\\dist")
+        self.assertEqual(parsed["reason"], "the build directory is disposable")
+
+    def test_a_file_prompt_keeps_its_path_and_shows_the_reason_once(self):
+        screen = "\n".join((
+            AGY_BOX,
+            r"  Read: C:\work\report.md",
+            "  Reason: needed for the summary",
+            "  Allow access to this file?",
+            "  1. Yes, allow this read",
+            "  2. Yes, and always allow reads in this conversation",
+            "  3. No, deny",
+            "  esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["header"], "Allow access to this file?")
+        self.assertEqual(parsed["reason"], "needed for the summary")
+        self.assertEqual(parsed["command"], r"Read: C:\work\report.md")
+        self.assertNotIn("Reason", parsed["command"])
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_session", "deny"])
+
+    def test_a_create_prompt_keeps_the_target_path(self):
+        screen = "\n".join((
+            AGY_BOX,
+            r"  Create: C:\work\notes\new.md",
+            "  Allow creation of this file?",
+            "  1. Yes, create this file",
+            "  2. Yes, and always allow creating files in this conversation",
+            "  3. No, deny",
+            "  esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["header"], "Allow creation of this file?")
+        self.assertEqual(parsed["command"], r"Create: C:\work\notes\new.md")
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_session", "deny"])
+
+    def test_a_tool_prompt_keeps_the_server_tool_and_its_arguments(self):
+        screen = "\n".join((
+            AGY_BOX,
+            "  kb/get_status",
+            '  Arguments: {"repo": "knowledge"}',
+            "  Allow calling this tool?",
+            "  1. Yes, allow this call",
+            "  2. Yes, and always allow this tool in this conversation",
+            "  3. No, and always deny tool 'kb/get_status' (Persist to settings.json)",
+            "  4. No, deny",
+            "  esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["header"], "Allow calling this tool?")
+        # Both subject rows survive, in screen order, and no `Reason:` row joined them.
+        self.assertEqual(parsed["command"],
+                         'kb/get_status Arguments: {"repo": "knowledge"}')
+        self.assertEqual([o["key"] for o in parsed["options"]], ["1", "2", "3", "4"])
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_session", "persist", "deny"])
+
+    def test_a_sandbox_bypass_prompt_keeps_the_command_it_would_run(self):
+        screen = "\n".join((
+            AGY_BOX,
+            "  run_command",
+            r"  CommandLine: Get-ChildItem -Recurse C:\work",
+            "  Allow sandbox bypass for command execution?",
+            "  1. Yes, run without the sandbox",
+            "  2. No, deny",
+            "  esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["header"], "Allow sandbox bypass for command execution?")
+        self.assertIn(r"Get-ChildItem -Recurse C:\work", parsed["command"])
+        self.assertEqual([o["action"] for o in parsed["options"]], ["approve_once", "deny"])
+
+    def test_the_subject_block_is_bounded(self):
+        rows = [f"  Diff row {i}" for i in range(1, 12)]
+        screen = "\n".join((AGY_BOX, *rows, "  Accept this file edit", "  1. Yes, accept",
+                            "  2. No, deny", "  esc to cancel"))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["header"], "Accept this file edit")
+        # At most eight rows, joined into one line, nearest the question first.
+        self.assertEqual(parsed["command"], " ".join(f"Diff row {i}" for i in range(4, 12)))
+
+
+class AgyTranscriptMatchTests(unittest.TestCase):
+    """The record behind agy's non-command prompts, and what a finished call leaves open."""
+
+    @staticmethod
+    def call(tool, command="", call_id="", **args):
+        return {"tool_name": tool, "command": command, "args": args, "call_id": call_id}
+
+    def test_a_file_prompt_matches_the_one_call_with_that_path(self):
+        read = self.call("read_file", **{"Path": r"C:\work\a.txt", "StartLine": 1, "EndLine": 20})
+        run = self.call("run_command", command="Get-ChildItem", **{"CommandLine": "Get-ChildItem"})
+        self.assertIs(agy_transcript_tool_call(
+            "Allow access to this file?", r"Read: C:\work\a.txt", [read, run]
+        ), read)
+        self.assertIs(agy_transcript_tool_call(
+            "Accept this file edit", r"Edit: C:\work\a.txt", [read, run]
+        ), read)
+
+    def test_two_calls_on_the_same_path_are_ambiguous(self):
+        first = self.call("read_file", call_id="r1", **{"Path": r"C:\work\a.txt"})
+        second = self.call("edit_file", call_id="r2", **{"Path": r"C:\work\a.txt"})
+        self.assertIsNone(agy_transcript_tool_call(
+            "Allow access to this file?", r"Read: C:\work\a.txt", [first, second]
+        ))
+
+    def test_a_path_only_inside_a_diff_block_still_matches(self):
+        edit = self.call("edit_file", call_id="e1", **{"Path": r"C:\work\a.py"})
+        read = self.call("read_file", call_id="r1", **{"Path": r"C:\work\b.py"})
+        subject = "\n".join((
+            r"--- a/C:\work\a.py",
+            r"+++ b/C:\work\a.py",
+            "-  old line",
+            "+  new line",
+        ))
+        self.assertIs(agy_transcript_tool_call("Accept this file edit", subject, [edit, read]), edit)
+
+    def test_an_unreadable_subject_falls_back_to_a_single_file_call(self):
+        read = self.call("read_file", **{"Path": r"C:\work\a.txt"})
+        run = self.call("run_command", command="ls", **{"CommandLine": "ls"})
+        self.assertIs(agy_transcript_tool_call("Allow access to this file?", "", [read, run]), read)
+
+    def test_an_unreadable_subject_fits_no_call_at_all(self):
+        first = self.call("read_file", call_id="r1", **{"Path": r"C:\work\a.txt"})
+        second = self.call("read_file", call_id="r2", **{"Path": r"C:\work\b.txt"})
+        self.assertIsNone(agy_transcript_tool_call("Allow access to this file?", "", [first, second]))
+
+    def test_an_mcp_prompt_matches_the_call_it_names(self):
+        status = self.call("call_mcp_tool", **{"ServerName": "kb", "ToolName": "get_status",
+                                              "Arguments": "{}"})
+        read = self.call("call_mcp_tool", **{"ServerName": "fs", "ToolName": "read_file",
+                                             "Arguments": "{}"})
+        self.assertIs(agy_transcript_tool_call(
+            "Allow calling this tool?", "kb/get_status\nArguments: {}", [status, read]
+        ), status)
+        self.assertIs(agy_transcript_tool_call(
+            "Allow calling this tool?", "Tool: fs/read_file", [status, read]
+        ), read)
+
+    def test_an_mcp_prompt_naming_no_open_call_is_ambiguous(self):
+        status = self.call("call_mcp_tool", **{"ServerName": "kb", "ToolName": "get_status"})
+        read = self.call("call_mcp_tool", **{"ServerName": "fs", "ToolName": "read_file"})
+        self.assertIsNone(agy_transcript_tool_call(
+            "Allow calling this tool?", "some-other-server/other_tool", [status, read]
+        ))
+
+    def test_a_sandbox_bypass_prompt_matches_the_flagged_run_command(self):
+        plain = self.call("run_command", command="ls", **{"CommandLine": "ls"})
+        bypass = self.call("run_command", command="ls -R", **{"CommandLine": "ls -R",
+                                                              "BypassSandbox": True})
+        self.assertIs(agy_transcript_tool_call(
+            "Allow sandbox bypass for command execution?", "", [plain, bypass]
+        ), bypass)
+
+    def test_the_bypass_flag_may_be_json_text(self):
+        one = self.call("run_command", command="ls", call_id="a", **{"CommandLine": "ls"})
+        two = self.call("run_command", command="ls -R", call_id="b",
+                        **{"CommandLine": "ls -R", "BypassSandbox": "true"})
+        self.assertIs(agy_transcript_tool_call(
+            "Allow sandbox bypass for command execution?", "", [one, two]
+        ), two)
+
+    def test_two_unflagged_run_commands_are_ambiguous(self):
+        one = self.call("run_command", command="ls", **{"CommandLine": "ls"})
+        two = self.call("run_command", command="ls -R", **{"CommandLine": "ls -R"})
+        self.assertIsNone(agy_transcript_tool_call(
+            "Allow sandbox bypass for command execution?", "", [one, two]
+        ))
+
+    def test_a_lone_run_command_answers_its_bypass_prompt(self):
+        only = self.call("run_command", command="ls", **{"CommandLine": "ls"})
+        self.assertIs(agy_transcript_tool_call(
+            "Allow sandbox bypass for command execution?", "", [only]
+        ), only)
+
+    def test_the_non_command_tools_never_come_from_a_plain_command(self):
+        self.assertNotIn("run_command", AGY_NON_COMMAND_TOOLS)
+        self.assertTrue({"read_file", "write_file", "edit_file", "call_mcp_tool"}
+                        <= AGY_NON_COMMAND_TOOLS)
+
+    def test_a_generic_row_empties_a_single_call(self):
+        call = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
+        self.assertEqual(agy_calls_after_generic({"type": "GENERIC"}, [call]), [])
+
+    def test_a_generic_row_keeps_the_calls_still_open(self):
+        first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
+        second = self.call("run_command", command="git status", call_id="c2",
+                           **{"CommandLine": "git status"})
+        self.assertEqual(agy_calls_after_generic({"type": "GENERIC"}, [first, second]), [second])
+
+    def test_a_named_generic_row_drops_only_that_call(self):
+        first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
+        second = self.call("run_command", command="git status", call_id="c2",
+                           **{"CommandLine": "git status"})
+        for key in ("call_id", "tool_call_id", "id"):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    agy_calls_after_generic({"type": "GENERIC", key: "c2"}, [first, second]), [first]
+                )
+
+    def test_a_name_nothing_knows_drops_the_earliest_call(self):
+        first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
+        second = self.call("run_command", command="git status", call_id="c2",
+                           **{"CommandLine": "git status"})
+        self.assertEqual(
+            agy_calls_after_generic({"type": "GENERIC", "call_id": "other"}, [first, second]), [second]
+        )
+
+    def test_a_multi_row_command_matches_the_joined_screen_row(self):
+        full = "py -3 C:\\work\\remote.py\n--task CASTAWAYL --limit 10"
+        screen = r"py -3 C:\work\remote.py --task CASTAWAYL --limit 10"
+        self.assertEqual(agy_transcript_command(screen, [{"command": full}]), full)
+
+    def test_a_joined_copy_of_two_closed(self):
+        full = "py -3 C:\\work\\remote.py\n--task CASTAWAYL --limit 10"
+        calls = [{"command": full}, {"command": full}]
+        self.assertIsNone(agy_transcript_command(r"py -3 C:\work\remote.py --task CASTAWAYL --limit 10", calls))
+
+    def test_the_row_fold_never_eats_spaces_inside_a_row(self):
+        calls = [{"command": "py  -3 x.py"}]
+        self.assertIsNone(agy_transcript_command("py -3 x.py", calls))
+
+    def test_a_cut_command_still_matches_by_unique_prefix(self):
+        calls = [{"command": r"py -3 C:\work\remote.py --task CASTAWAYL --limit 10"}]
+        self.assertEqual(agy_transcript_command(AGY_SCREEN, calls),
+                         r"py -3 C:\work\remote.py --task CASTAWAYL --limit 10")
 
 
 class HubCase(unittest.IsolatedAsyncioTestCase):
@@ -426,6 +722,194 @@ class AgyTranscriptCommandTests(HubCase):
             )
         self.assertEqual(interaction["metadata"]["command_source"], "screen")
         self.assertTrue(interaction["metadata"]["command_truncated"])
+
+
+class AgyApprovalDetailTests(HubCase):
+    """The record behind agy's other prompts, and the fields the parent gets instead of a screen."""
+
+    FILE = r"C:\work\report.md"
+    command_prompt = AgyTranscriptCommandTests.command_prompt
+
+    def file_prompt(self, subject=None, reason="needed for the summary"):
+        return {
+            "header": "Allow access to this file?",
+            "reason": reason,
+            "command": subject if subject is not None else r"Read: C:\work\report.md",
+            "options": [{"key": "1", "label": "Yes, allow this read", "action": "approve_once"},
+                        {"key": "3", "label": "No, deny", "action": "deny"}],
+        }
+
+    def mcp_prompt(self):
+        return {
+            "header": "Allow calling this tool?",
+            "reason": "look the repository up",
+            "command": 'kb/get_status Arguments: {"repo": "knowledge"}',
+            "options": [{"key": "1", "label": "Yes, allow this call", "action": "approve_once"},
+                        {"key": "3", "label": "No, and always deny tool (Persist to settings.json)",
+                         "action": "persist"},
+                        {"key": "4", "label": "No, deny", "action": "deny"}],
+        }
+
+    def bypass_prompt(self):
+        return {
+            "header": "Allow sandbox bypass for command execution?",
+            "reason": "the build needs the sandbox off",
+            "command": "run_command",
+            "options": [{"key": "1", "label": "Yes, run without the sandbox", "action": "approve_once"},
+                        {"key": "2", "label": "No, deny", "action": "deny"}],
+        }
+
+    def watched(self, sess, name):
+        work = self.root / name
+        path = work / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        sess.resume_attach = True
+        sess.conversation_ref = {"brain_dir": str(work)}
+        return path, self.hub._schedule(self.hub._watch_agy_transcript(sess, self.root))
+
+    async def test_a_file_prompt_carries_its_tool_path_and_reason(self):
+        sess = self.session("agy")
+        sess._agy_response_tools = [{
+            "tool_name": "read_file", "command": self.FILE,
+            "args": {"Path": self.FILE, "StartLine": 1, "EndLine": 20}, "call_id": "call-read",
+        }]
+        interaction = await self.hub._register_agy_screen_approval(sess, self.file_prompt(), "screen")
+        view = parent_interaction_view(interaction)
+        meta = view["metadata"]
+        self.assertEqual(meta["tool"], "read_file")
+        self.assertEqual(meta["call_id"], "call-read")
+        self.assertEqual(meta["approval_reason"], "needed for the summary")
+        self.assertEqual(meta["target_path"], self.FILE)
+        for hidden in ("tool_input_json", "review_screen_command", "review_screen_header"):
+            self.assertNotIn(hidden, meta)
+        self.assertEqual(interaction["title"], "AGY Permission: read_file")
+        self.assertEqual(interaction["prompt"].splitlines(), [
+            "Tool: read_file",
+            f"Path: {self.FILE} (lines 1-20)",
+            "Reason: needed for the summary",
+            "Allow access to this file?",
+        ])
+        self.assertNotIn("Reason: needed for the summary\nReason", interaction["prompt"])
+
+    async def test_an_edit_prompt_names_the_file_it_writes(self):
+        sess = self.session("agy")
+        sess._agy_response_tools = [{
+            "tool_name": "edit_file", "command": self.FILE,
+            "args": {"Path": self.FILE, "StartLine": 12, "EndLine": 12}, "call_id": "call-edit",
+        }]
+        parsed = self.file_prompt()
+        parsed["header"] = "Accept this file edit"
+        parsed["command"] = r"Edit: C:\work\report.md"
+        interaction = await self.hub._register_agy_screen_approval(sess, parsed, "screen")
+        self.assertEqual(interaction["metadata"]["tool"], "edit_file")
+        self.assertEqual(interaction["metadata"]["target_path"], self.FILE)
+        self.assertEqual(interaction["title"], "AGY Permission: edit_file")
+        self.assertIn(f"Path: {self.FILE} (lines 12-12)", interaction["prompt"])
+
+    async def test_an_mcp_prompt_carries_the_server_tool_and_its_arguments(self):
+        sess = self.session("agy")
+        sess._agy_response_tools = [{
+            "tool_name": "call_mcp_tool", "command": "kb/get_status",
+            "args": {"ServerName": "kb", "ToolName": "get_status",
+                     "Arguments": '{"repo": "knowledge"}'},
+            "call_id": "call-mcp",
+        }]
+        interaction = await self.hub._register_agy_screen_approval(sess, self.mcp_prompt(), "screen")
+        view = parent_interaction_view(interaction)
+        meta = view["metadata"]
+        self.assertEqual(meta["tool"], "call_mcp_tool")
+        self.assertEqual(meta["mcp_server"], "kb")
+        self.assertEqual(meta["mcp_tool"], "get_status")
+        self.assertEqual(meta["arguments_preview"], '{"repo":"knowledge"}')
+        self.assertEqual(interaction["title"], "AGY Permission: call_mcp_tool")
+        self.assertEqual(interaction["prompt"].splitlines(), [
+            "Tool: call_mcp_tool",
+            "MCP tool: kb/get_status",
+            'Arguments: {"repo":"knowledge"}',
+            "Reason: look the repository up",
+            "Allow calling this tool?",
+        ])
+        # The persisting deny row is never offered.
+        self.assertEqual(interaction["options"], ["Yes, allow this call", "No, deny"])
+
+    async def test_a_sandbox_bypass_prompt_shows_the_command_and_the_flag(self):
+        sess = self.session("agy", [r"Get-ChildItem -Recurse"])
+        sess._agy_response_tools = [{
+            "tool_name": "run_command", "command": r"Get-ChildItem -Recurse C:\work",
+            "args": {"CommandLine": r"Get-ChildItem -Recurse C:\work", "BypassSandbox": True,
+                     "toolSummary": "list the workspace"},
+            "call_id": "call-bypass",
+        }]
+        with patch.object(sess, "write_input", side_effect=self.inputs.append):
+            interaction = await self.hub._register_agy_screen_approval(sess, self.bypass_prompt(), "screen")
+        self.assertEqual(interaction["metadata"]["command"], r"Get-ChildItem -Recurse C:\work")
+        self.assertEqual(interaction["metadata"]["tool"], "run_command")
+        self.assertIs(interaction["metadata"]["sandbox_bypass"], True)
+        self.assertEqual(interaction["prompt"].splitlines(), [
+            "Tool: run_command — list the workspace",
+            r"Command: Get-ChildItem -Recurse C:\work",
+            "BypassSandbox: true",
+            "Reason: the build needs the sandbox off",
+            "Allow sandbox bypass for command execution?",
+        ])
+        # A spawn-time approve-once prefix never answers a sandbox bypass.
+        self.assertNotIn("auto_approval", interaction)
+        self.assertIs(sess.pending_interaction, interaction)
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.inputs, [])
+
+    async def test_a_second_call_of_one_response_still_matches_after_the_first_generic(self):
+        sess = self.session("agy", [r"py -3 C:\work\remote.py"])
+        path, watch = self.watched(sess, "agy-parallel")
+        first = "Get-ChildItem -Name"
+        try:
+            append_rows(path, {"type": "PLANNER_RESPONSE", "content": "", "tool_calls": json.dumps([
+                {"name": "run_command", "args": {"CommandLine": json.dumps(first)}},
+                {"name": "run_command", "args": {"CommandLine": json.dumps(AGY_FULL)}},
+            ])})
+            await self.until(lambda: len(sess._agy_response_tools) == 2)
+            append_rows(path, {"type": "GENERIC", "content": first})
+            await self.until(lambda: len(sess._agy_response_tools) == 1)
+            self.assertEqual(sess._agy_response_tools[0]["command"], AGY_FULL)
+            with patch.object(sess, "write_input", side_effect=self.inputs.append):
+                interaction = await self.hub._register_agy_screen_approval(
+                    sess, self.command_prompt(AGY_SCREEN), "screen"
+                )
+            await asyncio.sleep(0.2)
+            self.assertEqual(interaction["metadata"]["command"], AGY_FULL)
+            self.assertEqual(interaction["metadata"]["command_source"], "transcript")
+            self.assertEqual(interaction["metadata"]["tool"], "run_command")
+            self.assertFalse(interaction["metadata"]["command_truncated"])
+            self.assertEqual(self.inputs, ["1"])
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+    async def test_an_unclipped_command_waits_for_a_late_record(self):
+        sess = self.session("agy")
+        path, watch = self.watched(sess, "agy-late")
+        try:
+            await self.until(lambda: sess.transcript_path is not None)
+
+            async def append_later():
+                await asyncio.sleep(0.2)
+                append_rows(path, {"type": "PLANNER_RESPONSE", "content": "", "tool_calls": json.dumps(
+                    [{"name": "run_command", "args": {"CommandLine": json.dumps(AGY_FULL)}}])})
+
+            task = asyncio.create_task(append_later())
+            with patch.object(sess, "write_input", side_effect=self.inputs.append):
+                interaction = await self.hub._register_agy_screen_approval(
+                    sess, self.command_prompt(AGY_FULL), "screen"
+                )
+            await task
+            self.assertEqual(interaction["metadata"]["command"], AGY_FULL)
+            self.assertEqual(interaction["metadata"]["command_source"], "transcript")
+            self.assertFalse(interaction["metadata"]["command_truncated"])
+            self.assertNotIn(CLIPPED_COMMAND_NOTE, interaction["prompt"])
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
 
 
 class ParentViewTests(HubCase):
