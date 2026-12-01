@@ -5,10 +5,11 @@ from pathlib import Path
 import secrets
 import time
 
-from approval_review_policy import approve_once_option, subject_hash
+from approval_review_policy import AGY_WRITE_PROMPTS, approve_once_option, subject_hash
 from approval_review_payload import POLICY_VERSION
 from approval_reviewer_secrets import FILENAME, TEMP_PREFIX
 from hub_persistence import PersistenceUnavailable
+from windows_paths import windows_path_key
 
 ANSWERED = frozenset({"sending", "sent", "unconfirmed", "confirmed"})
 
@@ -195,6 +196,35 @@ class HubApprovalReviewHost:
                 return parsed, "1"
         return None
 
+    def _agy_file_prompt(self, session, inter, parsed):
+        """`(parsed, key)` while the screen still shows the same agy file-edit prompt, else None.
+
+        Entering `1` on the strength of a path means every part of the prompt that named that path
+        must still be on screen: the header, the rows recorded as its subject, the options (the
+        digit that approves is read from them), and the file itself - the prompt's own section still
+        names it, and the transcript call is still the one that owns it.
+        """
+        meta = inter["metadata"]
+        header = str(parsed.get("header") or "")
+        command = str(parsed.get("command") or "").strip()
+        if (header != meta.get("review_screen_header")
+                or not header.startswith(("Accept this file edit", "Allow creation of"))
+                or parsed.get("options") != meta.get("agy_options")
+                or command != str(meta.get("review_screen_command") or "").strip()
+                or self.clipped(command)
+                or windows_path_key(parsed.get("path")) != windows_path_key(
+                    meta.get("screen_path") or meta.get("target_path"))):
+            return None
+        calls = [call for call in (session._agy_response_tools or [session._inflight_transcript_tool])
+                 if isinstance(call, dict)]
+        call_id = str(meta.get("call_id") or "")
+        call = next((call for call in calls if str(call.get("call_id") or "") == call_id), None)
+        if not call or call.get("args") != meta.get("tool_input_json"):
+            return None
+        keys = [opt["key"] for opt in parsed.get("options") or []
+                if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
+        return (parsed, keys[0]) if len(keys) == 1 else None
+
     def _matching_prompt(self, session, inter):
         parsed = self._screen(session)
         if not parsed:
@@ -202,6 +232,8 @@ class HubApprovalReviewHost:
         if session.engine in ("claude", "codex", "kimi"):
             return self._native_prompt(session, inter, parsed)
         meta = inter["metadata"]
+        if session.engine == "agy" and meta.get("approval_prompt_kind") in AGY_WRITE_PROMPTS:
+            return self._agy_file_prompt(session, inter, parsed)
         command = str(parsed.get("command") or "").strip()
         full_command = meta["command"].strip()
         if session.engine == "doubao":

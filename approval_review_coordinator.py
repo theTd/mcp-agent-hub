@@ -355,6 +355,13 @@ class ApprovalReviewCoordinator:
             return Verdict("escalate", "unconfirmed_repeat")
         if sum(time.time() - (item["decided_at"] or 0) <= WINDOW_SEC for item in same) >= 3:
             return Verdict("escalate", "loop")
+        if gate.auto_approve_once:
+            # The gate proved the write lands inside the session's own roots, on the file both the
+            # prompt and the transcript call name: there is no judgement left for a model to make,
+            # and a review here would only spend quota on a filesystem fact. Quota, repeats, the
+            # stable-screen check and the approval's own recheck still apply to it.
+            return Verdict("approve_once", "approved",
+                           summary="工作区内的文件编辑（Windows 大小写不敏感比对）：路径位于会话 cwd/extra_roots 内")
         instance.recent.clear()
         remaining_bytes = 1500
         for item in recent[:8]:

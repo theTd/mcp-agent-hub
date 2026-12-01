@@ -16,6 +16,7 @@ import unicodedata
 from approval_reviewer_config import ENGINES
 from approval_reviewer_secrets import FILENAME as SECRET_FILENAME, TEMP_PREFIX as SECRET_TEMP_PREFIX
 from spawn_extra_roots import HOME_PRIVATE_FOLDERS, root_refusal
+from windows_paths import windows_path_key
 
 PROTECTED_NAMES = frozenset(name.casefold() for name in (
     *HOME_PRIVATE_FOLDERS, ".git", ".agents", ".agy", ".doubao", ".env",
@@ -90,6 +91,13 @@ REVIEW_SHELL_TOOLS = {
     "codex": {"exec_command", "shell_command"},
     "kimi": {"bash", "shell", "powershell"},
 }
+# agy's write tools: the only tools a file prompt can be about when it would change a file.
+AGY_WRITE_TOOLS = frozenset({"write_file", "edit_file", "create_file", "apply_patch"})
+# The two prompt kinds this policy settles itself (`Accept this file edit?`, `Allow creation …?`).
+AGY_WRITE_PROMPTS = frozenset({"file_edit", "file_create"})
+# agy reports every write inside a workspace it compares by string as this reason; a workspace root
+# spelled `e:\...` rather than `E:\...` triggers it for the worktree's own files (int-16471d59).
+AGY_OUTSIDE_WORKSPACE = "outside workspace"
 
 
 @dataclass(frozen=True)
@@ -97,6 +105,10 @@ class Gate:
     reason: str | None = None
     paths: tuple = ()
     risk_tags: tuple = ()
+    # True only where the gate itself proved the action safe: a write to a file inside the session's
+    # own roots, named by the prompt and by its transcript call. Then the coordinator approves once
+    # without asking a model, because the pass/fail is a filesystem fact, not a judgement.
+    auto_approve_once: bool = False
 
 
 @dataclass(frozen=True)
@@ -330,6 +342,122 @@ def _network_path(path):
     return str(path).replace("\\", "/").startswith("//")
 
 
+def _workspace_write_target(path, cwd, extra_roots, forbidden, prompt_kind):
+    """Gate for the one file a write prompt names; `auto_approve_once` on the returned Gate.
+
+    The file must be a plain path (no alternate stream, device name or `..`), inside the session's
+    cwd or one of its extra_roots once resolved, reached without a link or junction, and not a
+    protected name or the hub's own data. A `file_create` may name a file that does not exist yet,
+    but only under a real directory inside the roots.
+    """
+    raw = str(path)
+    drive, tail = os.path.splitdrive(raw)
+    if (not raw or len(raw) > 4000 or "~" in raw or "\x00" in raw or _network_path(raw)
+            or ":" in tail or contains_invisible_characters(raw)
+            or drive and not os.path.isabs(raw)
+            or os.name == "nt" and not drive and raw.startswith(("/", "\\"))
+            or os.name == "nt" and any(
+                name != "." and (name.endswith((" ", ".")) or WINDOWS_DEVICE.match(name))
+                for name in PureWindowsPath(tail).parts if name not in (os.sep, "/", "..")
+            )
+            or ".." in Path(raw).parts):
+        return Gate("path_boundary")
+    try:
+        roots_input = (cwd, *(extra_roots or ()))
+        if any(_network_path(value) for value in roots_input):
+            return Gate("path_boundary")
+        declared = [Path(os.path.abspath(value)) for value in roots_input]
+        roots = [root.resolve(strict=True) for root in declared]
+        if not cwd or declared != roots:
+            return Gate("path_boundary")
+        if any(not root.is_dir() or root_refusal(str(root)) for root in roots):
+            return Gate("protected_path")
+        original = Path(os.path.abspath(raw))
+        resolved = original.resolve()
+        if (not any(_within(original, root) for root in roots)
+                or not any(_within(resolved, root) for root in roots)
+                or os.path.normcase(str(original)) != os.path.normcase(str(resolved))
+                or resolved in roots):
+            return Gate("path_boundary")
+        if not resolved.exists():
+            if prompt_kind != "file_create":
+                return Gate("path_boundary")
+            parent = resolved.parent
+            if not parent.is_dir() or not any(_within(parent.resolve(), root) for root in roots):
+                return Gate("path_boundary")
+        elif not resolved.is_file():
+            return Gate("path_boundary")
+        if root_refusal(str(resolved), forbidden=forbidden) or _protected_name(resolved):
+            return Gate("protected_path")
+        if resolved.is_file() and resolved.stat().st_nlink > 1:
+            # A hard link is a second name for a file outside the workspace.
+            return Gate("path_boundary")
+    except (OSError, ValueError, RuntimeError):
+        return Gate("path_boundary")
+    return Gate(paths=({"path": str(resolved), "inside_roots": True, "link_or_junction": False,
+                        "exists": resolved.exists(),
+                        "type": "file" if resolved.is_file() else "other"},),
+                risk_tags=("workspace_write", "workspace_file_edit"))
+
+
+def _agy_workspace_write_gate(inter, cwd, extra_roots, forbidden):
+    """The gate for agy's `Accept this file edit?` on `outside workspace`, or None.
+
+    agy compares a tool's path with its workspace root as a string, so a root spelled `e:\\...`
+    makes every write inside the worktree report `outside workspace` and stops for a human
+    (int-16471d59). That one case is a filesystem fact this policy can settle: the write prompt
+    names the file, its transcript call owns the same file, and the file is inside the session's
+    own cwd or extra_roots. Every other file prompt - another reason, a read, no transcript
+    evidence, a path the two do not agree on, a link, a protected name - returns a reason and
+    leaves the decision with the parent, as before.
+    """
+    meta = inter.get("metadata") or {}
+    if meta.get("approval_prompt_kind") not in AGY_WRITE_PROMPTS:
+        return None
+    if str(meta.get("approval_reason") or "").strip().casefold() != AGY_OUTSIDE_WORKSPACE:
+        return Gate("special_prompt")
+    if not approve_once_option(inter):
+        return Gate("missing_approve_once")
+    once = [option for option in meta.get("agy_options") or []
+            if isinstance(option, dict) and option.get("action") == "approve_once"]
+    if len(once) != 1 or not re.fullmatch(r"[1-9]", str(once[0].get("key") or "")):
+        return Gate("missing_approve_once")
+    header = str(meta.get("review_screen_header") or "").strip()
+    screen = str(meta.get("review_screen_command") or "")
+    if (not header.startswith(("Accept this file edit", "Allow creation of"))
+            or len(screen) > 4000
+            or contains_invisible_characters(screen) or meta.get("command_truncated")):
+        return Gate("insufficient_evidence")
+    args = meta.get("tool_input_json")
+    if not isinstance(args, dict) or not meta.get("call_id"):
+        # The screen alone does not prove which record this prompt answers.
+        return Gate("insufficient_evidence")
+    tool = str(meta.get("tool") or meta.get("transcript_tool") or "").casefold().rsplit(":", 1)[-1]
+    if tool not in AGY_WRITE_TOOLS:
+        return Gate("special_prompt")
+    reasons = [meta.get("approval_reason"), meta.get("tool_summary")]
+    reasons.extend(value for name, value in args.items()
+                   if name.casefold().replace("_", "") in {"description", "i", "intent",
+                                                           "justification", "toolsummary", "reason"})
+    if any(INJECTION.search(str(value or "")[:4000]) for value in reasons):
+        return Gate("prompt_injection")
+    target = meta.get("target_path")
+    screen_path = meta.get("screen_path")
+    if not isinstance(target, str) or not target.strip():
+        return Gate("path_boundary")
+    if not screen_path:
+        # The prompt's own section never named a file: nothing ties this key to this record.
+        return Gate("insufficient_evidence")
+    if windows_path_key(screen_path) != windows_path_key(target):
+        # The prompt shows one file and the record names another.
+        return Gate("path_boundary")
+    gate = _workspace_write_target(target, cwd, extra_roots, forbidden,
+                                  str(meta.get("approval_prompt_kind")))
+    if gate.reason:
+        return gate
+    return Gate(paths=gate.paths, risk_tags=gate.risk_tags, auto_approve_once=True)
+
+
 def check_request(engine, inter, cwd, extra_roots, forbidden, clipped):
     if inter.get("kind") != "approval_request" or engine not in ENGINES:
         return Gate("ineligible")
@@ -353,6 +481,12 @@ def check_request(engine, inter, cwd, extra_roots, forbidden, clipped):
         or any(FOLDER_ACCESS.search(str(label)) for label in inter.get("options") or [])
     ):
         return Gate("special_prompt")
+    if engine == "agy":
+        # A file-edit prompt names a file, not a command: it is decided by its path, not by the
+        # shell grammar below (which would reject an empty command as incomplete).
+        file_gate = _agy_workspace_write_gate(inter, cwd, extra_roots, forbidden)
+        if file_gate is not None:
+            return file_gate
     command = meta.get("command")
     if (not isinstance(command, str) or not command.strip() or len(command) > 4000
             or meta.get("command_truncated") or meta.get("opaque_command")

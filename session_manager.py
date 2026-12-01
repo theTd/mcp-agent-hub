@@ -64,6 +64,7 @@ from restart_resume_request import (REQUEST_NAME as RESTART_REQUEST_NAME,
 from native_session_launch import normalize_extra_args, strip_legacy_worker_bridge_args
 from spawn_extra_roots import extra_root_args, normalize_extra_roots
 from claude_trust import apply_claude_pretrust
+from windows_paths import canonical_windows_path, windows_path_key
 from compaction_threshold import (
     CLAUDE_PCT_ENV, CODEX_TOKEN_LIMIT_KEY, check_compaction_conflicts, check_compaction_support,
     format_compaction_threshold, normalize_compaction_threshold, write_omp_compaction_overlay,
@@ -2324,6 +2325,10 @@ AGY_FILE_TOOLS = frozenset({
     "create_file", "apply_patch",
 })
 AGY_NON_COMMAND_TOOLS = AGY_FILE_TOOLS | {"call_mcp_tool"}
+# What one of agy's questions asks about: a shell command, a file it would edit or create, a file
+# it would read, an MCP tool, or a sandbox bypass. A file prompt names its target; a command prompt
+# names the text it would run.
+AGY_FILE_PROMPT_KINDS = frozenset({"file_edit", "file_create", "file_access"})
 # agy names a file call's target `Path` (a create may use `TargetFile`); `StartLine`/`EndLine` bound
 # the range an edit covers.
 _AGY_PATH_KEYS = ("Path", "path", "TargetFile", "target_file", "FilePath", "file_path",
@@ -2334,7 +2339,18 @@ _AGY_FILE_ACTION_RE = re.compile(
     r"edit file)\s*[:：]\s*(.+)$",
     re.I,
 )
-_AGY_SEPARATOR_CHARS = set("─━-═")
+# An edit / creation prompt heads its diff with a bare label; the row under it names the file.
+# `Pending edit` + `E:/work/a.fsh  +2 -1` (agy's own screen, see the outside-workspace report).
+_AGY_HEADING_LABELS = frozenset({
+    "pending edit", "pending creation", "pending write", "pending read", "pending file edit",
+    "pending file creation",
+})
+# The diff stat agy appends to the file name on that row (`+2 -1`, `+12`, `-3`).
+_AGY_DIFF_STAT_RE = re.compile(r"^(.*?)\s+(?:\+\d+\s+-\d+|\+\d+|-\d+)$")
+# An absolute path a prompt can name: a drive path, a UNC path, or a rooted posix path. A `//`
+# prefix is a comment (`// light accumulation` in a shader), never a file, so it is not one.
+_AGY_ABSOLUTE_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\s\\]|/[^/\s])")
+_AGY_SEPARATOR_CHARS = set("─━-═╭╮╰╯│┃║┌┐└┘")
 # Rows that end an agy command block besides a blank line or the first numbered option.
 _AGY_COMMAND_BLOCK_STOPS = (
     "Run this command?", "Reason:", "esc to cancel", "ctrl+g", "Press enter", "Would you like",
@@ -2349,12 +2365,91 @@ def _agy_simple_tool(name: Any) -> str:
 
 
 def _agy_path_key(value: Any) -> str:
-    """A path as agy's screen and its transcript can both spell it (slashes folded, case on Windows)."""
-    text = str(value or "").strip().strip('"').strip()
-    if not text:
+    """A path as agy's screen and its transcript can both spell it (see windows_paths)."""
+    return windows_path_key(value)
+
+
+def agy_prompt_kind(header: Any) -> str:
+    """What one of agy's permission questions asks about, read from its header row.
+
+    `Accept this file edit` and `Allow creation of this file` are the two write prompts; the
+    command prompt is `Run this command?` / `Requesting permission for …`.
+    """
+    head = str(header or "").strip()
+    for prefix, kind in (
+        ("Accept this file edit", "file_edit"),
+        ("Allow creation of", "file_create"),
+        ("Allow access to", "file_access"),
+        ("Allow calling this tool", "mcp_tool"),
+        ("Allow sandbox bypass", "sandbox_bypass"),
+        ("Run this command?", "command"),
+        ("Requesting permission for", "command"),
+    ):
+        if head.startswith(prefix):
+            return kind
+    return "other"
+
+
+def _agy_strip_stat(text: str) -> str:
+    """`E:/work/a.fsh  +2 -1` -> `E:/work/a.fsh` (the diff stats agy appends to the file name)."""
+    match = _AGY_DIFF_STAT_RE.match(str(text or "").strip())
+    return (match.group(1) if match else str(text or "")).strip()
+
+
+def _agy_path_row(text: str) -> str:
+    """The path a subject row names, or "" for a heading, a diff body row or ordinary prose."""
+    line = str(text or "").strip()
+    if not line or line.casefold().rstrip(":") in _AGY_HEADING_LABELS:
         return ""
-    text = text.replace("\\", "/")
-    return text.casefold() if os.name == "nt" else text
+    if line.startswith(("@@", "---", "+++", "-", "+")):
+        # A diff body row (`- old line`, `+ new line`, a hunk header): its leading `-`/`+` is the
+        # hunk marker, never a drive letter or a stat.
+        return ""
+    match = _AGY_FILE_ACTION_RE.match(line)
+    path = _agy_strip_stat((match.group(1) if match else line).strip())
+    if not path or not ("\\" in path or "/" in path or re.match(r"^[A-Za-z]:", path)):
+        return ""
+    return path
+
+
+_AGY_PROMPT_PATH_ROWS = 40
+
+
+def agy_prompt_path(lines: List[str], head: int) -> str:
+    """The file a file prompt is about, read from the rows above its question.
+
+    `Accept this file edit?` shows the file's diff above the question: the `Pending edit` heading,
+    then `E:/work/a.fsh  +2 -1`, then the hunk rows. A long diff pushes both out of the prompt's
+    short subject block (and agy frames the section, so a rule row sits between them), so the path
+    is read from the whole section, nearest row first: the heading's next row, else an
+    `Edit:`/`Read:` action row, else a row that is an absolute path with diff stats.
+    """
+    window = [row.strip().strip("│┃║").strip()
+              for row in list(lines[max(0, head - _AGY_PROMPT_PATH_ROWS):head])]
+    best: Tuple[int, int, str] = (-1, -1, "")
+    for idx, row in enumerate(window):
+        if not row or set(row) <= _AGY_SEPARATOR_CHARS:
+            continue
+        if row.casefold().rstrip(":") in _AGY_HEADING_LABELS:
+            for nxt_idx in range(idx + 1, len(window)):
+                nxt = window[nxt_idx]
+                if not nxt or set(nxt) <= _AGY_SEPARATOR_CHARS:
+                    continue
+                candidate = _agy_path_row(nxt)
+                if _AGY_ABSOLUTE_PATH_RE.match(candidate):
+                    best = max(best, (nxt_idx, 3, candidate))
+                break
+            continue
+        action = _AGY_FILE_ACTION_RE.match(row)
+        if action:
+            candidate = _agy_strip_stat(action.group(1).strip())
+            if _AGY_ABSOLUTE_PATH_RE.match(candidate):
+                best = max(best, (idx, 2, candidate))
+            continue
+        stat = _AGY_DIFF_STAT_RE.match(row)
+        if stat and _AGY_ABSOLUTE_PATH_RE.match(stat.group(1).strip()):
+            best = max(best, (idx, 1, stat.group(1).strip()))
+    return best[2]
 
 
 def _agy_token_key(value: Any) -> str:
@@ -2393,14 +2488,23 @@ def _agy_call_path(args: Any) -> str:
 
 
 def _agy_subject_path(subject: str) -> str:
-    """The path (or the subject itself) a non-command prompt shows above its question."""
+    """The path (or the subject itself) a non-command prompt shows above its question.
+
+    `Pending edit` / `Pending creation` is a heading, not a path: the row under it names the file
+    (`E:/work/a.fsh  +2 -1`), so a heading is skipped instead of matched against the record.
+    """
     for raw in str(subject or "").splitlines():
         line = raw.strip().strip("│┃║").strip()
         if not line or set(line) <= _AGY_SEPARATOR_CHARS:
             continue
-        match = _AGY_FILE_ACTION_RE.match(line)
-        text = (match.group(1) if match else line).strip()
-        return re.sub(r"\s*\((?:lines?|L)\s*[^)]*\)$", "", text, flags=re.I).strip()
+        action = _AGY_FILE_ACTION_RE.match(line)
+        text = _agy_strip_stat((action.group(1) if action else line).strip())
+        text = re.sub(r"\s*\((?:lines?|L)\s*[^)]*\)$", "", text, flags=re.I).strip()
+        if not text or text.casefold().rstrip(":") in _AGY_HEADING_LABELS:
+            continue
+        if text.startswith(("@@", "---", "+++", "-", "+")):
+            continue
+        return text
     return ""
 
 
@@ -2412,19 +2516,22 @@ def _agy_token_in(text: str, token: str) -> bool:
 
 
 def _agy_file_tool_call(
-    subject: str, calls: List[Dict[str, Any]]
+    subject: str, calls: List[Dict[str, Any]], path: str = ""
 ) -> Optional[Dict[str, Any]]:
-    """The one open file call an `Allow access/creation …?` or `Accept this file edit` asks about."""
+    """The one open file call an `Allow access/creation …?` or `Accept this file edit` asks about.
+
+    `path` is the file the prompt itself named (see agy_prompt_path), when the caller read one;
+    the subject block is the fallback.
+    """
     files = [call for call in calls if _agy_simple_tool(call.get("tool_name")) in AGY_FILE_TOOLS]
     if not files:
         return None
-    path_key = _agy_path_key(_agy_subject_path(subject))
+    path_key = _agy_path_key(path) or _agy_path_key(_agy_subject_path(subject))
     if path_key:
+        # A prompt that named a path asks about the one call that owns it, or about none this
+        # record knows: a single open call is NOT taken as the answer here.
         fits = [call for call in files if _agy_path_key(_agy_call_path(call.get("args"))) == path_key]
-        if len(fits) == 1:
-            return fits[0]
-        if fits:
-            return None
+        return fits[0] if len(fits) == 1 else None
     # A diff or a wrapped block never spells the path on one row: a call whose own path appears
     # inside the block is the only one that can be asking.
     block = _agy_path_key(subject)
@@ -2433,7 +2540,7 @@ def _agy_file_tool_call(
     if len(inside) == 1:
         return inside[0]
     # The prompt's subject could not be read at all: a single open file call is still unambiguous.
-    return files[0] if len(files) == 1 and not path_key and not inside else None
+    return files[0] if len(files) == 1 and not inside else None
 
 
 def _agy_mcp_tool_call(
@@ -2472,14 +2579,16 @@ def _agy_bypass_tool_call(calls: List[Dict[str, Any]]) -> Optional[Dict[str, Any
 
 
 def agy_transcript_tool_call(
-    header: str, screen_subject: str, calls: List[Dict[str, Any]]
+    header: str, screen_subject: str, calls: List[Dict[str, Any]], screen_path: str = ""
 ) -> Optional[Dict[str, Any]]:
     """The open transcript call an agy file / MCP / sandbox-bypass prompt asks about, or None.
 
     agy's non-command prompts name their subject above the question (a `Read: <path>` row, a
     `server/tool`, the command a sandbox bypass would run). The screen copy is short and can wrap,
     so the record is better evidence — but only when exactly one open call fits: a prompt that
-    could be either of two calls keeps the screen copy and stays with the parent.
+    could be either of two calls keeps the screen copy and stays with the parent. `screen_path`
+    is the file the prompt itself named, read from the whole prompt section; it wins over the
+    subject block when the diff pushed the path out of it.
     """
     head = str(header or "").strip()
     subject = str(screen_subject or "").strip()
@@ -2491,10 +2600,11 @@ def agy_transcript_tool_call(
     if head.startswith("Allow sandbox bypass"):
         return _agy_bypass_tool_call(open_calls)
     if head.startswith(("Allow access to", "Allow creation of", "Accept this file edit")):
-        return _agy_file_tool_call(subject, open_calls)
+        return _agy_file_tool_call(subject, open_calls, screen_path)
     if head.startswith("Allow ") and head.endswith("?"):
         # A prompt worded differently still names a file or a tool; only a unique fit is used.
-        return _agy_file_tool_call(subject, open_calls) or _agy_mcp_tool_call(subject, open_calls)
+        return (_agy_file_tool_call(subject, open_calls, screen_path)
+                or _agy_mcp_tool_call(subject, open_calls))
     return None
 
 
@@ -2585,11 +2695,58 @@ def _agy_prompt_subject(lines: List[str]) -> List[str]:
     return rows
 
 
+_AGY_APPROVE_WORDS = frozenset({"yes", "allow", "approve", "run", "accept", "continue", "keep"})
+_AGY_DENY_WORDS = frozenset({"no", "deny", "reject", "cancel", "skip"})
+_AGY_DECISION_WORDS = _AGY_APPROVE_WORDS | _AGY_DENY_WORDS
+
+
+def _agy_decision_word(label: str) -> str:
+    """`yes` / `no` / "" for an option label: agy's own rows start with the decision word."""
+    match = re.match(r"[A-Za-z]+", str(label or "").strip())
+    word = match.group(0).casefold() if match else ""
+    return word if word in _AGY_DECISION_WORDS else ""
+
+
+def _agy_unheadered_prompt(lines: List[str]) -> Optional[Tuple[int, str]]:
+    """`(first option row, question)` of an agy prompt whose question row this code does not know.
+
+    agy draws its own key hint (`esc to cancel`) at the bottom of a prompt, numbers its rows from
+    1, and puts the question on the row just above them with Yes/No decision labels below. A
+    numbered list in ordinary output - the live false positive int-97539512, where a worker
+    streamed `1. …` / `2. No changes needed` - has no question row above its block and no
+    decision labels, so it never becomes a permission prompt.
+    """
+    text = "\n".join(lines)
+    if "esc to cancel" not in text or "Question 1/" in text:
+        return None
+    rows = [row.strip().strip("│┃║").strip() for row in lines]
+    end = next((idx for idx in range(len(rows) - 1, -1, -1) if _OPTION_LINE_RE.match(rows[idx])),
+               None)
+    if end is None:
+        return None
+    start = end
+    while start > 0 and _OPTION_LINE_RE.match(rows[start - 1]):
+        start -= 1
+    if _OPTION_LINE_RE.match(rows[start]).group(1) != "1":
+        return None
+    question = next((row for row in reversed(rows[:start]) if row), "")
+    if not question.endswith("?"):
+        return None
+    labels = [_OPTION_LINE_RE.match(rows[idx]).group(2) for idx in range(start, end + 1)]
+    words = [_agy_decision_word(label) for label in labels]
+    if not all(words):
+        return None
+    if not _AGY_APPROVE_WORDS.intersection(words) or not _AGY_DENY_WORDS.intersection(words):
+        return None
+    return start, question
+
+
 def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     """agy's permission prompt (`Run this command?` + numbered Yes/No options, digits act at once).
 
     The options are read from the screen and mapped by label, so a prompt with another option
-    count still gets the right key. Returns {header, reason, command, options:[{key,label,action}]}.
+    count still gets the right key. Returns {header, reason, command, options:[{key,label,action}],
+    prompt_kind, path}.
     """
     lines = str(screen or "").splitlines()
     text = "\n".join(lines)
@@ -2602,12 +2759,12 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         if s.startswith(("Run this command?", "Requesting permission for", "Allow access to",
                          "Accept this file edit")) or (s.startswith("Allow ") and s.endswith("?")):
             head = idx
+    header_override = ""
     if head is None:
-        # A prompt worded differently (file / URL access, not captured yet): Yes/No options with
-        # agy's "esc to cancel" hint, and not its ask_question selector.
-        if "esc to cancel" not in text or "Question 1/" in text:
+        found = _agy_unheadered_prompt(lines)
+        if found is None:
             return None
-        head = 0
+        head, header_override = found
     opts = _numbered_options([row.strip().strip("│┃║").strip() for row in lines[head:]])
     if not opts and "Yes, allow" in text and "No, deny" in text:
         # The older two-row prompt without numbers: Enter takes the first row, Down+Enter the second.
@@ -2637,18 +2794,24 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
                 collecting = False
             else:
                 command_lines.append(s)
-    header = lines[head].strip().strip("│┃║").strip() if lines else ""
+    header = header_override or (lines[head].strip().strip("│┃║").strip() if lines else "")
     command = " ".join(command_lines).strip()
     if not command and header.startswith(("Allow ", "Accept this file edit")):
         # The subject of an `Allow …?` prompt is the block between the section's rule line and the
         # question: the MCP tool (`server/tool`) or the file path (captured 2026-11-07, agy2\run6).
-        # An edit prompt shows a diff there; the file path is its first row.
+        # An edit prompt heads its diff with `Pending edit`; the row under it names the file.
         command = " ".join(_agy_prompt_subject(lines[:head])).strip()
+    prompt_kind = agy_prompt_kind(header)
+    # The file the prompt names, read from its whole section: an edit's diff can push the path out
+    # of the short subject block, and the request must still show the parent which file it is.
+    path = agy_prompt_path(lines, head) if prompt_kind in AGY_FILE_PROMPT_KINDS else ""
     return {
         "header": header,
         "reason": reason,
         "command": command,
         "options": opts,
+        "prompt_kind": prompt_kind,
+        "path": path,
     }
 
 
@@ -9467,7 +9630,10 @@ class HubSessionManager:
             raise ValueError(f"引擎「{engine}」已停用，无法恢复会话")
         snapshot = record.get("profile_snapshot") or {}
         ref = record.get("conversation_ref") or {}
-        cwd = str(snapshot.get("cwd") or record.get("cwd") or "")
+        # A row written before the launch entry point canonicalised the drive letter (`e:\...`)
+        # still resumes with the spelling agy compares by, not the one that made it report every
+        # edit as `outside workspace`.
+        cwd = canonical_windows_path(str(snapshot.get("cwd") or record.get("cwd") or ""))
         command = str(snapshot.get("command") or "")
         base_args = strip_legacy_worker_bridge_args([str(a) for a in (snapshot.get("args") or [])], self.runtime_configs_dir)
         structured_claude = engine == "claude" and "mcp_settings_base" in snapshot
@@ -9668,7 +9834,10 @@ class HubSessionManager:
             title=derive_readable_session_title(
                 record.get("title"), record.get("last_task"), prof_name, session_id
             ),
-            cwd=str(built.get("cwd") or snapshot.get("cwd") or record.get("cwd") or self.hub_default_cwd()),
+            cwd=canonical_windows_path(
+                str(built.get("cwd") or snapshot.get("cwd") or record.get("cwd")
+                    or self.hub_default_cwd())
+            ),
             command=str(built.get("command") or snapshot.get("command") or ""),
             args=list(built.get("args") or []),
             cols=self.default_cols,
@@ -20563,8 +20732,15 @@ class HubSessionManager:
         header = str(parsed.get("header") or "")
         screen_cmd = str(parsed.get("command") or "").strip()
         reason = str(parsed.get("reason") or "").strip()
+        prompt_kind = str(parsed.get("prompt_kind") or agy_prompt_kind(header))
         is_command_prompt = header.startswith(("Requesting permission for", "Run this command?"))
         is_bypass = header.startswith("Allow sandbox bypass")
+        # The file the prompt itself names: read from its whole section, so a diff that pushed the
+        # path out of the short subject block still reaches the request (and the reviewer).
+        screen_path = str(parsed.get("path") or "").strip()
+        if not screen_path and prompt_kind in AGY_FILE_PROMPT_KINDS:
+            candidate = _agy_subject_path(screen_cmd)
+            screen_path = candidate if _AGY_ABSOLUTE_PATH_RE.match(candidate) else ""
 
         def open_calls() -> List[Dict[str, Any]]:
             calls = [c for c in (getattr(session, "_agy_response_tools", None) or [])
@@ -20583,7 +20759,7 @@ class HubSessionManager:
                     (c for c in calls if str(c.get("command") or "").strip() == full), None
                 ) if full is not None else None
                 return full, matched
-            return None, agy_transcript_tool_call(header, screen_cmd, calls)
+            return None, agy_transcript_tool_call(header, screen_cmd, calls, screen_path)
 
         calls = open_calls()
         full_cmd, matched = resolve(calls)
@@ -20622,7 +20798,14 @@ class HubSessionManager:
             command, command_source = screen_cmd, "screen"
             truncated = screen_command_clipped(screen_cmd)
         tool_summary = str(_agy_arg(args, "toolSummary") or "").strip()[:240]
+        # The recorded call owns the path; a prompt whose call is not in the record yet keeps the
+        # path it named itself, so the parent sees which file the question is about.
         target_path = _agy_call_path(args) if simple_tool in AGY_FILE_TOOLS else ""
+        if not target_path and prompt_kind in AGY_FILE_PROMPT_KINDS:
+            target_path = screen_path
+        if not command and not is_command_prompt and not is_bypass and target_path:
+            # A file prompt whose subject block could not be read: the file it names is the subject.
+            command = target_path
         mcp_server = mcp_tool = arguments_preview = ""
         if simple_tool == "call_mcp_tool":
             mcp_server = str(_agy_arg(args, "ServerName") or "").strip()
@@ -20655,11 +20838,14 @@ class HubSessionManager:
             lines.append(header)
         if truncated:
             lines.append(CLIPPED_COMMAND_NOTE)
+        file_title = {"file_edit": "AGY Permission: file edit",
+                      "file_create": "AGY Permission: file creation",
+                      "file_access": "AGY Permission: file access"}.get(prompt_kind, "")
         return await self.register_pending_interaction(
             session=session,
             kind="approval_request",
             title=(f"AGY Permission: {simple_tool}" if simple_tool
-                   else "AGY TUI Permission Prompt"),
+                   else file_title or "AGY TUI Permission Prompt"),
             prompt="\n".join(lines) if lines else scr.strip()[-600:],
             options=offered,
             source="agy_tui_screen_detector",
@@ -20681,6 +20867,8 @@ class HubSessionManager:
                 "arguments_preview": arguments_preview or None,
                 "sandbox_bypass": True if is_bypass else None,
                 "tool_input_json": (matched or {}).get("args"),
+                "approval_prompt_kind": prompt_kind,
+                "screen_path": screen_path or None,
                 "review_screen_command": screen_cmd,
                 "review_screen_header": header,
             },
@@ -21528,7 +21716,7 @@ class HubSessionManager:
 
     def hub_default_cwd(self) -> str:
         """B10: the hub's own working directory, absolute."""
-        return os.path.abspath(os.getcwd())
+        return canonical_windows_path(os.path.abspath(os.getcwd()))
 
     def resolve_launch(
         self,
@@ -21884,13 +22072,15 @@ class HubSessionManager:
         elif bypass_approvals is not None or approval_mode is not None or profile_bypasses_approvals(prof):
             notes.append(BYPASS_NO_EFFECT_NOTE.format(engine=eng))
 
-        # Rule 5: cwd.
+        # Rule 5: cwd. The drive letter is spelled once here, the way agy spells every path it
+        # compares against its workspace root (see windows_paths): `e:\...` would start fine and
+        # then read as `outside workspace` for every edit inside its own worktree (int-16471d59).
         if cwd is None or str(cwd).strip() == '':
             work_dir = self.hub_default_cwd()
         else:
             candidate_cwd = str(cwd).strip()
             expanded = os.path.expandvars(os.path.expanduser(candidate_cwd))
-            resolved_cwd = os.path.abspath(expanded)
+            resolved_cwd = canonical_windows_path(os.path.abspath(expanded))
             if not os.path.isdir(resolved_cwd):
                 raise ValueError(f'工作目录不存在：{candidate_cwd}')
             work_dir = resolved_cwd
