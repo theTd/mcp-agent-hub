@@ -1,18 +1,40 @@
 # Approval reviewer
 
 The Hub can ask an independent model to approve one shell operation for an opted-in OMP, AGY,
-Doubao, Claude, Codex or Kimi worker. The global switch defaults to off. Turn and engine capacity
+Doubao, Claude, Codex or Kimi worker. The global switch defaults to off, and the separate
+`default_enabled` switch for new sessions defaults to off as well. Turn and engine capacity
 remain assigned to the worker.
 Each model call uses the current request, the supplied parent intent and up to eight structured
 entries from that session's review history.
 
 Open **Profile 与模型 → 审批代理** to configure the Hub. Reviews require the global switch, an
-engine permission, an explicit session opt-in, and an effective session approval mode of
+engine permission, a session opt-in, and an effective session approval mode of
 `ask`. Claude and Codex require an explicit `approval_mode: "ask"`. In their default native
 `auto` mode, escalated requests go to the parent and the Console shows `native_auto`.
 Kimi uses the reviewer with its effective `ask` mode (`-y`). Its bypass mode (`--auto`) leaves
 the reviewer inactive. Engine switches default to on for a new configuration. Older engine maps
 retain saved settings and enable Claude, Codex and Kimi when their keys are absent.
+
+## Default on for new sessions
+
+**新建会话自动开启审批代理** (`default_enabled`) makes a new session opt in without passing
+`approval_reviewer`. It applies only when every condition holds: `enabled` is true,
+`default_enabled` is true, the target engine is one of `omp`, `agy`, `doubao`, `claude`, `codex`
+and `kimi`, the profile kind is `tui`, and `engines[engine]` is true. Then `POST /api/sessions`,
+`POST /api/sessions/launch-preview`, `create_session`, `spawn_subagent`, `spawn_subagents` and
+queued launches all start with the reviewer requested. Any other engine, a non-TUI profile or a
+disabled engine stays closed and never raises an error. A config without `default_enabled` reads
+as `false`, so existing installations keep their behaviour.
+
+An explicit value always wins over the default, in both directions: `approval_reviewer: false`
+or `{"enabled": false}` turns the reviewer off for that one session, and `true` or an object turns
+it on even while the default is off. The Console launcher follows the same rule: the box starts
+ticked when the default applies, and unticking it sends `{"enabled": false}` so the global default
+cannot re-enable the session. Launch preview uses the same value as the launch.
+
+The default never rewrites existing sessions: their stored snapshot keeps the opt-in it was
+created with. Claude and Codex still keep `native_auto` in their default `auto` mode, so a
+default opt-in only becomes `active` once the session asks with `approval_mode: "ask"`.
 
 The saved section in the local `agent_profiles.json` has this shape.
 
@@ -20,6 +42,7 @@ The saved section in the local `agent_profiles.json` has this shape.
 {
   "approval_reviewer": {
     "enabled": false,
+    "default_enabled": false,
     "engines": { "omp": true, "agy": true, "doubao": true, "claude": true, "codex": true, "kimi": true },
     "backend": {
       "protocol": "chat_completions",
@@ -56,7 +79,8 @@ and authority revision. Legacy static header values appear as `{"redacted": true
 `PUT /api/approval-reviewer` accepts a full settings document with optional `api_key` or
 `clear_saved_key`. Header updates use `{"env": "VARIABLE_NAME"}` or the corresponding saved
 header's redacted placeholder. A request containing just `clear_saved_key: true` keeps the
-current configuration and clears the fallback key.
+current configuration and clears the fallback key. Both `GET` and the saved file carry
+`default_enabled`, and a key-only save keeps the value it already had.
 
 **测试已保存配置** sends one small model request using the effective server configuration.
 Save any draft changes before testing. `POST /api/approval-reviewer/test` accepts an empty
@@ -69,7 +93,9 @@ Choose an upstream approved to receive that data.
 
 Opt in through the Console launcher or pass `approval_reviewer: true` to the create API or
 MCP spawn tool. To add notes or set a session limit, pass an object with `enabled`, `notes` and
-`max_auto_approvals`. The same value can be validated through launch preview.
+`max_auto_approvals`. With `default_enabled` on, new sessions on a permitted engine opt in
+without the field, and `false` or `{"enabled": false}` opts one session out. The same value can
+be validated through launch preview.
 For a live session, use **Hub 审批代理** in the workspace, `PUT /api/sessions/{session_id}/approval-reviewer`,
 or the MCP tool `set_subagent_approval_reviewer`. List, detail and trace responses expose
 `approval_reviewer_status` with `requested`, `active` and the effective reason.

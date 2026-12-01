@@ -42,6 +42,7 @@ class BackendConfig:
 @dataclass(frozen=True)
 class ReviewerConfig:
     enabled: bool = False
+    default_enabled: bool = False
     engines: dict = field(default_factory=lambda: dict(DEFAULT_ENGINES))
     backend: BackendConfig = field(default_factory=BackendConfig)
     review_timeout_sec: float = 45
@@ -123,7 +124,11 @@ def validate_config(raw, *, strict_headers=False):
     engines = _validate_engines(fields.pop("engines", DEFAULT_ENGINES))
     backend = BackendConfig(**_fields(fields.pop("backend", {}), BackendConfig))
     cfg = ReviewerConfig(engines=engines, backend=backend, **fields)
-    if type(cfg.enabled) is not bool or not all((
+    if type(cfg.enabled) is not bool:
+        raise ValueError("approval_reviewer.enabled must be a boolean")
+    if type(cfg.default_enabled) is not bool:
+        raise ValueError("approval_reviewer.default_enabled must be a boolean")
+    if not all((
         _number(cfg.review_timeout_sec, 0.01, 300),
         _number(cfg.queue_wait_sec, 0.01, 300),
         _number(cfg.max_inflight_total, 1, 32, integer=True),
