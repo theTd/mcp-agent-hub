@@ -48,6 +48,14 @@ WAIT_HANDLE_HINT = (
     "(idempotent), or respond_to_subagents for several. An ask answer lists every open request in requests: answer "
     "every entry. After answering, and while any task is unfinished, wait again; it returns the next ask or the "
     "result. After a response with response_state=unconfirmed, GET wait_url; never inspect or resend. "
+    "Reviewer escalations: an ask entry can carry escalated_by_reviewer=true with gate_stage, escalation_reason, "
+    "subject_summary and principle_required. When principle_required is true, answer with approval_principle: one "
+    "sentence saying WHAT you vouch for (the scope, the risk you accept, why) - the CLI flag --approval-principle, "
+    "the MCP argument approval_principle, or the HTTP body field. A bare approve is refused with error="
+    "principle_required and no key is pressed; a deny never needs one. The principle becomes standing guidance for "
+    "that session (a deny records a forbid and revokes the permits it contradicts), so later same-family requests "
+    "can clear the gate; read them with GET /api/sessions/{id}/approval-principles, withdraw one with DELETE on that "
+    "path plus its principle_id, and expect an approval_principle_recorded event for each stored answer. "
     "An answered request never comes back: never make a waiter skip, filter or dedupe asks by request_id (that hides "
     "the next request); if wait_url repeats one, call get_subagent_status_and_trace and report a hub fault. "
     "A done result whose outcome is error (also in engine_errors) means the engine stopped on an error, not an "
@@ -95,6 +103,13 @@ ROUTING_RULES = (
     'Set approval_mode="ask" only when you or the user want to approve every high-risk action yourselves, "bypass" (no checks) only when the user asked for it or the task needs it. '
     "bypass_approvals is the legacy switch (true = bypass, false = the default); never pass both.",
     WAIT_HANDLE_HINT,
+    "The approval reviewer is on by default where it applies: with approval_mode unset it reads every high-risk "
+    "prompt an engine raises and decides what it can prove (L0 hard red lines and refusals no principle may "
+    "override; L1 whether the evidence and the approve-once option exist at all; L2 the model reviewing a bounded "
+    "subject; L3 a boundary a parent principle already covers, still reviewed by the model; L4 a deterministic "
+    "auto press the filesystem itself proves) and escalates to you only what stays open. An escalation you approve "
+    "needs approval_principle, and that answer is what the next same-family request is judged against; without one "
+    "the reviewer keeps asking you, which is the safe default, not a bug.",
     SESSION_LIST_HINT,
     "For every engine, create the task's own worktree, scratch, logs and results under cwd before spawning: sandboxes and auto-accept cover only cwd (Codex workspace-write, Claude acceptEdits in ask mode), so work outside it turns into approvals (the engine reviewer's in auto mode, yours in ask mode). "
     "Only what the task creates belongs there: leave files it did not create (sources, shared or others' data, credentials) in place, and never widen cwd to a parent, home or drive root to cover them. "

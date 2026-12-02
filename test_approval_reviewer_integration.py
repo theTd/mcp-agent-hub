@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, patch
 from approval_reviewer_config import normalize_opt_in, validate_config
 from fake_terminal_core import FakeTerminal
 from hub_persistence import PersistenceUnavailable
-from session_manager import AgentSession, HubSessionManager, ScreenRead, omp_approval_request_id
+from session_manager import (AgentSession, ApprovalPrincipleRequired, HubSessionManager,
+                             ScreenRead, omp_approval_request_id, parent_interaction_view)
 import test_session_approvals as approval_fixtures
 import test_doubao_integration as doubao_fixtures
 from wait_inbox import WAKE_EVENT_TYPES
@@ -937,3 +938,198 @@ class IntegrationTests(IntegrationCase):
             launched.session_id, record, record["profile_snapshot"], {}, {},
         )
         self.assertEqual(resumed.profile_snapshot["approval_reviewer"], opt)
+
+
+BYPASS_PANEL = (
+    "Command\n────────────────────\nReason: outside sandbox\n"
+    "Allow sandbox bypass for command execution?\n"
+    "1. Yes, allow once\n2. No, deny\n"
+)
+
+
+def bypass_call(call_id, command="rm agy.txt"):
+    return {
+        "tool_name": "run_command", "command": command, "call_id": call_id,
+        "args": {"CommandLine": command, "WaitMsBeforeAsync": 5000,
+                 "toolSummary": "Bypass sandbox", "BypassSandbox": True},
+    }
+
+
+class PrincipleLoopTests(IntegrationCase):
+    """A first-time boundary escalation is answered with the parent's reasoning, or not at all."""
+
+    async def escalate_bypass(self, session):
+        self.screen[session.session_id] = BYPASS_PANEL
+        session._agy_response_tools = [bypass_call("call-bypass-1")]
+        inter = await self.hub.poll_tui_screen_interactions_once(session)
+        await self.finish(session)
+        return inter
+
+    async def test_a_bare_approve_is_refused_and_sends_no_key(self):
+        sess = self.make_session("agy", sid="agy-needs-principle")
+        inter = await self.escalate_bypass(sess)
+        self.assertEqual(inter["waiting_on"], "parent")
+        with self.assertRaises(ApprovalPrincipleRequired) as refused:
+            await self.hub.respond_to_interaction(
+                sess.session_id, decision="approve", request_id=inter["request_id"],
+                require_principle=True)
+        self.assertEqual(refused.exception.code, "principle_required")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertIs(sess.pending_interaction, inter)
+        self.assertEqual(await self.hub.approval_principles_for_session(sess.session_id), [])
+
+    async def test_a_blank_principle_is_no_principle(self):
+        sess = self.make_session("agy", sid="agy-blank-principle")
+        inter = await self.escalate_bypass(sess)
+        for words in ("", "   ", "可以", "你看着办"):
+            with self.subTest(words=words):
+                with self.assertRaises(ApprovalPrincipleRequired):
+                    await self.hub.respond_to_interaction(
+                        sess.session_id, decision="approve", request_id=inter["request_id"],
+                        approval_principle=words, require_principle=True)
+        self.assertEqual(self.inputs(sess), [])
+
+    async def test_the_principle_is_recorded_with_the_answer(self):
+        sess = self.make_session("agy", sid="agy-principle")
+        inter = await self.escalate_bypass(sess)
+        view = parent_interaction_view(inter)
+        self.assertTrue(view["escalated_by_reviewer"])
+        self.assertEqual(view["gate_stage"], "L3")
+        self.assertTrue(view["principle_required"])
+        self.assertEqual(view["escalation_reason"], "sandbox_bypass")
+        self.assertTrue(view["subject_summary"])
+        self.assertEqual(view["active_principles"], {"count": 0, "items": []})
+        self.assertNotIn("tool_input_json", view["metadata"])
+        response = await self.hub.respond_to_interaction(
+            sess.session_id, decision="approve", request_id=inter["request_id"],
+            approval_principle="只放行这个仓库里需要绕过沙箱的 rm，删除和推送仍然问我")
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(response["approval_action"], "approve_once")
+        recorded = response["principle_recorded"]
+        self.assertEqual(recorded["decision"], "permit")
+        self.assertTrue(recorded["allow_sandbox_bypass"])
+        self.assertFalse(recorded["one_off"])
+        stored = await self.hub.approval_principles_for_session(sess.session_id)
+        self.assertEqual([entry["principle_id"] for entry in stored], [recorded["principle_id"]])
+        self.assertIn("绕过沙箱", stored[0]["text"])
+        self.assertIn("approval_principle_recorded",
+                      [ev["type"] for ev in self.hub.get_worker_events(sess.session_id, 0)])
+
+    async def test_the_permit_moves_the_next_bypass_to_the_model(self):
+        sess = self.make_session("agy", sid="agy-principle-reuse")
+        inter = await self.escalate_bypass(sess)
+        await self.hub.respond_to_interaction(
+            sess.session_id, decision="approve", request_id=inter["request_id"],
+            approval_principle="这个仓库里绕过沙箱的 rm 可以，其它一律问我")
+        calls = self.backend.calls
+        # The next bypass asks about a different command, so it is its own prompt (a new screen),
+        # and only the stored permit stands between it and the model lane.
+        self.screen[sess.session_id] = (
+            "Requesting permission for command\nrm agy2.txt\nRun this command?\n"
+            "1. Yes, run command\n4. No, cancel\n"
+        )
+        sess._agy_response_tools = [bypass_call("call-bypass-2", "rm agy2.txt")]
+        sess._prompt_quiet_until = 0
+        again = await self.hub.poll_tui_screen_interactions_once(sess)
+        await self.finish(sess)
+        self.assertEqual(again["metadata"]["command"], "rm agy2.txt")
+        self.assertNotEqual(again["waiting_on"], "parent")
+        self.assertGreaterEqual(self.backend.calls, calls + 1)
+        self.assertEqual(self.inputs(sess), ["1", "1"])
+
+    async def test_a_bare_deny_after_an_approval_revokes_the_permit(self):
+        # P0-2: the permit and the forbid are the same ledger; a later bare "no" must revoke the
+        # "yes" that came before it, or the old permit keeps answering for it.
+        sess = self.make_session("agy", sid="agy-deny-after-yes")
+        first = await self.escalate_bypass(sess)
+        approved = await self.hub.respond_to_interaction(
+            sess.session_id, decision="approve", request_id=first["request_id"],
+            approval_principle="这个仓库里绕过沙箱的 rm 可以")
+        permit_id = approved["principle_recorded"]["principle_id"]
+        self.assertTrue(approved["principle_recorded"]["allow_sandbox_bypass"])
+        self.assertEqual([item["principle_id"] for item in
+                          await self.hub.approval_principles_for_session(sess.session_id)],
+                         [permit_id])
+
+        await self.finish(sess)  # let the approve's key be confirmed before the next prompt
+        await self.hub.clear_pending_interaction(sess)
+        self.screen[sess.session_id] = (
+            "Requesting permission for command\nrm agy2.txt\nRun this command?\n"
+            "1. Yes, run command\n4. No, cancel\n"
+        )
+        sess._agy_response_tools = [bypass_call("call-2", "rm agy2.txt")]
+        sess._prompt_quiet_until = 0
+        second = await self.hub.poll_tui_screen_interactions_once(sess)
+        bare = await self.hub.respond_to_interaction(
+            sess.session_id, decision="deny", request_id=second["request_id"])
+        self.assertEqual(bare["principle_recorded"]["decision"], "forbid")
+        stored = await self.hub.approval_principles_for_session(sess.session_id)
+        self.assertNotIn(permit_id, [item["principle_id"] for item in stored])
+        self.assertEqual({item["decision"] for item in stored}, {"forbid"})
+
+    async def test_a_deny_needs_no_principle_and_can_still_record_one(self):
+        sess = self.make_session("agy", sid="agy-deny")
+        inter = await self.escalate_bypass(sess)
+        response = await self.hub.respond_to_interaction(
+            sess.session_id, decision="deny", request_id=inter["request_id"],
+            approval_principle="绕过沙箱跑 rm 一律拒绝")
+        self.assertEqual(response["approval_action"], "deny")
+        self.assertEqual(response["principle_recorded"]["decision"], "forbid")
+        self.assertFalse(response["principle_recorded"]["allow_sandbox_bypass"])
+        self.assertEqual(len(self.inputs(sess)), 1)  # a deny writes its own key
+
+        sess2 = self.make_session("agy", sid="agy-deny-bare")
+        inter2 = await self.escalate_bypass(sess2)
+        bare = await self.hub.respond_to_interaction(
+            sess2.session_id, decision="deny", request_id=inter2["request_id"], require_principle=True)
+        self.assertEqual(bare["approval_action"], "deny")
+        # A bare deny is still a deny: keeping the request stopped is the safe answer, so it is
+        # recorded as a forbid even without the parent's prose (P0-2).
+        self.assertEqual(bare["principle_recorded"]["decision"], "forbid")
+        self.assertFalse(bare["principle_recorded"]["allow_sandbox_bypass"])
+        self.assertIn("rm", bare["principle_recorded"]["text"])
+
+
+class DoubaoCardEvidenceTests(IntegrationCase):
+    """A doubao card binds the trajectory call only while that call is still waiting for an answer."""
+
+    # A card whose title asks about an operation but whose body names no command at all.
+    CARD = doubao_fixtures.OPAQUE_CONFIRM_CARD.replace(
+        "Allow access to these directories?", "Confirm the requested operation?"
+    ).replace("是否允许访问以下目录？", "是否执行操作？")
+
+    async def card_session(self, sid):
+        sess = self.make_session("doubao", sid=sid)
+        self.screen[sess.session_id] = self.CARD
+        return sess
+
+    def pending_call(self, command="rm -rf build"):
+        return {"tool_name": "shell", "command": command, "call_id": "call-card-1",
+                "args": {"command": command}, "pending": True}
+
+    async def test_a_card_with_a_pending_call_is_rich(self):
+        sess = await self.card_session("doubao-card-rich")
+        sess._inflight_transcript_tool = self.pending_call()
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        meta = inter["metadata"]
+        self.assertFalse(meta["opaque_command"])
+        self.assertEqual(meta["command"], "rm -rf build")
+        self.assertEqual(meta["command_source"], "trajectory")
+        self.assertEqual(meta["call_id"], "call-card-1")
+        self.assertEqual(meta["prompt_identity"], "card")
+        self.assertEqual(meta["tool"], "shell")
+        self.assertEqual(json.loads(json.dumps(meta["tool_input_json"])), {"command": "rm -rf build"})
+
+    async def test_a_finished_call_never_decorates_the_card(self):
+        sess = await self.card_session("doubao-card-stale")
+        sess._inflight_transcript_tool = {**self.pending_call(), "pending": False}
+        sess._doubao_completed_calls.add("call-card-1")
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertTrue(inter["metadata"]["opaque_command"])
+        self.assertFalse(inter["metadata"].get("command"))
+        self.assertNotEqual(inter["metadata"].get("command_source"), "trajectory")
+
+    async def test_no_trajectory_call_keeps_the_card_opaque(self):
+        sess = await self.card_session("doubao-card-bare")
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertTrue(inter["metadata"]["opaque_command"])

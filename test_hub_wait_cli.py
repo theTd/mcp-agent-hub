@@ -301,8 +301,10 @@ class RespondAndWaitTests(unittest.TestCase):
         posts, gets = transport.posts, transport.gets
         self.assertEqual(len(posts), 1, "exactly one answer is sent")
         self.assertEqual(posts[0]["url"], f"{HUB}/api/sessions/s1/respond")
-        self.assertEqual(posts[0]["body"], {"request_id": "r1", "decision": "approve"})
+        self.assertEqual(posts[0]["body"],
+                         {"request_id": "r1", "decision": "approve", "agent_entry": True})
         self.assertEqual(posts[0]["headers"].get("content-type"), "application/json")
+        self.assertEqual(posts[0]["headers"].get("x-hub-agent-entry"), "1")
         self.assertEqual(len(gets), 1, "one wait, on the receipt's own handle")
         self.assertTrue(gets[0]["url"].startswith(f"{HUB}/api/wait/wh_live?timeout="), gets[0]["url"])
         self.assertNotIn("wh_old", gets[0]["url"], "the positional target is not the confirmed handle")
@@ -314,9 +316,24 @@ class RespondAndWaitTests(unittest.TestCase):
             [receipt, {"state": "ask", "requests": [{"request_id": "r2"}]}])
         self.assertEqual((code, payload["state"]), (0, "ask"), payload)
         self.assertEqual(len(transport.posts), 1, "an accepted unconfirmed answer is never resent")
-        self.assertEqual(transport.posts[0]["body"], {"request_id": "r1", "option_index": 2})
+        self.assertEqual(transport.posts[0]["body"],
+                         {"request_id": "r1", "option_index": 2, "agent_entry": True})
         self.assertEqual(len(transport.gets), 1)
         self.assertIn("/api/wait/wh_u?", transport.gets[0]["url"])
+
+    def test_a_bare_answer_approve_is_refused_by_the_principle_gate(self):
+        # `--answer approve` is free text on the wire, but the hub routes it through the same
+        # responder as `--decision approve`; the gate's 400 must reach the caller, and no waiter
+        # may start on an answer that pressed nothing (P0-1).
+        code, payload, transport = self.run_respond(
+            ["--respond-session", "s1", "--request-id", "r1", "--answer", "approve"],
+            [http_error(400, '{"error":"principle_required","message":"give approval_principle"}')])
+        self.assertEqual(code, 3, payload)
+        self.assertEqual(payload["state"], "respond_error")
+        self.assertEqual(transport.posts[0]["body"],
+                         {"request_id": "r1", "answer": "approve", "agent_entry": True})
+        self.assertIn("principle_required", payload["responses"][0]["error"])
+        self.assertEqual(transport.gets, [])
 
     def test_a_rejected_receipt_never_starts_the_waiter(self):
         code, payload, transport = self.run_respond(
@@ -384,7 +401,8 @@ class RespondAndWaitTests(unittest.TestCase):
         self.assertEqual((code, payload["state"]), (0, "done"), payload)
         self.assertEqual([post["url"] for post in transport.posts],
                          [f"{HUB}/api/sessions/s1/respond", f"{HUB}/api/sessions/s2/respond"])
-        self.assertEqual(transport.posts[1]["body"], {"request_id": "r2", "answer": "go ahead"})
+        self.assertEqual(transport.posts[1]["body"],
+                         {"request_id": "r2", "answer": "go ahead", "agent_entry": True})
         self.assertEqual(len(transport.gets), 1)
         self.assertIn("/api/wait/wh_shared?", transport.gets[0]["url"])
 
@@ -399,7 +417,7 @@ class RespondAndWaitTests(unittest.TestCase):
                 max_seconds=1000.0, retry_seconds=120.0, clock=clock, sleep=clock.sleep)
         self.assertEqual((code, body["state"]), (0, "done"), body)
         self.assertEqual([post["body"] for post in transport.posts],
-                         [{"request_id": "r1", "decision": "deny"}])
+                         [{"request_id": "r1", "decision": "deny", "agent_entry": True}])
 
     def test_a_batch_with_one_failure_keeps_the_good_entries_and_starts_no_waiter(self):
         code, payload, transport = self.run_respond(
@@ -514,7 +532,8 @@ class RespondAndWaitTests(unittest.TestCase):
             server.server_close()
         self.assertEqual((code, payload["state"]), (0, "done"), payload)
         self.assertEqual(seen[0][:2], ("POST", "/api/sessions/s1/respond"))
-        self.assertEqual(seen[0][2], {"request_id": "r1", "decision": "approve"})
+        self.assertEqual(seen[0][2],
+                         {"request_id": "r1", "decision": "approve", "agent_entry": True})
         self.assertEqual(seen[1][0], "GET")
         self.assertTrue(seen[1][1].startswith("/api/wait/wh_live?timeout="), seen[1][1])
 

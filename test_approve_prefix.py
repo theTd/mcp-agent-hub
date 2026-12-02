@@ -19,6 +19,7 @@ from session_manager import (
     AgentSession,
     HubSessionManager,
     agy_calls_after_generic,
+    agy_calls_and_pending_after_generic,
     agy_transcript_command,
     agy_transcript_tool_call,
     command_starts_with_prefix,
@@ -520,10 +521,23 @@ class AgyTranscriptMatchTests(unittest.TestCase):
         self.assertEqual(agy_calls_after_generic({"type": "GENERIC"}, [call]), [])
 
     def test_a_generic_row_keeps_the_calls_still_open(self):
+        # Two calls open and a row that names neither: only ONE of them finished, and agy emits the
+        # rows in completion order, so the earliest open call is not necessarily the finished one.
+        # Dropping it was the parallel-call bug (a batch of [write_file, run_command] lost the
+        # write_file record the moment run_command answered). Both stay candidates.
         first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
         second = self.call("run_command", command="git status", call_id="c2",
                            **{"CommandLine": "git status"})
-        self.assertEqual(agy_calls_after_generic({"type": "GENERIC"}, [first, second]), [second])
+        self.assertEqual(agy_calls_after_generic({"type": "GENERIC"}, [first, second]),
+                         [first, second])
+
+    def test_a_generic_row_echoing_one_command_drops_that_call(self):
+        # The row's content is exactly one call's command: that names the finished call.
+        first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
+        second = self.call("run_command", command="git status", call_id="c2",
+                           **{"CommandLine": "git status"})
+        self.assertEqual(agy_calls_after_generic({"type": "GENERIC", "content": "git status"},
+                                                 [first, second]), [first])
 
     def test_a_named_generic_row_drops_only_that_call(self):
         first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
@@ -535,13 +549,28 @@ class AgyTranscriptMatchTests(unittest.TestCase):
                     agy_calls_after_generic({"type": "GENERIC", key: "c2"}, [first, second]), [first]
                 )
 
-    def test_a_name_nothing_knows_drops_the_earliest_call(self):
+    def test_a_name_nothing_knows_keeps_every_call(self):
+        # A row naming a call this batch does not know used to drop the earliest open call - the
+        # same guess that lost a still-open parallel call.
         first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
         second = self.call("run_command", command="git status", call_id="c2",
                            **{"CommandLine": "git status"})
         self.assertEqual(
-            agy_calls_after_generic({"type": "GENERIC", "call_id": "other"}, [first, second]), [second]
+            agy_calls_after_generic({"type": "GENERIC", "call_id": "other"}, [first, second]),
+            [first, second]
         )
+
+    def test_a_counted_batch_stays_until_every_result_arrives(self):
+        first = self.call("run_command", command="ls", call_id="c1", **{"CommandLine": "ls"})
+        second = self.call("write_file", command="a.txt", call_id="c2", **{"Path": "a.txt"})
+        # First result in, out of issue order: the write_file call must stay (its prompt may be
+        # the next one on screen). The list clears only when the batch's count reaches zero.
+        calls, pending = agy_calls_and_pending_after_generic({"type": "GENERIC"}, [first, second], 2)
+        self.assertEqual((calls, pending), ([first, second], 1))
+        calls, pending = agy_calls_and_pending_after_generic(
+            {"type": "GENERIC", "content": "a.txt"}, [first, second], 1)
+        self.assertEqual((calls, pending), ([first], 0))
+        self.assertEqual(agy_calls_and_pending_after_generic({"type": "GENERIC"}, [first], 1), ([], 0))
 
     def test_a_multi_row_command_matches_the_joined_screen_row(self):
         full = "py -3 C:\\work\\remote.py\n--task CASTAWAYL --limit 10"

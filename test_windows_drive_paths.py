@@ -16,7 +16,8 @@ from unittest.mock import patch
 from fake_terminal_core import FakeTerminal
 from session_manager import AgentSession, HubSessionManager
 from spawn_extra_roots import extra_root_args, normalize_extra_roots
-from windows_paths import canonical_windows_path, windows_path_key
+from windows_paths import (canonical_windows_path, normalize_windows_tool_path,
+                           windows_path_key)
 
 WINDOWS = os.name == "nt"
 
@@ -58,6 +59,36 @@ class CanonicalWindowsPathTests(unittest.TestCase):
         self.assertEqual(windows_path_key(" E:/work/a.fsh "), windows_path_key("E:/work/a.fsh"))
         self.assertEqual(windows_path_key('"E:/work/a.fsh"'), windows_path_key("E:/work/a.fsh"))
         self.assertEqual(windows_path_key(None), "")
+
+    def test_a_doubly_separated_path_is_the_same_key_as_a_single_one(self):
+        # The agy report: the tool argument was escaped twice, so its Path read `e:\\mcpe\\a.py`.
+        self.assertEqual(windows_path_key(r"e:\\mcpe\\a.py"), windows_path_key("E:/mcpe/a.py"))
+        self.assertEqual(windows_path_key(r"e:\\mcpe\\\\a.py"), windows_path_key("E:/mcpe/a.py"))
+        self.assertEqual(windows_path_key(r"e:\mcpe\\clayvisual\shaders\a.fsh"),
+                         windows_path_key("E:/mcpe/clayvisual/shaders/a.fsh"))
+
+    def test_the_folder_of_a_doubly_separated_path_still_matches_the_workspace_root(self):
+        root = r"e:\mcpe\clayvisual"
+        doubled = r"e:\\mcpe\\clayvisual\\shaders\\a.fsh"
+        self.assertTrue(windows_path_key(doubled).startswith(windows_path_key(root) + "/"))
+
+    def test_the_leading_unc_pair_survives_the_fold(self):
+        self.assertEqual(windows_path_key(r"\\server\share\a"), "//server/share/a")
+        self.assertEqual(windows_path_key("//server//share//a"), "//server/share/a")
+        extended = "//?/E:/x"
+        self.assertEqual(windows_path_key(r"\\?\E:\x"),
+                         extended.casefold() if WINDOWS else extended)
+
+    def test_a_tool_path_is_normalised_once(self):
+        self.assertEqual(normalize_windows_tool_path(r"e:\\mcpe\\a.py"), r"e:\mcpe\a.py")
+        self.assertEqual(normalize_windows_tool_path(r"e:\\mcpe\\\\a.py"), r"e:\mcpe\a.py")
+        self.assertEqual(normalize_windows_tool_path("E:/mcpe/a.py"), r"E:\mcpe\a.py")
+        self.assertEqual(normalize_windows_tool_path('"e:\\\\mcpe\\\\a.py"'), r"e:\mcpe\a.py")
+        # A UNC path keeps both of its leading separators; a relative path is only folded.
+        self.assertEqual(normalize_windows_tool_path(r"\\server\share\a"), r"\\server\share\a")
+        self.assertEqual(normalize_windows_tool_path(r"tools\\run.py"), r"tools\run.py")
+        self.assertEqual(normalize_windows_tool_path(""), "")
+        self.assertEqual(normalize_windows_tool_path(None), None)
 
 
 class LaunchSpellingCase(unittest.IsolatedAsyncioTestCase):

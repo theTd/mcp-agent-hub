@@ -16,7 +16,7 @@ from session_manager import (AgentSession, HubSessionManager, APPROVAL_ENGINES, 
                              AUTO_ON_NOTE, AUTO_UNSUPPORTED_NOTE, CLAUDE_AUTO_SETTINGS_NAME,
                              CLIPPED_COMMAND_NOTE, screen_command_clipped, tool_call_for_approval_box,
                              OMP_APPROVAL_EXTENSION_NAME, OMP_APPROVAL_LOG_ENV, UNREAD_OMP_BOX_NOTE,
-                             omp_approval_request_id)
+                             omp_approval_request_id, approval_escalation_view)
 from fake_terminal_core import FakeTerminal
 
 MODAL = '''Field 1/1
@@ -812,6 +812,49 @@ class OmpApprovalBoxTests(_OmpSessionCase):
         self.assertNotIn(CLIPPED_COMMAND_NOTE, pending["prompt"])
 
 
+class OmpEvalBoxTests(_OmpSessionCase):
+    """An `eval` box draws a code block: the record's code is the command it is asking about."""
+
+    CODE = "import shutil\nshutil.rmtree('build')\nprint('done')"
+
+    def eval_box(self):
+        rows = ["│ " + line for line in self.CODE.splitlines()]
+        return "\n".join(["Working...", "╭─ Allow tool: eval ─────────────╮",
+                          "│ Reason: Prompt required by eval pattern: shutil.rmtree",
+                          *rows, "│ ❯ Approve", "│   Deny",
+                          "╰─────────────────────────────────╯"])
+
+    def open_eval(self, call_id="e1"):
+        record = {"tool_name": "eval", "command": "", "args": {"code": self.CODE}, "call_id": call_id}
+        self.sess._open_transcript_tools[call_id] = record
+        self.sess._inflight_transcript_tool = record
+        return record
+
+    async def test_the_code_comes_from_the_record(self):
+        self.open_eval()
+        self.screen = self.eval_box()
+        pending = await self.hub.poll_tui_screen_interactions_once(self.sess)
+        meta = pending["metadata"]
+        self.assertEqual(meta["tool"], "eval")
+        self.assertEqual(meta["command"], self.CODE)
+        self.assertEqual(meta["command_source"], "transcript")
+        self.assertFalse(meta["command_truncated"])
+        self.assertEqual(meta["call_id"], "e1")
+        self.assertEqual(meta["tool_input_json"], {"code": self.CODE})
+
+    async def test_an_eval_without_a_record_still_asks_the_parent(self):
+        self.screen = self.eval_box()
+        pending = await self.hub.poll_tui_screen_interactions_once(self.sess)
+        meta = pending["metadata"]
+        self.assertEqual(meta["tool"], "eval")
+        # No record proves the block is whole, so it is never promoted to a complete command: the
+        # parent sees the drawn rows and the gate treats the request as unproven.
+        self.assertFalse(meta["screen_matched"])
+        self.assertIsNone(meta["tool_input_json"])
+        self.assertEqual(meta["command"], "")
+        self.assertIn("shutil.rmtree('build')", pending["prompt"])
+
+
 class OmpApprovalEventTests(_OmpSessionCase):
     """omp's own approval events (engine_policies/omp_approval_event_log.ts) open and close a box."""
 
@@ -971,6 +1014,36 @@ class ApprovalBoxMatchingTests(unittest.TestCase):
         self.assertTrue(screen_command_clipped("rm -rf scratch/bi…"))
         self.assertTrue(screen_command_clipped("cat x […120ch elided…]"))
         self.assertFalse(screen_command_clipped("rm -rf scratch/bitetest"))
+
+
+class EscalationViewTests(unittest.TestCase):
+    """What a parent is told about an escalation (audit P1-4)."""
+
+    def escalate(self, **review):
+        inter = {"kind": "approval_request", "request_id": "r1",
+                 "review": {"decision": "escalate", "stage": "L0", "lane": "deny_suggest",
+                            "reason_code": "high_risk", "detail": "a red line",
+                            "subject_summary": "exec curl", **review}}
+        return approval_escalation_view(inter, require_parent_principle=True)
+
+    def test_the_reviewers_own_verdict_wins_over_the_config_default(self):
+        # An L0 red line returns principle_required False: no prose could make that answer safer,
+        # and the config-wide "always require one" must not turn a refusal into a dialogue.
+        view = self.escalate(principle_required=False)
+        self.assertTrue(view["escalated_by_reviewer"])
+        self.assertFalse(view["principle_required"])
+        self.assertEqual(view["gate_stage"], "L0")
+        self.assertEqual(view["subject_summary"], "exec curl")
+
+    def test_the_config_default_applies_only_when_the_review_said_nothing(self):
+        self.assertTrue(self.escalate()["principle_required"])
+        self.assertTrue(self.escalate(principle_required=None)["principle_required"])
+        self.assertTrue(self.escalate(principle_required=True)["principle_required"])
+
+    def test_a_normal_approval_has_no_escalation_view(self):
+        self.assertEqual(approval_escalation_view({"kind": "approval_request"}), {})
+        self.assertEqual(approval_escalation_view({"kind": "approval_request",
+                                                   "review": {"decision": "approve_once"}}), {})
 
 
 if __name__ == "__main__":
