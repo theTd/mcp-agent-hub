@@ -922,6 +922,30 @@ class ClientTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resume_params["config"], config)
         await client.close()
 
+    async def test_start_and_resume_omit_nulls_at_the_rpc_boundary(self):
+        transport = self.make_transport()
+        client, _ = self.attach(transport, {
+            "thread/start": lambda params: ok({"thread": {"id": "th-1"}}),
+            "thread/resume": lambda params: ok({"thread": {"id": "th-1"}}),
+            "thread/name/set": lambda params: ok(),
+        })
+        await client.connect("C:\\sock", timeout_sec=2.0)
+        config = {
+            "model_reasoning_effort": None,
+            "mcp_servers": {"hub": {"tool_timeout_sec": None, "enabled": False}},
+            "other": {"items": [None, {"missing": None, "zero": 0}, ""]},
+        }
+        expected = {
+            "mcp_servers": {"hub": {"enabled": False}},
+            "other": {"items": [{"zero": 0}, ""]},
+        }
+        await client.thread_start(cwd="C:\\work", config=config, timeout_sec=2.0)
+        await client.thread_resume("th-1", config=config, timeout_sec=2.0)
+        for method in ("thread/start", "thread/resume"):
+            self.assertEqual(transport.params_of(method)["config"], expected)
+        self.assertIsNone(config["mcp_servers"]["hub"]["tool_timeout_sec"])
+        await client.close()
+
     async def test_thread_unsubscribe_never_archives(self):
         transport = self.make_transport()
         client, _ = self.attach(transport, {"thread/unsubscribe": lambda params: ok()})

@@ -35,6 +35,7 @@ import logging
 import ntpath
 import os
 import posixpath
+import re
 import select
 import socket
 import struct
@@ -44,6 +45,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from session_mcp_config import omit_codex_config_nulls
 
 _LOG = logging.getLogger(__name__)
 
@@ -96,15 +99,25 @@ _SENSITIVE_KEYS = frozenset(
 )
 _SENSITIVE_SUBSTRINGS = ("token", "authorization", "api-key", "api_key", "apikey", "secret", "cookie")
 _MIN_SECRET_CHARS = 8
+_THREAD_CONFIG_METHODS = frozenset({"thread/start", "thread/resume"})
+_KNOWN_RPC_ERROR_CODES = frozenset({-32700, -32600, -32601, -32602, -32603, -32000})
+_MCP_CONFIG_ERROR_PATH = re.compile(
+    r"^in `mcp_servers\.([A-Za-z0-9_-]+)\."
+    r"(tool_timeout_sec|startup_timeout_sec|environment_id|enabled|url|command|args|"
+    r"http_headers|env_http_headers|env)(?:\.[^`\r\n]*)?`\r?$",
+    re.MULTILINE,
+)
 
 
 class CodexDaemonError(RuntimeError):
     """A fail-closed daemon failure, tagged with a stable ``code`` the caller can branch on."""
 
-    def __init__(self, code: str, detail: str = "", *, payload: Any = None) -> None:
+    def __init__(self, code: str, detail: str = "", *, payload: Any = None,
+                 rpc_summary: Optional[str] = None) -> None:
         self.code = str(code)
         self.detail = str(detail or "")
         self.payload = payload
+        self.rpc_summary = rpc_summary
         super().__init__(f"{self.code}: {self.detail}" if self.detail else self.code)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -1452,15 +1465,22 @@ class CodexDaemonClient:
             self._handle_notification(str(method), params if isinstance(params, Mapping) else {})
 
     def _rpc_error(self, method: str, error: Any) -> CodexDaemonError:
-        """A server error reply as :class:`CodexDaemonError`, with secrets removed."""
-        if isinstance(error, Mapping):
-            code = error.get("code")
-            message = error.get("message")
-            detail = f"`{method}` failed: {self._redact(message)}"
-            if code is not None:
-                detail += f" (code {code})"
-            return CodexDaemonError("rpc_error", detail)
-        return CodexDaemonError("rpc_error", f"`{method}` failed: {self._redact(error)}")
+        """Report bounded diagnostics without copying daemon-controlled text or payloads."""
+        code = error.get("code") if isinstance(error, Mapping) else None
+        message = error.get("message") if isinstance(error, Mapping) else error
+        reason = "server message <redacted>"
+        if method in _THREAD_CONFIG_METHODS and isinstance(message, str):
+            if message.startswith("failed to load configuration"):
+                reason = "failed to load configuration"
+                # Both the server name and any suffix may contain user-defined text.
+                path = _MCP_CONFIG_ERROR_PATH.search(message[:2048])
+                if path:
+                    server = "agent-hub" if path[1] == "agent-hub" else "*"
+                    reason += f" in mcp_servers.{server}.{path[2]}"
+        if type(code) is int and code in _KNOWN_RPC_ERROR_CODES:
+            reason += f" (code {code})"
+        detail = f"`{method}` failed: {reason}"
+        return CodexDaemonError("rpc_error", detail, rpc_summary=reason)
 
     def _handle_notification(self, method: str, params: Mapping[str, Any]) -> None:
         thread_id = params.get("threadId") or params.get("thread_id")
@@ -1633,7 +1653,7 @@ class CodexDaemonClient:
         params: Dict[str, Any] = {}
         for key, value in values.items():
             if value is not None:
-                params[key] = value
+                params[key] = omit_codex_config_nulls(value) if key == "config" else value
         return params
 
     def _record_thread(self, summary: Mapping[str, Any]) -> ThreadSnapshot:
@@ -1686,7 +1706,7 @@ class CodexDaemonClient:
             approvalsReviewer=approvals_reviewer,
             sandbox=sandbox,
             runtimeWorkspaceRoots=_roots_param(runtime_workspace_roots),
-            config=dict(config) if config is not None else None,
+            config=config,
         )
         result = await self._request("thread/start", params, timeout_sec=timeout_sec)
         summary = self._thread_fields(result)
@@ -1742,7 +1762,7 @@ class CodexDaemonClient:
             approvalsReviewer=approvals_reviewer,
             sandbox=sandbox,
             runtimeWorkspaceRoots=_roots_param(runtime_workspace_roots),
-            config=dict(config) if config is not None else None,
+            config=config,
         )
         result = await self._request("thread/resume", params, timeout_sec=timeout_sec)
         summary = self._thread_fields(result)

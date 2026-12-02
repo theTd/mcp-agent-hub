@@ -456,6 +456,7 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
     """
     List enabled profiles and routing guidance. Models and thinking levels are in
     routing_guide_markdown; view="full" adds the engine catalog.
+    Use a thinking_level listed for the selected model.
     Read routing_guide_markdown and each profile's when_to_use before choosing an agent.
     Profiles include defaults; engines_catalog excludes disabled profiles and models.
     view="routing" returns only the routing rules, the fallbacks and the profile ids (about a
@@ -495,14 +496,21 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
 async def discover_agent_models_and_thinking_levels(refresh: bool = False) -> Dict[str, Any]:
     """
     Discover enabled models and thinking levels for installed engines.
-    Pass a listed model and thinking_level to spawn_subagent; follow routing_guide_markdown.
+    Choose a listed model and a thinking_level from that model's thinking_levels.
+    Follow routing_guide_markdown when calling spawn_subagent.
     Set refresh=true to refresh discovery rather than use cached results.
     """
     await ensure_profiles_loaded(refresh_discovery=refresh)
     return {
         "routing_guide_markdown": hub.build_routing_guide_markdown(),
         "engines": hub.get_mcp_engines_catalog(),
-        "usage_hint": "Pass any enabled `model` (from `available_models`) and `thinking_level` directly to `spawn_subagent(agent_type, task, model=..., thinking_level=...)`. Follow `routing_guide_markdown` first; use a profile's `when_to_use` only as a supplemental hint for new or not-yet-benchmarked routes.",
+        "usage_hint": (
+            "Choose an enabled `model` from `available_models` and, if specified, a "
+            "`thinking_level` from that model's `thinking_levels`. Pass them to "
+            "`spawn_subagent(agent_type, task, model=..., thinking_level=...)`. "
+            "Follow `routing_guide_markdown` first. Use a profile's `when_to_use` "
+            "as a supplemental hint for new or not-yet-benchmarked routes."
+        ),
         # Same concurrency summary as list_agent_profiles: caps, live counts and queue depth.
         "concurrency": _concurrency_brief(),
     }

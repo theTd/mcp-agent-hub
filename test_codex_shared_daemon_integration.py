@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock, patch
 
 from starlette.datastructures import Headers
 
-from codex_daemon_client import CodexDaemonError, DaemonEndpointInfo, format_codex_remote_unix_url
+from codex_daemon_client import (
+    CodexDaemonClient, CodexDaemonError, DaemonEndpointInfo, format_codex_remote_unix_url,
+)
 from concurrency_policy import ConcurrencyConfig
 from fake_terminal_core import FakeTerminal
 from hub_persistence import PersistenceUnavailable
@@ -281,10 +283,53 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
             self.rejected_token = server["http_headers"][MCP_CALLER_TOKEN_HEADER]
             raise CodexDaemonError("rpc_error", self.rejected_token, payload=server)
 
-        with patch.object(self.daemon, "thread_start", side_effect=reject):
+        with (patch.object(self.daemon, "thread_start", side_effect=reject),
+              self.assertLogs("mcp-agent-hub.session_manager", level="WARNING") as logs):
             with self.assertRaisesRegex(ValueError, "rpc_error") as error:
                 await self.spawn()
         self.assertNotIn(self.rejected_token, str(error.exception))
+        self.assertNotIn(self.rejected_token, "\n".join(logs.output))
+        self.assertFalse(self.hub._mcp_caller_tokens)
+
+    async def test_config_error_logs_only_a_bounded_rpc_summary(self):
+        rpc_client = CodexDaemonClient()
+        header_secret = 'abc"'
+        env_secret = "s3cr3t\\env"
+        payload_marker = "/private/stdio-program"
+
+        async def reject(**params):
+            server = params["config"]["mcp_servers"]["agent-hub"]
+            self.rejected_token = server["http_headers"][MCP_CALLER_TOKEN_HEADER]
+            payload = json.dumps(params)
+            self.rpc_error = rpc_client._rpc_error("thread/start", {
+                "code": -32600,
+                "message": (
+                    'failed to load configuration: invalid type: string "", expected f64\n'
+                    'in `mcp_servers.agent-hub.tool_timeout_sec`\n' + payload + "x" * 5000
+                ),
+                "data": params,
+            })
+            raise self.rpc_error
+
+        with (patch.object(self.daemon, "thread_start", side_effect=reject),
+              self.assertLogs("mcp-agent-hub.session_manager", level="WARNING") as logs,
+              self.assertRaises(ValueError) as error):
+            await self.spawn(mcp_servers={
+                "headers-test": {"url": "https://example.invalid/mcp", "headers": {"X-Other": header_secret}},
+                "env-test": {"command": payload_marker, "env": {"CUSTOM_VALUE": env_secret}},
+            })
+        self.assertEqual(str(error.exception), "共享 Codex 线程启动失败（rpc_error）")
+        self.assertIsNone(self.rpc_error.payload)
+        for diagnostic in (self.rpc_error.detail, "\n".join(logs.output)):
+            self.assertIn("thread/start", diagnostic)
+            self.assertIn("mcp_servers.agent-hub.tool_timeout_sec", diagnostic)
+            self.assertIn("-32600", diagnostic)
+            self.assertLess(len(diagnostic), 300)
+            for secret in (self.rejected_token, header_secret, env_secret):
+                self.assertNotIn(secret, diagnostic)
+                self.assertNotIn(json.dumps(secret)[1:-1], diagnostic)
+            self.assertNotIn(payload_marker, diagnostic)
+            self.assertNotIn("CUSTOM_VALUE", diagnostic)
         self.assertFalse(self.hub._mcp_caller_tokens)
 
     async def test_close_uses_exact_turn_even_if_pty_exits_first(self):

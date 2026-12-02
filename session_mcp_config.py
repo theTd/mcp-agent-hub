@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 from urllib.parse import urlsplit
 
 try:
@@ -328,9 +328,9 @@ def _mcp_transport(spec):
     # A layer merge can leave both keys on one table (base `command`, later `url`). Codex reads
     # `command` as stdio and rejects a stray `url` there ("url is not supported for stdio"), so
     # that table is stdio: the collision guard must fire instead of letting Codex refuse to start.
-    if "command" in spec:
+    if spec.get("command") is not None:
         return "stdio"
-    if "url" in spec:
+    if spec.get("url") is not None:
         return "http"
     return "unknown"
 
@@ -390,14 +390,22 @@ DEFAULT_HUB_MCP_PATH = "/mcp"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def omit_codex_config_nulls(value):
+    """Copy a Codex config value into TOML-compatible containers, omitting JSON nulls."""
+    if isinstance(value, Mapping):
+        return {key: omit_codex_config_nulls(item) for key, item in value.items() if item is not None}
+    if isinstance(value, (list, tuple)):
+        return [omit_codex_config_nulls(item) for item in value if item is not None]
+    return value
+
+
 def _codex_server_entry(spec):
     """One merged Codex server table as the full record callers reason about.
 
-    `raw` keeps every native field (command/args/env, url, http_headers, enabled, ...) so an
-    override can be emitted without inventing or dropping keys; the flat fields are a
-    convenience view of the same table.
+    `raw` keeps every native field with a value so it can be reused in an override.
+    The flat fields are a convenience view of the same table.
     """
-    table = spec if isinstance(spec, dict) else {}
+    table = omit_codex_config_nulls(spec) if isinstance(spec, dict) else {}
     headers = table.get("http_headers")
     env_headers = table.get("env_http_headers")
     return {
@@ -407,7 +415,7 @@ def _codex_server_entry(spec):
         "command": table.get("command") if isinstance(table.get("command"), str) else None,
         "http_headers": dict(headers) if isinstance(headers, dict) else {},
         "env_http_headers": dict(env_headers) if isinstance(env_headers, dict) else {},
-        "raw": deepcopy(table),
+        "raw": table,
     }
 
 
@@ -509,7 +517,9 @@ def _entry_table(entry) -> Dict[str, Any]:
         return {}
     raw = entry.get("raw")
     if isinstance(raw, dict) and raw:
-        table = deepcopy(raw)
+        table = omit_codex_config_nulls(raw)
+    elif "raw" not in entry and "transport" not in entry:
+        table = omit_codex_config_nulls(entry)
     else:
         table = {}
         if isinstance(entry.get("url"), str):
@@ -518,10 +528,15 @@ def _entry_table(entry) -> Dict[str, Any]:
             table["command"] = entry["command"]
         headers = entry.get("http_headers")
         if isinstance(headers, dict) and headers:
-            table["http_headers"] = deepcopy(headers)
+            table["http_headers"] = omit_codex_config_nulls(headers)
     if isinstance(entry.get("enabled"), bool):
         table.setdefault("enabled", entry["enabled"])
     return table
+
+
+def _codex_native_mcp_spec(spec):
+    return {("http_headers" if key == "headers" else key): value
+            for key, value in omit_codex_config_nulls(spec).items()}
 
 
 def _header_conflict(headers, caller_header):
@@ -552,9 +567,8 @@ def build_codex_thread_mcp_config(mcp_config, *, effective_servers, hub_mcp_url=
     effective = effective_servers if isinstance(effective_servers, dict) else {}
     servers: Dict[str, Dict[str, Any]] = {}
     for name, spec in (config.get("mcp_servers") or {}).items():
-        native = {("http_headers" if key == "headers" else key): deepcopy(value)
-                  for key, value in spec.items()}
-        new_kind = "http" if "url" in spec else "stdio"
+        native = _codex_native_mcp_spec(spec)
+        new_kind = _mcp_transport(native)
         existing_kind = _effective_transport(effective.get(name))
         if existing_kind in ("stdio", "http") and existing_kind != new_kind:
             # Codex deep-merges this table into its own layers: a colliding name keeps the old
@@ -614,12 +628,13 @@ def build_codex_thread_mcp_config(mcp_config, *, effective_servers, hub_mcp_url=
 
 
 def _toml(value):
-    # Validated server definitions contain strings, lists and maps, plus generated enabled booleans.
     # JSON strings are TOML basic strings, except JSON's unsupported \\/ escape (never emitted here).
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
     if isinstance(value, list):
         return "[" + ",".join(_toml(v) for v in value) + "]"
     if isinstance(value, dict):
@@ -637,8 +652,8 @@ def build_mcp_args(engine, config, *, cwd=None, env=None, profile_args=None,
                      else read_codex_effective_mcp_servers(cwd=cwd, env=env, profile_args=profile_args))
         servers = {}
         for name, spec in config["mcp_servers"].items():
-            native = {("http_headers" if k == "headers" else k): v for k, v in spec.items()}
-            new_kind = "http" if "url" in spec else "stdio"
+            native = _codex_native_mcp_spec(spec)
+            new_kind = _mcp_transport(native)
             existing_kind = effective.get(name)
             if existing_kind in ("stdio", "http") and existing_kind != new_kind:
                 # Codex deep-merges -c mcp_servers into the config tables: a colliding name keeps
