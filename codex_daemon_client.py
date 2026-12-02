@@ -232,6 +232,7 @@ class DaemonEndpointInfo:
     app_server_version: str = ""
     managed_codex_path: str = ""
     backend: str = ""
+    managed_codex_version: str = ""
     raw: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -240,6 +241,7 @@ class DaemonEndpointInfo:
             "cli_version": self.cli_version,
             "app_server_version": self.app_server_version,
             "managed_codex_path": self.managed_codex_path,
+            "managed_codex_version": self.managed_codex_version,
             "backend": self.backend,
         }
 
@@ -359,32 +361,27 @@ def inspect_daemon_status(
         raise CodexDaemonError(
             "daemon_socket_missing", f"the daemon socket file does not exist: {socket_path}"
         )
+    managed_codex_path = strip_extended_path_prefix(payload.get("managedCodexPath"))
+    if managed_codex_path:
+        managed_codex_path = _path_module(managed_codex_path).normpath(managed_codex_path)
     return DaemonEndpointInfo(
         socket_path=socket_path,
         cli_version=str(payload.get("cliVersion") or ""),
         app_server_version=str(payload.get("appServerVersion") or ""),
-        managed_codex_path=strip_extended_path_prefix(payload.get("managedCodexPath")),
+        managed_codex_path=managed_codex_path,
         backend=str(payload.get("backend") or ""),
+        managed_codex_version=str(payload.get("managedCodexVersion") or ""),
         raw=dict(payload),
     )
 
 
-def socket_belongs_to_codex_home(socket_path: Any, codex_home: Any) -> bool:
-    """Whether the control socket sits under the expected codex home.
-
-    The layout is ``<CODEX_HOME>/app-server-control/app-server-control.sock``; a socket elsewhere
-    belongs to a different install (another ``CODEX_HOME``, another user), and attaching to it
-    would run the hub's threads against the wrong config.
-    """
-    root = strip_extended_path_prefix(socket_path)
-    if not root or not codex_home:
-        return False
-    module = _path_module(root)
+def _lexical_path_under_home(path: str, codex_home: str, *, max_depth: int = 12) -> bool:
+    module = _path_module(path)
     home_key = normalize_codex_path(codex_home)
     if not home_key:
         return False
-    current = module.dirname(module.normpath(root))
-    for _ in range(8):
+    current = module.dirname(module.normpath(path))
+    for _ in range(max_depth):
         if not current:
             return False
         if normalize_codex_path(current) == home_key:
@@ -394,6 +391,64 @@ def socket_belongs_to_codex_home(socket_path: Any, codex_home: Any) -> bool:
             return False
         current = parent
     return False
+
+
+def path_belongs_to_codex_home(
+    path: Any, codex_home: Any, *, max_depth: int = 12, verify_realpath: bool = False
+) -> bool:
+    """Whether ``path`` sits under the expected codex home (and stays under it after symlink resolution)."""
+    root = strip_extended_path_prefix(path)
+    home = strip_extended_path_prefix(codex_home)
+    if not root or not home:
+        return False
+    if not _lexical_path_under_home(root, home, max_depth=max_depth):
+        return False
+    if verify_realpath and os.path.exists(root):
+        resolved_path = strip_extended_path_prefix(os.path.realpath(root))
+        resolved_home = strip_extended_path_prefix(os.path.realpath(home))
+        if not _lexical_path_under_home(resolved_path, resolved_home, max_depth=max_depth):
+            return False
+    return True
+
+
+def socket_belongs_to_codex_home(socket_path: Any, codex_home: Any) -> bool:
+    """Whether the control socket sits under the expected codex home.
+
+    The layout is ``<CODEX_HOME>/app-server-control/app-server-control.sock``; a socket elsewhere
+    belongs to a different install (another ``CODEX_HOME``, another user), and attaching to it
+    would run the hub's threads against the wrong config.
+    """
+    return path_belongs_to_codex_home(socket_path, codex_home, max_depth=8)
+
+
+def resolve_daemon_tui_command(
+    endpoint: DaemonEndpointInfo,
+    configured_command: Any,
+    *,
+    codex_home: Any = None,
+) -> str:
+    """The CLI executable to run for the TUI, following the daemon's managed binary across auto-updates.
+
+    Codex's background ``daemon-updater`` upgrades ``<CODEX_HOME>/packages/app-server-daemon`` ahead
+    of any global npm CLI install. When ``cliVersion`` and ``appServerVersion`` drift, switch the
+    session TUI to ``managedCodexPath`` only when that file exists inside ``codex_home`` (including
+    after symlink/junction resolution) and matches ``appServerVersion``; otherwise fail closed.
+    """
+    cli_version = str(endpoint.cli_version or "").strip()
+    app_version = str(endpoint.app_server_version or "").strip()
+    if not cli_version or not app_version or cli_version == app_version:
+        return str(configured_command)
+
+    managed_raw = strip_extended_path_prefix(endpoint.managed_codex_path)
+    managed_version = str(endpoint.managed_codex_version or "").strip()
+    if managed_raw and managed_version == app_version:
+        managed_path = _path_module(managed_raw).normpath(managed_raw)
+        if os.path.isfile(managed_path) and (
+            not codex_home or path_belongs_to_codex_home(managed_path, codex_home, verify_realpath=True)
+        ):
+            return managed_path
+
+    raise CodexDaemonError("version_incompatible", f"CLI {cli_version} != daemon {app_version}")
 
 
 def _start_daemon(

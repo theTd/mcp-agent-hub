@@ -500,8 +500,76 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertEqual(info.socket_path, self.socket_path)
         self.assertEqual(info.cli_version, "0.172.0")
         self.assertEqual(info.app_server_version, "0.172.0")
+        self.assertEqual(info.managed_codex_version, "0.172.0")
         self.assertEqual(info.backend, "pid")
         self.assertTrue(info.managed_codex_path.endswith("codex.exe"))
+        self.assertNotIn("/", info.managed_codex_path)
+
+    def test_resolve_daemon_tui_command_uses_matching_managed_binary_on_drift(self):
+        managed = os.path.join(self.temp.name, "packages", "app-server-daemon", "current", "bin", "codex.exe")
+        os.makedirs(os.path.dirname(managed), exist_ok=True)
+        with open(managed, "wb") as handle:
+            handle.write(b"MZ")
+        mixed_managed = managed.replace("\\packages\\", "\\packages/").replace("\\current\\", "/current\\")
+        info = cdc.DaemonEndpointInfo(
+            socket_path=self.socket_path,
+            cli_version="0.172.0",
+            app_server_version="0.173.0",
+            managed_codex_path=mixed_managed,
+            managed_codex_version="0.173.0",
+        )
+        resolved = cdc.resolve_daemon_tui_command(info, "codex.cmd", codex_home=self.temp.name)
+        self.assertEqual(resolved, os.path.normpath(managed))
+
+    def test_resolve_daemon_tui_command_keeps_configured_when_versions_match(self):
+        info = cdc.DaemonEndpointInfo(
+            socket_path=self.socket_path,
+            cli_version="0.173.0",
+            app_server_version="0.173.0",
+        )
+        self.assertEqual(
+            cdc.resolve_daemon_tui_command(info, "codex.cmd", codex_home=self.temp.name),
+            "codex.cmd",
+        )
+
+    def test_resolve_daemon_tui_command_fails_closed_for_unverified_managed_binary(self):
+        inside = os.path.join(self.temp.name, "packages", "app-server-daemon", "current", "bin", "codex.exe")
+        os.makedirs(os.path.dirname(inside), exist_ok=True)
+        with open(inside, "wb") as handle:
+            handle.write(b"MZ")
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        outside = os.path.join(outside_dir.name, "codex.exe")
+        with open(outside, "wb") as handle:
+            handle.write(b"MZ")
+
+        bad_cases = [
+            cdc.DaemonEndpointInfo(self.socket_path, "0.172.0", "0.173.0", "", "", ""),
+            cdc.DaemonEndpointInfo(self.socket_path, "0.172.0", "0.173.0", inside, "", "0.172.0"),
+            cdc.DaemonEndpointInfo(self.socket_path, "0.172.0", "0.173.0", inside, "", ""),
+            cdc.DaemonEndpointInfo(self.socket_path, "0.172.0", "0.173.0", outside, "", "0.173.0"),
+            cdc.DaemonEndpointInfo(
+                self.socket_path,
+                "0.172.0",
+                "0.173.0",
+                os.path.join(self.temp.name, "packages", "missing", "codex.exe"),
+                "",
+                "0.173.0",
+            ),
+        ]
+        for case in bad_cases:
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.resolve_daemon_tui_command(case, "codex.cmd", codex_home=self.temp.name)
+            self.assertEqual(caught.exception.code, "version_incompatible")
+            self.assertIn("0.172.0", caught.exception.detail)
+            self.assertIn("0.173.0", caught.exception.detail)
+
+        # Escaping codex_home via symlink/junction resolution is rejected even if lexical path is inside.
+        escaped = cdc.DaemonEndpointInfo(self.socket_path, "0.172.0", "0.173.0", inside, "", "0.173.0")
+        with patch.object(cdc.os.path, "realpath", side_effect=lambda p: outside if os.path.normcase(p) == os.path.normcase(inside) else p):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.resolve_daemon_tui_command(escaped, "codex.cmd", codex_home=self.temp.name)
+            self.assertEqual(caught.exception.code, "version_incompatible")
 
     def test_inspect_fails_closed_when_not_running(self):
         completed = CompletedRun(stdout=daemon_version_json(self.socket_path, status="stopped"))
