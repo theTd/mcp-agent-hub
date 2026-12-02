@@ -207,13 +207,52 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
             await self.spawn()
         self.ready.side_effect = None
         self.ready.return_value = DaemonEndpointInfo(self.daemon.socket, "2", "1")
-        with self.assertRaisesRegex(ValueError, "version_incompatible"):
+        with self.assertRaisesRegex(ValueError, "version_incompatible.*CLI 2 != daemon 1"):
             await self.spawn()
         self.ready.return_value = DaemonEndpointInfo(self.daemon.socket, "0.172.0", "0.172.0")
         with patch.object(self.daemon, "connect", side_effect=CodexDaemonError("codex_home_mismatch")):
             with self.assertRaisesRegex(ValueError, "codex_home_mismatch"):
                 await self.spawn()
         self.assertEqual(self.hub.sessions, {})
+
+    async def test_switches_tui_to_managed_binary_when_daemon_auto_updates(self):
+        managed_173 = self.root / "packages" / "app-server-daemon" / "releases" / "0.173.0" / "bin" / "codex.exe"
+        managed_173.parent.mkdir(parents=True, exist_ok=True)
+        managed_173.write_bytes(b"MZ")
+        mixed_173 = str(managed_173).replace("\\packages\\", "\\packages/")
+        self.ready.return_value = DaemonEndpointInfo(
+            self.daemon.socket,
+            "0.172.0",
+            "0.173.0",
+            managed_codex_path=mixed_173,
+            managed_codex_version="0.173.0",
+        )
+        with patch.object(self.pty, "spawn", wraps=self.pty.spawn) as pty_spawn:
+            sess = await self.spawn(task="after daemon auto-update")
+        self.assert_remote(sess)
+        self.assertEqual(sess.command, str(managed_173))
+        self.assertEqual(pty_spawn.call_args.args[1][0], str(managed_173))
+        self.assertEqual(sess.profile_snapshot["command"], "codex")
+
+        self.append(self.daemon.paths[sess.codex_thread_id], "session_meta", id=sess.codex_thread_id)
+        await self.hub.close_session(sess.session_id)
+
+        managed_174 = self.root / "packages" / "app-server-daemon" / "releases" / "0.174.0" / "bin" / "codex.exe"
+        managed_174.parent.mkdir(parents=True, exist_ok=True)
+        managed_174.write_bytes(b"MZ")
+        self.ready.return_value = DaemonEndpointInfo(
+            self.daemon.socket,
+            "0.172.0",
+            "0.174.0",
+            managed_codex_path=str(managed_174),
+            managed_codex_version="0.174.0",
+        )
+        with patch.object(self.pty, "spawn", wraps=self.pty.spawn) as pty_spawn:
+            resumed = await self.hub.resume_subagent(sess.session_id, text="after second auto-update")
+        self.assertTrue(resumed["resumed"])
+        revived = self.hub.sessions[sess.session_id]
+        self.assertEqual(revived.command, str(managed_174))
+        self.assertEqual(pty_spawn.call_args.args[1][0], str(managed_174))
 
     async def test_failed_spawn_revokes_token_and_unsubscribes(self):
         with patch.object(self.pty, "spawn", side_effect=RuntimeError("PTY refused")):

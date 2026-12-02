@@ -784,6 +784,9 @@ class AgentModelDiscovery:
                 custom_catalog_obj = None
 
         # Locate codex.exe binary to extract embedded bundled models.json when no custom catalog won.
+        managed_daemon_codex = self.home / ".codex" / "packages" / "app-server-daemon" / "current" / "bin" / "codex.exe"
+        if managed_daemon_codex.exists():
+            exe_candidates.append(managed_daemon_codex)
         local_codex_bin_dir = self.home / "AppData" / "Local" / "OpenAI" / "Codex" / "bin"
         if local_codex_bin_dir.exists():
             exe_candidates.extend(sorted(local_codex_bin_dir.rglob("codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True))

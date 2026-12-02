@@ -740,5 +740,46 @@ class OmpSingleLevelLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("high", str(caught.exception))
 
 
+class CodexManagedDaemonDiscoveryTests(unittest.TestCase):
+    def test_prefers_managed_daemon_codex_binary_for_embedded_catalog(self):
+        with tempfile.TemporaryDirectory(prefix="hub-codex-discovery-") as tmp:
+            home = Path(tmp)
+            managed_exe = home / ".codex" / "packages" / "app-server-daemon" / "current" / "bin" / "codex.exe"
+            managed_exe.parent.mkdir(parents=True)
+            managed_catalog = json.dumps({
+                "models": [
+                    {
+                        "slug": "gpt-managed-new",
+                        "display_name": "GPT Managed New",
+                        "visibility": "list",
+                        "supported_reasoning_levels": [{"effort": "medium"}, {"effort": "high"}],
+                    }
+                ]
+            }).encode("utf-8")
+            managed_exe.write_bytes(b"PREFIX" + managed_catalog + b"SUFFIX")
+
+            npm_exe = home / "AppData" / "Roaming" / "npm" / "node_modules" / "@openai" / "codex" / "bin" / "codex.exe"
+            npm_exe.parent.mkdir(parents=True)
+            npm_catalog = json.dumps({
+                "models": [
+                    {
+                        "slug": "gpt-npm-old",
+                        "display_name": "GPT NPM Old",
+                        "visibility": "list",
+                        "supported_reasoning_levels": [{"effort": "low"}],
+                    }
+                ]
+            }).encode("utf-8")
+            npm_exe.write_bytes(b"PREFIX" + npm_catalog + b"SUFFIX")
+
+            disc = AgentModelDiscovery()
+            disc.home = home
+            with patch("model_discovery.shutil.which", return_value=None):
+                info = disc._discover_codex()
+
+            self.assertIn("gpt-managed-new", info["available_models"])
+            self.assertNotIn("gpt-npm-old", info["available_models"])
+
+
 if __name__ == "__main__":
     unittest.main()

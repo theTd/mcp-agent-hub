@@ -51,7 +51,7 @@ from concurrency_policy import (
 from terminal_core import Core
 from codex_daemon_client import (
     CodexDaemonClient, CodexDaemonError, ensure_daemon_ready, format_codex_remote_unix_url,
-    normalize_codex_path,
+    normalize_codex_path, resolve_daemon_tui_command,
 )
 
 from transcript_tail import TranscriptTail, read_complete_lines, read_complete_records
@@ -5576,16 +5576,19 @@ class HubSessionManager:
 
     async def _connect_codex_daemon(
         self, command: str, env: Dict[str, str]
-    ) -> Tuple[str, CodexDaemonClient]:
+    ) -> Tuple[str, CodexDaemonClient, str]:
         home = codex_home_dir(env).resolve()
         # Serialize daemon startup and connection setup, then multiplex requests on the socket.
         async with self._codex_daemon_connect_lock:
             cli_env = {"CODEX_HOME": str(home)}
             executable = shutil.which(command, path=env.get("PATH")) or command
             endpoint = await asyncio.to_thread(ensure_daemon_ready, executable, env=cli_env, codex_home=home)
-            if (endpoint.cli_version and endpoint.app_server_version
-                    and endpoint.cli_version != endpoint.app_server_version):
-                raise CodexDaemonError("version_incompatible")
+            tui_command = resolve_daemon_tui_command(endpoint, command, codex_home=home)
+            if tui_command != command:
+                logger.info(
+                    "Shared Codex daemon (%s) differs from CLI (%s); using managed binary %s",
+                    endpoint.app_server_version, endpoint.cli_version, tui_command,
+                )
             if self._session_input_frozen():
                 raise ValueError("Hub 正在关闭或重启")
             socket_path = str(endpoint.socket_path)
@@ -5596,7 +5599,7 @@ class HubSessionManager:
                 client = self._codex_daemon if self._codex_daemon is not None else factory()
                 await client.connect(socket_path, expected_codex_home=home)
                 self._codex_daemon_clients[key] = client
-            return socket_path, client
+            return socket_path, client, tui_command
 
     async def _prepare_shared_codex(
         self, session: AgentSession, args: List[str], env: Dict[str, str], *,
@@ -5620,10 +5623,11 @@ class HubSessionManager:
     ) -> None:
         tui, roots, config = _codex_daemon_launch_options(args)
         try:
-            socket_path, client = await self._connect_codex_daemon(session.command, env)
+            socket_path, client, tui_command = await self._connect_codex_daemon(session.command, env)
             daemon_config = await client.config_read(session.cwd)
         except CodexDaemonError as exc:
-            raise ValueError(f"无法连接共享 Codex 后端（{exc.code}）") from None
+            detail = f"：{exc.detail}" if exc.code == "version_incompatible" and exc.detail else ""
+            raise ValueError(f"无法连接共享 Codex 后端（{exc.code}{detail}）") from None
         except Exception:
             raise ValueError("无法连接共享 Codex 后端或读取其配置") from None
 
@@ -5710,6 +5714,7 @@ class HubSessionManager:
 
             client.subscribe_thread_events(thread_id, observe)
             observe(thread_id, "", {})
+            session.command = tui_command
             session.args = [
                 "--remote", format_codex_remote_unix_url(socket_path),
                 "resume", thread_id, "-C", session.cwd, *tui,
