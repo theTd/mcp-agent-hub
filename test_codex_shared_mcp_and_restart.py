@@ -212,6 +212,35 @@ class ThreadMcpConfigTests(unittest.TestCase):
         self.assertEqual(hub["url"], HUB_URL)
         self.assertEqual(len(result["mcp_servers"]), 1)
 
+    def test_daemon_nulls_are_omitted_recursively_without_changing_other_values(self):
+        daemon_hub = {
+            "url": HUB_URL, "command": None, "enabled": True, "environment_id": "local",
+            "tool_timeout_sec": None, "startup_timeout_sec": 0, "required": False,
+            "http_headers": {"X-Unset": None, "X-Empty": "", "X-Tenant": "demo"},
+            "env_http_headers": {"X-Unset": None},
+            "options": [None, {"unset": None, "values": [False, None, 0, "", [], {}]}],
+        }
+        original = json.loads(json.dumps(daemon_hub))
+        effective = smc.read_codex_effective_mcp_server_configs(
+            daemon_config=self.daemon_servers({"agent-hub": daemon_hub}))
+        self.assertEqual(effective["agent-hub"]["transport"], "http")
+
+        for entry in (effective["agent-hub"], daemon_hub):
+            with self.subTest(entry_type="effective" if "raw" in entry else "raw"):
+                result = self.build({}, {"agent-hub": entry})
+                self.assertTrue(result["caller_token_injected"])
+                self.assertEqual(result["mcp_servers"]["agent-hub"], {
+                    "url": HUB_URL, "enabled": True, "environment_id": "local",
+                    "startup_timeout_sec": 0, "required": False,
+                    "http_headers": {"X-Empty": "", "X-Tenant": "demo", CALLER_HEADER: CALLER_TOKEN},
+                    "env_http_headers": {},
+                    "options": [{"values": [False, 0, "", [], {}]}],
+                })
+                self.assertIs(result["mcp_servers"]["agent-hub"]["required"], False)
+                self.assertIs(type(result["mcp_servers"]["agent-hub"]["startup_timeout_sec"]), int)
+        self.assertEqual(daemon_hub, original)
+        self.assertNotIn(CALLER_HEADER, effective["agent-hub"]["raw"]["http_headers"])
+
     def test_disabled_by_session_wins_and_no_token_leaks(self):
         effective = smc.read_codex_effective_mcp_server_configs(daemon_config=self.daemon_servers({
             "agent-hub": {"url": HUB_URL},

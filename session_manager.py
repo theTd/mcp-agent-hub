@@ -5938,6 +5938,9 @@ class HubSessionManager:
             if isinstance(exc, CodexDaemonError):
                 code = exc.code.replace(token, "<redacted>")
                 error += f"（{code}）"
+                method = "thread/resume" if resume_ref is not None else "thread/start"
+                logger.warning("Shared Codex %s failed (%s)%s", method, code,
+                               f": {exc.rpc_summary}" if exc.rpc_summary else "")
             raise ValueError(error) from None
 
     async def _detach_codex_daemon(self, session: AgentSession, *, timeout_sec: float = 0.5) -> None:

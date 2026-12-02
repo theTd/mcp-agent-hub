@@ -93,6 +93,21 @@ class McpConfigTests(unittest.TestCase):
         self.assertEqual(build_mcp_args("claude", normalize_mcp_config(strict=True)),
                          ['--mcp-config={"mcpServers":{}}', '--strict-mcp-config'])
 
+    def test_codex_cli_override_omits_nulls_from_native_tables(self):
+        config = {
+            "mcp_servers": {"local_tools": {
+                "command": "node", "args": [None, "server.mjs", ""],
+                "env": {"OMIT": None, "KEEP": "value"},
+                "tool_timeout_sec": None, "startup_timeout_sec": 0, "required": False,
+            }},
+            "disabled_mcp_servers": [],
+        }
+        args = build_mcp_args("codex", config, existing_codex_mcp_servers={})
+        self.assertEqual(codex_mcp_servers_from_args(args), {"local_tools": {
+            "command": "node", "args": ["server.mjs", ""], "env": {"KEEP": "value"},
+            "startup_timeout_sec": 0, "required": False, "enabled": True,
+        }})
+
     def test_native_conflict_variants(self):
         cases = {
             "codex": [["-c", "mcp_servers.x.enabled=false"], ["--config=mcp_servers={}"],
