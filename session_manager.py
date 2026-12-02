@@ -64,7 +64,8 @@ from restart_resume_request import (REQUEST_NAME as RESTART_REQUEST_NAME,
 from native_session_launch import normalize_extra_args, strip_legacy_worker_bridge_args
 from spawn_extra_roots import extra_root_args, normalize_extra_roots
 from claude_trust import apply_claude_pretrust
-from windows_paths import canonical_windows_path, windows_path_key
+from windows_paths import (canonical_windows_path, normalize_windows_tool_path,
+                           windows_path_key)
 from compaction_threshold import (
     CLAUDE_PCT_ENV, CODEX_TOKEN_LIMIT_KEY, check_compaction_conflicts, check_compaction_support,
     format_compaction_threshold, normalize_compaction_threshold, write_omp_compaction_overlay,
@@ -439,6 +440,95 @@ def brief_first_line(brief_text: Optional[str]) -> str:
     return ""
 
 
+class ApprovalPrincipleRequired(ValueError):
+    """A reviewer escalation answered without the `approval_principle` it requires.
+
+    Subclasses ValueError so every existing refusal path (MCP, console, HTTP) still treats it as a
+    bad request; `code` lets an HTTP caller see the reason as a machine-readable error instead of
+    a sentence. `message` is the parent-facing text and already says what would unblock it.
+    """
+
+    code = "principle_required"
+
+    def __init__(self, message: str, *, reason_code: str = "", detail: str = ""):
+        super().__init__(message)
+        self.message = message
+        self.reason_code = reason_code
+        self.detail = detail
+
+
+# The approval principles that only look like a principle: a bare restatement of "go ahead",
+# "trust me", "ask me later" and the like asks for nothing durable and teaches the next review
+# nothing. A real principle says WHAT the parent vouches for ("这个仓库内跑 pytest 的都放行").
+PRINCIPLE_FILLERS = frozenset({
+    "ok", "okay", "yes", "y", "approve", "approved", "go", "goahead", "doyourway",
+    "可以", "行", "好", "好的", "同意", "批准", "允许", "放行", "没问题", "继续",
+    "随便", "你看着办", "看着办", "你决定", "你定", "不用问", "别问了", "以后都这样",
+    "trustyourself", "dowhateveryouwant", "usejudgment", "askmelater", "notnow", "lgtm",
+})
+
+
+def principle_text_is_usable(text: Any) -> bool:
+    """Whether a parent's `approval_principle` says something a later review could apply.
+
+    A principle carries the reasoning that lets the next request be judged without a person: it
+    has to say what the parent vouches for. Normalised (case, whitespace, punctuation dropped) a
+    phrase shorter than 4 characters, or one of the empty approvals in `PRINCIPLE_FILLERS`, is a
+    polite "yes" in disguise and is refused.
+    """
+    raw = str(text or "").strip()
+    if len(raw) < 4:
+        return False
+    key = "".join(ch for ch in raw.casefold() if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    if len(key) < 4:
+        return False
+    return key not in PRINCIPLE_FILLERS
+
+
+def approval_escalation_view(
+    interaction: Optional[Dict[str, Any]], *, require_parent_principle: Optional[bool] = None
+) -> Dict[str, Any]:
+    """What a parent needs to see when the reviewer refused to decide (`decision=escalate`).
+
+    The reviewer's row already names its stage, its reason and its detail; the subject summary is
+    the sentence a later review will apply as a principle, so the parent can answer `deny` or
+    `approve` plus that principle. An empty dict for anything that is not an escalation, so a
+    normal approval's view is byte-for-byte what it was before.
+    """
+    if not isinstance(interaction, dict):
+        return {}
+    review = interaction.get("review")
+    if not isinstance(review, dict) or not review:
+        return {}
+    escalated = str(review.get("decision") or "") == "escalate"
+    if not escalated:
+        return {}
+    meta = interaction.get("metadata") if isinstance(interaction.get("metadata"), dict) else {}
+    subject = meta.get("review_subject") if isinstance(meta.get("review_subject"), dict) else {}
+    required = review.get("principle_required")
+    if required is None and require_parent_principle is not None:
+        # The reviewer's own verdict wins: an L0 red line returns False and no prose could ever
+        # make that answer safer, so the config-wide default must not force one there (P1-4).
+        required = bool(require_parent_principle)
+    summary = (
+        str(subject.get("summary") or "").strip()
+        or str(review.get("subject_summary") or "").strip()
+        or str(review.get("detail") or "").strip()
+    )
+    return {
+        "escalated_by_reviewer": True,
+        "escalation_reason": str(review.get("reason_code") or "").strip() or None,
+        "gate_stage": str(review.get("stage") or "").strip() or None,
+        "gate_detail": str(review.get("detail") or "").strip() or None,
+        "subject_kind": str(review.get("subject_kind") or subject.get("kind") or "").strip() or None,
+        "subject_family": (
+            str(review.get("subject_family") or subject.get("family") or "").strip() or None
+        ),
+        "subject_summary": summary or None,
+        "principle_required": bool(required),
+    }
+
+
 def parent_interaction_view(interaction: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """An interaction as a parent agent receives it: engine cursor state stays inside the hub.
 
@@ -453,6 +543,20 @@ def parent_interaction_view(interaction: Optional[Dict[str, Any]]) -> Optional[D
     for key in ("selected_index", "tool_input_json", "review_screen_command", "review_screen_header"):
         metadata.pop(key, None)
     view["metadata"] = metadata
+    # An escalation says why it reached the parent: the stage, the reason and the subject, plus
+    # the principle the answer has to carry. Flattened onto the view so `ask` and the console
+    # read the same fields instead of digging into the reviewer's own row.
+    escalation = approval_escalation_view(interaction)
+    if escalation:
+        metadata["review_subject"] = {
+            key: escalation.get(key)
+            for key in ("subject_kind", "subject_family", "subject_summary")
+        }
+        view.update(escalation)
+        principles = metadata.get("active_principles")
+        view["active_principles"] = principles if isinstance(principles, dict) else {
+            "count": 0, "items": []
+        }
     return view
 
 
@@ -1117,8 +1221,31 @@ def _doubao_bottom_is_busy(screen_text: str) -> bool:
     return any(DOUBAO_TURN_BUSY_RE.search(row) for row in rows)
 
 
+_DOUBAO_SHELL_ARG_KEYS = ("command", "cmd", "CommandLine", "script")
+
+
+def _doubao_call_command(call: Dict[str, Any]) -> str:
+    """The command a Doubao trajectory tool call would run, as one readable line.
+
+    A shell call names its command in one argument; anything else is shown as its arguments so
+    the parent still sees what the tool was asked to do instead of an empty command.
+    """
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    for key in _DOUBAO_SHELL_ARG_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    text = str(call.get("command") or "").strip()
+    if text and text != json.dumps(args, ensure_ascii=False, sort_keys=True):
+        return text
+    if args:
+        return json.dumps(args, ensure_ascii=False, sort_keys=True)
+    return text
+
+
 # What the lifecycle event and the log line say about a pre-kill cloud cancel, per state.
 _DOUBAO_CANCEL_STATE_TEXT = {
+
     "stopped": "已停止云端任务",
     "failed": "云端任务停止失败",
     "timeout": "云端任务未在预算内停下",
@@ -2279,6 +2406,16 @@ def tool_call_for_approval_box(
     screen = str(screen_command or "").strip()
     clipped = screen_command_clipped(screen)
     prefix = screen.split("…", 1)[0].removesuffix("[").rstrip()
+    same_tool = [
+        call for call in calls
+        if not (tool and call.get("tool_name") and str(call.get("tool_name")) != tool)
+    ]
+    blanks = [call for call in same_tool if not str(call.get("command") or "").strip()]
+    if prefix and len(blanks) == len(same_tool) == 1:
+        # An `eval` box draws a code block where a command box draws its command line, and the
+        # record's command is empty because the code is the subject: the one open call of this
+        # tool that carries no command is that box's call.
+        return blanks[0]
     fits = [
         call for call in calls
         if not (tool and call.get("tool_name") and str(call.get("tool_name")) != tool)
@@ -2364,6 +2501,26 @@ def _agy_simple_tool(name: Any) -> str:
     return str(name or "").strip().casefold().rsplit(":", 1)[-1]
 
 
+# A diff row of an agy edit prompt: a numbered hunk body row (`  12 - old line`), a hunk header
+# (`@@ -1,4 +1,6 @@`), or the file header rows (`--- a/x`, `+++ b/x`). None of them names a file,
+# but a numbered body row used to be read as one, and that bogus path key then blocked the
+# "the one open file call must be it" fallback (the prompt's own call could never match it).
+_AGY_DIFF_ROW_RE = re.compile(r"^\s*\d+\s*[+\-](?:\s|$)")
+_AGY_DIFF_MARKERS = ("@@", "---", "+++")
+
+
+def _is_agy_diff_row(text: Any) -> bool:
+    """Whether a prompt row is part of a diff body rather than the row naming its subject."""
+    line = str(text or "")
+    if _AGY_DIFF_ROW_RE.match(line):
+        return True
+    stripped = line.strip().strip("│┃║").strip()
+    if stripped.startswith(_AGY_DIFF_MARKERS):
+        return True
+    # A marker row without a number (`- old line` / `+ new line`), never a drive letter or a stat.
+    return bool(re.match(r"^[+\-]\s", stripped))
+
+
 def _agy_path_key(value: Any) -> str:
     """A path as agy's screen and its transcript can both spell it (see windows_paths)."""
     return windows_path_key(value)
@@ -2401,9 +2558,9 @@ def _agy_path_row(text: str) -> str:
     line = str(text or "").strip()
     if not line or line.casefold().rstrip(":") in _AGY_HEADING_LABELS:
         return ""
-    if line.startswith(("@@", "---", "+++", "-", "+")):
-        # A diff body row (`- old line`, `+ new line`, a hunk header): its leading `-`/`+` is the
-        # hunk marker, never a drive letter or a stat.
+    if _is_agy_diff_row(line):
+        # A diff body row (`- old line`, `+ new line`, `12 - old`, a hunk header): its leading
+        # marker or line number is never a drive letter, a path or a stat.
         return ""
     match = _AGY_FILE_ACTION_RE.match(line)
     path = _agy_strip_stat((match.group(1) if match else line).strip())
@@ -2480,10 +2637,17 @@ def _agy_flag(args: Any, name: str) -> bool:
 
 
 def _agy_call_path(args: Any) -> str:
+    """The path a recorded agy file call names, in the openable spelling of its argument.
+
+    agy hands a tool a path it may have escaped twice (`e:\\\\mcpe\\\\a.py`) or wrapped in a second
+    layer of JSON quotes; `normalize_windows_tool_path` folds the separator runs and decodes one
+    quoting layer, so the record, the screen and the prompt can all be compared through
+    `windows_path_key` instead of three slightly different strings.
+    """
     for key in _AGY_PATH_KEYS:
         value = _agy_arg(args, key)
         if isinstance(value, str) and value.strip():
-            return value.strip()
+            return str(normalize_windows_tool_path(value.strip()))
     return ""
 
 
@@ -2491,7 +2655,10 @@ def _agy_subject_path(subject: str) -> str:
     """The path (or the subject itself) a non-command prompt shows above its question.
 
     `Pending edit` / `Pending creation` is a heading, not a path: the row under it names the file
-    (`E:/work/a.fsh  +2 -1`), so a heading is skipped instead of matched against the record.
+    (`E:/work/a.fsh  +2 -1`), so a heading is skipped instead of matched against the record. A
+    diff body row (`12 - old line`, `@@ -1,4 +1,6 @@`, `--- a/x`) is also skipped: reading a
+    code line as a path gives a key that no recorded call can ever match, which used to disable
+    the "the one open file call is it" fallback for a prompt whose file name the diff pushed away.
     """
     for raw in str(subject or "").splitlines():
         line = raw.strip().strip("│┃║").strip()
@@ -2502,7 +2669,7 @@ def _agy_subject_path(subject: str) -> str:
         text = re.sub(r"\s*\((?:lines?|L)\s*[^)]*\)$", "", text, flags=re.I).strip()
         if not text or text.casefold().rstrip(":") in _AGY_HEADING_LABELS:
             continue
-        if text.startswith(("@@", "---", "+++", "-", "+")):
+        if _is_agy_diff_row(text):
             continue
         return text
     return ""
@@ -2646,32 +2813,64 @@ def _agy_line_range_note(args: Any) -> str:
     return ""
 
 
-def agy_calls_after_generic(row: Dict[str, Any], calls: Any) -> List[Dict[str, Any]]:
-    """The open agy tool calls a `GENERIC` row leaves unfinished.
+def agy_calls_and_pending_after_generic(
+    row: Dict[str, Any], calls: Any, pending: Optional[int] = None
+) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+    """`(the open calls a GENERIC row leaves, the batch's remaining result count)`.
 
-    agy writes one GENERIC row per finished call, in the order it issued them. The row may name
-    the call it finished (`call_id` / `tool_call_id` / `id`); failing that, the call finished is
-    the earliest one still open. A planner response with a single call keeps the old rule: it is
-    done, so the list empties and any prompt it raised is cleared with it. With several calls
-    open only the finished one leaves: the rest may still ask for approval, and their transcript
-    record is the evidence that makes the request answerable.
+    agy writes one GENERIC row per finished call. The row may name the call it finished
+    (`call_id` / `tool_call_id` / `id`); it often does not. A nameless row proves only that ONE
+    call of this batch finished - never which one: agy emits the rows in completion order, so
+    parallel calls finish out of issue order, and the old "drop the earliest open call" rule
+    dropped a call that was still waiting for approval (a batch of
+    `[write_file, run_command]` whose `run_command` answered first lost its `write_file`
+    record, and the file prompt that followed then had no evidence at all). So a nameless row
+    decrements the batch's own pending-result count (`pending`, handed back by the caller) and
+    every candidate call stays until the whole batch has answered; only then are they cleared
+    together with any prompt they raised. A named row removes exactly that call, and so does a
+    row whose `content` echoes exactly one call's command. Without a count (an old session, a
+    call list that was restored from a crash), only a single open call is treated as finished:
+    two or more stay, because nothing proves which one ended.
     """
     open_calls = [call for call in calls or [] if isinstance(call, dict)]
+    left = None if pending is None else max(0, int(pending))
     if not open_calls:
-        return []
+        return [], (0 if left is not None else None)
     named = ""
     for key in ("call_id", "tool_call_id", "id"):
         value = row.get(key) if isinstance(row, dict) else None
         if isinstance(value, str) and value.strip():
             named = value.strip()
             break
+    finished = None
     if named:
         matches = [call for call in open_calls if str(call.get("call_id") or "") == named]
-        if len(matches) == 1:
-            return [call for call in open_calls if call is not matches[0]]
+        finished = matches[0] if len(matches) == 1 else None
+    if finished is None:
+        # The row may echo the command it finished (`content` equal to one call's own command):
+        # that is proof about exactly that call, better than any rule about issue order.
+        text = str(row.get("content") or "").strip() if isinstance(row, dict) else ""
+        if text:
+            echoed = [call for call in open_calls if str(call.get("command") or "").strip() == text]
+            finished = echoed[0] if len(echoed) == 1 else None
+    if finished is not None:
+        remaining = [call for call in open_calls if call is not finished]
+        return remaining, (None if left is None else max(0, min(left - 1, len(remaining))))
+    if left is not None:
+        # One result of this batch arrived, whichever call it was: keep every candidate until the
+        # batch's results are all in, then release the list in one step.
+        left -= 1
+        return ([], 0) if left <= 0 else (list(open_calls), left)
     if len(open_calls) == 1:
-        return []
-    return open_calls[1:]
+        return [], None
+    return list(open_calls), None
+
+
+def agy_calls_after_generic(
+    row: Dict[str, Any], calls: Any, pending: Optional[int] = None
+) -> List[Dict[str, Any]]:
+    """The open agy tool calls a `GENERIC` row leaves unfinished (see the pair above)."""
+    return agy_calls_and_pending_after_generic(row, calls, pending)[0]
 
 
 def _agy_prompt_subject(lines: List[str]) -> List[str]:
@@ -3767,6 +3966,13 @@ class AgentSession:
         self._inflight_transcript_tool: Optional[Dict[str, Any]] = None
         # agy: every tool call of the current planner response; an approval prompt must fit one.
         self._agy_response_tools: List[Dict[str, Any]] = []
+        # agy: how many results the current batch of parallel calls still owes. A GENERIC row that
+        # names no call decrements it; the candidate calls are only dropped once it reaches zero
+        # (see `agy_calls_and_pending_after_generic`). None means "not tracked" (an old session).
+        self._agy_open_results: Optional[int] = None
+        # doubao: call ids whose result row already arrived, so a card is never enriched from a
+        # finished call that the trajectory merely still holds as its last tool call.
+        self._doubao_completed_calls: Set[str] = set()
         # omp runs tool calls side by side: every started call without a result yet, by call id.
         self._open_transcript_tools: Dict[str, Dict[str, Any]] = {}
         # Byte offset past the last turn end this session accounted for (the watcher or the
@@ -12519,6 +12725,49 @@ class HubSessionManager:
         return {"session_id": session_id, "auto_approval_rules": normalized}
 
     # ---- Hub approval reviewer: effective status, runtime opt-in, saved settings ----------
+    async def approval_principles_for_session(self, session_id: str) -> List[Dict[str, Any]]:
+        """This session's standing principles (its group's shared ones included), newest first.
+
+        Read-only: a session that does not exist (or a DB that cannot answer) reads as an empty
+        list rather than an error, because a list is what a parent's `ask` and the console show
+        before they decide - an empty list is "no standing guidance", not a failure.
+        """
+        session = self.sessions.get(session_id)
+        rows = await self.review_host.review_principles(
+            session_id, self._session_group_name(session) if session is not None else None
+        )
+        return [row for row in rows if isinstance(row, dict)]
+
+    async def revoke_session_approval_principle(self, session_id: str, principle_id: str) -> bool:
+        """Withdraw one principle of this session (or of a group the session belongs to).
+
+        The row's owner is checked first: a session may only revoke what it could itself rely on,
+        so an id guessed for another session's principle is refused instead of honoured.
+        """
+        record = await asyncio.to_thread(self.db._backend.get_approval_principle, principle_id)
+        if not record:
+            return False
+        session = self.sessions.get(session_id)
+        group = self._session_group_name(session) if session is not None else None
+        owner = str(record.get("session_id") or "")
+        shared = bool(record.get("group_shared"))
+        if owner != session_id and not (shared and group and record.get("group_name") == group):
+            return False
+        revoked = await asyncio.to_thread(
+            self.db._backend.revoke_approval_principle, principle_id, "parent_revoked"
+        )
+        if revoked:
+            await self.record_worker_event(
+                session_id,
+                {
+                    "type": "approval_principle_revoked",
+                    "category": "approval_principle_revoked",
+                    "status": "revoked",
+                    "note": f"{principle_id} revoked by the parent",
+                },
+            )
+        return bool(revoked)
+
     def _apply_reviewer_config(self, config):
         if config is self._desired_reviewer_config and config != self.approval_reviews.config:
             self.approval_reviews.config = config
@@ -12878,6 +13127,7 @@ class HubSessionManager:
                 review_note += f"\n- 模型生成，请以原始命令为准：{review['summary']}"
             if review.get("suggestion") == "deny":
                 review_note += "\n- Reviewer suggestion: deny."
+        principle_note = await self._attach_escalation_view(session, interaction)
         formatted_content = (
             f"{'Approval request' if kind == 'approval_request' else 'Interactive question'}\n"
             f"- Engine: `{interaction['engine']}` (`{source}`) | request_id=`{req_id}`\n"
@@ -12890,7 +13140,7 @@ class HubSessionManager:
             "option_index=1..N for choices, or custom_input for free text. "
             "Free text alone denies an approval; approve_session may persist an engine allow rule. "
             f"{guidance}"
-            f"{cap_note}{review_note}"
+            f"{cap_note}{review_note}{principle_note}"
         )
         await self.record_worker_event(
             session.session_id,
@@ -12901,9 +13151,129 @@ class HubSessionManager:
                 "request_id": req_id,
                 "content": formatted_content,
                 "interaction": interaction,
-                **({"data": {"review": review}} if review else {}),
+                **(
+                    {
+                        "data": {
+                            **({"review": review} if review else {}),
+                            **({"escalation": (interaction.get("metadata") or {})["review_view"]}
+                               if (interaction.get("metadata") or {}).get("review_view") else {}),
+                        }
+                    }
+                    if review or (interaction.get("metadata") or {}).get("review_view") else {}
+                ),
             },
         )
+
+    @staticmethod
+    def _session_group_name(session: Optional[AgentSession]) -> Optional[str]:
+        """The group a launch shares a standing principle with (a project's sibling sessions)."""
+        snapshot = getattr(session, "profile_snapshot", None)
+        if not isinstance(snapshot, dict):
+            return None
+        for key in ("spawn_group", "group_name"):
+            value = str(snapshot.get(key) or "").strip()
+            if value:
+                return value
+        return None
+
+    def _require_parent_principle(self) -> bool:
+        """Whether an escalated approval must carry the parent's principle (reviewer config)."""
+        config = getattr(self.approval_reviews, "config", None)
+        return bool(getattr(config, "require_parent_principle", False))
+
+    async def approval_principles_view(self, session: AgentSession) -> Dict[str, Any]:
+        """The session's standing principles: a count plus the first few, for a parent's view.
+
+        A session whose group shares principles sees the group's too, and a DB that cannot answer
+        reads as "none" (a gate without them is stricter, never looser).
+        """
+        rows = []
+        total = 0
+        try:
+            rows = await self.review_host.review_principles(
+                session.session_id, self._session_group_name(session)
+            )
+            total = await self.review_host.review_principles_count(
+                session.session_id, self._session_group_name(session)
+            )
+        except Exception:
+            logger.exception("[%s] cannot list approval principles", session.session_id)
+            rows = []
+        items = [
+            {
+                "principle_id": row.get("principle_id"),
+                "decision": row.get("decision"),
+                "subject_kind": row.get("subject_kind"),
+                "subject_family": row.get("subject_family"),
+                "text": str(row.get("text") or "")[:160],
+            }
+            for row in rows if isinstance(row, dict)
+        ]
+        # `count` is the real number of active principles; `items` is the readable head of it. The
+        # count used to be the length of a 20-row page, so a session with 25 bans reported 20.
+        return {"count": max(int(total or 0), len(items)), "items": items[:5]}
+
+    async def _review_subject_view(self, session: AgentSession, interaction: Dict[str, Any]):
+        """(kind, family, summary) of the subject an escalation is about, or None.
+
+        The reviewer's row names the stage and the reason; the subject summary is what a parent's
+        principle would have to vouch for, so the parent can read it in one sentence. A subject
+        that cannot be normalised yields None and the reviewer's detail stands in for it.
+        """
+        try:
+            from approval_subject import subject_from_interaction
+            subject = await asyncio.to_thread(
+                subject_from_interaction, interaction.get("engine"), interaction,
+                str(getattr(session, "cwd", "") or ""), (),
+                (),
+                None,
+                (str(self.data_dir),),
+            )
+        except Exception:
+            return None
+        return {"kind": subject.kind, "family": subject.family, "summary": subject.summary}
+
+    async def _attach_escalation_view(self, session: AgentSession, interaction: Dict[str, Any]) -> str:
+        """Store the escalation's parent-facing fields and return the note appended to the event.
+
+        Called for every emission; a non-escalated interaction leaves nothing behind and adds no
+        text, so a normal approval's event is unchanged. An escalation gets the reviewer's stage
+        and reason flattened onto the view, its subject summarised, the session's standing
+        principles, and - when the reviewer's config requires it - the instruction that the answer
+        must carry `approval_principle`.
+        """
+        if not isinstance(interaction.get("review"), dict):
+            return ""
+        required = self._require_parent_principle()
+        view = approval_escalation_view(interaction, require_parent_principle=required)
+        if not view:
+            return ""
+        meta = interaction.setdefault("metadata", {})
+        subject = await self._review_subject_view(session, interaction)
+        if subject:
+            meta["review_subject"] = subject
+            view["subject_summary"] = view.get("subject_summary") or subject.get("summary")
+            view["subject_family"] = view.get("subject_family") or subject.get("family")
+            view["subject_kind"] = view.get("subject_kind") or subject.get("kind")
+        principles = await self.approval_principles_view(session)
+        meta["active_principles"] = principles
+        meta["review_view"] = view
+        note = (
+            f"\n- Reviewer gate: stage={view.get('gate_stage')}, "
+            f"reason={view.get('escalation_reason')}, subject={view.get('subject_summary')}"
+        )
+        if principles["count"]:
+            texts = "; ".join(str(item.get("text") or "") for item in principles["items"][:3])
+            note += f"\n- Standing principles for this session: {principles['count']} ({texts})"
+        if view.get("principle_required"):
+            note += (
+                "\n- **principle_required**: this escalation refuses to decide without your reasoning. "
+                "Answer with `approval_principle`: one sentence saying WHAT you vouch for (the scope, "
+                "the risk you accept, and why), e.g. 「只放行本仓库内的 git 与 pytest，删除与推送仍需问我」. "
+                "A bare `approve` / 「可以」 / 「你看着办」 is refused and no key is pressed. To refuse "
+                "the request itself, answer `deny`."
+            )
+        return note
 
     @staticmethod
     def _interaction_ids(interaction: Optional[Dict[str, Any]]) -> Set[str]:
@@ -14017,6 +14387,86 @@ class HubSessionManager:
             return
         await self.deliver_parent_message(session_id, text, also_write_pty=True)
 
+    def _principle_refusal(
+        self, inter: Dict[str, Any], decision: Optional[str],
+        approval_principle: Optional[str], require_principle: bool
+    ) -> Optional[ApprovalPrincipleRequired]:
+        """The refusal for an escalated answer that carries no usable `approval_principle`.
+
+        Only an escalation is gated, and only when the caller says its audience must explain
+        itself (an Agent entry point) *and* the reviewer's config asks for the principle. A denial
+        is exempt: stopping a request is the safe answer and must never be blocked for lack of
+        prose - a deny with a principle still records it as a forbid. A human clicking a card is
+        never blocked; a human who fills a principle in still gets it recorded.
+        """
+        if not require_principle:
+            return None
+        words = str(decision or "").strip().casefold().replace(" ", "_")
+        if words in APPROVAL_DENY_DECISIONS:
+            return None
+        view = approval_escalation_view(
+            inter, require_parent_principle=self._require_parent_principle()
+        )
+        if not view.get("principle_required"):
+            return None
+        if principle_text_is_usable(approval_principle):
+            return None
+        reason = str(view.get("escalation_reason") or "escalate")
+        detail = str(view.get("gate_detail") or "").strip()
+        subject = str(view.get("subject_summary") or "").strip()
+        message = (
+            "principle_required: 审批代理把这条请求升级给了你"
+            f"（stage={view.get('gate_stage') or '?'}，reason={reason}），配置要求回答必须附带 "
+            "approval_principle——用一句话说明你为「什么」背书（范围、你接受的风险、为什么），"
+            "例如「只放行本仓库内的 git 与 pytest，删除与推送仍需问我」；「可以」「你看着办」这类"
+            "空话不算原则。要拒绝这条请求本身，请用 decision='deny'。"
+        )
+        if subject:
+            message += f" 本次主体：{subject}"
+        if detail:
+            message += f"；门禁说明：{detail}"
+        return ApprovalPrincipleRequired(message, reason_code=reason, detail=detail)
+
+    async def _record_principle_answer(
+        self,
+        session: AgentSession,
+        inter: Dict[str, Any],
+        decision_words: Optional[str],
+        approval_principle: Optional[str],
+        *,
+        one_off: bool,
+        group_scope: bool,
+        delivery: Optional[str],
+        custom_input: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Store a parent's `approval_principle` as standing guidance once its answer landed.
+
+        A denial is always recorded, even when the parent wrote no principle at all (P0-2): the
+        forbid is what stops the next identical request, and the text falls back to the parent's
+        own feedback and then to the subject itself. An approval still needs a usable principle -
+        a bare "yes" teaches the next review nothing - and nothing is stored for an answer that
+        never reached the engine (an unconfirmed doubao card) or for free text.
+        """
+        if inter.get("kind") != "approval_request":
+            return None
+        text = str(approval_principle or "").strip()
+        words = str(decision_words or "").casefold().strip()
+        denied = words in ("deny", "deny_feedback", "denied", "reject", "rejected")
+        if denied:
+            return await self.review_host.record_parent_principle(
+                session, inter, words or "deny", text=text,
+                fallback_text=str(custom_input or "").strip(), one_off=bool(one_off),
+                group_name=self._session_group_name(session) if group_scope else None,
+            )
+        if not principle_text_is_usable(text):
+            return None
+        if delivery not in ("sent", "confirmed", "delivered"):
+            return None
+        return await self.review_host.record_parent_principle(
+            session, inter, words or "deny", text=text, one_off=bool(one_off),
+            group_name=self._session_group_name(session) if group_scope else None,
+        )
+
     @logical_write
     async def respond_to_interaction(
         self,
@@ -14027,11 +14477,22 @@ class HubSessionManager:
         request_id: Optional[str] = None,
         *,
         actor: str = "parent",
+        approval_principle: Optional[str] = None,
+        principle_one_off: bool = False,
+        principle_group_scope: bool = False,
+        require_principle: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes the Parent Agent's approval decision (`approve`, `approve_session`, `deny`) or
         multi-choice selection (`option_index` 1-based, or `custom_input`) using the exact protocol
         verified for each CLI engine (`kimi`, `omp`, `codex`, `agy`, `claude`, `doubao`).
+
+        `approval_principle` is the parent's reasoning for a request the reviewer escalated: it is
+        stored as standing guidance for this session after the answer lands (a permit for an
+        approval, a forbid for a denial). `require_principle` makes that reasoning mandatory for
+        an escalated request when the reviewer's config asks for it (`principle_required`): without
+        it the call is refused before any engine key is written, so an escalation can never be
+        waved through with a bare "approve".
         """
         if self._session_input_frozen():
             raise ValueError("Hub 正在关闭或重启")
@@ -14064,6 +14525,16 @@ class HubSessionManager:
         kind = inter.get("kind") or "approval_request"
         options: List[str] = list(inter.get("options") or [])
         meta: Dict[str, Any] = dict(inter.get("metadata") or (q_entry or {}))
+
+        # An escalation the reviewer refused to decide must carry the parent's reasoning when the
+        # config asks for it. Checked here, before the interaction is claimed and before any engine
+        # key exists: a refused answer changes nothing and presses nothing.
+        principle_refusal = self._principle_refusal(
+            inter, decision, approval_principle, require_principle
+        )
+        if principle_refusal is not None:
+            raise principle_refusal
+
 
         dec_norm = (decision or "").strip().lower().replace(" ", "_")
         chosen_idx_1based: Optional[int] = option_index
@@ -14471,6 +14942,11 @@ class HubSessionManager:
             await self.review_host.parent_answer(
                 sess, inter, approval_action, "unknown" if response_state == "unconfirmed" else response_state,
             )
+        principle_recorded = await self._record_principle_answer(
+            sess, inter, approval_action or dec_norm, approval_principle,
+            one_off=principle_one_off, group_scope=principle_group_scope,
+            delivery=response_state, custom_input=custom_input,
+        )
         sess.current_activity = ("Awaiting native approval confirmation" if response_state == "unconfirmed"
                                  else f"Parent responded ({chosen_label[:50]})")
         await self._add_transcript_message(
@@ -14521,6 +14997,9 @@ class HubSessionManager:
             ),
             "action_trace": action_trace,
             "notes": notes,
+            **(
+                {"principle_recorded": principle_recorded} if principle_recorded else {}
+            ),
         }
         if target_qid:
             sess._responded_request_ids[target_qid] = dict(response)
@@ -14885,8 +15364,19 @@ class HubSessionManager:
         press_enter: bool = True,
         clear_input: bool = False,
         source: str = "parent",
+        *,
+        approval_principle: Optional[str] = None,
+        principle_one_off: bool = False,
+        principle_group_scope: bool = False,
+        require_principle: bool = False,
     ) -> Dict[str, Any]:
-        """`source` names the sender for the transcript: "parent" (an agent over MCP) or "console"."""
+        """`source` names the sender for the transcript: "parent" (an agent over MCP) or "console".
+
+        A message that turns out to be the answer to a pending approval is routed through
+        `respond_to_interaction`; the principle fields (and `require_principle`, which makes one
+        mandatory for an escalated request) travel with it, so free text is never a way around
+        the gate that `decision=` has to pass.
+        """
         if self._session_input_frozen():
             raise ValueError("Hub 正在关闭或重启")
         sess = self.sessions.get(session_id)
@@ -14961,8 +15451,12 @@ class HubSessionManager:
                 option_index=opt_idx,
                 custom_input=None if (opt_idx or dec) else t_clean,
                 request_id=request_id,
+                approval_principle=approval_principle,
+                principle_one_off=bool(principle_one_off),
+                principle_group_scope=bool(principle_group_scope),
+                require_principle=bool(require_principle),
             )
-            return {
+            result = {
                 "delivered": res.get("delivered", True),
                 "session_id": session_id,
                 "resolved_question_id": res.get("resolved_request_id"),
@@ -14970,6 +15464,12 @@ class HubSessionManager:
                 "injection": "interaction",
                 "interaction_response": res,
             }
+            # The receipt an agent reads should say what its answer recorded, exactly as the
+            # decision path does: an answer that stored a principle must not look like one that
+            # stored nothing (P0-1).
+            if res.get("principle_recorded"):
+                result["principle_recorded"] = res["principle_recorded"]
+            return result
 
         resolved_question_id = None
 
@@ -16894,6 +17394,7 @@ class HubSessionManager:
                             await self.note_native_user_prompt(session, user_txt)
                         session._inflight_transcript_tool = None
                         session._agy_response_tools = []
+                        session._agy_open_results = None
                         # A new turn supersedes a task the previous one still had in the ledger:
                         # its finish message would name an id nothing waits for any more, and the
                         # stale id must not suppress this turn's end.
@@ -16907,9 +17408,15 @@ class HubSessionManager:
                     if obj.get("type") == "GENERIC":
                         # One row finishes one tool call. A planner response that issued several
                         # calls (in parallel) must keep the ones still open: clearing them here
-                        # dropped every later approval of the same batch.
-                        remaining = agy_calls_after_generic(obj, session._agy_response_tools)
+                        # dropped every later approval of the same batch. A row that names no
+                        # call only decrements the batch's pending-result count - which call
+                        # finished is unknowable, so no candidate is dropped early.
+                        remaining, pending_left = agy_calls_and_pending_after_generic(
+                            obj, session._agy_response_tools,
+                            getattr(session, "_agy_open_results", None),
+                        )
                         session._agy_response_tools = remaining
+                        session._agy_open_results = pending_left
                         session._inflight_transcript_tool = remaining[-1] if remaining else None
                         if not remaining and session.pending_interaction is not None:
                             await self.clear_pending_interaction(session)
@@ -17025,8 +17532,11 @@ class HubSessionManager:
                                     )
                         if response_calls:
                             # Every call of this planner response, not only the last: an agy
-                            # approval prompt must fit exactly one of them.
+                            # approval prompt must fit exactly one of them. The batch's own
+                            # result count starts at the number of calls it issued, so a nameless
+                            # GENERIC row can finish the batch without dropping a call early.
                             session._agy_response_tools = response_calls
+                            session._agy_open_results = len(response_calls)
                         if not tcalls:
                             # W6: a planner response with no pending tool calls is AGY's end of
                             # turn; the next transcript row is a new USER_INPUT (or the file ends).
@@ -17111,6 +17621,7 @@ class HubSessionManager:
             data.update(extra_data)
         session._inflight_transcript_tool = None
         session._agy_response_tools = []
+        session._agy_open_results = None
         session._omp_error_busy_at = None
         # The helper's own outcome fields also cover the duplicate guard below (a turn_completed
         # already emitted by another observer returns before the event data is applied).
@@ -17879,6 +18390,10 @@ class HubSessionManager:
                                 await self.note_native_user_prompt(session, str(event.get("text") or ""))
                                 turn_text = None
                                 turn_evidence = False
+                                # A new turn starts with no call of its own: the previous turn's
+                                # last call (and its result) must never enrich a new card.
+                                session._inflight_transcript_tool = None
+                                session._doubao_completed_calls = set()
                             elif kind == "assistant_text":
                                 turn_text = str(event.get("text") or "").strip() or turn_text
                                 turn_evidence = True
@@ -17903,6 +18418,9 @@ class HubSessionManager:
                                     else str(event.get("arguments") or ""),
                                     "args": event.get("arguments"),
                                     "call_id": str(event.get("call_id") or ""),
+                                    # Only a call whose own result row has not arrived may describe
+                                    # the card on screen (see `_doubao_pending_call`).
+                                    "pending": True,
                                 }
                                 await self.record_telemetry(
                                     session.session_id,
@@ -17915,6 +18433,16 @@ class HubSessionManager:
                                     },
                                 )
                             elif kind == "tool_result":
+                                result_id = str(event.get("call_id") or "").strip()
+                                if result_id:
+                                    session._doubao_completed_calls.add(result_id)
+                                held = getattr(session, "_inflight_transcript_tool", None)
+                                if isinstance(held, dict) and (
+                                    not result_id or result_id == str(held.get("call_id") or "")
+                                ):
+                                    # Its result arrived: this call is finished, whatever the
+                                    # trajectory still keeps as its last tool call.
+                                    held["pending"] = False
                                 await self.record_telemetry(
                                     session.session_id,
                                     {
@@ -20795,8 +21323,12 @@ class HubSessionManager:
             command, command_source = str(_agy_arg(args, "CommandLine") or screen_cmd).strip(), "transcript"
             truncated = screen_command_clipped(command)
         else:
-            command, command_source = screen_cmd, "screen"
-            truncated = screen_command_clipped(screen_cmd)
+            # A file / MCP prompt matched to its own recorded call carries that call as its
+            # source: the subject (the file, the `server/tool` pair) is complete in the record,
+            # so the cut screen copy is no longer what the reviewer has to judge.
+            command = screen_cmd
+            command_source = "transcript" if matched is not None else "screen"
+            truncated = screen_command_clipped(screen_cmd) if matched is None else False
         tool_summary = str(_agy_arg(args, "toolSummary") or "").strip()[:240]
         # The recorded call owns the path; a prompt whose call is not in the record yet keeps the
         # path it named itself, so the parent sees which file the question is about.
@@ -20913,8 +21445,21 @@ class HubSessionManager:
         details = list(box.get("details") or [])
         if not details and reason:
             details = [f"Reason: {reason}"]
+        tool_label = tool or str((call or {}).get("tool_name") or "")
+        tool_key = str(tool_label or "").strip().casefold()
+        call_args = (call or {}).get("args")
+        # omp's `eval` box draws a code block instead of a command line: its subject is the code
+        # in the call's own arguments, so the record (not the drawn copy) is what the reviewer
+        # gets, and `command` stays the box text only so the screen can still be compared.
+        is_eval = (tool_key in ("eval", "execute_python", "code_interpreter")
+                   and isinstance(call_args, dict) and bool(str(call_args.get("code") or "").strip()))
         full_cmd = str((call or {}).get("command") or "").strip()
-        if full_cmd:
+        if is_eval:
+            # The record's `code` is the subject; the box's drawn rows are only its display copy
+            # (and a box that cut the block keeps the whole code here).
+            command = str(call_args.get("code") or "").strip() or str(box.get("command") or "").strip()
+            source = "transcript"
+        elif full_cmd:
             command, source = full_cmd, "transcript"
             # The box's own `Command:` rows (the last details) are the cut copy of the same text.
             cut_at = next((i for i, row in enumerate(details) if row.startswith("Command:")), len(details))
@@ -20922,8 +21467,8 @@ class HubSessionManager:
         else:
             command, source = str(box.get("command") or "").strip(), ("screen" if parsed else "none")
         # A cut command is never complete, whatever the source says: omp's own start row is cut.
-        truncated = screen_command_clipped(command)
-        tool_label = tool or str((call or {}).get("tool_name") or "")
+        # An eval block has no command line to cut: its subject is the complete `code` argument.
+        truncated = False if is_eval else screen_command_clipped(command)
         lines = [f"Allow tool: {tool_label or '?'}"] + details
         if command and command not in "\n".join(lines):
             lines.append(f"Command: {command}")
@@ -20950,6 +21495,9 @@ class HubSessionManager:
                 "command_truncated": truncated,
                 "command_has_controls": contains_invisible_characters(str((call or {}).get("command") or "")),
                 "transcript_tool": (call or {}).get("tool_name"),
+                # The tool's own name: the reviewer binds an `eval` box by this and its call id,
+                # never by the code text the box chose to draw.
+                "tool": tool_label or None,
                 "tool_input_json": (call or {}).get("args"),
                 "call_id": (call or {}).get("call_id") or None,
             },
@@ -21353,6 +21901,29 @@ class HubSessionManager:
         session._seen_tui_prompt_signatures.clear()
         return True
 
+    @staticmethod
+    def _doubao_pending_call(session: AgentSession) -> Optional[Dict[str, Any]]:
+        """The one Doubao tool call that is still in flight, or None when that cannot be proved.
+
+        A card that names no command may be answered from the turn's trajectory - but only while
+        the recorded call has no result row yet. The trajectory keeps its last tool call after its
+        result arrives, so binding a card to that call would hand the reviewer the PREVIOUS, already
+        finished command (a `Remove-Item -Recurse` that already ran would describe a card asking
+        about something else). Any doubt yields None and the card stays opaque for the parent.
+        """
+        call = getattr(session, "_inflight_transcript_tool", None)
+        if not isinstance(call, dict) or not call:
+            return None
+        if call.get("pending") is False:
+            return None
+        call_id = str(call.get("call_id") or "").strip()
+        completed = getattr(session, "_doubao_completed_calls", None) or set()
+        if call_id and call_id in completed:
+            return None
+        if not isinstance(call.get("args"), (dict, list)):
+            return None
+        return call
+
     async def _refresh_doubao_prompt_state(self, session: AgentSession) -> None:
         """Reconcile a registered Doubao card with the screen the CLI actually draws now.
 
@@ -21673,7 +22244,24 @@ class HubSessionManager:
                 if doubao_prompt["kind"] == "approval_request" and not str(
                     doubao_prompt.get("command") or ""
                 ).strip():
-                    metadata["opaque_command"] = True
+                    pending = self._doubao_pending_call(session)
+                    if pending is None:
+                        metadata["opaque_command"] = True
+                    else:
+                        # The card names no command, but the turn's own trajectory holds the
+                        # call it is asking about: bind the card to that record so the reviewer
+                        # judges the real arguments instead of a summary. `prompt_identity` says
+                        # the identity came from the card (its signature), not from a record.
+                        command_text = _doubao_call_command(pending)
+                        metadata.update({
+                            "tool": str(pending.get("tool_name") or "").strip() or None,
+                            "command": command_text,
+                            "tool_input_json": pending.get("args"),
+                            "call_id": str(pending.get("call_id") or "").strip() or None,
+                            "command_source": "trajectory",
+                            "opaque_command": False,
+                            "prompt_identity": "card",
+                        })
                 return await self.register_pending_interaction(
                     session=session,
                     kind=doubao_prompt["kind"],

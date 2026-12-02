@@ -17,6 +17,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
+from parent_waiting import escalation_fields
+
 
 WAKE_EVENT_TYPES = frozenset({
     "approval_request", "question", "delivery_failed", "turn_completed",
@@ -429,6 +431,7 @@ class WaitInbox:
         entry.setdefault("decisions", event.get("decisions") or event.get("options"))
         entry.setdefault("options", event.get("options") or event.get("decisions"))
         entry.setdefault("result_id", event.get("result_id") or event.get("request_id"))
+        entry.update(escalation_fields(event))
         return entry
 
     def _turn_ids_json(self, handle: str) -> Optional[str]:

@@ -1,5 +1,6 @@
 """SQLite storage and transactions. Called only off the asyncio event loop."""
 import json
+import os
 import pickle
 import sqlite3
 import threading
@@ -121,6 +122,9 @@ class HubDatabase:
         finally:
             conn.close()
         with self._conn() as conn:
+            # DDL on a multi-GB live database can lose the schema lock to the running hub for a
+            # moment; a 5 s wait turns the occasional `database is locked` into a short pause.
+            conn.execute("PRAGMA busy_timeout = 5000")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -193,10 +197,47 @@ class HubDatabase:
                     created_at REAL NOT NULL,
                     decided_at REAL,
                     executed_state TEXT NOT NULL,
-                    actor TEXT NOT NULL
+                    actor TEXT NOT NULL,
+                    gate_stage TEXT,
+                    gate_detail TEXT,
+                    subject_kind TEXT,
+                    subject_family TEXT,
+                    lane TEXT,
+                    evidence_level TEXT,
+                    subject_json TEXT,
+                    principle_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_reviews_session
                     ON approval_reviews(session_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS approval_principles (
+                    principle_id         TEXT PRIMARY KEY,
+                    session_id           TEXT NOT NULL,
+                    group_name           TEXT,
+                    turn_id              TEXT,
+                    review_id            TEXT,
+                    request_id           TEXT,
+                    decision             TEXT NOT NULL CHECK (decision IN ('permit','forbid')),
+                    subject_kind         TEXT NOT NULL,
+                    subject_family       TEXT NOT NULL,
+                    scope_kind           TEXT NOT NULL DEFAULT 'guidance',
+                    scope_json           TEXT NOT NULL DEFAULT '{}',
+                    text                 TEXT NOT NULL,
+                    one_off              INTEGER NOT NULL DEFAULT 0,
+                    allow_sandbox_bypass INTEGER NOT NULL DEFAULT 0,
+                    allow_outside_roots  INTEGER NOT NULL DEFAULT 0,
+                    group_shared         INTEGER NOT NULL DEFAULT 0,
+                    uses_limit           INTEGER,
+                    uses_used            INTEGER NOT NULL DEFAULT 0,
+                    created_at           REAL NOT NULL,
+                    expires_at           REAL,
+                    revoked_at           REAL,
+                    revoke_reason        TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_approval_principles_session
+                    ON approval_principles(session_id, revoked_at, created_at);
+                CREATE INDEX IF NOT EXISTS idx_approval_principles_group
+                    ON approval_principles(group_name, group_shared, revoked_at, created_at);
 
                 CREATE TABLE IF NOT EXISTS worker_events (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -243,6 +284,16 @@ class HubDatabase:
                 "ALTER TABLE sessions ADD COLUMN last_turn_error_json TEXT",
                 # Transcript feed: structured tool fields (tool, call id, input, output, ok) of an event.
                 "ALTER TABLE worker_events ADD COLUMN data_json TEXT",
+                # Layered gate (plan §6.11): which stage refused, what subject it judged, which
+                # lane it took and which principle answered. Old rows keep NULLs.
+                "ALTER TABLE approval_reviews ADD COLUMN gate_stage TEXT",
+                "ALTER TABLE approval_reviews ADD COLUMN gate_detail TEXT",
+                "ALTER TABLE approval_reviews ADD COLUMN subject_kind TEXT",
+                "ALTER TABLE approval_reviews ADD COLUMN subject_family TEXT",
+                "ALTER TABLE approval_reviews ADD COLUMN lane TEXT",
+                "ALTER TABLE approval_reviews ADD COLUMN evidence_level TEXT",
+                "ALTER TABLE approval_reviews ADD COLUMN subject_json TEXT",
+                "ALTER TABLE approval_reviews ADD COLUMN principle_id TEXT",
             ):
                 try:
                     conn.execute(ddl)
@@ -261,6 +312,8 @@ class HubDatabase:
         "decision", "reason_code", "risk_tags_json", "summary", "suggestion",
         "backend_protocol", "model", "policy_version", "latency_ms", "created_at",
         "decided_at", "executed_state", "actor",
+        "gate_stage", "gate_detail", "subject_kind", "subject_family", "lane",
+        "evidence_level", "subject_json", "principle_id",
     )
 
     def save_approval_review(self, row):
@@ -322,6 +375,217 @@ class HubDatabase:
                 "WHERE state IN ('queued','reviewing','approving')"
             )
             conn.execute("UPDATE approval_reviews SET executed_state='unknown' WHERE executed_state='sent'")
+
+    # ---- Approval principles (plan §7.8) ----------------------------------------------------
+    _PRINCIPLE_FIELDS = (
+        "principle_id", "session_id", "group_name", "turn_id", "review_id", "request_id",
+        "decision", "subject_kind", "subject_family", "scope_kind", "scope_json", "text",
+        "one_off", "allow_sandbox_bypass", "allow_outside_roots", "group_shared",
+        "uses_limit", "uses_used", "created_at", "expires_at", "revoked_at", "revoke_reason",
+    )
+
+    @staticmethod
+    def _flag(value) -> int:
+        return 1 if value else 0
+
+    def _decode_principle(self, row) -> dict:
+        item = dict(row)
+        for name in ("one_off", "allow_sandbox_bypass", "allow_outside_roots", "group_shared"):
+            item[name] = bool(item.get(name))
+        scope = self._decode_json_column(item.get("scope_json"), {})
+        item["scope"] = scope if isinstance(scope, dict) else {}
+        return item
+
+    def save_approval_principle(self, record: dict) -> dict:
+        """Insert (or replace) one principle and return the stored, decoded row.
+
+        `decision` must be permit or forbid: a principle that says neither would be a silent
+        allow-list, which is the one thing this table must not become.
+        """
+        record = dict(record or {})
+        decision = str(record.get("decision") or "").strip().lower()
+        if decision not in ("permit", "forbid"):
+            raise ValueError("An approval principle must be permit or forbid")
+        session_id = str(record.get("session_id") or "").strip()
+        if not session_id:
+            raise ValueError("An approval principle must belong to a session")
+        principle_id = str(record.get("principle_id") or "").strip() or f"pr_{os.urandom(6).hex()}"
+        scope = record.get("scope_json", record.get("scope"))
+        if isinstance(scope, dict):
+            scope_json = json.dumps(scope, ensure_ascii=False, sort_keys=True)
+        else:
+            scope_json = str(scope or "{}")
+        values = (
+            principle_id,
+            session_id,
+            record.get("group_name"),
+            record.get("turn_id"),
+            record.get("review_id"),
+            record.get("request_id"),
+            decision,
+            str(record.get("subject_kind") or "unknown"),
+            str(record.get("subject_family") or "unknown"),
+            str(record.get("scope_kind") or "guidance"),
+            scope_json,
+            str(record.get("text") or ""),
+            self._flag(record.get("one_off")),
+            self._flag(record.get("allow_sandbox_bypass")),
+            self._flag(record.get("allow_outside_roots")),
+            self._flag(record.get("group_shared")),
+            record.get("uses_limit"),
+            int(record.get("uses_used") or 0),
+            float(record.get("created_at") or time.time()),
+            record.get("expires_at"),
+            record.get("revoked_at"),
+            record.get("revoke_reason"),
+        )
+        updates = ", ".join(f"{key}=excluded.{key}" for key in self._PRINCIPLE_FIELDS[1:])
+        with self._conn() as conn:
+            conn.execute(
+                f"INSERT INTO approval_principles ({', '.join(self._PRINCIPLE_FIELDS)}) "
+                f"VALUES ({', '.join('?' for _ in self._PRINCIPLE_FIELDS)}) "
+                f"ON CONFLICT(principle_id) DO UPDATE SET {updates}",
+                values,
+            )
+        stored = self.get_approval_principle(principle_id)
+        return stored or {}
+
+    def get_approval_principle(self, principle_id: str) -> dict | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_principles WHERE principle_id=?", (str(principle_id),)
+            ).fetchone()
+        return self._decode_principle(row) if row else None
+
+    def list_approval_principles(self, session_id: str, *, group_name: str | None = None,
+                                 active_only: bool = True, now: float | None = None,
+                                 limit: int = 100) -> list:
+        """This session's principles, newest first; `group_name` also adds the group's shared ones.
+
+        A standing forbid is the one row that must never be lost: it is what stops the next
+        identical request, and a page cut short by `limit` used to hide an old forbid behind a pile
+        of newer permits. Every active forbid is therefore returned first, in full, and `limit`
+        only caps the other rows (P1-3).
+        """
+        now = time.time() if now is None else float(now)
+        limit = max(1, min(int(limit or 100), 500))
+        clauses = []
+        params: List[Any] = []
+        if group_name:
+            clauses.append("(session_id=? OR (group_name=? AND group_shared=1))")
+            params.extend([str(session_id), str(group_name)])
+        else:
+            clauses.append("session_id=?")
+            params.append(str(session_id))
+        if active_only:
+            clauses.append(
+                "revoked_at IS NULL AND one_off=0 "
+                "AND (expires_at IS NULL OR expires_at>?) "
+                "AND (uses_limit IS NULL OR uses_used<uses_limit)"
+            )
+            params.append(now)
+        base = "SELECT * FROM approval_principles WHERE " + " AND ".join(clauses)
+        with self._conn() as conn:
+            forbids = conn.execute(
+                base + " AND decision='forbid' ORDER BY created_at DESC, principle_id DESC",
+                params,
+            ).fetchall()
+            others = conn.execute(
+                base + " AND decision='permit' ORDER BY created_at DESC, principle_id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        return [self._decode_principle(row) for row in list(forbids) + list(others)]
+
+    def count_approval_principles(self, session_id: str, *, group_name: str | None = None,
+                                  now: float | None = None) -> int:
+        """How many active principles this session (and its group) really has."""
+        now = time.time() if now is None else float(now)
+        if group_name:
+            clause, params = "(session_id=? OR (group_name=? AND group_shared=1))", [
+                str(session_id), str(group_name)]
+        else:
+            clause, params = "session_id=?", [str(session_id)]
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM approval_principles WHERE " + clause
+                + " AND revoked_at IS NULL AND one_off=0"
+                " AND (expires_at IS NULL OR expires_at>?)"
+                " AND (uses_limit IS NULL OR uses_used<uses_limit)",
+                (*params, now),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def revoke_approval_principle(self, principle_id: str, reason: str = "revoked") -> bool:
+        """Mark one principle revoked; a second revoke is a no-op, not a new timestamp."""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE approval_principles SET revoked_at=?, revoke_reason=? "
+                "WHERE principle_id=? AND revoked_at IS NULL",
+                (time.time(), str(reason or "revoked"), str(principle_id)),
+            )
+            return cur.rowcount > 0
+
+    def revoke_conflicting_permits(self, session_id: str, subject_family: str,
+                                   reason: str = "parent_denied",
+                                   group_name: str | None = None) -> int:
+        """A parent denied this family: every permit it had granted for it stops applying.
+
+        With `group_name`, the group's shared permits for the same family stop too: a denial from
+        one member of a group is a denial for the group, not a rule the other members can ignore
+        (P1-11).
+        """
+        now = time.time()
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE approval_principles SET revoked_at=?, revoke_reason=? "
+                "WHERE session_id=? AND subject_family=? AND decision='permit' "
+                "AND revoked_at IS NULL",
+                (now, str(reason or "parent_denied"), str(session_id), str(subject_family)),
+            )
+            revoked = int(cur.rowcount or 0)
+            if group_name:
+                cur = conn.execute(
+                    "UPDATE approval_principles SET revoked_at=?, revoke_reason=? "
+                    "WHERE group_name=? AND group_shared=1 AND subject_family=? "
+                    "AND decision='permit' AND revoked_at IS NULL",
+                    (now, "group_denied", str(group_name), str(subject_family)),
+                )
+                revoked += int(cur.rowcount or 0)
+            return revoked
+
+    def revoke_conflicting_forbids(self, session_id: str, subject_family: str,
+                                   reason: str = "parent_approved",
+                                   group_name: str | None = None) -> int:
+        """A parent approved this family again: the older "no" for it no longer stands.
+
+        Without this, one denial would have blocked the family forever: the forbid stayed active
+        while the approving principle could never outrank it (P1-10).
+        """
+        now = time.time()
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE approval_principles SET revoked_at=?, revoke_reason=? "
+                "WHERE session_id=? AND subject_family=? AND decision='forbid' "
+                "AND revoked_at IS NULL",
+                (now, str(reason or "parent_approved"), str(session_id), str(subject_family)),
+            )
+            revoked = int(cur.rowcount or 0)
+            if group_name:
+                cur = conn.execute(
+                    "UPDATE approval_principles SET revoked_at=?, revoke_reason=? "
+                    "WHERE group_name=? AND group_shared=1 AND subject_family=? "
+                    "AND decision='forbid' AND revoked_at IS NULL",
+                    (now, "parent_approved", str(group_name), str(subject_family)),
+                )
+                revoked += int(cur.rowcount or 0)
+            return revoked
+
+    def increment_principle_use(self, principle_id: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE approval_principles SET uses_used=uses_used+1 WHERE principle_id=?",
+                (str(principle_id),),
+            )
 
     def get_max_seq(self) -> int:
         with self._conn() as conn:

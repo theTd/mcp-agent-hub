@@ -5,6 +5,7 @@ agent_guidance.py
 concurrency_policy.py
 approval_reviewer_config.py
 approval_reviewer_secrets.py
+approval_subject.py
 approval_review_policy.py
 approval_review_payload.py
 approval_reviewer_backend.py
@@ -30,6 +31,7 @@ model_discovery.py
 doubao_session_record.py
 doubao_recovery.py
 windows_accept_guard.py
+windows_paths.py
 restart_resume_request.py
 transcript_summarizer.py
 wait_inbox.py
@@ -40,6 +42,7 @@ claude_trust.py
 tools/hub_wait.py
 tools/hub_mcp_cli.py
 tools/hub_graceful_restart.py
+tools/approval_replay.py
 engine_policies/claude_pre_tool_hook.py
 engine_policies/claude-approval.json
 engine_policies/claude-auto-approval.json

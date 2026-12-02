@@ -1,17 +1,24 @@
 """Adapter between the Hub's terminal interactions and the isolated reviewer."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import secrets
+import sqlite3
 import time
 
 from approval_review_policy import AGY_WRITE_PROMPTS, approve_once_option, subject_hash
 from approval_review_payload import POLICY_VERSION
 from approval_reviewer_secrets import FILENAME, TEMP_PREFIX
+from approval_subject import subject_from_interaction
 from hub_persistence import PersistenceUnavailable
 from windows_paths import windows_path_key
 
 ANSWERED = frozenset({"sending", "sent", "unconfirmed", "confirmed"})
+# How many recent review rows a session is counted over when the low-risk lane's own quota is
+# measured. The lane is capped at a few dozen per session, so this window is the whole history in
+# every case that matters, and the count can never be inflated by an old review.
+LOW_RISK_WINDOW = 400
 
 
 class HubApprovalReviewHost:
@@ -59,6 +66,8 @@ class HubApprovalReviewHost:
                      str(hub.data_dir / FILENAME), str(hub.data_dir / TEMP_PREFIX)]
         if hub.data_dir != hub.base_dir:
             forbidden.append(str(hub.data_dir))
+        config = getattr(hub, "approval_reviews", None)
+        config = getattr(config, "config", None)
         return {
             "cwd": str(session.cwd),
             "extra_roots": list(profile.get("extra_roots") or []),
@@ -66,7 +75,39 @@ class HubApprovalReviewHost:
             "intent": {"task_title": session.title, "task_excerpt": session.last_task,
                        "review_notes": opt.get("notes")},
             "max_auto_approvals": opt.get("max_auto_approvals"),
+            # The gate reads the mode from here and the coordinator from its own instance config;
+            # both come from the same validated config, so a session cannot widen what it runs.
+            "gate_mode": str(getattr(config, "gate_mode", "layered") or "layered"),
+            "max_low_risk_auto": int(getattr(config, "max_low_risk_auto_per_session", 0) or 0),
+            # Principles are per session unless a spawn group was declared for this one.
+            "group": str(profile.get("spawn_group") or profile.get("group_name") or "").strip() or None,
+            "engine_private_roots": self._engine_private_roots(session),
         }
+
+    @staticmethod
+    def _engine_private_roots(session):
+        """Where an engine keeps its own generated state, so a scratch write is not an escalation.
+
+        The profile may declare them; otherwise agy's brain directories are the known ones.
+        """
+        declared = (session.profile_snapshot or {}).get("engine_private_roots")
+        if isinstance(declared, (list, tuple)):
+            return [str(item) for item in declared if str(item or "").strip()]
+        if str(session.engine or "").casefold() == "agy":
+            home = os.path.expanduser("~")
+            return [os.path.join(home, ".gemini", "antigravity-cli", "brain"),
+                    os.path.join(home, ".gemini", "cli", "brain")]
+        return []
+
+    @property
+    def _database(self):
+        """The SQLite layer behind the ordered writer, for the tables it does not proxy.
+
+        Approval principles are read and written by the reviewer alone (parent answers are the
+        only writer, one per decision), so they go straight to the backend rather than through a
+        write unit; `_conn()` gives each thread its own connection, which is what makes that safe.
+        """
+        return getattr(self.hub.db, "_backend", None)
 
     async def review_event(self, session_id, event_type, data):
         await self.hub.record_worker_event(session_id, {
@@ -84,11 +125,189 @@ class HubApprovalReviewHost:
 
     async def review_history(self, session_id):
         since = time.time() - 600
-        recent, (count, repeats) = await asyncio.gather(
+        recent, (count, repeats), rows = await asyncio.gather(
             self.hub.db.list_approval_reviews(session_id, 12),
             self.hub.db.approval_review_usage(session_id, since),
+            self.hub.db.list_approval_reviews(session_id, LOW_RISK_WINDOW),
         )
-        return count, repeats, [row for row in recent if row["decision"]]
+        # The low-risk lane has its own allowance, so a deterministic approval must not count
+        # against the model's: the model's usage is what is left after the auto presses.
+        low_risk = sum(
+            1 for row in rows
+            if str(row.get("actor")) == "approval_reviewer"
+            and str(row.get("decision")) == "approve_once"
+            and str(row.get("lane") or "") == "auto"
+            and (row.get("state") == "approving"
+                 or row.get("executed_state") in ("sent", "confirmed", "unknown"))
+        )
+        return count, low_risk, repeats, [row for row in recent if row["decision"]]
+
+    async def review_principles(self, session_id, group_name=None):
+        """This session's active principles (all bans, plus the newest permits), and the group's."""
+        database = self._database
+        if database is None:
+            return []
+        try:
+            rows = await asyncio.to_thread(
+                database.list_approval_principles, session_id,
+                group_name=str(group_name or "").strip() or None,
+            )
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+            # A gate without the parent's principles is stricter, never looser: every boundary
+            # simply goes back to the parent as a first-time ask.
+            return []
+        return [row for row in rows if isinstance(row, dict)]
+
+    async def review_principles_count(self, session_id, group_name=None):
+        """The full number of active principles, uncut by any page size."""
+        database = self._database
+        if database is None:
+            return 0
+        try:
+            return int(await asyncio.to_thread(
+                database.count_approval_principles, session_id,
+                group_name=str(group_name or "").strip() or None,
+            ))
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+            return 0
+
+    async def record_parent_principle(self, session, inter, decision, *, text="", fallback_text="",
+                                      one_off=False, group_name=None, turn_id=None):
+        """Turn a parent's answer into standing guidance for this session.
+
+        An approval becomes a permit; a denial becomes a forbid and revokes the permits for the
+        same subject family (and the group's shared ones), so the newest answer wins. A denial is
+        recorded even when the parent wrote no principle: stopping a request is the safe answer,
+        and a `forbid` with the subject restated is exactly what stops the next identical ask.
+
+        `one_off` is only what the caller says it is (`principle_one_off`): the key that was pressed
+        ("approve once") says nothing about how long the *principle* stands. A one-off principle is
+        audit history only - it never carries a permission and is never listed as active.
+
+        Nothing is recorded for a request with no subject; an `other` subject (an opaque card) still
+        gets its principle stored, because it is what the next payload shows the model, but it never
+        carries `allow_sandbox_bypass` / `allow_outside_roots`.
+        """
+        if session is None or not isinstance(inter, dict) or inter.get("kind") != "approval_request":
+            return None
+        database = self._database
+        subject = self._subject_of(session, inter)
+        if database is None or subject is None:
+            return None
+        words = str(decision or "").casefold().strip()
+        denied = words in ("deny", "denied", "deny_feedback", "reject", "rejected")
+        approved = words in ("approve", "approved", "approve_once", "accept", "accepted",
+                             "allow", "allowed", "allow_once")
+        if not denied and not approved:
+            # An answer this method cannot read must not become a permit by default.
+            return None
+        one_off = bool(one_off)
+        opaque = subject.kind == "other"
+        bypass = bool(approved and not one_off and not opaque and subject.sandbox_bypass)
+        outside = bool(approved and not one_off and not opaque and subject.outside_roots)
+        family = f"other|{str(getattr(session, 'engine', '') or '').casefold()}" if opaque else subject.family
+        review = inter.get("review") if isinstance(inter.get("review"), dict) else {}
+        said = str(text or "").strip()
+        fallback = str(fallback_text or "").strip()
+        spoken = said if said else fallback
+        if not spoken:
+            spoken = f"Parent {'denied' if denied else 'approved'} {subject.summary or subject.family}"
+        record = {
+            "session_id": session.session_id,
+            "group_name": str(group_name or "").strip() or None,
+            "group_shared": bool(str(group_name or "").strip()),
+            "turn_id": turn_id if turn_id is not None else session.turn_id,
+            "review_id": review.get("review_id"), "request_id": inter.get("request_id"),
+            "decision": "forbid" if denied else "permit",
+            "subject_kind": subject.kind, "subject_family": family,
+            "scope_kind": "parent_answer",
+            "scope_json": self._principle_scope(subject),
+            "text": spoken[:300],
+            "one_off": one_off, "allow_sandbox_bypass": bypass, "allow_outside_roots": outside,
+        }
+        try:
+            if denied:
+                # P1-11: a denial also stops the permits its group shared, not only this session's.
+                await asyncio.to_thread(database.revoke_conflicting_permits,
+                                        session.session_id, family, "parent_denied",
+                                        group_name=record["group_name"])
+            elif not one_off and not opaque and said:
+                # A later approval that comes with its own reasoning replaces the old "no" for the
+                # same family instead of leaving the session deadlocked behind it (P1-10).
+                await asyncio.to_thread(database.revoke_conflicting_forbids,
+                                        session.session_id, family,
+                                        group_name=record["group_name"],
+                                        reason="parent_approved")
+            stored = await asyncio.to_thread(database.save_approval_principle, record)
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+            return None
+        if stored:
+            await self.review_event(session.session_id, "approval_principle_recorded", {
+                "principle_id": stored.get("principle_id"), "decision": stored.get("decision"),
+                "subject_kind": stored.get("subject_kind"),
+                "subject_family": stored.get("subject_family"),
+                "one_off": bool(stored.get("one_off")),
+            })
+        return stored
+
+    @staticmethod
+    def _principle_scope(subject):
+        """The bounded range a permit covers, so it is an exception and not a master key (P1-1).
+
+        File subjects record the directories their targets sit in; an exec records its program and
+        the leading non-option tokens (the script or sub-command) it was granted for. The gate only
+        applies a permit whose recorded range covers the request in front of it.
+        """
+        paths = [str(target.value) for target in subject.targets
+                 if target.kind == "path" and str(target.value or "").strip()]
+        scope = {"paths": paths[:10],
+                 "summary": str(subject.content.get("raw") or "")[:200]}
+        dirs = []
+        for value in paths:
+            parent = os.path.dirname(value.replace("/", os.sep))
+            if parent and parent not in dirs:
+                dirs.append(parent)
+        if dirs:
+            scope["allowed_dirs"] = dirs[:10]
+            scope["target_paths"] = paths[:10]
+        if subject.kind == "exec":
+            content = subject.content if isinstance(subject.content, dict) else {}
+            program = str(content.get("program") or "").strip()
+            if program:
+                scope["program"] = program
+            argv = [str(token) for token in content.get("argv") or ()]
+            script = str(content.get("script") or "").strip()
+            prefix = []
+            if script:
+                # The script file the command runs is the narrowest true key: `python run.py status`
+                # and `python run.py sessions` are one job, `python other.py` is not.
+                prefix = [token for token in argv[1:]
+                          if os.path.basename(token.replace("/", os.sep)).casefold()
+                          == script.casefold()][:1]
+            if prefix:
+                scope["argv_prefix"] = prefix
+        return scope
+
+    @staticmethod
+    def _principle_text(subject):
+        """A one-line restatement of the subject, for a principle the parent gave no words for."""
+        summary = str(subject.summary or "").strip()
+        if summary:
+            return summary
+        targets = ", ".join(str(path.value) for path in subject.targets[:3])
+        return f"{subject.kind} {subject.family}" + (f": {targets}" if targets else "")
+
+    def _subject_of(self, session, inter):
+        context = self.review_context(session)
+        metadata = inter.get("metadata") or {}
+        try:
+            return subject_from_interaction(
+                session.engine, inter, session.cwd, context["extra_roots"],
+                context.get("engine_private_roots"), metadata.get("mcp_annotations"),
+                context["forbidden"],
+            )
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return None
 
     async def review_escalate(self, snapshot, review):
         target = self.review_owned_interaction(snapshot)
@@ -197,12 +416,13 @@ class HubApprovalReviewHost:
         return None
 
     def _agy_file_prompt(self, session, inter, parsed):
-        """`(parsed, key)` while the screen still shows the same agy file-edit prompt, else None.
+        """`(parsed, key)` while the screen still shows the same agy file prompt, else None.
 
-        Entering `1` on the strength of a path means every part of the prompt that named that path
-        must still be on screen: the header, the rows recorded as its subject, the options (the
-        digit that approves is read from them), and the file itself - the prompt's own section still
-        names it, and the transcript call is still the one that owns it.
+        Entering the approve key on the strength of a path means every part of the prompt that named
+        that path must still be on screen: the header, the rows recorded as its subject, the options
+        (the digit that approves is read from them), and the file itself - the prompt's own section
+        still names it (compared through `windows_path_key`, so `E:/x` and `E:\\x` are one path),
+        and the transcript call is still the one that owns it.
         """
         meta = inter["metadata"]
         header = str(parsed.get("header") or "")
@@ -225,6 +445,66 @@ class HubApprovalReviewHost:
                 if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
         return (parsed, keys[0]) if len(keys) == 1 else None
 
+    def _agy_mcp_prompt(self, session, inter, parsed):
+        """`(parsed, key)` for agy's MCP prompt: the same server and tool, still on screen."""
+        meta = inter["metadata"]
+        header = str(parsed.get("header") or "")
+        server = str(meta.get("mcp_server") or "").strip()
+        tool = str(meta.get("mcp_tool") or "").strip()
+        args = meta.get("tool_input_json") if isinstance(meta.get("tool_input_json"), dict) else {}
+        if (not server or not tool
+                or header != str(meta.get("review_screen_header") or "")
+                or not header.startswith(("Allow calling this tool", "Allow this MCP",
+                                          "Run this tool"))):
+            return None
+        if (str(args.get("ServerName") or args.get("server") or "").strip() != server
+                or str(args.get("ToolName") or args.get("tool") or "").strip() != tool):
+            return None
+        shown = f"{parsed.get('command') or ''} {parsed.get('header') or ''}"
+        if server not in shown or tool not in shown:
+            return None
+        calls = [call for call in (session._agy_response_tools or [session._inflight_transcript_tool])
+                 if isinstance(call, dict)]
+        call = next((call for call in calls
+                     if str(call.get("call_id") or "") == str(meta.get("call_id") or "")), None)
+        if not call or call.get("args") != meta.get("tool_input_json"):
+            return None
+        if parsed.get("options") != meta.get("agy_options"):
+            return None
+        keys = [opt["key"] for opt in parsed.get("options") or []
+                if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
+        return (parsed, keys[0]) if len(keys) == 1 else None
+
+    def _omp_eval_prompt(self, session, inter, parsed):
+        """`(parsed, key)` for omp's eval box, bound by call id and tool rather than by code text.
+
+        The box shows the code block, but its copy is what the terminal chose to draw; the record
+        is what would run. So the binding is: one open call, the same tool, the same arguments as
+        recorded, and the same option rows - plus the block's first and last lines still on screen,
+        which is enough to know the box did not become a different box.
+        """
+        meta = inter["metadata"]
+        tool = str(meta.get("tool") or "").casefold()
+        calls = session._open_transcript_tools
+        call = calls.get(meta.get("call_id"))
+        if (not call or str(call.get("tool_name") or "").casefold() != tool
+                or call.get("args") != meta.get("tool_input_json")):
+            return None
+        options = list(parsed.get("options") or [])
+        if (options.count("Approve") != 1 or options != meta.get("omp_options")
+                or any(key != meta.get("call_id")
+                       and str(item.get("tool_name") or "").casefold() == tool
+                       for key, item in calls.items())):
+            return None
+        code = str((meta.get("tool_input_json") or {}).get("code") or "")
+        lines = [line.strip() for line in code.splitlines() if line.strip()]
+        screen = str(parsed.get("command") or "")
+        if not lines or not screen.strip():
+            return None
+        if lines[0] not in screen or (len(lines) > 1 and lines[-1] not in screen):
+            return None
+        return parsed, "\x11"
+
     def _matching_prompt(self, session, inter):
         parsed = self._screen(session)
         if not parsed:
@@ -234,15 +514,29 @@ class HubApprovalReviewHost:
         meta = inter["metadata"]
         if session.engine == "agy" and meta.get("approval_prompt_kind") in AGY_WRITE_PROMPTS:
             return self._agy_file_prompt(session, inter, parsed)
+        if session.engine == "agy" and (str(meta.get("approval_prompt_kind") or "") == "mcp_tool"
+                                        or str(meta.get("mcp_server") or "").strip()):
+            return self._agy_mcp_prompt(session, inter, parsed)
+        if session.engine == "omp" and str(meta.get("tool") or "").casefold() in (
+                "eval", "execute_python", "code_interpreter"):
+            return self._omp_eval_prompt(session, inter, parsed)
         command = str(parsed.get("command") or "").strip()
         full_command = meta["command"].strip()
         if session.engine == "doubao":
+            # The card is the record: its signature, its rows and its actions are what identity
+            # means here. The command text is added only when the card shows one, because a card
+            # that shows none is enriched from elsewhere and would never equal the screen.
             if (parsed.get("signature") != meta.get("prompt_signature")
-                    or parsed.get("doubao_prompt") != "approval" or command != full_command):
+                    or parsed.get("doubao_prompt") != "approval"):
                 return None
             actions = parsed.get("option_actions") or []
             if (not approve_once_option(inter) or actions != meta.get("option_actions")
                     or len(actions) != len(parsed.get("options") or [])):
+                return None
+            title = str(parsed.get("title") or "").strip()
+            if title and str(inter.get("title") or "").strip() and title != str(inter["title"]).strip():
+                return None
+            if command and command != full_command:
                 return None
             return parsed, actions.index("approve_once") + 1
         if not command or command != meta.get("review_screen_command"):

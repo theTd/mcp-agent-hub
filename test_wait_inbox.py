@@ -303,6 +303,51 @@ class WaitInboxTests(unittest.IsolatedAsyncioTestCase):
         result = await self.inbox.wait(info["wait_handle"], 0.1)
         self.assertEqual([(x["request_id"], x["result_id"]) for x in result["requests"]], [("q1", "q1"), ("q2", "q2")])
 
+    # -- a reviewer escalation says why the parent is being asked ------------------------
+
+    ESCALATION = {
+        "escalated_by_reviewer": True, "escalation_reason": "sandbox_bypass",
+        "gate_stage": "L3", "gate_detail": "BypassSandbox=true requires a parent principle",
+        "principle_required": True, "subject_kind": "exec", "subject_family": "exec",
+        "subject_summary": "rm agy.txt",
+    }
+
+    async def test_an_escalated_ask_carries_the_reviewers_reason(self):
+        info = await self.inbox.create(["a"])
+        await self.inbox.publish_event({
+            "session_id": "a", "type": "approval_request", "request_id": "r1", "content": "allow?",
+            "data": {"review": {"decision": "escalate", "reason_code": "sandbox_bypass"},
+                     "escalation": self.ESCALATION},
+        })
+        entry = (await self.inbox.wait(info["wait_handle"], 0.1))["requests"][0]
+        self.assertEqual(entry["escalated_by_reviewer"], True)
+        self.assertEqual(entry["escalation_reason"], "sandbox_bypass")
+        self.assertEqual(entry["gate_stage"], "L3")
+        self.assertEqual(entry["subject_summary"], "rm agy.txt")
+        self.assertIs(entry["principle_required"], True)
+
+    async def test_the_fields_are_read_off_the_interaction_view_too(self):
+        info = await self.inbox.create(["a"])
+        await self.inbox.publish_event({
+            "session_id": "a", "type": "approval_request", "request_id": "r2", "content": "allow?",
+            "interaction": {**self.ESCALATION, "kind": "approval_request",
+                            "metadata": {"active_principles": {"count": 1, "items": []}}},
+        })
+        entry = (await self.inbox.wait(info["wait_handle"], 0.1))["requests"][0]
+        self.assertEqual(entry["gate_detail"], "BypassSandbox=true requires a parent principle")
+        self.assertEqual(entry["active_principles"], {"count": 1, "items": []})
+
+    async def test_an_ordinary_approval_gains_no_escalation_fields(self):
+        info = await self.inbox.create(["a"])
+        await self.inbox.publish_event({
+            "session_id": "a", "type": "approval_request", "request_id": "r3", "content": "allow?",
+            "data": {"review": {"decision": "approve_once", "reason_code": None}},
+        })
+        entry = (await self.inbox.wait(info["wait_handle"], 0.1))["requests"][0]
+        for key in ("escalated_by_reviewer", "escalation_reason", "gate_stage", "principle_required",
+                    "subject_summary", "active_principles"):
+            self.assertNotIn(key, entry)
+
     # -- a planned restart never settles a parent's handle --------------------------------
 
     def open_types(self, handle: str) -> list:

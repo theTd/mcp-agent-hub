@@ -10,6 +10,7 @@ from datetime import datetime
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from collections.abc import Mapping
 
 from contextlib import AsyncExitStack, asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -26,6 +27,7 @@ import uvicorn
 
 from concurrency_policy import CapacityError, ConcurrencyValidationError
 from session_manager import (
+    ApprovalPrincipleRequired,
     HubSessionManager,
     MCP_CALLER_TOKEN_HEADER,
     QueuedLaunch,
@@ -1126,19 +1128,38 @@ async def _respond_to_subagent_impl(
     option_index: Optional[int] = None,
     custom_input: Optional[str] = None,
     request_id: Optional[str] = None,
+    approval_principle: Optional[str] = None,
+    principle_one_off: bool = False,
+    principle_group_scope: bool = False,
+    agent_entry: bool = True,
 ) -> Dict[str, Any]:
     session = hub.sessions.get(session_id)
     if not session:
         raise ValueError(f"Session '{session_id}' not found in active sessions.")
     if answer is not None and decision is None and option_index is None and custom_input is None:
+        # Free text does not get a private lane. When it lands on a pending approval it is routed
+        # through `respond_to_interaction`, so it has to carry exactly what `--decision` carries:
+        # the principle fields and the audience that makes a principle mandatory. Otherwise
+        # `answer="approve"` would be a second, ungated door into the same key press.
         action_result = await hub.deliver_parent_message(
             session_id=session_id, text=answer, request_id=request_id, also_write_pty=True,
+            approval_principle=approval_principle,
+            principle_one_off=bool(principle_one_off),
+            principle_group_scope=bool(principle_group_scope),
+            require_principle=bool(agent_entry),
         )
     else:
         action_result = await hub.respond_to_interaction(
             session_id=session_id, decision=decision, option_index=option_index,
             custom_input=custom_input if custom_input is not None else answer,
             request_id=request_id,
+            approval_principle=approval_principle,
+            principle_one_off=bool(principle_one_off),
+            principle_group_scope=bool(principle_group_scope),
+            # An Agent's answer to a reviewer escalation must carry the reasoning behind it: this
+            # is the entry point where "approve" without a principle would teach the next review
+            # nothing. The human console entry point stays ungated (see `api_parent_respond`).
+            require_principle=bool(agent_entry),
         )
     # A Doubao auto-recovery replaces the session object under the same id while this answer was in
     # flight, so the handle is read from the LIVE object first; only a session without any handle
@@ -1160,6 +1181,9 @@ async def _respond_to_subagent_impl(
 RESPOND_REPLY_KEYS = (
     "delivered", "response_state", "resolved_request_id", "idempotent",
     "chosen_option_index", "chosen_label", "approval_action", "requested_approval_action",
+    # The principle this answer stored as standing guidance, when the parent gave one (or the
+    # `principle_recorded`/`principle_id` proof that it became a permit or a forbid).
+    "principle_recorded", "notes",
 )
 
 
@@ -1171,16 +1195,27 @@ async def respond_to_subagent(
     option_index: Optional[int] = None,
     custom_input: Optional[str] = None,
     request_id: Optional[str] = None,
+    approval_principle: Optional[str] = None,
+    principle_one_off: bool = False,
+    principle_group_scope: bool = False,
     wait_seconds: float = 8.0,  # deprecated compatibility field; never blocks
     ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
     """Answer a question/approval once, or deliver ordinary feedback, by request_id.
+
+    ``approval_principle`` is required when the request was escalated by the approval reviewer
+    (`escalated_by_reviewer` / `principle_required` in the `ask` entry): one sentence saying what
+    you vouch for. Without it the answer is refused with `principle_required` and no key is sent
+    (a `deny` is always allowed). ``principle_one_off`` stores it as audit history only;
+    ``principle_group_scope`` shares it with the session's group.
 
     ``wait_seconds`` is deprecated and ignored for waiting; use ``wait_url``.
     """
     return await _respond_to_subagent_impl(
         session_id=session_id, answer=answer, decision=decision,
         option_index=option_index, custom_input=custom_input, request_id=request_id,
+        approval_principle=approval_principle,
+        principle_one_off=principle_one_off, principle_group_scope=principle_group_scope,
     )
 
 
@@ -1191,7 +1226,9 @@ async def respond_to_subagents(
     """Answer up to 50 pending requests independently and report each outcome.
 
     Each item has session_id, request_id and the same answer fields as respond_to_subagent:
-    decision, option_index, answer or custom_input. One invalid item does not stop the others.
+    decision, option_index, answer or custom_input, plus approval_principle /
+    principle_one_off / principle_group_scope for a request the reviewer escalated.
+    One invalid item does not stop the others.
     """
     if len(responses) > 50:
         raise ValueError("responses may contain at most 50 entries")
@@ -1209,6 +1246,9 @@ async def respond_to_subagents(
                 session_id=str(session_id), request_id=str(request_id),
                 answer=item.get("answer"), decision=item.get("decision"),
                 option_index=item.get("option_index"), custom_input=item.get("custom_input"),
+                approval_principle=item.get("approval_principle"),
+                principle_one_off=bool(item.get("principle_one_off")),
+                principle_group_scope=bool(item.get("principle_group_scope")),
             )
             if result.get("wait_handle"):
                 wait_handles.append(result["wait_handle"])
@@ -1790,6 +1830,27 @@ async def api_set_session_approval_reviewer(session_id: str, req: Request):
         return bad_request(str(e))
 
 
+@app.get("/api/sessions/{session_id}/approval-principles")
+async def api_list_approval_principles(session_id: str):
+    """The standing principles this session's gate applies (its group's shared ones included).
+
+    A parent asks this after an escalation to see what it already vouched for, and a console view
+    shows them next to the reviewer switch. Unknown sessions read as an empty list, not a 404:
+    an archived session's principles still describe why its later requests were auto-approved.
+    """
+    return {"session_id": session_id,
+            "principles": await hub.approval_principles_for_session(session_id)}
+
+
+@app.delete("/api/sessions/{session_id}/approval-principles/{principle_id}")
+async def api_revoke_approval_principle(session_id: str, principle_id: str):
+    """Withdraw one principle; only the owning session (or its group) may revoke it."""
+    revoked = await hub.revoke_session_approval_principle(session_id, principle_id)
+    if not revoked:
+        return not_found(f"找不到会话 {session_id} 下可撤销的原则 {principle_id}")
+    return {"ok": True, "session_id": session_id, "principle_id": principle_id, "revoked": True}
+
+
 @app.get("/api/sessions/{session_id}/final")
 async def api_get_session_final(session_id: str):
     try:
@@ -1838,6 +1899,11 @@ async def api_parent_respond(session_id: str, req: Request):
     One implementation behind both transports: this delegates to `_respond_to_subagent_impl`, so an
     HTTP caller gets accepted / session / turn identity, the opaque wait handle and the response
     echo exactly as `respond_to_subagent` does. ``text`` stays an alias of ``answer`` for old callers.
+
+    Two audiences share this endpoint and only one is gated. An Agent (``tools/hub_wait.py``) marks
+    its request ``agent_entry``: a reviewer escalation it approves must carry ``approval_principle``
+    or the call is refused with ``principle_required``. A human clicking a card in the console sends
+    no such mark and is never blocked - but a principle typed into its form is still recorded.
     """
     try:
         body = await req.json()
@@ -1845,6 +1911,14 @@ async def api_parent_respond(session_id: str, req: Request):
         raise HTTPException(status_code=400, detail="request body must be a JSON object")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="request body must be a JSON object")
+    headers = getattr(req, "headers", None)
+    header_entry = ""
+    if isinstance(headers, Mapping):
+        # A real Starlette Headers is a Mapping; a mocked request is not, and asking it would build
+        # a coroutine nobody awaits.
+        raw = headers.get("x-hub-agent-entry")
+        header_entry = raw.strip().lower() if isinstance(raw, str) else ""
+    agent_entry = bool(body.get("agent_entry") or header_entry in ("1", "true", "yes"))
     try:
         return await _respond_to_subagent_impl(
             session_id=session_id,
@@ -1853,6 +1927,18 @@ async def api_parent_respond(session_id: str, req: Request):
             option_index=body.get("option_index"),
             custom_input=body.get("custom_input"),
             request_id=body.get("request_id"),
+            approval_principle=body.get("approval_principle"),
+            principle_one_off=bool(body.get("principle_one_off")),
+            principle_group_scope=bool(body.get("principle_group_scope")),
+            agent_entry=agent_entry,
+        )
+    except ApprovalPrincipleRequired as e:
+        # The parent must be able to tell "you forgot the reasoning" from any other bad request:
+        # the code travels as a field, the sentence as the message.
+        return JSONResponse(
+            {"error": e.code, "message": e.message,
+             "reason_code": e.reason_code, "detail": e.detail},
+            status_code=400,
         )
     except ValueError as e:
         # An unknown session stays a 404 (a delivered Hub answers that way); every other refusal is

@@ -1,9 +1,11 @@
 import asyncio
+import json
 import time
 from unittest.mock import patch
 
 from approval_reviewer_backend import BackendError
 from approval_reviewer_config import validate_config
+from approval_subject import Subject
 import test_approval_reviewer_integration as fixtures
 
 
@@ -104,3 +106,224 @@ class CoordinatorTests(fixtures.IntegrationCase):
         await self.finish()
         self.assertEqual(self.inputs(), [])
         self.assertEqual(self.approvals()[0]["review"]["reason_code"], "stale")
+
+    # ---- layered gate: lanes, principles and the audit row (plan §6.11) -------------------
+    async def newest_review(self, session=None):
+        rows = await self.hub.db.list_approval_reviews((session or self.sess).session_id)
+        return rows[0]
+
+    async def test_a_refused_gate_reaches_the_parent_with_zero_latency(self):
+        inter = await self.omp(command="curl https://example.com/x")
+        await self.finish()
+        self.assertEqual(self.backend.calls, 0)
+        self.assertEqual(inter["waiting_on"], "parent")
+        self.assertEqual(inter["review"]["reason_code"], "high_risk")
+        self.assertEqual(inter["review"]["suggestion"], "deny")
+        self.assertEqual((inter["review"]["stage"], inter["review"]["lane"],
+                          inter["review"]["subject_kind"]), ("L0", "deny_suggest", "exec"))
+        # A hard red line is not a boundary a principle could make reusable.
+        self.assertFalse(inter["review"]["principle_required"])
+        review = await self.newest_review()
+        self.assertEqual(review["latency_ms"], 0)
+        self.assertEqual((review["gate_stage"], review["lane"], review["evidence_level"]),
+                         ("L0", "deny_suggest", "E3"))
+
+    async def test_the_model_lane_writes_its_evidence_into_the_audit_row(self):
+        await self.omp(command="rm trial.txt")
+        await self.finish()
+        review = await self.newest_review()
+        self.assertEqual((review["gate_stage"], review["lane"], review["subject_kind"],
+                          review["evidence_level"]), ("L2", "model", "exec", "E3"))
+        self.assertIn("delete", json.loads(review["risk_tags_json"]))
+        self.assertEqual(json.loads(review["subject_json"])["kind"], "exec")
+        # A fast mock backend can finish inside the same millisecond: the latency is recorded, not
+        # guaranteed to be positive, and the backend must have been called exactly once.
+        self.assertIsNotNone(review["latency_ms"])
+        self.assertGreaterEqual(review["latency_ms"], 0)
+        self.assertEqual(self.backend.calls, 1)
+
+    async def outside_edit(self, session, name="note.fsh"):
+        target = self.root / "elsewhere" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.write_text("void main() {}\n", encoding="utf-8")
+        return target
+
+    async def repoll(self, session):
+        """The next prompt on the same session: the screen, the signature and the call are new."""
+        await self.hub.clear_pending_interaction(session)
+        session._prompt_quiet_until = 0
+        session._open_transcript_tools.clear()
+        session._seen_tui_prompt_signatures.clear()
+
+    async def test_an_outside_root_edit_asks_for_a_principle_then_takes_the_model_lane(self):
+        sess = self.make_session("agy", sid="agy-outside")
+        target = await self.outside_edit(sess)
+        inter = await self.agy_edit(sess, target=target)
+        await self.finish(sess)
+        self.assertEqual(inter["waiting_on"], "parent")
+        self.assertEqual(inter["review"]["reason_code"], "path_boundary")
+        self.assertTrue(inter["review"]["principle_required"])
+        self.assertEqual(self.backend.calls, 0)
+        self.assertEqual(self.inputs(sess), [])
+        stored = await self.hub.review_host.record_parent_principle(
+            sess, inter, "approve", text="这个目录可以改")
+        self.assertEqual(stored["decision"], "permit")
+        self.assertTrue(stored["allow_outside_roots"])
+        await self.repoll(sess)
+        inter2 = await self.agy_edit(sess, target=target)
+        await self.finish(sess)
+        self.assertEqual(self.backend.calls, 1)
+        self.assertEqual(self.inputs(sess), ["1"])
+        review = await self.newest_review(sess)
+        self.assertEqual((review["lane"], review["gate_stage"]), ("model", "L3"))
+        self.assertEqual(review["principle_id"], stored["principle_id"])
+
+    async def test_a_parent_denial_becomes_a_standing_forbid(self):
+        self.backend.decision = "escalate"
+        inter = await self.omp(command="rm trial.txt")
+        await self.finish()
+        self.assertEqual(inter["waiting_on"], "parent")
+        stored = await self.hub.review_host.record_parent_principle(
+            self.sess, inter, "deny", text="这些文件不要删")
+        self.assertEqual(stored["decision"], "forbid")
+        self.assertFalse(stored["allow_sandbox_bypass"])
+        await self.repoll(self.sess)
+        self.backend.decision = "approve_once"
+        inter2 = await self.omp(command="rm trial.txt", call_id="denied-again")
+        await self.finish()
+        self.assertEqual(inter2["review"]["reason_code"], "denied_by_principle")
+        self.assertEqual(inter2["review"]["suggestion"], "deny")
+        self.assertEqual(self.backend.calls, 1)  # only the first request ever reached the model
+        self.assertEqual(self.inputs(), [])
+
+    async def test_a_one_off_answer_is_recorded_but_never_applied(self):
+        sess = self.make_session("agy", sid="agy-one-off")
+        target = await self.outside_edit(sess)
+        inter = await self.agy_edit(sess, target=target)
+        await self.finish(sess)
+        # `one_off` is only what the caller says: the key pressed (`approve_once`) says nothing
+        # about how long the principle stands (P0-3).
+        stored = await self.hub.review_host.record_parent_principle(
+            sess, inter, "approve_once", one_off=True)
+        self.assertTrue(stored["one_off"])
+        # A one-off answer carries no standing permission with it.
+        self.assertFalse(stored["allow_outside_roots"])
+        self.assertEqual(await self.hub.review_host.review_principles(sess.session_id), [])
+        await self.repoll(sess)
+        inter2 = await self.agy_edit(sess, target=target)
+        await self.finish(sess)
+        # The answer stands for that one request only: the next one asks again.
+        self.assertEqual(inter2["review"]["reason_code"], "path_boundary")
+        self.assertEqual(self.backend.calls, 0)
+
+    async def test_the_once_key_does_not_decide_how_long_a_principle_stands(self):
+        # `approve_once` names the key, not the principle: without `one_off=True` the parent's
+        # reasoning still stands for later same-scope requests (P0-3).
+        sess = self.make_session("agy", sid="agy-once-key")
+        inter = await self.agy_edit(sess, target=await self.outside_edit(sess))
+        await self.finish(sess)
+        stored = await self.hub.review_host.record_parent_principle(
+            sess, inter, "approve_once", text="这个目录可以改")
+        self.assertFalse(stored["one_off"])
+        self.assertTrue(stored["allow_outside_roots"])
+        self.assertEqual([item["principle_id"] for item in
+                          await self.hub.review_host.review_principles(sess.session_id)],
+                         [stored["principle_id"]])
+
+    async def test_an_opaque_card_records_the_principle_but_carries_no_permission(self):
+        # P1-5: a card with no subject used to drop the parent's answer entirely; it is recorded
+        # (it is what the next payload reads) but it can never widen a boundary by itself.
+        inter = {"kind": "approval_request", "request_id": "card-1", "title": "Delete?",
+                 "options": ["Allow once", "Reject"],
+                 "metadata": {"doubao_prompt": "approval", "tool": "PowerShell",
+                              "command": "", "opaque_command": True,
+                              "option_actions": ["approve_once", "deny"]}}
+        sess = self.make_session("doubao", sid="doubao-opaque")
+        sess.pending_interaction = dict(inter)
+        # A card whose subject cannot be normalised at all is the `other` shape the gate reports
+        # when it has nothing to bind a boundary to.
+        other = Subject(kind="other", engine="doubao", tool="PowerShell", cwd=str(self.work),
+                        summary="an opaque card")
+        with patch.object(self.hub.review_host, "_subject_of", lambda session, item: other):
+            stored = await self.hub.review_host.record_parent_principle(
+                sess, inter, "approve", text="这次可以删，只删构建产物")
+        self.assertEqual(stored["decision"], "permit")
+        self.assertEqual(stored["subject_kind"], "other")
+        self.assertEqual(stored["subject_family"], "other|doubao")
+        self.assertFalse(stored["allow_outside_roots"])
+        self.assertFalse(stored["allow_sandbox_bypass"])
+        # It is what the next payload reads: the answer is listed, not silently dropped.
+        listed = await self.hub.approval_principles_for_session(sess.session_id)
+        self.assertEqual([item["principle_id"] for item in listed], [stored["principle_id"]])
+        self.assertEqual(listed[0]["subject_kind"], "other")
+
+    async def test_the_low_risk_lane_keeps_its_own_quota(self):
+        self.hub.approval_reviews.config = validate_config({
+            **self.config, "max_auto_approvals_per_session": 1,
+            "max_low_risk_auto_per_session": 1})
+        sess = self.make_session("agy", sid="agy-quota")
+        await self.agy_edit(sess)
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(self.backend.calls, 0)
+        await self.repoll(sess)
+        second = await self.agy_edit(sess, target=await self.outside_edit_inside(sess))
+        await self.finish(sess)
+        self.assertEqual(second["review"]["reason_code"], "quota")
+        self.assertEqual(self.inputs(sess), ["1"])
+        # The deterministic press did not spend the model's single slot.
+        other = self.make_session("omp", sid="omp-quota")
+        await self.omp(session=other)
+        await self.finish(other)
+        self.assertEqual(self.backend.calls, 1)
+        self.assertEqual(self.inputs(other), ["\x11"])
+
+    async def outside_edit_inside(self, session, name="second.fsh"):
+        target = self.work / "src" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("void main() {}\n", encoding="utf-8")
+        return target
+
+    async def test_shadow_mode_records_the_verdict_and_presses_nothing(self):
+        self.hub.approval_reviews.config = validate_config({**self.config, "gate_mode": "shadow"})
+        inter = await self.omp(command="rm trial.txt")
+        await self.finish()
+        self.assertEqual(self.backend.calls, 1)
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(inter["review"]["reason_code"], "unclear_intent")
+        types = [event["type"] for event in self.hub.get_worker_events(self.sess.session_id, 0)]
+        self.assertIn("approval_gate_shadow", types)
+        review = await self.newest_review()
+        self.assertEqual((review["lane"], review["state"]), ("model", "escalated"))
+
+    async def test_the_payload_carries_the_subject_and_the_parent_principles(self):
+        sess = self.make_session("agy", sid="agy-payload")
+        target = await self.outside_edit(sess, "payload.fsh")
+        inter = await self.agy_edit(sess, target=target)
+        await self.finish(sess)
+        await self.hub.review_host.record_parent_principle(sess, inter, "approve",
+                                                           text="允许修改这个目录")
+        await self.repoll(sess)
+        payloads = []
+        inner = self.backend.review
+
+        async def capture(config, payload, timeout):
+            payloads.append(json.loads(payload))
+            return await inner(config, payload, timeout)
+
+        with patch.object(self.backend, "review", side_effect=capture):
+            await self.agy_edit(sess, target=target)
+            await self.finish(sess)
+        self.assertEqual(len(payloads), 1)
+        package = payloads[0]
+        principle = package["parent_intent"]["principles"][0]
+        self.assertEqual((principle["decision"], principle["allow_outside_roots"]), ("permit", True))
+        self.assertEqual(principle["text"], "允许修改这个目录")
+        self.assertEqual((package["hub_facts"]["lane"], package["hub_facts"]["subject_kind"],
+                          package["hub_facts"]["evidence"]), ("model", "file_edit", "E3"))
+        untrusted = json.loads(package["untrusted"].splitlines()[1])
+        # The untrusted block keeps each field as a JSON string so the model reads data, not code.
+        subject = json.loads(untrusted["subject"])
+        self.assertEqual(subject["kind"], "file_edit")
+        self.assertEqual(subject["scope"], "outside")

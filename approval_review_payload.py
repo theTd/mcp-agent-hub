@@ -42,6 +42,37 @@ def _encoded(data):
     return json.dumps(data, ensure_ascii=True, sort_keys=True).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
+def _principles(intent):
+    """The parent's standing guidance, as the reviewer reads it (trusted, never worker data).
+
+    Empty strings and unknown decisions are dropped rather than passed on: a principle the model
+    cannot apply is noise, and a principle that names no permit or forbid would read as a licence.
+    """
+    raw = intent.get("principles") if isinstance(intent, dict) else None
+    if not isinstance(raw, (list, tuple)):
+        return []
+    items = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        decision = str(entry.get("decision") or "").strip().lower()
+        if decision not in ("permit", "forbid"):
+            continue
+        text = str(entry.get("text") or "").strip()[:300]
+        items.append({
+            "id": str(entry.get("principle_id") or entry.get("id") or "")[:64],
+            "decision": decision,
+            "subject_kind": str(entry.get("subject_kind") or "unknown")[:32],
+            "subject_family": str(entry.get("subject_family") or "unknown")[:240],
+            "text": text,
+            "allow_sandbox_bypass": entry.get("allow_sandbox_bypass") is True,
+            "allow_outside_roots": entry.get("allow_outside_roots") is True,
+        })
+        if len(items) == 8:
+            break
+    return items
+
+
 def build_payload(facts, intent, untrusted):
     nonce = secrets.token_hex(16)
     bounded = {}
@@ -56,6 +87,7 @@ def build_payload(facts, intent, untrusted):
             "task_title": str(intent.get("task_title") or "")[:300],
             "task_excerpt": str(intent.get("task_excerpt") or "")[:1500],
             "review_notes": str(intent.get("review_notes") or "")[:2000],
+            "principles": _principles(intent),
         },
         "untrusted": f"<data-{nonce}>\n{data}\n</data-{nonce}>",
         "nonce": nonce,

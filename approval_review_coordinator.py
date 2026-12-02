@@ -53,6 +53,7 @@ class ReviewHost(Protocol):
     def review_target(self, snapshot: ReviewRequestSnapshot): ...
     def review_owned_interaction(self, snapshot: ReviewRequestSnapshot): ...
     def review_context(self, session): ...
+    async def review_principles(self, session_id: str, group_name: str | None = None) -> list: ...
     async def review_stable_screen(self, snapshot: ReviewRequestSnapshot) -> bool: ...
     async def review_approve_once(self, snapshot: ReviewRequestSnapshot, review_id: str, recheck) -> str: ...
     async def review_escalate(self, snapshot: ReviewRequestSnapshot, review: dict): ...
@@ -268,10 +269,32 @@ class ApprovalReviewCoordinator:
             return None
         session, inter = target
         context = self.host.review_context(session)
+        config = self._instance_config(snapshot)
+        principles = await self._principles(session.session_id, context)
         return await asyncio.to_thread(
             check_request, session.engine, {**inter, "metadata": dict(inter["metadata"])},
             session.cwd, context["extra_roots"], context["forbidden"], context["clipped"],
+            gate_mode=config.gate_mode if config else "layered", principles=principles,
+            engine_private_roots=tuple(context.get("engine_private_roots") or ()),
         )
+
+    async def _principles(self, session_id, context):
+        """The parent's standing guidance for this session, or none if it cannot be read.
+
+        A gate that cannot read the parent's principles must not invent them: it runs with none,
+        so every boundary goes back to the parent as a first-time ask.
+        """
+        reader = getattr(self.host, "review_principles", None)
+        if reader is None:
+            return ()
+        try:
+            return tuple(await reader(session_id, group_name=context.get("group")) or ())
+        except (PersistenceUnavailable, OSError, ValueError, TypeError, RuntimeError):
+            return ()
+
+    def _instance_config(self, snapshot):
+        instance = self.instances.get(snapshot.session_id)
+        return instance.config if instance is not None else self.config
 
     def _row(self, snapshot, review_id, config):
         return {
@@ -280,7 +303,30 @@ class ApprovalReviewCoordinator:
             "state": "queued", "executed_state": "decided", "actor": "approval_reviewer",
             "risk_tags_json": "[]", "created_at": time.time(), "policy_version": POLICY_VERSION,
             "backend_protocol": config.backend.protocol, "model": config.backend.model,
+            "gate_stage": None, "gate_detail": None, "subject_kind": None, "subject_family": None,
+            "lane": None, "evidence_level": None, "subject_json": None, "principle_id": None,
+            "latency_ms": None,
         }
+
+    @staticmethod
+    def _record_gate(row, gate):
+        """Everything the gate proved, into the row the console and the audit read."""
+        row.update(
+            gate_stage=gate.stage or "legacy", gate_detail=str(gate.detail or "")[:1000] or None,
+            subject_kind=gate.subject_kind, subject_family=gate.subject_family or None,
+            lane=gate.lane, evidence_level=gate.evidence_level,
+            subject_json=json.dumps(gate.subject, ensure_ascii=True, sort_keys=True)
+            if gate.subject else None,
+            principle_id=gate.principle_id or None,
+            risk_tags_json=json.dumps(list(gate.risk_tags)),
+        )
+
+    @staticmethod
+    def _gate_verdict(gate):
+        """The verdict a refused gate hands the parent, with its suggestion."""
+        suggestion = "deny" if gate.lane == "deny_suggest" or gate.reason in (
+            "prompt_injection", "high_risk", "protected_path", "denied_by_principle") else None
+        return Verdict("escalate", gate.reason, suggestion=suggestion)
 
     async def _run(self, instance, snapshot, review_id, created):
         sid = snapshot.session_id
@@ -296,6 +342,8 @@ class ApprovalReviewCoordinator:
                 return
             reviewed_gate = await self._gate(snapshot)
             verdict = await self._evaluate(instance, snapshot, row, reviewed_gate)
+            if config.gate_mode == "shadow":
+                verdict = await self._shadow(snapshot, row, verdict)
             if not self.host.review_target(snapshot) or not self._authority_ok(snapshot):
                 verdict = Verdict("escalate", "stale")
             if verdict.decision == "approve_once":
@@ -327,41 +375,74 @@ class ApprovalReviewCoordinator:
             pass
         await self._event(row["session_id"], "approval_review_superseded", review_id=row["review_id"])
 
+    async def _shadow(self, snapshot, row, verdict):
+        """Shadow mode: the gate and the model run and are recorded, but no key is ever pressed."""
+        await self._event(snapshot.session_id, "approval_gate_shadow",
+                          review_id=row["review_id"], stage=row.get("gate_stage"),
+                          detail=row.get("gate_detail"), subject_kind=row.get("subject_kind"),
+                          lane=row.get("lane"), evidence_level=row.get("evidence_level"),
+                          decision=verdict.decision, reason_code=verdict.reason_code)
+        if verdict.decision != "approve_once":
+            return verdict
+        return Verdict("escalate", "unclear_intent",
+                       summary=f"影子模式：本会批准（lane={row.get('lane') or '?'}），未发送按键")
+
     async def _evaluate(self, instance, snapshot, row, gate):
         target = self.host.review_target(snapshot)
         if target is None or gate is None or not self._authority_ok(snapshot):
             return Verdict("escalate", "stale")
-        row["risk_tags_json"] = json.dumps(gate.risk_tags)
+        self._record_gate(row, gate)
         if gate.reason:
-            row["risk_tags_json"] = json.dumps([gate.reason])
-            suggestion = "deny" if gate.reason in ("prompt_injection", "high_risk", "protected_path") else None
-            return Verdict("escalate", gate.reason, suggestion=suggestion)
+            # A gate that refuses never reaches a model, so its latency is a fact: zero.
+            row["latency_ms"] = 0
+            await self._event(snapshot.session_id, "approval_gate_decided",
+                              review_id=row["review_id"], stage=gate.stage, detail=gate.detail,
+                              subject_kind=gate.subject_kind, lane=gate.lane,
+                              evidence_level=gate.evidence_level, decision="escalate",
+                              reason_code=gate.reason)
+            return self._gate_verdict(gate)
         session, inter = target
         if instance.degraded_until > time.monotonic():
             return Verdict("escalate", "degraded")
-        if not await self.host.review_stable_screen(snapshot):
+        lane = gate.lane or "model"
+        stable = await self.host.review_stable_screen(snapshot)
+        if stable and lane == "auto":
+            # An auto press is the reviewer's own decision, so the screen has to settle twice:
+            # one frame caught mid-redraw must never be the reason a key goes out.
+            await asyncio.sleep(0.02)
+            stable = await self.host.review_stable_screen(snapshot)
+        if not stable:
             return Verdict("escalate", "screen_changed")
-        used, repeats, recent = await self.host.review_history(snapshot.session_id)
+        used, low_risk, repeats, recent = await self.host.review_history(snapshot.session_id)
         config = instance.config
         context = self.host.review_context(session)
         per_session = context["max_auto_approvals"]
         cap = config.max_auto_approvals_per_session
         if per_session is not None:
             cap = min(cap, per_session)
-        if used >= cap:
+        if lane == "auto":
+            low_cap = config.max_low_risk_auto_per_session
+            if low_risk >= low_cap:
+                return Verdict("escalate", "quota")
+        elif max(0, used - low_risk) >= cap:
             return Verdict("escalate", "quota")
         same = [item for item in repeats if item["subject_hash"] == snapshot.subject_hash]
         if any(item["executed_state"] != "confirmed" for item in same):
             return Verdict("escalate", "unconfirmed_repeat")
         if sum(time.time() - (item["decided_at"] or 0) <= WINDOW_SEC for item in same) >= 3:
             return Verdict("escalate", "loop")
-        if gate.auto_approve_once:
-            # The gate proved the write lands inside the session's own roots, on the file both the
-            # prompt and the transcript call name: there is no judgement left for a model to make,
-            # and a review here would only spend quota on a filesystem fact. Quota, repeats, the
-            # stable-screen check and the approval's own recheck still apply to it.
-            return Verdict("approve_once", "approved",
-                           summary="工作区内的文件编辑（Windows 大小写不敏感比对）：路径位于会话 cwd/extra_roots 内")
+        if gate.lane == "auto" or gate.auto_approve_once:
+            # The gate proved the action itself: a write inside the session's own roots on the file
+            # both the prompt and its record name, or an MCP read-only call bound to its record.
+            # There is no judgement left for a model to make, and a review here would only spend
+            # the model's quota on a filesystem fact. Quota, repeats, the stable-screen check and
+            # the approval's own recheck still apply to it.
+            await self._event(snapshot.session_id, "approval_gate_decided",
+                              review_id=row["review_id"], stage=gate.stage, detail=gate.detail,
+                              subject_kind=gate.subject_kind, lane="auto",
+                              evidence_level=gate.evidence_level, decision="approve_once",
+                              reason_code="approved")
+            return Verdict("approve_once", "approved", summary=_auto_summary(gate))
         instance.recent.clear()
         remaining_bytes = 1500
         for item in recent[:8]:
@@ -390,7 +471,8 @@ class ApprovalReviewCoordinator:
             await self._event(snapshot.session_id, "approval_review_started", review_id=row["review_id"])
             if not self.host.review_target(snapshot) or not self._authority_ok(snapshot):
                 return Verdict("escalate", "stale")
-            return await self._call_model(instance, snapshot, row, inter, context, gate, used, cap)
+            return await self._call_model(instance, snapshot, row, inter, context, gate,
+                                          max(0, used - low_risk), cap)
         finally:
             self._inflight -= 1
             self._capacity.set()
@@ -404,11 +486,23 @@ class ApprovalReviewCoordinator:
             and not bool(meta.get("command_has_controls")),
             "cwd": context["cwd"], "extra_roots": context["extra_roots"], "paths": gate.paths,
             "subject_hash": snapshot.subject_hash, "risk_tags": gate.risk_tags,
+            "stage": gate.stage, "lane": gate.lane, "evidence": gate.evidence_level,
+            "subject_kind": gate.subject_kind, "gate_detail": gate.detail,
             "quota": {"used": used, "limit": cap}, "recent_decisions": list(instance.recent),
         }
-        nonce, payload = build_payload(facts, context["intent"], {
+        subject = gate.subject or {}
+        content = subject.get("content") if isinstance(subject.get("content"), dict) else {}
+        intent = {**context["intent"],
+                  "principles": await self._principles(snapshot.session_id, context)}
+        nonce, payload = build_payload(facts, intent, {
             "command": meta["command"], "tool_input_json": meta.get("tool_input_json"),
             "worker_stated_reason": meta.get("approval_reason"),
+            "subject": {
+                "kind": gate.subject_kind, "family": gate.subject_family,
+                "scope": subject.get("scope"),
+                "targets": list(subject.get("targets") or ())[:10],
+                "content": content,
+            },
         })
         config = instance.config
         started = time.monotonic()
@@ -498,11 +592,36 @@ class ApprovalReviewCoordinator:
             await self.host.review_save(row)
         except PersistenceUnavailable:
             pass
+        # A first-time boundary is the one escalation the parent can make reusable: answering it
+        # with a principle is what lets the reviewer take the next one. A hard red line never is.
+        needs_principle = (verdict.reason_code in ("sandbox_bypass", "path_boundary",
+                                                   "outside_root_needs_principle")
+                           and row.get("gate_stage") in ("L2", "L3"))
         await self.host.review_escalate(snapshot, {
             "review_id": row["review_id"], "decision": "escalate", "reason_code": verdict.reason_code,
             "summary": verdict.summary, "suggestion": verdict.suggestion,
+            # Which stage and lane refused, so the parent sees why it is being asked.
+            "stage": row.get("gate_stage"), "lane": row.get("lane"),
+            "evidence": row.get("evidence_level"), "subject_kind": row.get("subject_kind"),
+            "detail": row.get("gate_detail"), "principle_required": needs_principle,
             **({"summary_label": "模型生成，请以原始命令为准"} if verdict.summary else {}),
         })
         instance.digest.append((row["review_id"], False))
         await self._event(snapshot.session_id, "approval_review_escalated",
-                          review_id=row["review_id"], reason_code=verdict.reason_code)
+                          review_id=row["review_id"], reason_code=verdict.reason_code,
+                          stage=row.get("gate_stage"), lane=row.get("lane"))
+
+
+def _auto_summary(gate) -> str:
+    """What a deterministic approval tells the parent: which fact allowed the key."""
+    target = ""
+    for item in gate.paths or ():
+        if isinstance(item, dict) and item.get("path"):
+            target = str(item["path"])
+    if gate.subject_kind == "file_read":
+        return f"工作区内的文件读取（Windows 大小写不敏感比对）：{target[:140]} 位于会话 cwd/extra_roots 内"
+    if gate.subject_kind.startswith("file"):
+        return f"工作区内的文件编辑（Windows 大小写不敏感比对）：{target[:140]} 位于会话 cwd/extra_roots 内"
+    if gate.subject_kind == "mcp_call":
+        return "MCP 只读调用（readOnlyHint=True）且已与原生记录一一对应"
+    return f"门禁确定性放行（{gate.subject_kind or 'unknown'}）"

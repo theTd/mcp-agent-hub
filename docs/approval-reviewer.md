@@ -143,3 +143,97 @@ the parent.
 The review history records `confirmed` after a matching native result or resolution.
 Without native confirmation, screen dismissal, timeout or recovery after a restart can
 leave execution `unknown`. The Hub sends each reviewed answer once.
+
+## Layered gate
+
+Before a model is asked, the reviewer runs a four-stage gate (`gate_mode: "layered"`, the
+default). `legacy` restores the previous behaviour exactly and records `gate_stage: "legacy"`;
+`shadow` runs the new gate and records its verdict without ever pressing a key.
+
+| Stage | What it decides | Outcome |
+| --- | --- | --- |
+| L0 | Prompt injection, a protected name, a path escape, the hard red lines | `deny_suggest` or `parent`, never a model |
+| L1 | Whether the evidence (E0-E3) and a unique single-use option exist at all | Missing evidence or an unusable prompt goes to the parent |
+| L2-L4 | The lane: `auto` (the filesystem proves a write inside the session's own roots), `model` (a bounded subject), `parent` (an escalation) | `auto` presses without a model; `model` spends one review; `parent` asks you |
+
+Evidence comes from the engine's own record wherever it exists. A screen copy is only a display
+copy: for `omp` an `eval` box draws a code block while the record holds the whole `code`, and a
+Doubao card with no command in its body is bound to the trajectory call only while that call has
+no result yet - once a result exists the card stays opaque and goes to the parent. An `agy` prompt
+with several calls in flight keeps them in order: a generic row consumes one counted result, a row
+that echoes a call's own command consumes that call, and diff rows are never read as a file path.
+
+## Escalations need a principle
+
+When the gate refuses to decide a first-time boundary (`sandbox_bypass`, an operand outside the
+session's roots), the request is escalated to you with `escalated_by_reviewer: true`,
+`escalation_reason`, `gate_stage`, `subject_summary` and `principle_required: true`. The answer
+must carry one sentence of reasoning - `approval_principle` - saying what you vouch for: the
+scope, the risk you accept, why. A bare approve is refused with
+
+```json
+{ "error": "principle_required", "message": "...", "reason_code": "sandbox_bypass", "detail": "..." }
+```
+
+and no key is pressed. Blank text and filler ("可以", "你看着办", "lgtm") are not a principle.
+
+A deny never needs one: stopping a request is the safe answer. Every denial is recorded, with or
+without a principle (the text falls back to the parent's own feedback, then to the subject): it
+becomes a `forbid` and revokes the permits it contradicts for the same subject family, including
+the ones its group shared (`revoke_reason: group_denied`). A later approval that comes with its own
+reasoning revokes the older `forbid` for that family, so one "no" cannot deadlock it forever.
+
+`principle_required` is the reviewer's own verdict, not a global switch: an L0 red line escalates
+with `principle_required: false` because no prose could make that answer safer, while a first-time
+boundary carries `true`.
+
+This is enforced per entry point, not per endpoint. The MCP tools `respond_to_subagent` and
+`respond_to_subagents` always mark their call as an Agent. `POST /api/sessions/{id}/respond` does
+so only when the body has `agent_entry: true` or the request carries `X-Hub-Agent-Entry: 1`;
+`tools/hub_wait.py` sends both, and a console click never does. A human is never blocked, and a
+principle typed into the console form is still recorded.
+
+The recorded principle becomes standing guidance for the session: a `permit` lets the next
+request of the same family past the same boundary and into the model lane, a `forbid` stops it at
+L3. A stored permit never auto-approves an ordinary command - it only removes the "first time"
+escalation. A permit is also bounded to what it was granted for: it records its scope (the
+directories its targets sit in, or the program and script an exec was approved for), and it only
+applies to a request inside that scope. `principle_one_off` answers are kept as history but never
+applied - `one_off` is only what `principle_one_off` says, never the key that was pressed, so an
+`approve_once` answer still stands for its scope; `principle_group_scope` shares the principle with
+the session's spawn group. Reading and withdrawing them:
+
+- `GET /api/sessions/{session_id}/approval-principles` - the active principles this session's gate
+applies, including its group's shared ones. An unknown session reads as an empty list.
+- `DELETE /api/sessions/{session_id}/approval-principles/{principle_id}` - revoke one; only the
+owning session (or a group-shared principle of the matching group) may, anything else is a 404.
+- `approval_principle_recorded` and `approval_principle_revoked` appear in the session's events.
+- `tools/hub_wait.py --approval-principle "<one sentence>"` answers with one; add
+`--principle-one-off` or `--principle-group-scope` to narrow its reach.
+
+Config: `require_parent_principle` (default `true`) turns the enforcement off for installations
+that want the old bare-approve behaviour; the principle table and the endpoints keep working.
+
+## Replaying recorded approvals
+
+`python tools/approval_replay.py` reads the hub's own data folder (`--data-dir` for a copy,
+`--since-days`, `--limit`, `--csv out.csv`) and prints two funnels from the same input: what the
+reviewer actually decided (split by the gate stage recorded at the time) and what both gates would
+decide for the same subjects replayed side by side. The difference is attributed to one fact per
+row - an L0 red line, missing evidence, a path boundary, a sandbox bypass without a principle, no
+applicable principle, a special prompt, or a subject that cannot be rebuilt.
+
+Rows are told apart by who answered: `actor=approval_reviewer` is the reviewer's funnel,
+`actor=parent` is counted on its own and never replayed. A row whose stage is `None`, empty or
+`legacy` is the legacy channel; only a stage starting with `L` is the layered gate. A row without a
+subject snapshot is rebuilt from the inbox: the `interaction` that `wait_inbox.db` published for the
+same `(request_id, session_id)`, with the session's real `cwd` and `profile_snapshot.extra_roots`
+from `hub_state.db`. The replay passes the data folder itself as a forbidden root, exactly as the
+hub does, and never invents a missing reason or annotation - a row it cannot rebuild is counted as
+skipped, by engine and reason, and the report says so.
+
+Both databases are opened with SQLite's `mode=ro`, so the command is safe against a live hub: it
+never writes, migrates or vacuums. A reconstruction is marked `approximate` when the stored subject
+was redacted or cut (its verdict can only be too strict) and `skipped` when the subject is not
+stored at all. Quota, repeated-hash loops, screen stability, model latency and backend failures are
+pipeline facts, not gate facts: they appear only in the recorded funnel.

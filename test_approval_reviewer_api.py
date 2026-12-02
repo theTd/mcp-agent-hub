@@ -263,3 +263,126 @@ class ReviewerApiTests(fixtures.IntegrationCase):
         await self.update(cfg)
         self.hub.approval_reviews.backend = ReviewerBackend(secrets=self.hub.reviewer_secrets)
         self.assertEqual(status(self.sess)["reason"], "missing_credentials")
+
+
+class PrincipleApiTests(fixtures.IntegrationCase):
+    """The forced principle over HTTP, the two audiences of one endpoint and the principle routes."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.enterContext(patch.dict(os.environ, {
+            "HUB_DATA_DIR": str(self.hub.data_dir),
+            "HUB_REVIEWER_API_KEY": "",
+        }))
+        with patch.object(HubSessionManager, "_initial_discovery", lambda _: None):
+            self.server = importlib.import_module("server")
+        self.enterContext(patch.object(self.server, "hub", self.hub))
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.server.app), base_url="http://127.0.0.1"
+        ))
+        self.principle = "只放行本仓库内绕过沙箱的临时清理，删除仓库和推送一律问我"
+
+    async def escalated(self, sid):
+        sess = self.make_session("agy", sid=sid)
+        self.screen[sess.session_id] = fixtures.BYPASS_PANEL
+        sess._agy_response_tools = [fixtures.bypass_call("call-bypass-1")]
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        await self.finish(sess)
+        self.assertEqual(inter["waiting_on"], "parent")
+        return sess, inter
+
+    def respond_url(self, sess):
+        return f"/api/sessions/{sess.session_id}/respond"
+
+    async def test_an_agent_entry_without_a_principle_is_a_400_and_presses_nothing(self):
+        sess, inter = await self.escalated("agy-api-principle-required")
+        response = await self.client.post(self.respond_url(sess), json={
+            "decision": "approve", "request_id": inter["request_id"], "agent_entry": True,
+        })
+        self.assertEqual(response.status_code, 400, response.text)
+        body = response.json()
+        self.assertEqual(body["error"], "principle_required")
+        self.assertIn("approval_principle", body["message"])
+        self.assertEqual(self.inputs(sess), [])
+        self.assertIn("pending_interaction", sess.to_dict())
+
+        header_only = await self.client.post(
+            self.respond_url(sess),
+            json={"decision": "approve", "request_id": inter["request_id"]},
+            headers={"X-Hub-Agent-Entry": "1"},
+        )
+        self.assertEqual(header_only.status_code, 400, header_only.text)
+        self.assertEqual(header_only.json()["error"], "principle_required")
+        self.assertEqual(self.inputs(sess), [])
+
+    async def test_a_console_answer_is_never_blocked(self):
+        sess, inter = await self.escalated("agy-api-console")
+        response = await self.client.post(self.respond_url(sess), json={
+            "decision": "approve", "request_id": inter["request_id"],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.inputs(sess), ["1"])
+
+    async def test_a_principle_from_http_is_recorded_then_listed_then_revoked(self):
+        sess, inter = await self.escalated("agy-api-principle")
+        response = await self.client.post(
+            self.respond_url(sess),
+            json={"decision": "approve", "request_id": inter["request_id"],
+                  "approval_principle": self.principle, "agent_entry": True},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()["response"]
+        self.assertEqual(body["principle_recorded"]["decision"], "permit")
+        self.assertEqual(self.inputs(sess), ["1"])
+
+        listed = await self.client.get(f"/api/sessions/{sess.session_id}/approval-principles")
+        self.assertEqual(listed.status_code, 200)
+        principles = listed.json()["principles"]
+        self.assertEqual(len(principles), 1)
+        self.assertEqual(principles[0]["text"], self.principle)
+        self.assertTrue(principles[0]["allow_sandbox_bypass"])
+
+        revoked = await self.client.delete(
+            f"/api/sessions/{sess.session_id}/approval-principles/{principles[0]['principle_id']}")
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        self.assertEqual((await self.client.get(
+            f"/api/sessions/{sess.session_id}/approval-principles")).json()["principles"], [])
+
+    async def test_unknown_sessions_and_ids_read_as_empty_or_404(self):
+        missing = await self.client.get("/api/sessions/no-such-session/approval-principles")
+        self.assertEqual(missing.status_code, 200)
+        self.assertEqual(missing.json()["principles"], [])
+        gone = await self.client.delete(
+            "/api/sessions/no-such-session/approval-principles/pr_none")
+        self.assertEqual(gone.status_code, 404)
+
+    async def test_an_agent_deny_needs_no_principle(self):
+        sess, inter = await self.escalated("agy-api-deny")
+        response = await self.client.post(self.respond_url(sess), json={
+            "decision": "deny", "request_id": inter["request_id"], "agent_entry": True,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(self.inputs(sess)), 1)
+        # A bare deny still leaves a forbid behind: it is what stops the next identical ask (P0-2).
+        body = response.json()["response"]
+        self.assertEqual(body["principle_recorded"]["decision"], "forbid")
+        self.assertIn("rm", body["principle_recorded"]["text"])
+
+    async def test_the_free_text_answer_is_gated_exactly_like_a_decision(self):
+        # `answer="approve"` is routed through the same responder as `decision="approve"`; before
+        # the fix it skipped the principle gate and pressed the key (P0-1).
+        sess, inter = await self.escalated("agy-api-answer-gate")
+        refused = await self.client.post(self.respond_url(sess), json={
+            "answer": "approve", "request_id": inter["request_id"], "agent_entry": True,
+        })
+        self.assertEqual(refused.status_code, 400, refused.text)
+        self.assertEqual(refused.json()["error"], "principle_required")
+        self.assertEqual(self.inputs(sess), [])
+
+        answered = await self.client.post(self.respond_url(sess), json={
+            "answer": "approve", "request_id": inter["request_id"],
+            "approval_principle": self.principle, "agent_entry": True,
+        })
+        self.assertEqual(answered.status_code, 200, answered.text)
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(answered.json()["response"]["principle_recorded"]["decision"], "permit")

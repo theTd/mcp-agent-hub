@@ -50,6 +50,13 @@ class ReviewerConfig:
     max_inflight_total: int = 4
     max_auto_approvals_per_session: int = 30
     min_confidence: float = 0.8
+    # Layered gate (plan §6.11): `legacy` keeps the old behaviour, `shadow` runs the new gate but
+    # never presses a key, `layered` lets the lanes decide. Old configs load with the default.
+    gate_mode: str = "layered"
+    # Whether an escalation answered by the parent must carry a principle to be reusable.
+    require_parent_principle: bool = True
+    # Low-risk (deterministic) auto approvals are capped apart from the model's own quota.
+    max_low_risk_auto_per_session: int = 120
 
 
 @dataclass(frozen=True)
@@ -118,6 +125,9 @@ def _validate_engines(raw):
     return engines
 
 
+GATE_MODES = ("legacy", "shadow", "layered")
+
+
 def validate_config(raw, *, strict_headers=False):
     """Validate the saved section. `strict_headers` is the PUT contract: env references only."""
     fields = dict(_fields(raw, ReviewerConfig))
@@ -136,6 +146,13 @@ def validate_config(raw, *, strict_headers=False):
         _number(cfg.min_confidence, 0, 1),
     )):
         raise ValueError("Invalid approval reviewer limits")
+    if not isinstance(cfg.gate_mode, str) or cfg.gate_mode not in GATE_MODES:
+        raise ValueError("approval_reviewer.gate_mode must be legacy, shadow or layered")
+    if type(cfg.require_parent_principle) is not bool:
+        raise ValueError("approval_reviewer.require_parent_principle must be a boolean")
+    if not _number(cfg.max_low_risk_auto_per_session, 0, 1000, integer=True):
+        raise ValueError(
+            "approval_reviewer.max_low_risk_auto_per_session must be an integer between 0 and 1000")
     if (not isinstance(backend.protocol, str) or backend.protocol not in PROTOCOL_PATHS
             or not all(isinstance(value, str) for value in (backend.base_url, backend.model, backend.api_key_env))
             or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", backend.api_key_env)

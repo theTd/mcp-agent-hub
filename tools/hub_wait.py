@@ -4,6 +4,12 @@ Two modes, one command:
 
   wait only:        python hub_wait.py <wait_url | wh_handle> [--max-seconds N] [--retry-seconds N] [--hub URL]
   respond then wait: python hub_wait.py --respond-session <sid> --request-id <rid> --decision approve
+                    [--approval-principle "只放行本仓库内的 git 与 pytest"]
+
+An escalated request (`principle_required: true` in the ask entry) is refused without
+`--approval-principle`: the hub answers `{"error": "principle_required", "message": ...}` and no key
+is pressed, so the wait ends at state=respond_error with that body under `responses[].error`. A
+`--decision deny` never needs one.
 
 Run it as one background command after spawn / send / resume / respond:
   exit 0  the hub answered ask, undelivered, done or failed; the JSON is printed on stdout
@@ -53,6 +59,11 @@ HTTP_BACKOFF_SEC = 1.0
 # respond_to_subagents accepts at most this many entries in one call; the CLI mirrors the cap.
 MAX_RESPONSES = 50
 RESPOND_KEYS = ("decision", "option_index", "answer", "custom_input")
+# A parent answering a reviewer escalation has to say what it vouches for. The keys travel only
+# when given, so an ordinary approval's payload is byte-for-byte what it was before; the request
+# itself carries `agent_entry`, which is what makes the hub enforce the principle.
+PRINCIPLE_KEYS = ("approval_principle", "principle_one_off", "principle_group_scope")
+BOOLEAN_KEYS = frozenset({"principle_one_off", "principle_group_scope"})
 
 
 def resolve_wait_url(target: str, hub: str) -> str:
@@ -165,14 +176,14 @@ def respond_url(hub_base: str, session_id: str) -> str:
 def post_respond(opener: urllib.request.OpenerDirector, hub_base: str,
                  item: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
     """Send one answer and read its JSON receipt (the receipt always carries `accepted`)."""
-    payload: Dict[str, Any] = {"request_id": item["request_id"]}
-    for key in RESPOND_KEYS:
+    payload: Dict[str, Any] = {"request_id": item["request_id"], "agent_entry": True}
+    for key in RESPOND_KEYS + PRINCIPLE_KEYS:
         if item.get(key) is not None:
             payload[key] = item[key]
     request = urllib.request.Request(
         respond_url(hub_base, item["session_id"]),
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "X-Hub-Agent-Entry": "1"},
         method="POST",
     )
     with opener.open(request, timeout=timeout) as response:
@@ -318,7 +329,7 @@ def normalize_item(raw: Any) -> Dict[str, Any]:
     if not request_id:
         raise ValueError("request_id is required on every response")
     item: Dict[str, Any] = {"session_id": session_id, "request_id": request_id}
-    for key in RESPOND_KEYS:
+    for key in RESPOND_KEYS + PRINCIPLE_KEYS:
         value = raw.get(key)
         if value is None:
             continue
@@ -329,6 +340,19 @@ def normalize_item(raw: Any) -> Dict[str, Any]:
                 item[key] = int(value)
             except (TypeError, ValueError):
                 raise ValueError("option_index must be an integer")
+            continue
+        if key in BOOLEAN_KEYS:
+            # JSON booleans, plus the strings a shell passes: "1"/"true"/"yes" mean on.
+            if isinstance(value, bool):
+                item[key] = value
+            else:
+                text = str(value).strip().lower()
+                if text in ("1", "true", "yes", "on"):
+                    item[key] = True
+                elif text in ("0", "false", "no", "off", ""):
+                    item[key] = False
+                else:
+                    raise ValueError(f"{key} must be a boolean")
             continue
         text = str(value)
         if key == "decision" and not text.strip():
@@ -385,7 +409,8 @@ def build_respond_items(args: argparse.Namespace) -> List[Dict[str, Any]]:
     """Turn the flags into validated answers; [] means wait-only mode."""
     single_flags = {"--request-id": args.request_id, "--decision": args.decision,
                     "--option-index": args.option_index, "--answer": args.answer,
-                    "--custom-input": args.custom_input}
+                    "--custom-input": args.custom_input,
+                    "--approval-principle": args.approval_principle}
     file_mode = args.respond_file is not None
     json_mode = args.respond_json is not None
     if file_mode and json_mode:
@@ -397,6 +422,9 @@ def build_respond_items(args: argparse.Namespace) -> List[Dict[str, Any]]:
             "session_id": args.respond_session, "request_id": args.request_id,
             "decision": args.decision, "option_index": args.option_index,
             "answer": args.answer, "custom_input": args.custom_input,
+            "approval_principle": args.approval_principle,
+            "principle_one_off": args.principle_one_off if args.principle_one_off else None,
+            "principle_group_scope": args.principle_group_scope if args.principle_group_scope else None,
         })]
     used = [name for name, value in single_flags.items() if value is not None]
     if used:
@@ -435,6 +463,12 @@ def main_parser() -> argparse.ArgumentParser:
     parser.add_argument("--option-index", type=int, default=None, help="1-based option to choose")
     parser.add_argument("--answer", default=None, help="free-text answer")
     parser.add_argument("--custom-input", default=None, help="free text beside a decision")
+    parser.add_argument("--approval-principle", default=None,
+                        help="why you vouch for an approval the reviewer escalated (required then)")
+    parser.add_argument("--principle-one-off", action="store_true",
+                        help="store the principle as audit history only, never apply it")
+    parser.add_argument("--principle-group-scope", action="store_true",
+                        help="share the principle with this session's group")
     parser.add_argument("--respond-file", default=None,
                         help='JSON file of answers ("-" reads stdin): an object, a list, or {"responses": [...]}')
     parser.add_argument("--respond-json", default=None, help="JSON string of answers, same shapes as the file")
