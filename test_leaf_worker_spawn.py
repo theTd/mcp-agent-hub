@@ -20,6 +20,12 @@ def _data(result):
     return result.data if result.data is not None else json.loads(result.content[0].text)
 
 
+class LeafWorkerNoteTests(unittest.TestCase):
+    def test_note_does_not_tell_the_worker_to_give_up(self):
+        # The note only forbids spawning; it must not invite the worker to bail out on a big task.
+        self.assertNotIn("too big", LEAF_WORKER_NOTE)
+
+
 class LeafWorkerSpawnTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         asyncio.get_running_loop().set_debug(False)

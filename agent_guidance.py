@@ -78,8 +78,7 @@ SESSION_LIST_HINT = (
 # worker's agent-hub tools (for that, Codex and Claude take disabled_mcp_servers).
 LEAF_WORKER_NOTE = (
     "[agent-hub] You are a leaf worker: do this task yourself and never spawn subagents. Do not call "
-    "spawn_subagent or spawn_subagents, and do not hand any part of the task to another agent. If the task "
-    "is too big to finish alone, say so in your reply instead."
+    "spawn_subagent or spawn_subagents, and do not hand any part of the task to another agent."
 )
 
 
