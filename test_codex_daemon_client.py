@@ -224,6 +224,26 @@ def daemon_version_json(socket_path, *, status="running", cli="0.172.0", app_ser
     )
 
 
+# A daemon that exited without cleaning up leaves its control socket behind: `daemon version` then
+# fails while connecting, with plain-text stderr and no JSON on either stream (Codex CLI 0.173.0).
+STALE_CONTROL_SOCKET_STDERR = (
+    "Error: failed to connect to "
+    "C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock\n\n"
+    "Caused by:\n    No connection could be made because the target machine actively "
+    "refused it. (os error 10061)"
+)
+REFUSED_CONTROL_SOCKET_STDERR = (
+    "Error: failed to connect to "
+    "/home/alice/.codex/app-server-control/app-server-control.sock\n\n"
+    "Caused by:\n    Connection refused (os error 111)"
+)
+MISSING_CONTROL_SOCKET_STDERR = (
+    "Error: failed to connect to "
+    "/home/alice/.codex/app-server-control/app-server-control.sock\n\n"
+    "Caused by:\n    No such file or directory (os error 2)"
+)
+
+
 # --------------------------------------------------------------------------------------------
 # RFC 6455 framing
 # --------------------------------------------------------------------------------------------
@@ -648,6 +668,148 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertIs(seen["stdin"], cdc.subprocess.DEVNULL)
         if os.name == "nt":
             self.assertEqual(seen["creationflags"], 0x08000000)
+
+    def test_inspect_reads_a_windows_stale_socket_as_not_running(self):
+        with patch.object(cdc.subprocess, "run",
+                          return_value=CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.inspect_daemon_status("codex.exe")
+        self.assertEqual(caught.exception.code, "daemon_not_running")
+        self.assertIn("os error 10061", caught.exception.detail)
+        self.assertIn("daemon start", caught.exception.detail)
+        self.assertNotIn("failed to connect to C:", caught.exception.detail)
+
+    def test_inspect_reads_a_posix_refused_socket_as_not_running(self):
+        with patch.object(cdc.subprocess, "run",
+                          return_value=CompletedRun(returncode=1, stderr=REFUSED_CONTROL_SOCKET_STDERR)):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.inspect_daemon_status("codex.exe")
+        self.assertEqual(caught.exception.code, "daemon_not_running")
+        self.assertIn("os error 111", caught.exception.detail)
+
+    def test_inspect_reads_a_missing_socket_as_not_running(self):
+        for stderr in (
+            MISSING_CONTROL_SOCKET_STDERR,
+            "Error: failed to connect to "
+            "C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock\n\n"
+            "Caused by:\n    The system cannot find the file specified. (os error 2)",
+        ):
+            with patch.object(cdc.subprocess, "run",
+                              return_value=CompletedRun(returncode=1, stderr=stderr)):
+                with self.assertRaises(cdc.CodexDaemonError) as caught:
+                    cdc.inspect_daemon_status("codex.exe")
+            self.assertEqual(caught.exception.code, "daemon_not_running")
+            self.assertIn("socket file missing", caught.exception.detail)
+
+    def test_inspect_keeps_non_socket_failures_unreadable(self):
+        cases = (
+            CompletedRun(returncode=2, stderr="error: unrecognized subcommand 'daemon'"),
+            CompletedRun(returncode=1, stderr=(
+                "Error: failed to connect to "
+                "C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock: "
+                "Access is denied. (os error 5)"
+            )),
+            CompletedRun(returncode=1, stderr="connection refused"),
+            CompletedRun(returncode=1, stderr=(
+                "Error: failed to connect to "
+                "C:\\Users\\alice\\.codex\\app-server-control\\app-server-control.sock: "
+                "An invalid argument was supplied. (os error 22)"
+            )),
+            CompletedRun(returncode=1, stderr="boom: not json"),
+            CompletedRun(returncode=0, stdout="", stderr=""),
+            CompletedRun(returncode=0, stdout="", stderr=STALE_CONTROL_SOCKET_STDERR),
+        )
+        for completed in cases:
+            with patch.object(cdc.subprocess, "run", return_value=completed):
+                with self.assertRaises(cdc.CodexDaemonError) as caught:
+                    cdc.inspect_daemon_status("codex.exe")
+            self.assertEqual(caught.exception.code, "daemon_status_unreadable", completed.stderr)
+
+    def test_inspect_sanitizes_the_unreadable_detail(self):
+        secret = "sk-live-0123456789abcdef"
+        with patch.object(
+            cdc.subprocess, "run",
+            return_value=CompletedRun(returncode=1, stderr=f"Authorization: Bearer {secret} boom"),
+        ):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.inspect_daemon_status("codex.exe")
+        self.assertEqual(caught.exception.code, "daemon_status_unreadable")
+        self.assertNotIn(secret, caught.exception.detail)
+        self.assertIn("<redacted>", caught.exception.detail)
+
+    def test_ensure_starts_the_daemon_over_a_stale_socket(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            joined = " ".join(str(part) for part in command)
+            calls.append(joined)
+            if joined.endswith("version"):
+                if any(call.endswith("start") for call in calls):
+                    return CompletedRun(stdout=daemon_version_json(self.socket_path))
+                return CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)
+            return CompletedRun(stdout="started\n")
+
+        with patch.object(cdc.subprocess, "run", side_effect=fake_run):
+            info = cdc.ensure_daemon_ready("codex.exe", timeout_sec=1.0)
+        self.assertEqual(info.socket_path, self.socket_path)
+        self.assertEqual(sum(1 for call in calls if call.endswith("start")), 1)
+        self.assertTrue(calls[0].endswith("version"))
+
+    def test_ensure_keeps_polling_while_the_new_daemon_binds(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            joined = " ".join(str(part) for part in command)
+            calls.append(joined)
+            if not joined.endswith("version"):
+                return CompletedRun(stdout="started\n")
+            versions = sum(1 for call in calls if call.endswith("version"))
+            if versions == 1:
+                return CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)
+            if versions == 2:
+                # The stale file is still being replaced: a refusal here is not fatal.
+                return CompletedRun(returncode=1, stderr=REFUSED_CONTROL_SOCKET_STDERR)
+            return CompletedRun(stdout=daemon_version_json(self.socket_path))
+
+        with patch.object(cdc.subprocess, "run", side_effect=fake_run):
+            info = cdc.ensure_daemon_ready("codex.exe", timeout_sec=2.0)
+        self.assertEqual(info.socket_path, self.socket_path)
+        self.assertEqual(sum(1 for call in calls if call.endswith("start")), 1)
+        self.assertEqual(sum(1 for call in calls if call.endswith("version")), 3)
+
+    def test_ensure_still_fails_closed_after_a_start(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            joined = " ".join(str(part) for part in command)
+            calls.append(joined)
+            if joined.endswith("version"):
+                if any(call.endswith("start") for call in calls):
+                    return CompletedRun(returncode=2, stderr="error: unrecognized subcommand 'daemon'")
+                return CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)
+            return CompletedRun(stdout="started\n")
+
+        with patch.object(cdc.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.ensure_daemon_ready("codex.exe", timeout_sec=1.0)
+        self.assertEqual(caught.exception.code, "daemon_status_unreadable")
+        self.assertEqual(sum(1 for call in calls if call.endswith("start")), 1)
+
+    def test_daemon_detail_is_sanitized_before_it_is_reported(self):
+        reported = " ".join([
+            "Authorization: Bearer abc123secretvalue",
+            "token=9f8e7d0c1b2a",
+            "api_key: sk-live-0123456789abcdef",
+            "mcp_caller_token",
+            "a" * 40,
+            "line two",
+        ])
+        cleaned = cdc.sanitize_daemon_detail(reported)
+        for secret in ("abc123secretvalue", "9f8e7d0c1b2a", "sk-live-0123456789abcdef", "a" * 40):
+            self.assertNotIn(secret, cleaned)
+        self.assertIn("<redacted>", cleaned)
+        self.assertIn("line two", cleaned)
+        self.assertLessEqual(len(cdc.sanitize_daemon_detail("x" * 500)), 200)
 
 
 # --------------------------------------------------------------------------------------------

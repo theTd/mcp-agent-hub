@@ -217,6 +217,23 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
                 await self.spawn()
         self.assertEqual(self.hub.sessions, {})
 
+    async def test_bind_failure_logs_and_reports_the_sanitized_detail(self):
+        secret = "sk-live-0123456789abcdef"
+        self.ready.side_effect = CodexDaemonError(
+            "daemon_not_running",
+            "the app-server control socket is unreachable (connection refused (os error 10061)); "
+            f"Authorization: Bearer {secret}",
+        )
+        with self.assertLogs("mcp-agent-hub.session_manager", level="WARNING") as logs:
+            with self.assertRaises(ValueError) as error:
+                await self.spawn()
+        logged = "\n".join(logs.output)
+        for diagnostic in (str(error.exception), logged):
+            self.assertIn("daemon_not_running", diagnostic)
+            self.assertIn("os error 10061", diagnostic)
+            self.assertNotIn(secret, diagnostic)
+        self.assertEqual(self.hub.sessions, {})
+
     async def test_switches_tui_to_managed_binary_when_daemon_auto_updates(self):
         managed_173 = self.root / "packages" / "app-server-daemon" / "releases" / "0.173.0" / "bin" / "codex.exe"
         managed_173.parent.mkdir(parents=True, exist_ok=True)
