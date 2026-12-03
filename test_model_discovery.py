@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -779,6 +780,151 @@ class CodexManagedDaemonDiscoveryTests(unittest.TestCase):
 
             self.assertIn("gpt-managed-new", info["available_models"])
             self.assertNotIn("gpt-npm-old", info["available_models"])
+
+
+class AgyModelDiscoveryTests(unittest.TestCase):
+    """`agy models` latency must not silently replace the live catalog with a stale fallback."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="hub-agy-discovery-")
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.agy_exe = self.home / "AppData" / "Local" / "agy" / "bin" / "agy.EXE"
+        self.agy_exe.parent.mkdir(parents=True)
+        self.agy_exe.write_bytes(b"fake")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _discover(self, run_side_effect):
+        disc = AgentModelDiscovery()
+        disc.home = self.home
+        with patch("model_discovery.shutil.which", return_value=str(self.agy_exe)), \
+                patch("model_discovery.subprocess.run", side_effect=run_side_effect) as run:
+            return disc, disc._discover_agy(), run
+
+    def test_timeout_is_twenty_seconds(self):
+        disc, info, run = self._discover(
+            lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="gemini-4-neon-high\tNeon High\n")
+        )
+
+        self.assertEqual(run.call_args.kwargs["timeout"], 20.0)
+        self.assertEqual(info["available_models"], ["gemini-4-neon-high"])
+
+    def test_timeout_falls_back_to_the_new_list_and_warns(self):
+        def _timeout(*args, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="agy models", timeout=20.0)
+
+        disc, info, run = self._discover(_timeout)
+
+        self.assertEqual(info["default_model"], "gemini-4-neon")
+        self.assertIn("gemini-4-neon-low", info["available_models"])
+        self.assertIn("gemini-4-neon-xhigh", info["available_models"])
+        self.assertIn("gemini-4-carbon-high", info["available_models"])
+        self.assertIn("gemini-4-hydrogen-medium", info["available_models"])
+        self.assertNotIn("gemini-3.8-flash-low", info["available_models"])
+        self.assertNotIn("gemini-4-argon-high", info["available_models"])
+        self.assertNotIn("gpt-oss-120b-medium", info["available_models"])
+        self.assertIn("timed out", info["discovery_error"])
+        self.assertEqual(info["installed"], True)
+
+    def test_timeout_logs_a_warning(self):
+        def _timeout(*args, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="agy models", timeout=20.0)
+
+        with self.assertLogs("model_discovery", level="WARNING") as logs:
+            self._discover(_timeout)
+
+        self.assertTrue(any("AGY model discovery failed" in line for line in logs.output))
+        self.assertTrue(any("built-in fallback catalog" in line for line in logs.output))
+
+    def test_non_zero_exit_is_not_parsed_as_live_models(self):
+        _, info, _ = self._discover(
+            lambda *args, **kwargs: SimpleNamespace(
+                returncode=1, stdout="gemini-4-neon-high\tNeon High\n", stderr="  boom  "
+            )
+        )
+
+        # The partial table is ignored: the fallback list is used and the exit code is reported.
+        self.assertEqual(info["available_models"][0], "gemini-4-neon-low")
+        self.assertIn("exited with 1", info["discovery_error"])
+        self.assertIn("boom", info["discovery_error"])
+
+    def test_empty_stdout_is_a_failure(self):
+        _, info, _ = self._discover(lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="Fetching models...\n"))
+
+        self.assertEqual(info["default_model"], "gemini-4-neon")
+        self.assertIn("gemini-4-carbon-medium", info["available_models"])
+        self.assertIn("returned no models", info["discovery_error"])
+
+    def test_exception_falls_back_and_warns(self):
+        def _explode(*args, **kwargs):
+            raise OSError("agy spawn failed")
+
+        with self.assertLogs("model_discovery", level="WARNING"):
+            _, info, _ = self._discover(_explode)
+
+        self.assertEqual(info["default_model"], "gemini-4-neon")
+        self.assertIn("gemini-4-neon-medium", info["available_models"])
+        self.assertIn("agy spawn failed", info["discovery_error"])
+
+    def test_live_catalog_survives_a_later_timeout(self):
+        live_stdout = (
+            "Fetching models...\n"
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+            "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+            "gemini-9-live-only-high\tGemini 9 Live Only (High)\n"
+        )
+        disc = AgentModelDiscovery()
+        disc.home = self.home
+        with patch("model_discovery.shutil.which", return_value=str(self.agy_exe)):
+            with patch("model_discovery.subprocess.run",
+                       return_value=SimpleNamespace(returncode=0, stdout=live_stdout)):
+                first = disc._discover_agy()
+            self.assertEqual(
+                first["available_models"],
+                ["gemini-4-neon-low", "gemini-4-neon-xhigh", "gemini-4-carbon-high", "gemini-9-live-only-high"],
+            )
+
+            def _timeout(*args, **kwargs):
+                raise subprocess.TimeoutExpired(cmd="agy models", timeout=20.0)
+
+            with self.assertLogs("model_discovery", level="WARNING") as logs:
+                with patch("model_discovery.subprocess.run", side_effect=_timeout):
+                    second = disc._discover_agy()
+
+        self.assertEqual(second["available_models"], first["available_models"])
+        self.assertIn("gemini-9-live-only-high", second["available_models"])
+        # Not clobbered by the hardcoded list.
+        self.assertNotIn("gemini-4-hydrogen-low", second["available_models"])
+        self.assertNotIn("claude-opus-5-5-low", second["available_models"])
+        self.assertEqual(second["default_model"], "gemini-4-neon")
+        self.assertTrue(any("reusing the last live catalog" in line for line in logs.output))
+
+    def test_live_catalog_survives_a_later_non_zero_exit(self):
+        disc = AgentModelDiscovery()
+        disc.home = self.home
+        with patch("model_discovery.shutil.which", return_value=str(self.agy_exe)), \
+                patch("model_discovery.subprocess.run",
+                      return_value=SimpleNamespace(returncode=0, stdout="gemini-4-carbon-medium\tCarbon (Medium)\n")):
+            first = disc._discover_agy()
+
+        with patch("model_discovery.shutil.which", return_value=str(self.agy_exe)), \
+                patch("model_discovery.subprocess.run",
+                      return_value=SimpleNamespace(returncode=2, stdout="", stderr="denied")), \
+                self.assertLogs("model_discovery", level="WARNING"):
+            second = disc._discover_agy()
+
+        self.assertEqual(second["available_models"], first["available_models"])
+        self.assertEqual(second["available_models"], ["gemini-4-carbon-medium"])
+
+    def test_no_cache_written_to_home(self):
+        before = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*"))
+        self._discover(lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="gemini-4-neon-low\tNeon\n"))
+        after = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*"))
+
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

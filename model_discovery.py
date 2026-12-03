@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import shutil
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from doubao_session_record import NO_UPDATE_CHECK_ENV, resolve_doubao_binary
+
+logger = logging.getLogger(__name__)
 
 
 _TOKEN_COUNT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(KI|K|MI|M|GI|G)?\s*$", re.IGNORECASE)
@@ -51,6 +54,34 @@ def parse_token_count(raw: Any) -> Optional[int]:
 
 _OMP_DISABLED_THINKING_TOKENS = frozenset({"", "-", "no", "none", "off"})
 _OMP_LEGACY_YES_THINKING_LEVELS = ["low", "medium", "high", "max"]
+
+# `agy models` talks to daily-cloudcode-pa.googleapis.com and pays ~4s for the language server
+# shutdown on top of the fetch, so 7s was too tight: a latency spike timed out, the error was
+# swallowed, and the catalog was silently replaced by the fallback list below.
+AGY_DISCOVERY_TIMEOUT_SEC = 20.0
+
+# Last resort only: used when no live `agy models` run has succeeded in this process. A killed
+# live run must reuse the last live catalog instead (AGY drops models from the cloud API now and
+# then, and a stale list would hide the current ones).
+_AGY_FALLBACK_MODELS: List[tuple] = [
+    ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+    ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+    ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+    ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+    ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+    ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+    ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+    ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+    ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+    ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
+    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+]
 
 
 def parse_omp_thinking_levels(raw: Any) -> List[str]:
@@ -260,6 +291,10 @@ class AgentModelDiscovery:
         self._lock = threading.Lock()
         self._claude_binary_cache: Dict[tuple, Dict[str, Any]] = {}
         self._claude_cache_lock = threading.Lock()
+        # In-memory last-live AGY catalog. `_discover_agy()` runs under `discover_all()`'s
+        # `self._lock`, but it is also callable directly, so the state has its own lock.
+        self._agy_live_models: Optional[List[Dict[str, Any]]] = None
+        self._agy_lock = threading.Lock()
 
     def peek_cache(self) -> Optional[Dict[str, Any]]:
         """Returns whatever has already been discovered, without ever running a CLI (never blocks)."""
@@ -476,6 +511,7 @@ class AgentModelDiscovery:
         agy_bin = Path(shutil.which("agy") or (self.home / "AppData" / "Local" / "agy" / "bin" / "agy.EXE"))
         models: List[Dict[str, Any]] = []
         thinking_levels = ["low", "medium", "high", "xhigh"]
+        discovery_error = ""
 
         def _infer_agy_effort(model_id: str) -> Optional[str]:
             for lvl in ("xhigh", "high", "medium", "low"):
@@ -483,6 +519,16 @@ class AgentModelDiscovery:
                     return lvl
             return None
 
+        def _detail(m_id: str, label: str) -> Dict[str, Any]:
+            inferred_effort = _infer_agy_effort(m_id)
+            return {
+                "id": m_id,
+                "display_name": label,
+                "built_in_thinking_level": inferred_effort,
+                "supported_thinking_levels": [inferred_effort] if inferred_effort else thinking_levels,
+            }
+
+        live_models: List[Dict[str, Any]] = []
         if agy_bin.exists():
             try:
                 r = subprocess.run(
@@ -491,63 +537,71 @@ class AgentModelDiscovery:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=7.0,
+                    timeout=AGY_DISCOVERY_TIMEOUT_SEC,
                 )
-                for raw_line in r.stdout.splitlines():
-                    line = raw_line.strip()
-                    if not line or line.startswith("Fetching"):
-                        continue
-                    parts = line.split("\t", 1)
-                    m_id = parts[0].strip()
-                    label = parts[1].strip() if len(parts) > 1 else m_id
-                    inferred_effort = _infer_agy_effort(m_id)
-                    models.append(
-                        {
-                            "id": m_id,
-                            "display_name": label,
-                            "built_in_thinking_level": inferred_effort,
-                            "supported_thinking_levels": [inferred_effort] if inferred_effort else thinking_levels,
-                        }
-                    )
-            except Exception:
-                pass
+                returncode = getattr(r, "returncode", 0)
+                if returncode not in (0, None):
+                    # A failed run may still print a partial table; never treat that as live.
+                    stderr_snippet = " ".join(str(getattr(r, "stderr", "") or "").split())[:200]
+                    discovery_error = f"`agy models` exited with {returncode}"
+                    if stderr_snippet:
+                        discovery_error += f": {stderr_snippet}"
+                else:
+                    for raw_line in (getattr(r, "stdout", "") or "").splitlines():
+                        line = raw_line.strip()
+                        if not line or line.startswith("Fetching"):
+                            continue
+                        parts = line.split("\t", 1)
+                        m_id = parts[0].strip()
+                        if not m_id:
+                            continue
+                        label = parts[1].strip() if len(parts) > 1 else m_id
+                        live_models.append(_detail(m_id, label))
+                    if not live_models:
+                        discovery_error = "`agy models` returned no models"
+            except subprocess.TimeoutExpired:
+                discovery_error = f"`agy models` timed out after {AGY_DISCOVERY_TIMEOUT_SEC:g}s"
+            except Exception as exc:
+                discovery_error = f"`agy models` failed: {exc}"
 
-        if not models:
-            for m_id, label in [
-                ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"),
-                ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
-                ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-                ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
-                ("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
-                ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
-                ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
-                ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
-                ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
-                ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
-                ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
-                ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
-                ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
-                ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
-                ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
-                ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
-                ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
-            ]:
-                inferred_effort = _infer_agy_effort(m_id)
-                models.append(
-                    {
-                        "id": m_id,
-                        "display_name": label,
-                        "built_in_thinking_level": inferred_effort,
-                        "supported_thinking_levels": [inferred_effort] if inferred_effort else thinking_levels,
-                    }
+        with self._agy_lock:
+            if live_models:
+                self._agy_live_models = [_detail(m["id"], str(m["display_name"])) for m in live_models]
+            cached_live = (
+                [_detail(m["id"], str(m["display_name"])) for m in self._agy_live_models]
+                if self._agy_live_models
+                else []
+            )
+
+        if live_models:
+            models = live_models
+        elif discovery_error:
+            if cached_live:
+                # Transient failure (latency spike, non-zero exit, bad output): keep the catalog
+                # the last successful live run produced instead of the hardcoded fallback.
+                models = cached_live
+                logger.warning(
+                    "AGY model discovery failed (%s); reusing the last live catalog of %d model(s)",
+                    discovery_error,
+                    len(models),
                 )
+            else:
+                models = [_detail(m_id, label) for m_id, label in _AGY_FALLBACK_MODELS]
+                logger.warning(
+                    "AGY model discovery failed (%s); using the built-in fallback catalog of %d model(s)",
+                    discovery_error,
+                    len(models),
+                )
+        else:
+            # Binary absent: nothing was attempted, so no warning and the fallback catalog stands.
+            models = [_detail(m_id, label) for m_id, label in _AGY_FALLBACK_MODELS]
 
-        return {
+        entry: Dict[str, Any] = {
             "engine": "agy",
             "name": "Antigravity CLI (AGY)",
             "binary": str(agy_bin),
             "installed": agy_bin.exists(),
-            "default_model": "gemini-3.8-flash",
+            "default_model": "gemini-4-neon",
             "default_thinking_level": "low",
             "available_models": [m["id"] for m in models],
             "model_details": models,
@@ -558,6 +612,9 @@ class AgentModelDiscovery:
                 "thinking_level": "模型名后缀 -{thinking_level}",
             },
         }
+        if discovery_error:
+            entry["discovery_error"] = discovery_error
+        return entry
 
     def _discover_doubao(self) -> Dict[str, Any]:
         """`doubao model list --json`: the account's models, each with its own effort list."""
