@@ -51,7 +51,7 @@ from concurrency_policy import (
 from terminal_core import Core
 from codex_daemon_client import (
     CodexDaemonClient, CodexDaemonError, ensure_daemon_ready, format_codex_remote_unix_url,
-    normalize_codex_path, resolve_daemon_tui_command,
+    normalize_codex_path, resolve_daemon_tui_command, sanitize_daemon_detail,
 )
 
 from transcript_tail import TranscriptTail, read_complete_lines, read_complete_records
@@ -5832,8 +5832,13 @@ class HubSessionManager:
             socket_path, client, tui_command = await self._connect_codex_daemon(session.command, env)
             daemon_config = await client.config_read(session.cwd)
         except CodexDaemonError as exc:
-            detail = f"：{exc.detail}" if exc.code == "version_incompatible" and exc.detail else ""
-            raise ValueError(f"无法连接共享 Codex 后端（{exc.code}{detail}）") from None
+            # A failed bind used to say only the code, which hid a stale socket or a refused
+            # connection. Log the sanitized detail, and keep the same bounded tail in the message.
+            detail = sanitize_daemon_detail(exc.detail, limit=160)
+            logger.warning("Shared Codex daemon unavailable (%s)%s", exc.code,
+                           f": {detail}" if detail else "")
+            suffix = f"：{detail}" if detail else ""
+            raise ValueError(f"无法连接共享 Codex 后端（{exc.code}{suffix}）") from None
         except Exception:
             raise ValueError("无法连接共享 Codex 后端或读取其配置") from None
 

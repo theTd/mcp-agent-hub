@@ -108,6 +108,53 @@ _MCP_CONFIG_ERROR_PATH = re.compile(
     re.MULTILINE,
 )
 
+# A `daemon version` probe that dies talking to the control socket is not a broken CLI: the socket
+# file is stale (the daemon is gone) and `daemon start` replaces it. Only a *connect* attempt
+# against the control socket plus a refused/unreachable/missing-socket error counts; everything
+# else (unknown subcommand, permission denied, corrupt or empty output) stays fail-closed.
+_CONNECT_ATTEMPT_MARKERS = (
+    "failed to connect",
+    "could not connect",
+    "cannot connect",
+    "error connecting",
+    "app-server-control",
+)
+_UNREACHABLE_SOCKET_MARKERS = (
+    (re.compile(r"os error 10061(?!\d)"), "connection refused (os error 10061)"),
+    (re.compile(r"os error 111(?!\d)"), "connection refused (os error 111)"),
+    (re.compile(r"os error 10054(?!\d)"), "connection reset (os error 10054)"),
+    (re.compile(r"os error 61(?!\d)"), "connection refused (os error 61)"),
+    (re.compile(r"cannot find the file"), "socket file missing"),
+    (re.compile(r"no such file or directory"), "socket file missing"),
+    (re.compile(r"os error 2(?!\d)"), "socket file missing (os error 2)"),
+    (re.compile(r"actively refused"), "connection refused"),
+    (re.compile(r"connection refused"), "connection refused"),
+    (re.compile(r"connection reset"), "connection reset"),
+    (re.compile(r"broken pipe"), "broken pipe"),
+    (re.compile(r"unreachable"), "network unreachable"),
+)
+
+# Daemon and CLI text is never trusted: it can echo an Authorization header, an API key or a
+# caller token. These shapes are replaced before any of it reaches a log line or a user-facing
+# message; the detail is also bounded, so one bad line cannot flood the hub log.
+_DETAIL_SECRET_PATTERNS = (
+    (
+        re.compile(r"(?i)\b(authorization|cookie|set-cookie|x-api-key)\s*[:=]\s*(?:bearer\s+)?\S+"),
+        r"\1: <redacted>",
+    ),
+    (re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{6,})"), r"\1<redacted>"),
+    (
+        re.compile(
+            r"(?i)\b(token|api[-_]?key|apikey|secret|client_secret|access_token|refresh_token)"
+            r"\b\s*[:=]\s*('[^'\r\n]*'|\"[^\"\r\n]*\"|\S+)"
+        ),
+        r"\1=<redacted>",
+    ),
+    (re.compile(r"(?i)\b(?:sk|pk|ghp|gho|ghs|glpat|xox[abp])[-_][A-Za-z0-9_-]{8,}"), "<redacted>"),
+    (re.compile(r"\b[A-Fa-f0-9]{32,}\b"), "<redacted>"),
+    (re.compile(r"\b[A-Za-z0-9+/_-]{48,}={0,2}\b"), "<redacted>"),
+)
+
 
 class CodexDaemonError(RuntimeError):
     """A fail-closed daemon failure, tagged with a stable ``code`` the caller can branch on."""
@@ -332,6 +379,38 @@ def _parse_json_output(text: Any) -> Optional[Any]:
     return None
 
 
+def _unreachable_control_socket_reason(completed: Any) -> Optional[str]:
+    """Why the probe could not reach the control socket, or ``None`` when that is not the story.
+
+    A daemon that died can leave ``app-server-control.sock`` behind; every later ``daemon version``
+    then fails while *connecting* and prints a transport error, not JSON. That is "not running",
+    which lets the caller start a new daemon over the stale file. A non-zero exit alone is not
+    enough: the output must show a connect attempt and a refused/unreachable/missing-socket error,
+    so an unknown subcommand, a permission failure or plain garbage stays unreadable.
+    """
+    if completed.returncode in (0, None):
+        return None
+    text = f"{completed.stdout or ''}\n{completed.stderr or ''}".lower()
+    if not any(marker in text for marker in _CONNECT_ATTEMPT_MARKERS):
+        return None
+    for marker, reason in _UNREACHABLE_SOCKET_MARKERS:
+        if marker.search(text):
+            return reason
+    return None
+
+
+def sanitize_daemon_detail(detail: Any, *, limit: int = 200) -> str:
+    """A daemon error's detail with credential-shaped text removed and the length bounded.
+
+    Only the shape of the message survives, so :meth:`CodexDaemonError.detail` can be logged and
+    shown without trusting a CLI's or a daemon's echo of a header, an API key or a caller token.
+    """
+    text = " ".join(str(detail or "").split())
+    for pattern, replacement in _DETAIL_SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text[:limit]
+
+
 def inspect_daemon_status(
     codex_exe: Any,
     *,
@@ -347,10 +426,19 @@ def inspect_daemon_status(
     completed = _run_daemon_cli(codex_exe, DAEMON_VERSION_ARGS, env=env, timeout_sec=timeout_sec)
     payload = _parse_json_output(completed.stdout)
     if not isinstance(payload, Mapping):
+        unreachable = _unreachable_control_socket_reason(completed)
+        if unreachable:
+            # The socket file outlived the daemon: report "not running" so a caller may start one.
+            raise CodexDaemonError(
+                "daemon_not_running",
+                f"the app-server control socket is unreachable ({unreachable}); "
+                "a stale socket is replaced by `codex app-server daemon start`",
+            )
         detail = _first_line(completed.stderr) or _first_line(completed.stdout)
         raise CodexDaemonError(
             "daemon_status_unreadable",
-            f"`codex app-server daemon version` did not print JSON: {detail or 'no output'}",
+            f"`codex app-server daemon version` did not print JSON:"
+            f" {sanitize_daemon_detail(detail, limit=200) or 'no output'}",
         )
     status = str(payload.get("status") or "").strip().lower()
     if status != "running":
@@ -358,14 +446,14 @@ def inspect_daemon_status(
         raise CodexDaemonError(
             "daemon_not_running",
             f"the global app-server daemon is not running (status={status or 'missing'}"
-            + (f", {detail}" if detail else "")
+            + (f", {sanitize_daemon_detail(detail, limit=120)}" if detail else "")
             + ")",
         )
     if completed.returncode not in (0, None) and not payload.get("socketPath"):
         raise CodexDaemonError(
             "daemon_status_failed",
             f"`codex app-server daemon version` exited {completed.returncode}:"
-            f" {_first_line(completed.stderr)}",
+            f" {sanitize_daemon_detail(_first_line(completed.stderr))}",
         )
     socket_path = strip_extended_path_prefix(payload.get("socketPath"))
     if not socket_path:
@@ -472,7 +560,7 @@ def _start_daemon(
         raise CodexDaemonError(
             "daemon_start_failed",
             f"`codex app-server daemon start` exited {completed.returncode}: "
-            f"{_first_line(completed.stderr) or _first_line(completed.stdout)}",
+            f"{sanitize_daemon_detail(_first_line(completed.stderr) or _first_line(completed.stdout))}",
         )
 
 
@@ -488,7 +576,10 @@ def ensure_daemon_ready(
 
     The version probe is the readiness check: it both reports ``socketPath`` and proves a socket
     exists to connect to. A daemon already running is reused, never restarted (other windows may
-    be mid-turn on it).
+    be mid-turn on it). A socket file left behind by a daemon that exited is reported as
+    ``daemon_not_running`` (:func:`inspect_daemon_status`), so ``daemon start`` — which replaces
+    the stale file — is what runs next; the polling loop keeps tolerating that same refusal until
+    the new daemon binds or the deadline expires.
     """
     deadline = time.monotonic() + max(float(timeout_sec), 0.1)
     info: Optional[DaemonEndpointInfo] = None
@@ -515,7 +606,12 @@ def ensure_daemon_ready(
                 "daemon_start_timeout",
                 "the app-server daemon did not report a socket within "
                 f"{timeout_sec}s"
-                + (f" (last: {last_error.code})" if last_error else ""),
+                + (
+                    f" (last: {last_error.code}: "
+                    f"{sanitize_daemon_detail(last_error.detail, limit=120)})"
+                    if last_error
+                    else ""
+                ),
             )
     if codex_home and not socket_belongs_to_codex_home(info.socket_path, codex_home):
         raise CodexDaemonError(
