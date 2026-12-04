@@ -857,6 +857,74 @@ class IntegrationTests(IntegrationCase):
         self.assertEqual(inter["review"]["reason_code"], "screen_changed")
         self.assertEqual(self.inputs(sess), [])
 
+    async def test_agy_framed_mcp_prompt_presses_its_key(self):
+        # agy frames the MCP prompt's subject block, so the parser cannot fill `command`: the
+        # server and tool are proved by the header, the option rows and the bound call instead of
+        # by text the parser never saw. A press-time check that demanded that text rejected its own
+        # prompt (`screen_changed`) and left the card with the parent every time.
+        sess = self.make_session("agy", sid="agy-framed-mcp")
+        self.screen[sess.session_id] = (
+            "╭──────────────────────────────────────────╮\n"
+            "│ kb/get_status                            │\n"
+            '│ Arguments: {"repo": "knowledge"}         │\n'
+            "╰──────────────────────────────────────────╯\n"
+            "Allow calling this tool?\n"
+            "1. Yes, allow once\n3. No, deny\nesc to cancel\n"
+        )
+        sess._agy_response_tools = [{
+            "tool_name": "default_api:call_mcp_tool", "command": "kb/get_status",
+            "call_id": "mcp-1",
+            "args": {"ServerName": "kb", "ToolName": "get_status",
+                     "Arguments": '{"repo": "knowledge"}'},
+        }]
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertEqual(inter["metadata"]["call_id"], "mcp-1")
+        self.assertEqual(inter["metadata"]["mcp_tool"], "get_status")
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(self.backend.calls, 1)
+
+    async def test_agy_a_path_the_screen_only_heads_asks_the_model_and_presses(self):
+        # agy cuts a long path at its prompt box's edge; the record names the whole file. The head
+        # still leads into that one file, so the card is a model question (never the auto lane) and
+        # the key it approves is pressed.
+        sess = self.make_session("agy", sid="agy-headed-path")
+        target = self.work / "src" / "cvt_light.fsh"
+        head = str(target).replace("\\", "/")
+        head = head[: max(12, len(head) - 6)]
+        inter = await self.agy_edit(sess, target, path_spelling=head)
+        self.assertEqual(inter["waiting_on"], "reviewer")
+        self.assertIs(inter["metadata"]["screen_path_truncated"], True)
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(self.backend.calls, 1)
+        review = (await self.hub.db.list_approval_reviews(sess.session_id))[0]
+        self.assertEqual(review["decision"], "approve_once")
+        self.assertEqual(review["gate_stage"], "L2")
+        self.assertEqual(review["evidence_level"], "E2")
+
+    async def test_agy_a_screen_that_moved_says_what_stopped_matching(self):
+        # The same prompt is re-read before the key goes out. When the screen now names another
+        # file, the press is refused and the row says which part disagreed - not a bare
+        # `screen_changed` that leaves the parent to guess.
+        sess = self.make_session("agy", sid="agy-press-why")
+        target = self.work / "src" / "cvt_light.fsh"
+        head = str(target).replace("\\", "/")
+        head = head[: max(12, len(head) - 6)]
+        self.backend.release.clear()
+        await self.agy_edit(sess, target, path_spelling=head)
+        await asyncio.wait_for(self.backend.entered.wait(), 2)
+        other = self.work / "src" / "second.fsh"
+        self.screen[sess.session_id] = self.agy_edit_screen(str(other).replace("\\", "/"))
+        task = self.task(sess)
+        self.backend.release.set()
+        await asyncio.wait_for(task, 3)
+        await self.hub.db.flush()
+        self.assertEqual(self.inputs(sess), [])
+        review = (await self.hub.db.list_approval_reviews(sess.session_id))[0]
+        self.assertEqual(review["reason_code"], "screen_changed")
+        self.assertEqual(review["gate_detail"], "screen_changed: no_match:path")
+
     async def test_agy_edit_whose_screen_names_another_file_is_ambiguous(self):
         sess = self.make_session("agy", sid="agy-other-file")
         other = self.work / "src" / "other.fsh"
@@ -1103,13 +1171,16 @@ class DoubaoCardEvidenceTests(IntegrationCase):
         self.screen[sess.session_id] = self.CARD
         return sess
 
-    def pending_call(self, command="rm -rf build"):
-        return {"tool_name": "shell", "command": command, "call_id": "call-card-1",
+    def pending_call(self, command="rm -rf build", call_id="call-card-1", path="trajectory.jsonl"):
+        """`((trajectory key, call id), call)` as the watcher records an open call."""
+        call = {"tool_name": "shell", "command": command, "call_id": call_id,
                 "args": {"command": command}, "pending": True}
+        return (str(path), call_id), call
 
     async def test_a_card_with_a_pending_call_is_rich(self):
         sess = await self.card_session("doubao-card-rich")
-        sess._inflight_transcript_tool = self.pending_call()
+        pair, call = self.pending_call()
+        sess._doubao_open_calls[pair] = call
         inter = await self.hub.poll_tui_screen_interactions_once(sess)
         meta = inter["metadata"]
         self.assertFalse(meta["opaque_command"])
@@ -1122,7 +1193,8 @@ class DoubaoCardEvidenceTests(IntegrationCase):
 
     async def test_a_finished_call_never_decorates_the_card(self):
         sess = await self.card_session("doubao-card-stale")
-        sess._inflight_transcript_tool = {**self.pending_call(), "pending": False}
+        pair, call = self.pending_call()
+        sess._doubao_open_calls[pair] = {**call, "pending": False}
         sess._doubao_completed_calls.add("call-card-1")
         inter = await self.hub.poll_tui_screen_interactions_once(sess)
         self.assertTrue(inter["metadata"]["opaque_command"])
@@ -1133,3 +1205,27 @@ class DoubaoCardEvidenceTests(IntegrationCase):
         sess = await self.card_session("doubao-card-bare")
         inter = await self.hub.poll_tui_screen_interactions_once(sess)
         self.assertTrue(inter["metadata"]["opaque_command"])
+
+    async def test_two_open_calls_never_share_a_card(self):
+        # Doubao runs calls side by side: with two calls still open the record cannot say which one
+        # the card asks about, and the newest one would describe the card with another command.
+        sess = await self.card_session("doubao-card-twin")
+        for command, call_id in (("rm -rf build", "call-a"), ("echo ok", "call-b")):
+            pair, call = self.pending_call(command, call_id)
+            sess._doubao_open_calls[pair] = call
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertTrue(inter["metadata"]["opaque_command"])
+        self.assertIsNone(inter["metadata"].get("call_id"))
+        self.assertEqual(inter["metadata"]["command"], "")
+
+    async def test_the_one_open_call_survives_its_siblings_result(self):
+        sess = await self.card_session("doubao-card-one-left")
+        for command, call_id in (("rm -rf build", "call-a"), ("echo ok", "call-b")):
+            pair, call = self.pending_call(command, call_id)
+            sess._doubao_open_calls[pair] = call
+        sess._doubao_open_calls.pop((str("trajectory.jsonl"), "call-a"))
+        sess._doubao_completed_calls.add("call-a")
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertFalse(inter["metadata"]["opaque_command"])
+        self.assertEqual(inter["metadata"]["command"], "echo ok")
+        self.assertEqual(inter["metadata"]["call_id"], "call-b")

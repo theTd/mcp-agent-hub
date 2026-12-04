@@ -487,6 +487,10 @@ def _agy_workspace_write_gate(inter, cwd, extra_roots, forbidden):
     if not screen_path:
         # The prompt's own section never named a file: nothing ties this key to this record.
         return Gate("insufficient_evidence")
+    if meta.get("screen_path_truncated"):
+        # The screen spelled only the head of the record's path. A prefix proves which call asks,
+        # never which file this is: the v1 gate has nothing left to stand a press on.
+        return Gate("insufficient_evidence")
     if windows_path_key(screen_path) != windows_path_key(target):
         # The prompt shows one file and the record names another.
         return Gate("path_boundary")
@@ -1153,7 +1157,16 @@ def _record_evidence(subject, meta) -> str:
 
 
 def _file_evidence(subject, meta) -> str:
-    """A file prompt is E3 only when its native call and its own screen name the same file."""
+    """A file prompt is E3 only when its native call and its own screen name the same file.
+
+    A screen that could spell only the HEAD of its path (agy cuts a long path at its prompt box's
+    edge, `screen_path_truncated`) never proves the whole file: the head agreeing with a record's
+    path is a prefix fact, so the evidence stops at E2 and a model reviews the write - it can never
+    reach the deterministic auto lane on a prefix.
+    """
+    if meta.get("screen_path_truncated") is True:
+        return "E2" if (str(meta.get("call_id") or "").strip()
+                        and isinstance(meta.get("tool_input_json"), dict)) else "E1"
     if subject.evidence == "E3":
         return "E3"
     if str(meta.get("call_id") or "").strip() and isinstance(meta.get("tool_input_json"), dict):
@@ -1521,7 +1534,14 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
             return _gate("insufficient_evidence", "L1", "parent",
                          detail="the prompt's own section never named the file it edits",
                          evidence=evidence, **kwargs)
-        if target and windows_path_key(screen) != windows_path_key(target):
+        if meta.get("screen_path_truncated") is True:
+            # agy cut the path at its box's edge and the record names the file it belongs to: the
+            # head has to lead into that path. A head that leads somewhere else is another file.
+            if target and not windows_path_key(target).startswith(windows_path_key(screen)):
+                return _gate("path_boundary", "L0", "parent",
+                             detail="the prompt's path head leads outside the file the record names",
+                             risk_tags=("path_escape",), evidence=evidence, **kwargs)
+        elif target and windows_path_key(screen) != windows_path_key(target):
             return _gate("path_boundary", "L0", "parent",
                          detail="the prompt shows one file and the record names another",
                          risk_tags=("path_escape",), evidence=evidence, **kwargs)

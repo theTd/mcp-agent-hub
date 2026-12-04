@@ -2363,7 +2363,10 @@ def parse_omp_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
 OMP_BOX_CALL_WAIT_SEC = 1.0
 # How long an agy command prompt waits for its own transcript record: agy writes the tool call
 # before it draws the prompt, and the watcher reads the file every TRANSCRIPT_TAIL_INTERVAL_SEC.
-AGY_BOX_CALL_WAIT_SEC = 1.0
+# A file prompt waits a little longer: the record that owns its path is the only thing that can
+# prove WHICH file the question is about, so waiting one more interval is worth more than an
+# unbound prompt (a resumed session may also have to re-open its transcript first).
+AGY_BOX_CALL_WAIT_SEC = 2.0
 # omp's approval events (engine_policies/omp_approval_event_log.ts). omp writes the request just
 # before it draws the box, after the call is in its transcript: a request waits this long for the
 # box (its option rows) and for the call (the full command) before it is registered without them.
@@ -2484,6 +2487,23 @@ _AGY_HEADING_LABELS = frozenset({
 })
 # The diff stat agy appends to the file name on that row (`+2 -1`, `+12`, `-3`).
 _AGY_DIFF_STAT_RE = re.compile(r"^(.*?)\s+(?:\+\d+\s+-\d+|\+\d+|-\d+)$")
+# The stat anchor agy puts beside a path even when the row continues past it: a creation row reads
+# `D:/…/file.md  +1 1  +  # first line of the content`, so the file name ends where the DOUBLE space
+# before `+N` begins, not where the row ends. Two spaces are what tells this apart from prose that
+# merely contains a `+1`; the lookahead keeps `+12abc` from counting as a stat.
+_AGY_STAT_ANCHOR_RE = re.compile(r"\s{2,}\+\d+(?:\s+[-\u2013]\d+)?(?=\s|$)")
+# A row that labels the path it names (`Path:`, `File:`, `FilePath:`, `TargetFile:`, `Edit:`,
+# `Read:`, `Write:`, `Create:`, …), the value after the label being the path. agy spells a tool
+# argument `Path` and its prompt rows `Read:` / `Edit:` / `Create:`; all of them label one file.
+_AGY_LABEL_PATH_RE = re.compile(
+    r"^(?:path|file|file\s+path|filepath|target\s+file|targetfile|notebook\s+path|notebookpath|"
+    r"new\s+file|read\s+file|write\s+file|edit\s+file|create\s+file|delete\s+file|list\s+dir|"
+    r"read|write|edit|create|access|add|modify|delete|list)"
+    r"\s*[:：]\s*(.+)$",
+    re.I,
+)
+# The row that opens agy's framed prompt section; nothing above it belongs to this prompt.
+_AGY_FRAME_TOP_CHARS = "╭┌"
 # An absolute path a prompt can name: a drive path, a UNC path, or a rooted posix path. A `//`
 # prefix is a comment (`// light accumulation` in a shader), never a file, so it is not one.
 _AGY_ABSOLUTE_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\s\\]|/[^/\s])")
@@ -2553,23 +2573,81 @@ def _agy_strip_stat(text: str) -> str:
     return (match.group(1) if match else str(text or "")).strip()
 
 
+def _agy_row_path_candidates(row: Any) -> List[str]:
+    """The absolute paths one prompt row could name, most specific spelling first.
+
+    A row names its file in more than one shape and only the first one is the whole path: a
+    labelled row (`Path: E:/work/a.fsh`) names it after the label, a creation row puts the diff stat
+    and the first line of the content after TWO spaces (`D:/…/file.md  +1 1  +  # first line`), and
+    a row that wrapped on screen ends where a run of spaces begins. Every candidate is an absolute
+    path, so a row of prose, a diff body row and a heading never yield one.
+    """
+    line = str(row or "").strip().strip("│┃║").strip()
+    if not line or set(line) <= _AGY_SEPARATOR_CHARS or _is_agy_diff_row(line):
+        return []
+    out: List[str] = []
+
+    def add(value: str) -> None:
+        text = str(value or "").strip().strip("│┃║").strip().rstrip(",;")
+        if text and _AGY_ABSOLUTE_PATH_RE.match(text) and text not in out:
+            out.append(text)
+
+    label = _AGY_LABEL_PATH_RE.match(line)
+    if label:
+        add(_agy_strip_stat(label.group(1)))
+    anchor = _AGY_STAT_ANCHOR_RE.search(line)
+    if anchor:
+        add(line[:anchor.start()])
+    add(_agy_strip_stat(line))
+    parts = re.split(r"\s{2,}", line, maxsplit=1)
+    if len(parts) > 1:
+        add(parts[0])
+    add(line)
+    return out
+
+
 def _agy_path_row(text: str) -> str:
     """The path a subject row names, or "" for a heading, a diff body row or ordinary prose."""
     line = str(text or "").strip()
     if not line or line.casefold().rstrip(":") in _AGY_HEADING_LABELS:
         return ""
-    if _is_agy_diff_row(line):
-        # A diff body row (`- old line`, `+ new line`, `12 - old`, a hunk header): its leading
-        # marker or line number is never a drive letter, a path or a stat.
-        return ""
-    match = _AGY_FILE_ACTION_RE.match(line)
-    path = _agy_strip_stat((match.group(1) if match else line).strip())
-    if not path or not ("\\" in path or "/" in path or re.match(r"^[A-Za-z]:", path)):
-        return ""
-    return path
+    for candidate in _agy_row_path_candidates(line):
+        if _AGY_ABSOLUTE_PATH_RE.match(candidate):
+            return candidate
+    return ""
 
 
-_AGY_PROMPT_PATH_ROWS = 40
+def _agy_row_ends_a_path(path: str) -> bool:
+    """Whether a path candidate already ends a file name (so the next row cannot continue it)."""
+    name = re.split(r"[\\/]", str(path or "").rstrip("/\\"))[-1]
+    return bool(re.search(r"\.[A-Za-z0-9]{1,8}$", name))
+
+
+def _agy_wrapped_row_path(window: List[str], idx: int) -> str:
+    """The whole path when agy wrapped one across two rows, or "" when one row already ends it.
+
+    A long path is cut at the prompt box's edge and the rest is drawn on the next row as a bare
+    fragment with no space in it (`…/very/long/dir/str` + `ucture/file.md`). The join is only taken
+    when it *completes* the name with an extension: a row that already names a file is never
+    continued, so a diff body row below a real path can never be glued onto it.
+    """
+    head = _agy_path_row(window[idx])
+    if not head or _agy_row_ends_a_path(head):
+        return ""
+    for nxt_idx in range(idx + 1, min(len(window), idx + 3)):
+        fragment = window[nxt_idx]
+        if not fragment or set(fragment) <= _AGY_SEPARATOR_CHARS or _is_agy_diff_row(fragment):
+            continue
+        if re.search(r"\s", fragment) or _AGY_ABSOLUTE_PATH_RE.match(fragment):
+            return ""
+        joined = head + fragment
+        if _AGY_ABSOLUTE_PATH_RE.match(joined) and _agy_row_ends_a_path(joined):
+            return joined
+        return ""
+    return ""
+
+
+_AGY_PROMPT_PATH_ROWS = 200
 
 
 def agy_prompt_path(lines: List[str], head: int) -> str:
@@ -2578,11 +2656,22 @@ def agy_prompt_path(lines: List[str], head: int) -> str:
     `Accept this file edit?` shows the file's diff above the question: the `Pending edit` heading,
     then `E:/work/a.fsh  +2 -1`, then the hunk rows. A long diff pushes both out of the prompt's
     short subject block (and agy frames the section, so a rule row sits between them), so the path
-    is read from the whole section, nearest row first: the heading's next row, else an
-    `Edit:`/`Read:` action row, else a row that is an absolute path with diff stats.
+    is read from the whole framed section, nearest row first: a `Path:`/`Read:`/`Edit:` label row,
+    else the heading's next row, else any row that starts with an absolute path (its stat or the
+    content tail cut off), and a path agy wrapped onto the row below. The scan stops at the
+    section's own top border, so an older prompt's path in the scrollback is never read.
     """
-    window = [row.strip().strip("│┃║").strip()
-              for row in list(lines[max(0, head - _AGY_PROMPT_PATH_ROWS):head])]
+    keep: List[str] = []
+    for raw in reversed(list(lines[max(0, head - _AGY_PROMPT_PATH_ROWS):head])):
+        row = raw.strip().strip("│┃║").strip()
+        if any(ch in raw for ch in _AGY_FRAME_TOP_CHARS) and set(row) <= _AGY_SEPARATOR_CHARS:
+            break
+        if row and agy_prompt_kind(row) != "other":
+            # Another prompt's own question: it closes that prompt's section, and the rows above
+            # it belong to a question that is no longer on screen.
+            break
+        keep.append(row)
+    window = list(reversed(keep))
     best: Tuple[int, int, str] = (-1, -1, "")
     for idx, row in enumerate(window):
         if not row or set(row) <= _AGY_SEPARATOR_CHARS:
@@ -2597,15 +2686,22 @@ def agy_prompt_path(lines: List[str], head: int) -> str:
                     best = max(best, (nxt_idx, 3, candidate))
                 break
             continue
+        if _AGY_LABEL_PATH_RE.match(row):
+            candidate = _agy_path_row(row)
+            if _AGY_ABSOLUTE_PATH_RE.match(candidate):
+                best = max(best, (idx, 4, candidate))
+            continue
         action = _AGY_FILE_ACTION_RE.match(row)
         if action:
             candidate = _agy_strip_stat(action.group(1).strip())
             if _AGY_ABSOLUTE_PATH_RE.match(candidate):
                 best = max(best, (idx, 2, candidate))
             continue
-        stat = _AGY_DIFF_STAT_RE.match(row)
-        if stat and _AGY_ABSOLUTE_PATH_RE.match(stat.group(1).strip()):
-            best = max(best, (idx, 1, stat.group(1).strip()))
+        candidate = _agy_path_row(row)
+        if not _AGY_ABSOLUTE_PATH_RE.match(candidate):
+            continue
+        wrapped = _agy_wrapped_row_path(window, idx)
+        best = max(best, (idx, 1, wrapped or candidate))
     return best[2]
 
 
@@ -2659,11 +2755,20 @@ def _agy_subject_path(subject: str) -> str:
     diff body row (`12 - old line`, `@@ -1,4 +1,6 @@`, `--- a/x`) is also skipped: reading a
     code line as a path gives a key that no recorded call can ever match, which used to disable
     the "the one open file call is it" fallback for a prompt whose file name the diff pushed away.
+    A row whose file name is followed by its diff stat and its first content line yields the file
+    name itself (see `_agy_row_path_candidates`), never the stat or the content.
     """
     for raw in str(subject or "").splitlines():
         line = raw.strip().strip("│┃║").strip()
         if not line or set(line) <= _AGY_SEPARATOR_CHARS:
             continue
+        if line.casefold().rstrip(":") in _AGY_HEADING_LABELS or _is_agy_diff_row(line):
+            continue
+        for candidate in _agy_row_path_candidates(line):
+            text = re.sub(r"\s*\((?:lines?|L)\s*[^)]*\)$", "", candidate, flags=re.I).strip()
+            if _AGY_ABSOLUTE_PATH_RE.match(text):
+                return text
+        # A subject that names no path at all (an MCP `server/tool` pair) is returned as itself.
         action = _AGY_FILE_ACTION_RE.match(line)
         text = _agy_strip_stat((action.group(1) if action else line).strip())
         text = re.sub(r"\s*\((?:lines?|L)\s*[^)]*\)$", "", text, flags=re.I).strip()
@@ -2682,32 +2787,95 @@ def _agy_token_in(text: str, token: str) -> bool:
     return re.search(rf"(?<![0-9a-z_.\-/]){re.escape(token)}(?![0-9a-z_.\-])", text) is not None
 
 
-def _agy_file_tool_call(
-    subject: str, calls: List[Dict[str, Any]], path: str = ""
-) -> Optional[Dict[str, Any]]:
-    """The one open file call an `Allow access/creation …?` or `Accept this file edit` asks about.
+# The shortest screen spelling that may stand for the head of a record's path. A path cut at the
+# prompt box's edge keeps its head; a match that short could belong to too many files to be proof.
+AGY_FILE_BINDING_PREFIX_MIN = 12
 
-    `path` is the file the prompt itself named (see agy_prompt_path), when the caller read one;
-    the subject block is the fallback.
+
+def _agy_binding_path_candidates(path: str, subject: str, rows: Any) -> List[str]:
+    """Every absolute path spelling one prompt shows, most specific first.
+
+    The prompt's own path (`agy_prompt_path`) is the best reading; the section's rows are read
+    nearest-the-question first, so a wrapped row or a creation row still offers the file name when
+    the ranked reading missed it.
     """
-    files = [call for call in calls if _agy_simple_tool(call.get("tool_name")) in AGY_FILE_TOOLS]
+    candidates: List[str] = []
+
+    def add(value: Any) -> None:
+        text = str(value or "").strip()
+        if text and _AGY_ABSOLUTE_PATH_RE.match(text) and text not in candidates:
+            candidates.append(text)
+
+    add(path)
+    for row in reversed(list(rows or ())):
+        for value in _agy_row_path_candidates(row):
+            add(value)
+    add(_agy_subject_path(subject))
+    return candidates
+
+
+def agy_file_binding(
+    header: str, subject: str, calls: List[Dict[str, Any]], path: str = "", rows: Any = None
+) -> Dict[str, Any]:
+    """Which open agy file call one `Allow access/creation …?` or `Accept this file edit` asks about.
+
+    Returns `{"call", "path", "truncated", "source"}`. `path` is the spelling the screen shows, and
+    `truncated` says that spelling is only the HEAD of the record's path (agy draws a long path cut
+    at its box's edge), which must never be treated as proof of the whole file.
+
+    1) An exact path match binds the one call that owns that file (`source="exact"`); two calls on
+       the same file are ambiguous and bind nothing.
+    2) A truncated screen path binds the one call whose path it is a prefix of, and only when that
+       is exactly one call (`source="prefix"`, `truncated=True`). Two or more such calls stay
+       unbound: the record cannot say which one asks.
+    3) A prompt whose section names no path at all keeps the old fallback (a call whose path sits
+       inside the block, else the single open file call).
+    """
+    result: Dict[str, Any] = {"call": None, "path": str(path or "").strip(),
+                              "truncated": False, "source": ""}
+    files = [call for call in calls or []
+             if isinstance(call, dict) and _agy_simple_tool(call.get("tool_name")) in AGY_FILE_TOOLS]
     if not files:
-        return None
-    path_key = _agy_path_key(path) or _agy_path_key(_agy_subject_path(subject))
-    if path_key:
-        # A prompt that named a path asks about the one call that owns it, or about none this
-        # record knows: a single open call is NOT taken as the answer here.
-        fits = [call for call in files if _agy_path_key(_agy_call_path(call.get("args"))) == path_key]
-        return fits[0] if len(fits) == 1 else None
-    # A diff or a wrapped block never spells the path on one row: a call whose own path appears
-    # inside the block is the only one that can be asking.
-    block = _agy_path_key(subject)
-    inside = [call for call in files
-              if (call_path := _agy_path_key(_agy_call_path(call.get("args")))) and call_path in block]
-    if len(inside) == 1:
-        return inside[0]
-    # The prompt's subject could not be read at all: a single open file call is still unambiguous.
-    return files[0] if len(files) == 1 and not inside else None
+        return result
+    candidates = _agy_binding_path_candidates(path, subject, rows)
+    if not candidates:
+        # Nothing on screen names a path: a call whose own path appears inside the block is the
+        # only one that can be asking, and otherwise a single open file call is unambiguous.
+        block = _agy_path_key(subject)
+        inside = [call for call in files
+                  if (call_path := _agy_path_key(_agy_call_path(call.get("args"))))
+                  and call_path in block]
+        if len(inside) == 1:
+            return {**result, "call": inside[0], "source": "block"}
+        if len(files) == 1 and not inside:
+            return {**result, "call": files[0], "source": "single"}
+        return result
+    for candidate in candidates:
+        key = _agy_path_key(candidate)
+        if not key:
+            continue
+        exact = [call for call in files
+                 if _agy_path_key(_agy_call_path(call.get("args"))) == key]
+        if len(exact) == 1:
+            return {**result, "call": exact[0], "path": candidate, "truncated": False,
+                    "source": "exact"}
+        if len(exact) > 1:
+            return {**result, "path": candidate, "source": "ambiguous"}
+    # No exact fit: the prompt shows only the head of the file the record named.
+    ordered = sorted(candidates, key=lambda value: len(_agy_path_key(value)), reverse=True)
+    for candidate in ordered:
+        key = _agy_path_key(candidate)
+        if len(key) < AGY_FILE_BINDING_PREFIX_MIN:
+            continue
+        fits = [call for call in files
+                if (record := _agy_path_key(_agy_call_path(call.get("args"))))
+                and record.startswith(key)]
+        if len(fits) > 1:
+            return {**result, "path": candidate, "truncated": True, "source": "ambiguous"}
+        if len(fits) == 1:
+            return {**result, "call": fits[0], "path": candidate, "truncated": True,
+                    "source": "prefix"}
+    return {**result, "path": candidates[0], "source": "unmatched"}
 
 
 def _agy_mcp_tool_call(
@@ -2746,7 +2914,8 @@ def _agy_bypass_tool_call(calls: List[Dict[str, Any]]) -> Optional[Dict[str, Any
 
 
 def agy_transcript_tool_call(
-    header: str, screen_subject: str, calls: List[Dict[str, Any]], screen_path: str = ""
+    header: str, screen_subject: str, calls: List[Dict[str, Any]], screen_path: str = "",
+    rows: Any = None
 ) -> Optional[Dict[str, Any]]:
     """The open transcript call an agy file / MCP / sandbox-bypass prompt asks about, or None.
 
@@ -2755,7 +2924,8 @@ def agy_transcript_tool_call(
     so the record is better evidence — but only when exactly one open call fits: a prompt that
     could be either of two calls keeps the screen copy and stays with the parent. `screen_path`
     is the file the prompt itself named, read from the whole prompt section; it wins over the
-    subject block when the diff pushed the path out of it.
+    subject block when the diff pushed the path out of it. `rows` are that section's own rows, so
+    a file name AGY wrapped or cut can still be found.
     """
     head = str(header or "").strip()
     subject = str(screen_subject or "").strip()
@@ -2767,10 +2937,10 @@ def agy_transcript_tool_call(
     if head.startswith("Allow sandbox bypass"):
         return _agy_bypass_tool_call(open_calls)
     if head.startswith(("Allow access to", "Allow creation of", "Accept this file edit")):
-        return _agy_file_tool_call(subject, open_calls, screen_path)
+        return agy_file_binding(head, subject, open_calls, screen_path, rows).get("call")
     if head.startswith("Allow ") and head.endswith("?"):
         # A prompt worded differently still names a file or a tool; only a unique fit is used.
-        return (_agy_file_tool_call(subject, open_calls, screen_path)
+        return (agy_file_binding(head, subject, open_calls, screen_path, rows).get("call")
                 or _agy_mcp_tool_call(subject, open_calls))
     return None
 
@@ -2894,6 +3064,32 @@ def _agy_prompt_subject(lines: List[str]) -> List[str]:
     return rows
 
 
+def _agy_prompt_section_rows(lines: List[str]) -> List[str]:
+    """The rows of one agy prompt's own section, above its question, oldest row first.
+
+    The section ends at the row that separates it from the screen above - the prompt box's top
+    border, or a bare rule line - so an older prompt's file in the scrollback is never read. `Reason:`
+    is the prompt's own field (parsed separately) and is left out, exactly as in the subject block.
+    """
+    rows: List[str] = []
+    for raw in reversed(list(lines)):
+        row = raw.strip().strip("│┃║").strip()
+        if not row:
+            continue
+        if set(row) <= _AGY_SEPARATOR_CHARS:
+            # The box's bottom edge is not the section's start: its subject rows sit above it, and
+            # the frame's top edge closes the section. A bare rule row closes it either way.
+            if not rows and any(ch in raw for ch in "╰└"):
+                continue
+            break
+        if row.startswith("Reason:"):
+            continue
+        if len(rows) >= _AGY_PROMPT_PATH_ROWS:
+            break
+        rows.insert(0, row)
+    return rows
+
+
 _AGY_APPROVE_WORDS = frozenset({"yes", "allow", "approve", "run", "accept", "continue", "keep"})
 _AGY_DENY_WORDS = frozenset({"no", "deny", "reject", "cancel", "skip"})
 _AGY_DECISION_WORDS = _AGY_APPROVE_WORDS | _AGY_DENY_WORDS
@@ -3011,6 +3207,9 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         "options": opts,
         "prompt_kind": prompt_kind,
         "path": path,
+        # The section's own rows above the question (nearest last), so a caller can read a file
+        # name AGY wrapped onto the next row or cut at the box's edge after the ranked reading.
+        "subject_rows": _agy_prompt_section_rows(lines[:head]),
     }
 
 
@@ -3973,6 +4172,11 @@ class AgentSession:
         # doubao: call ids whose result row already arrived, so a card is never enriched from a
         # finished call that the trajectory merely still holds as its last tool call.
         self._doubao_completed_calls: Set[str] = set()
+        # doubao: every tool call still waiting for its result, by `(trajectory path, call id)`.
+        # Doubao runs calls side by side and may open a sub-agent's trajectory mid-turn, so a
+        # single "last call" cannot say which one a card asks about: a card is bound only when
+        # exactly one call is open (see `_doubao_pending_call`).
+        self._doubao_open_calls: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # omp runs tool calls side by side: every started call without a result yet, by call id.
         self._open_transcript_tools: Dict[str, Dict[str, Any]] = {}
         # Byte offset past the last turn end this session accounted for (the watcher or the
@@ -18272,6 +18476,38 @@ class HubSessionManager:
         if doubao_has_idle_composer(screen_text):
             self.doubao_service_gate.note_service_ready()
 
+    @staticmethod
+    def _doubao_conversation_dir(paths: List[Path]) -> Optional[Path]:
+        """The conversation directory above a trajectory (`<conversation>/agents/<id>/system/…`)."""
+        for path in paths or []:
+            parts = Path(path).parts
+            # `<conversation>/agents/<agent>/system/trajectory.jsonl`
+            if len(parts) >= 6 and parts[-1] == "trajectory.jsonl" and parts[-4] == "agents":
+                return Path(*parts[:-4])
+        return None
+
+    def _doubao_untracked_trajectories(self, directory: Path, known_keys: Set[str]) -> List[Path]:
+        """`agents/*/system/trajectory.jsonl` files under one conversation not read yet.
+
+        Doubao writes one trajectory per agent, including the sub-agents a turn spawns; a file that
+        did not exist at the last scan is new evidence, and a file already followed is left alone.
+        """
+        known = set(known_keys or ())
+        try:
+            found = sorted(directory.glob("agents/*/system/trajectory.jsonl"))
+        except OSError:
+            return []
+        fresh = []
+        for path in found:
+            try:
+                if not path.is_file():
+                    continue
+            except OSError:
+                continue
+            if self._transcript_key(path) not in known:
+                fresh.append(path)
+        return fresh
+
     async def _watch_doubao_session(self, session: AgentSession, root: Optional[Path] = None):
         """Follows one Doubao CLI conversation: `assignment.md` marker, trajectory, screen turn ends.
 
@@ -18349,36 +18585,55 @@ class HubSessionManager:
                 seen_turn_id = session.turn_id
                 turn_text = None
                 turn_evidence = False
-            if (not conversation_id or not transcript_paths) and (
-                now - scan_start < DOUBAO_DISCOVERY_WINDOW_SEC
-            ) and (now - last_discovery >= self._transcript_scan_interval(now - scan_start)):
+            if (now - scan_start < DOUBAO_DISCOVERY_WINDOW_SEC) and (
+                now - last_discovery >= self._transcript_scan_interval(now - scan_start)
+            ):
                 last_discovery = now
-                found = await asyncio.to_thread(
-                    find_doubao_session_by_marker,
-                    session.session_id,
-                    created_at=self._session_spawn_anchor(session),
-                    data_root=data_root,
-                )
-                if not found:
-                    scr_id = session.read_screen(max_lines=40).text
-                    screen_id = parse_doubao_exit_resume_id(scr_id) or parse_doubao_status_session_id(scr_id)
-                    if screen_id:
-                        found = (screen_id, [])
-                if found:
-                    conversation_id, found_paths = found
-                    transcript_paths = [Path(p) for p in found_paths]
-                    # Merge, never replace: `export_rows`/`cwd` recorded earlier must survive.
-                    ref = dict(session.conversation_ref) if isinstance(session.conversation_ref, dict) else {}
-                    ref["session_id"] = conversation_id
-                    ref.setdefault("cwd", session.cwd)
-                    session.conversation_ref = ref
-                    for path in transcript_paths:
-                        offsets.setdefault(self._transcript_key(path), 0)
-                    if transcript_paths:
-                        await self._claim_transcript(session, transcript_paths[0])
-                        session.conversation_ref["transcript_path"] = str(transcript_paths[0])
-                        session.transcript_path = transcript_paths[0]
-                    await self.persist_session(session)
+                if not conversation_id or not transcript_paths:
+                    found = await asyncio.to_thread(
+                        find_doubao_session_by_marker,
+                        session.session_id,
+                        created_at=self._session_spawn_anchor(session),
+                        data_root=data_root,
+                    )
+                    if not found:
+                        scr_id = session.read_screen(max_lines=40).text
+                        screen_id = parse_doubao_exit_resume_id(scr_id) or parse_doubao_status_session_id(scr_id)
+                        if screen_id:
+                            found = (screen_id, [])
+                    if found:
+                        conversation_id, found_paths = found
+                        transcript_paths = [Path(p) for p in found_paths]
+                        # Merge, never replace: `export_rows`/`cwd` recorded earlier must survive.
+                        ref = dict(session.conversation_ref) if isinstance(session.conversation_ref, dict) else {}
+                        ref["session_id"] = conversation_id
+                        ref.setdefault("cwd", session.cwd)
+                        session.conversation_ref = ref
+                        for path in transcript_paths:
+                            offsets.setdefault(self._transcript_key(path), 0)
+                        if transcript_paths:
+                            await self._claim_transcript(session, transcript_paths[0])
+                            session.conversation_ref["transcript_path"] = str(transcript_paths[0])
+                            session.transcript_path = transcript_paths[0]
+                        await self.persist_session(session)
+                # A sub-agent may open its own `agents/<id>/system/trajectory.jsonl` mid-turn. The
+                # conversation directory is known by then, so a file that appeared since the last
+                # scan is added and read from its own start; the files already followed keep their
+                # offsets and are never read again from 0.
+                directory = self._doubao_conversation_dir(transcript_paths)
+                if directory is not None:
+                    for path in await asyncio.to_thread(
+                        self._doubao_untracked_trajectories, directory, set(offsets)
+                    ):
+                        transcript_paths.append(path)
+                        offsets[self._transcript_key(path)] = 0
+                        await self._claim_transcript(session, path)
+                        if isinstance(session.conversation_ref, dict):
+                            known = list(session.conversation_ref.get("trajectory_paths") or [])
+                            if str(path) not in known:
+                                known.append(str(path))
+                            session.conversation_ref["trajectory_paths"] = known
+                        await self.persist_session(session)
 
             try:
                 for path in list(transcript_paths):
@@ -18407,6 +18662,12 @@ class HubSessionManager:
                                 # last call (and its result) must never enrich a new card.
                                 session._inflight_transcript_tool = None
                                 session._doubao_completed_calls = set()
+                                # This trajectory's calls belong to the turn that just ended; a
+                                # sibling agent's own file keeps its own pending calls.
+                                for open_key in [
+                                    pair for pair in session._doubao_open_calls if pair[0] == key
+                                ]:
+                                    session._doubao_open_calls.pop(open_key, None)
                             elif kind == "assistant_text":
                                 turn_text = str(event.get("text") or "").strip() or turn_text
                                 turn_evidence = True
@@ -18424,7 +18685,7 @@ class HubSessionManager:
                                     session.session_id, "doubao_trajectory", [event.get("text")]
                                 )
                             elif kind == "tool_call":
-                                session._inflight_transcript_tool = {
+                                call = {
                                     "tool_name": str(event.get("name") or "tool"),
                                     "command": json.dumps(event.get("arguments"), ensure_ascii=False)
                                     if isinstance(event.get("arguments"), (dict, list))
@@ -18435,6 +18696,10 @@ class HubSessionManager:
                                     # the card on screen (see `_doubao_pending_call`).
                                     "pending": True,
                                 }
+                                session._inflight_transcript_tool = call
+                                open_call_id = str(call.get("call_id") or "").strip()
+                                if open_call_id:
+                                    session._doubao_open_calls[(key, open_call_id)] = call
                                 await self.record_telemetry(
                                     session.session_id,
                                     {
@@ -18449,6 +18714,12 @@ class HubSessionManager:
                                 result_id = str(event.get("call_id") or "").strip()
                                 if result_id:
                                     session._doubao_completed_calls.add(result_id)
+                                    # This call is finished, whatever trajectory it was opened in.
+                                    for open_key in [
+                                        pair for pair in session._doubao_open_calls
+                                        if pair[1] == result_id
+                                    ]:
+                                        session._doubao_open_calls.pop(open_key, None)
                                 held = getattr(session, "_inflight_transcript_tool", None)
                                 if isinstance(held, dict) and (
                                     not result_id or result_id == str(held.get("call_id") or "")
@@ -18456,6 +18727,9 @@ class HubSessionManager:
                                     # Its result arrived: this call is finished, whatever the
                                     # trajectory still keeps as its last tool call.
                                     held["pending"] = False
+                                    session._inflight_transcript_tool = (
+                                        next(reversed(session._doubao_open_calls.values()), None)
+                                    )
                                 await self.record_telemetry(
                                     session.session_id,
                                     {
@@ -18578,6 +18852,7 @@ class HubSessionManager:
             ended = await self._end_or_hold_engine_error(session, "doubao", info)
             if ended:
                 session._inflight_transcript_tool = None
+                session._doubao_open_calls.clear()
             return ended
 
         answer = str(turn_text or "").strip()
@@ -18620,6 +18895,8 @@ class HubSessionManager:
                 session.conversation_ref["export_rows"] = session._doubao_export_rows
                 await self.persist_session(session)
         session._inflight_transcript_tool = None
+        # The turn is over: no call of it is waiting for anything, so no card may reuse one.
+        session._doubao_open_calls.clear()
         session.set_final_response(answer, source)
         await self.record_worker_event(
             session.session_id,
@@ -21282,6 +21559,9 @@ class HubSessionManager:
         if not screen_path and prompt_kind in AGY_FILE_PROMPT_KINDS:
             candidate = _agy_subject_path(screen_cmd)
             screen_path = candidate if _AGY_ABSOLUTE_PATH_RE.match(candidate) else ""
+        # The prompt's own section rows, so a file AGY wrapped onto the next row or cut at the
+        # box's edge is still readable when the ranked reading above missed it.
+        subject_rows = [str(row) for row in parsed.get("subject_rows") or [] if str(row or "").strip()]
 
         def open_calls() -> List[Dict[str, Any]]:
             calls = [c for c in (getattr(session, "_agy_response_tools", None) or [])
@@ -21293,27 +21573,38 @@ class HubSessionManager:
             return calls
 
         def resolve(calls: List[Dict[str, Any]]):
-            """(full command, its call) for a command prompt, (None, its call) for any other."""
+            """(full command, its call, its file binding) for one prompt.
+
+            A command prompt's call is the one whose command is the prompt's full text; every other
+            prompt is a file / MCP / bypass question, and a file one also says how well its path is
+            known (the screen may spell only the head of the record's path).
+            """
             if is_command_prompt:
                 full = agy_transcript_command(screen_cmd, calls)
                 matched = next(
                     (c for c in calls if str(c.get("command") or "").strip() == full), None
                 ) if full is not None else None
-                return full, matched
-            return None, agy_transcript_tool_call(header, screen_cmd, calls, screen_path)
+                return full, matched, None
+            if prompt_kind in AGY_FILE_PROMPT_KINDS:
+                bind = agy_file_binding(header, screen_cmd, calls, screen_path, subject_rows)
+                return None, bind.get("call"), bind
+            return None, agy_transcript_tool_call(
+                header, screen_cmd, calls, screen_path, subject_rows
+            ), None
 
         calls = open_calls()
-        full_cmd, matched = resolve(calls)
+        full_cmd, matched, bind = resolve(calls)
         # The screen poll can read the prompt before the transcript tail has appended its call (the
         # two run on their own schedules), so an unmatched prompt waits briefly for the record.
         # A session with no transcript to wait for returns at once: there is nothing to wait for.
         if matched is None and (session.transcript_path is not None
+                                or getattr(session, "conversation_ref", None)
                                 or screen_command_clipped(screen_cmd)):
             deadline = time.monotonic() + AGY_BOX_CALL_WAIT_SEC
             while time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
                 calls = open_calls()
-                full_cmd, matched = resolve(calls)
+                full_cmd, matched, bind = resolve(calls)
                 if matched is not None:
                     break
         tool_name = str((matched or {}).get("tool_name") or "").strip()
@@ -21343,11 +21634,20 @@ class HubSessionManager:
             command_source = "transcript" if matched is not None else "screen"
             truncated = screen_command_clipped(screen_cmd) if matched is None else False
         tool_summary = str(_agy_arg(args, "toolSummary") or "").strip()[:240]
+        # What the screen could spell about the file, and how sure that spelling is: a path cut at
+        # the box's edge is only the head of the record's path, and the reviewer must never take
+        # such a head for proof of the whole file (see approval_review_policy).
+        binding = bind or {}
+        screen_path_source = str(binding.get("source") or ("screen" if screen_path else "empty"))
+        screen_path_truncated = bool(binding.get("truncated"))
+        shown_path = str(binding.get("path") or screen_path or "").strip()
+        if shown_path:
+            screen_path = shown_path
         # The recorded call owns the path; a prompt whose call is not in the record yet keeps the
         # path it named itself, so the parent sees which file the question is about.
         target_path = _agy_call_path(args) if simple_tool in AGY_FILE_TOOLS else ""
         if not target_path and prompt_kind in AGY_FILE_PROMPT_KINDS:
-            target_path = screen_path
+            target_path = "" if screen_path_truncated else screen_path
         if not command and not is_command_prompt and not is_bypass and target_path:
             # A file prompt whose subject block could not be read: the file it names is the subject.
             command = target_path
@@ -21414,6 +21714,17 @@ class HubSessionManager:
                 "tool_input_json": (matched or {}).get("args"),
                 "approval_prompt_kind": prompt_kind,
                 "screen_path": screen_path or None,
+                "screen_path_truncated": True if screen_path_truncated else None,
+                "screen_path_source": screen_path_source,
+                # Which spellings the prompt showed and which one bound its record, for the console
+                # and the audit: the call object itself is not persisted, only what proved it.
+                "bind": {
+                    "source": screen_path_source,
+                    "truncated": screen_path_truncated,
+                    "path": screen_path or "",
+                    "call_id": str((matched or {}).get("call_id") or ""),
+                    "rows": len(subject_rows),
+                },
                 "review_screen_command": screen_cmd,
                 "review_screen_header": header,
             },
@@ -21919,14 +22230,20 @@ class HubSessionManager:
         """The one Doubao tool call that is still in flight, or None when that cannot be proved.
 
         A card that names no command may be answered from the turn's trajectory - but only while
-        the recorded call has no result row yet. The trajectory keeps its last tool call after its
-        result arrives, so binding a card to that call would hand the reviewer the PREVIOUS, already
-        finished command (a `Remove-Item -Recurse` that already ran would describe a card asking
-        about something else). Any doubt yields None and the card stays opaque for the parent.
+        EXACTLY ONE recorded call is still open, in whatever trajectory it was opened (the main
+        agent's file and a sub-agent's own file are followed together). Zero open calls means the
+        card is not (or no longer) traceable; two or more mean the record cannot say which one the
+        card asks about, and picking the newest would describe a card with another call's command
+        (a `Remove-Item -Recurse` running beside a harmless write). Both yield None, and the card
+        stays opaque for the parent. A call whose result row arrived is never reused.
         """
-        call = getattr(session, "_inflight_transcript_tool", None)
-        if not isinstance(call, dict) or not call:
+        open_calls = [
+            call for call in (getattr(session, "_doubao_open_calls", None) or {}).values()
+            if isinstance(call, dict) and call
+        ]
+        if len(open_calls) != 1:
             return None
+        call = open_calls[0]
         if call.get("pending") is False:
             return None
         call_id = str(call.get("call_id") or "").strip()

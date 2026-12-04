@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import time
@@ -27,6 +28,21 @@ class HubApprovalReviewHost:
         self.parsers = parsers
         self.clipped = clipped
         self.key_guards = key_guards
+        # Why a prompt match was refused, per request id (`no_match:path`, …), so a key that was
+        # held back says what changed instead of only "screen_changed". Reviews of several
+        # sessions run side by side, so a reason is never shared between them.
+        self._agy_prompt_mismatch: dict = {}
+
+    def _note_prompt_mismatch(self, inter, why: str) -> None:
+        """Record why the re-read prompt did not match the one this request was made from."""
+        request_id = str(inter.get("request_id") or "")
+        self._agy_prompt_mismatch[request_id] = why
+        while len(self._agy_prompt_mismatch) > 64:
+            self._agy_prompt_mismatch.pop(next(iter(self._agy_prompt_mismatch)))
+
+    def _prompt_mismatch(self, inter) -> str:
+        """The last recorded mismatch for this request, or "" when there was none."""
+        return self._agy_prompt_mismatch.get(str(inter.get("request_id") or ""), "")
 
     def review_owned_interaction(self, snapshot):
         session = self.hub.sessions.get(snapshot.session_id)
@@ -415,6 +431,11 @@ class HubApprovalReviewHost:
                 return parsed, "1"
         return None
 
+    @staticmethod
+    def _collapse(value):
+        """A prompt line with every run of whitespace removed (agy folds and indents its rows)."""
+        return re.sub(r"\s+", "", str(value or ""))
+
     def _agy_file_prompt(self, session, inter, parsed):
         """`(parsed, key)` while the screen still shows the same agy file prompt, else None.
 
@@ -422,31 +443,59 @@ class HubApprovalReviewHost:
         that path must still be on screen: the header, the rows recorded as its subject, the options
         (the digit that approves is read from them), and the file itself - the prompt's own section
         still names it (compared through `windows_path_key`, so `E:/x` and `E:\\x` are one path),
-        and the transcript call is still the one that owns it.
+        and the transcript call is still the one that owns it. A section the parser could not fill
+        (`command` empty, agy's framed block) compares nothing about its text: the header, the
+        options and the bound call already identify it. A path the screen could only spell as a
+        HEAD (`screen_path_truncated`) must still lead into the file the record names, and the
+        bound call proves the rest.
         """
         meta = inter["metadata"]
         header = str(parsed.get("header") or "")
         command = str(parsed.get("command") or "").strip()
+        recorded = str(meta.get("review_screen_command") or "").strip()
         if (header != meta.get("review_screen_header")
                 or not header.startswith(("Accept this file edit", "Allow creation of"))
                 or parsed.get("options") != meta.get("agy_options")
-                or command != str(meta.get("review_screen_command") or "").strip()
-                or self.clipped(command)
-                or windows_path_key(parsed.get("path")) != windows_path_key(
-                    meta.get("screen_path") or meta.get("target_path"))):
+                or self.clipped(command)):
+            self._note_prompt_mismatch(inter, "no_match:header")
+            return None
+        if command and recorded and command != recorded:
+            self._note_prompt_mismatch(inter, "no_match:command")
+            return None
+        wanted = windows_path_key(meta.get("screen_path") or meta.get("target_path"))
+        shown = windows_path_key(parsed.get("path"))
+        if not shown or not wanted:
+            self._note_prompt_mismatch(inter, "no_match:path")
+            return None
+        if meta.get("screen_path_truncated") is True:
+            if not wanted.startswith(shown):
+                self._note_prompt_mismatch(inter, "no_match:path")
+                return None
+        elif shown != wanted:
+            self._note_prompt_mismatch(inter, "no_match:path")
             return None
         calls = [call for call in (session._agy_response_tools or [session._inflight_transcript_tool])
                  if isinstance(call, dict)]
         call_id = str(meta.get("call_id") or "")
         call = next((call for call in calls if str(call.get("call_id") or "") == call_id), None)
         if not call or call.get("args") != meta.get("tool_input_json"):
+            self._note_prompt_mismatch(inter, "no_match:call")
             return None
         keys = [opt["key"] for opt in parsed.get("options") or []
                 if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
-        return (parsed, keys[0]) if len(keys) == 1 else None
+        if not keys or len(keys) > 1:
+            self._note_prompt_mismatch(inter, "no_match:options")
+            return None
+        return parsed, keys[0]
 
     def _agy_mcp_prompt(self, session, inter, parsed):
-        """`(parsed, key)` for agy's MCP prompt: the same server and tool, still on screen."""
+        """`(parsed, key)` for agy's MCP prompt: the same server and tool, still on screen.
+
+        agy frames the prompt's subject block, so the parser can leave `command` empty; the server
+        and tool are then proved by the header, the option rows and the bound call (whose recorded
+        arguments name exactly that `server/tool`), never by text the parser could not read. When
+        the parser did read the block, the pair has to appear in it, whitespace-folded.
+        """
         meta = inter["metadata"]
         header = str(parsed.get("header") or "")
         server = str(meta.get("mcp_server") or "").strip()
@@ -456,24 +505,33 @@ class HubApprovalReviewHost:
                 or header != str(meta.get("review_screen_header") or "")
                 or not header.startswith(("Allow calling this tool", "Allow this MCP",
                                           "Run this tool"))):
+            self._note_prompt_mismatch(inter, "no_match:header")
             return None
         if (str(args.get("ServerName") or args.get("server") or "").strip() != server
                 or str(args.get("ToolName") or args.get("tool") or "").strip() != tool):
+            self._note_prompt_mismatch(inter, "no_match:arguments")
             return None
-        shown = f"{parsed.get('command') or ''} {parsed.get('header') or ''}"
-        if server not in shown or tool not in shown:
+        shown = self._collapse(f"{parsed.get('command') or ''}{parsed.get('header') or ''}")
+        if str(parsed.get("command") or "").strip() and (
+                self._collapse(server) not in shown or self._collapse(tool) not in shown):
+            self._note_prompt_mismatch(inter, "no_match:subject")
             return None
         calls = [call for call in (session._agy_response_tools or [session._inflight_transcript_tool])
                  if isinstance(call, dict)]
         call = next((call for call in calls
                      if str(call.get("call_id") or "") == str(meta.get("call_id") or "")), None)
         if not call or call.get("args") != meta.get("tool_input_json"):
+            self._note_prompt_mismatch(inter, "no_match:call")
             return None
         if parsed.get("options") != meta.get("agy_options"):
+            self._note_prompt_mismatch(inter, "no_match:options")
             return None
         keys = [opt["key"] for opt in parsed.get("options") or []
                 if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
-        return (parsed, keys[0]) if len(keys) == 1 else None
+        if not keys or len(keys) > 1:
+            self._note_prompt_mismatch(inter, "no_match:options")
+            return None
+        return parsed, keys[0]
 
     def _omp_eval_prompt(self, session, inter, parsed):
         """`(parsed, key)` for omp's eval box, bound by call id and tool rather than by code text.
@@ -507,6 +565,7 @@ class HubApprovalReviewHost:
 
     def _matching_prompt(self, session, inter):
         parsed = self._screen(session)
+        self._agy_prompt_mismatch.pop(str(inter.get("request_id") or ""), None)
         if not parsed:
             return None
         if session.engine in ("claude", "codex", "kimi"):
@@ -604,52 +663,53 @@ class HubApprovalReviewHost:
         return True
 
     async def review_approve_once(self, snapshot, review_id, recheck):
+        """`(the state written to the review row)`, or `"blocked:<why>"` when no key may go out."""
         target = self.review_target(snapshot)
         if not target:
-            return "blocked"
+            return "blocked:stale"
         session, inter = target
         delay = self.key_guards.get(session.engine, 0) - (time.time() - inter["created_at"])
         if delay > 0:
             await asyncio.sleep(delay)
         if not await recheck():
-            return "blocked"
+            return "blocked:recheck"
         match = self._matching_prompt(session, inter)
         if not match:
-            return "blocked"
+            return "blocked:" + (self._prompt_mismatch(inter) or "no_match")
         if session.engine in ("claude", "codex", "kimi") and match != inter["metadata"].get("review_live_prompt"):
-            return "blocked"
+            return "blocked:no_match:live_prompt"
         parsed, key = match
         if session.engine == "doubao":
             target_index = key
             current = parsed.get("selected_index")
             if type(current) is not int or not 1 <= current <= len(parsed["option_actions"]):
-                return "blocked"
+                return "blocked:no_match:cursor"
             # Navigation can yield to a human answer. Recheck identity and ownership after
             # every arrow, then claim and press Enter in the same event-loop step.
             while current != target_index:
                 step = 1 if target_index > current else -1
                 if not session.write_input("\x1b[B" if step == 1 else "\x1b[A"):
-                    return "blocked"
+                    return "blocked:cursor_move"
                 match = None
                 for _ in range(9):
                     await asyncio.sleep(0.05)
                     if not self.review_target(snapshot):
-                        return "blocked"
+                        return "blocked:stale"
                     match = self._matching_prompt(session, inter)
                     if not match or match[1] != target_index or match[0].get("selected_index") == current + step:
                         break
                 if not match or match[1] != target_index or match[0].get("selected_index") != current + step:
-                    return "blocked"
+                    return "blocked:cursor_move"
                 current += step
             if not await recheck():
-                return "blocked"
+                return "blocked:recheck"
             match = self._matching_prompt(session, inter)
             if not match:
-                return "blocked"
+                return "blocked:" + (self._prompt_mismatch(inter) or "no_match")
             parsed, live_index = match
             if (live_index != target_index or parsed.get("selected_index") != target_index
                     or parsed["option_actions"][target_index - 1] != "approve_once"):
-                return "blocked"
+                return "blocked:no_match:cursor"
             key = "\r"
 
         meta = inter["metadata"]

@@ -2465,6 +2465,84 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.keys, [])
         self.assertEqual(second.keys, [])
 
+    def sub_trajectory(self, main: Path) -> Path:
+        """A sub-agent's own trajectory beside the main one: `<conv>/agents/a2/system/…`."""
+        path = main.parent.parent.parent.parent / "agents" / "a2" / "system" / "trajectory.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    async def test_a_sub_agents_trajectory_is_followed_from_its_own_start_mid_turn(self):
+        # Doubao writes one trajectory per agent. A sub-agent's file appears after the turn starts;
+        # the conversation directory is known, so it is picked up and read from its own start while
+        # the file already followed keeps its offset (it is never replayed from the top).
+        sess = self.session("-sub-agent-file")
+        main = self.conversation(sess, "902")
+        sess.resume_attach = True
+        sess.conversation_ref = {"session_id": "902", "cwd": str(self.root),
+                                 "transcript_path": str(main)}
+        self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+        self.fake.set_screen(sess.session_id, BUSY_SCREEN)
+        self.append(
+            main,
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "main-1", "type": "function",
+                             "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]},
+        )
+        sub = self.sub_trajectory(main)
+        self.append(
+            sub,
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "sub-1", "type": "function",
+                             "function": {"name": "write_file",
+                                          "arguments": "{\"path\":\"notes.md\"}"}}]},
+        )
+        await self.until(lambda: len(sess._doubao_open_calls) == 2)
+        # Two calls in flight, in two files: the record cannot say which one a card asks about.
+        self.assertEqual({pair[0] for pair in sess._doubao_open_calls},
+                         {self.hub._transcript_key(main), self.hub._transcript_key(sub)})
+        self.assertIsNone(self.hub._doubao_pending_call(sess))
+        # Each call row was read exactly once: the main file was not replayed from its top.
+        self.assertEqual(sess.step_count, 2)
+        self.append(main, {"role": "tool", "tool_call_id": "main-1", "content": "a.txt"})
+        await self.until(lambda: len(sess._doubao_open_calls) == 1)
+        self.assertEqual([pair[1] for pair in sess._doubao_open_calls], ["sub-1"])
+        self.assertEqual(self.hub._doubao_pending_call(sess)["call_id"], "sub-1")
+
+    async def test_a_new_turn_clears_only_its_own_files_claims(self):
+        sess = self.session("-new-turn")
+        main = self.conversation(sess, "903")
+        sess.resume_attach = True
+        sess.conversation_ref = {"session_id": "903", "cwd": str(self.root),
+                                 "transcript_path": str(main)}
+        self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+        self.fake.set_screen(sess.session_id, BUSY_SCREEN)
+        self.append(self.sub_trajectory(main), {"role": "assistant", "content": "",
+                                                "tool_calls": [{"id": "sub-1", "type": "function",
+                                                                "function": {
+                                                                    "name": "write_file",
+                                                                    "arguments": "{\"path\":\"notes.md\"}"}}]})
+        self.append(main, {"role": "assistant", "content": "",
+                           "tool_calls": [{"id": "main-1", "type": "function",
+                                           "function": {"name": "bash",
+                                                        "arguments": "{\"command\":\"ls\"}"}}]})
+        await self.until(lambda: len(sess._doubao_open_calls) == 2)
+        # A new user turn in the main file ends that file's calls; the sub-agent's is untouched.
+        self.append(main, {"role": "user", "content": "继续"})
+        await self.until(lambda: len(sess._doubao_open_calls) == 1)
+        self.assertEqual([pair[1] for pair in sess._doubao_open_calls], ["sub-1"])
+
+    async def test_a_finished_call_is_never_the_pending_one(self):
+        sess = self.session("-finished-call")
+        sess._doubao_open_calls[("m", "call-1")] = {
+            "tool_name": "bash", "command": "rm -rf build", "call_id": "call-1",
+            "args": {"command": "rm -rf build"},
+        }
+        self.assertEqual(self.hub._doubao_pending_call(sess)["call_id"], "call-1")
+        sess._doubao_completed_calls.add("call-1")
+        self.assertIsNone(self.hub._doubao_pending_call(sess))
+        sess._doubao_open_calls.clear()
+        self.assertIsNone(self.hub._doubao_pending_call(sess))
+
 
 if __name__ == "__main__":
     unittest.main()
