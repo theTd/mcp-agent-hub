@@ -20,6 +20,7 @@ from session_manager import (
     HubSessionManager,
     agy_calls_after_generic,
     agy_calls_and_pending_after_generic,
+    agy_file_binding,
     agy_transcript_command,
     agy_transcript_tool_call,
     command_starts_with_prefix,
@@ -401,6 +402,134 @@ class AgyPromptParseTests(unittest.TestCase):
         parsed = parse_agy_approval_prompt(screen)
         self.assertEqual(parsed["header"], "Delete the build directory?")
         self.assertEqual([o["action"] for o in parsed["options"]], ["approve_once", "deny"])
+
+
+class AgyCreationRowPathTests(unittest.TestCase):
+    """agy's creation rows, labelled rows and framed sections: which file the prompt names.
+
+    agy draws a creation row as the bare path followed by its diff stat and the first line of the
+    content (`D:/…/file.md  +1 1  +  # first line`), and it frames the prompt's section, so the
+    file name has to be read off the row itself rather than off the bounded subject block.
+    """
+
+    CREATE_OPTIONS = (
+        "1. Yes, create this file",
+        "2. Yes, and always allow creating files in this conversation",
+        "3. No, deny",
+    )
+
+    def parsed_path(self, section, *, framed=False):
+        if framed:
+            rows = ["╭" + "─" * 70 + "╮",
+                    *[f"│ {row}" for row in section],
+                    "╰" + "─" * 70 + "╯"]
+        else:
+            rows = list(section)
+        screen = "\n".join((*rows, "Reason: outside workspace",
+                            "Allow creation of this file?", *self.CREATE_OPTIONS,
+                            "esc to cancel"))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["prompt_kind"], "file_create")
+        return parsed["path"]
+
+    def test_a_creation_row_keeps_the_file_and_drops_its_stat_and_content(self):
+        # `+1 1  +  # first line` is the stat, the added-line count and the content's first row.
+        for row in ("D:/work/notes/new.md  +1 1  +  # first line",
+                    "D:/work/notes/new.md  +1",
+                    "D:/work/notes/new.md  +1 -0"):
+            with self.subTest(row=row):
+                self.assertEqual(self.parsed_path([row]), "D:/work/notes/new.md")
+
+    def test_a_creation_row_inside_the_frame_is_read_the_same_way(self):
+        self.assertEqual(
+            self.parsed_path(["D:/work/notes/new.md  +1 1  +  # first line"], framed=True),
+            "D:/work/notes/new.md",
+        )
+
+    def test_a_labelled_row_names_the_file_after_its_label(self):
+        for row in ("Path: D:/work/settings/config.json",
+                    "TargetFile: D:/work/settings/config.json",
+                    "File: D:/work/settings/config.json",
+                    "Create: D:/work/settings/config.json"):
+            with self.subTest(row=row):
+                self.assertEqual(self.parsed_path([row]), "D:/work/settings/config.json")
+
+    def test_a_path_above_a_long_framed_diff_is_still_read(self):
+        # A diff longer than the old 40-row window: the frame's own top border bounds the scan, and
+        # the file name at the head of the section is still found.
+        section = ["Pending creation", "D:/work/notes/long.md  +60 0",
+                   *[f"  {index} +  line {index} of the new file" for index in range(1, 61)]]
+        self.assertEqual(self.parsed_path(section, framed=True), "D:/work/notes/long.md")
+
+    def test_a_path_in_an_older_prompt_above_the_frame_is_never_read(self):
+        # The section starts at its own top border: the previous prompt's file is scrollback.
+        screen = "\n".join((
+            "Pending creation",
+            "D:/work/notes/closed.md  +1",
+            "Allow creation of this file?",
+            "1. Yes, create this file", "2. No, deny",
+            "╭" + "─" * 70 + "╮",
+            "│ D:/work/notes/new.md  +1 1",
+            "╰" + "─" * 70 + "╯",
+            "Reason: outside workspace",
+            "Allow creation of this file?", *self.CREATE_OPTIONS, "esc to cancel",
+        ))
+        parsed = parse_agy_approval_prompt(screen)
+        self.assertEqual(parsed["prompt_kind"], "file_create")
+        self.assertEqual(parsed["path"], "D:/work/notes/new.md")
+
+
+class AgyFileBindingTests(unittest.TestCase):
+    """Which open call a file prompt asks about, and how much the screen's own path proves."""
+
+    @staticmethod
+    def call(path, tool="default_api:write_file", call_id=""):
+        return {"tool_name": tool, "command": path, "args": {"Path": path}, "call_id": call_id}
+
+    HEAD = "D:/work/deeply/nested/tree/s"
+    DEEP = "D:/work/deeply/nested/tree/src/cvt_light.fsh"
+
+    def test_a_truncated_screen_path_binds_the_one_record_it_leads_into(self):
+        deep = self.call(self.DEEP, call_id="c1")
+        other = self.call("D:/work/other.md", call_id="c2")
+        bind = agy_file_binding("Allow creation of this file?", "", [deep, other], self.HEAD)
+        self.assertIs(bind["call"], deep)
+        self.assertTrue(bind["truncated"])
+        self.assertEqual(bind["source"], "prefix")
+        self.assertEqual(bind["path"], self.HEAD)
+
+    def test_two_records_under_the_same_head_stay_unbound(self):
+        first = self.call("D:/work/deeply/nested/tree/src/a.fsh", call_id="c1")
+        second = self.call("D:/work/deeply/nested/tree/src/b.fsh", call_id="c2")
+        bind = agy_file_binding("Allow creation of this file?", "", [first, second], self.HEAD)
+        self.assertIsNone(bind["call"])
+        self.assertTrue(bind["truncated"])
+        self.assertEqual(bind["source"], "ambiguous")
+
+    def test_an_exact_path_is_not_reported_as_truncated(self):
+        exact = self.call(self.DEEP, call_id="c1")
+        bind = agy_file_binding("Allow creation of this file?", "", [exact], self.DEEP.upper())
+        self.assertIs(bind["call"], exact)
+        self.assertFalse(bind["truncated"])
+        self.assertEqual(bind["source"], "exact")
+
+    def test_a_head_that_leads_nowhere_binds_nothing(self):
+        deep = self.call(self.DEEP, call_id="c1")
+        bind = agy_file_binding("Allow creation of this file?", "", [deep], "E:/work/deeply/nested/tree")
+        self.assertIsNone(bind["call"])
+        self.assertEqual(bind["source"], "unmatched")
+
+    def test_a_row_that_names_the_file_exactly_binds_the_record(self):
+        # The wrapped/creation row spellings are read off the prompt's own section.
+        deep = self.call(self.DEEP, call_id="c1")
+        bind = agy_file_binding(
+            "Allow creation of this file?", "", [deep], "",
+            rows=[f"{self.DEEP}  +1 1  +  # first line", "Pending creation"],
+        )
+        self.assertIs(deep, bind["call"])
+        self.assertFalse(bind["truncated"])
+        self.assertEqual(bind["path"], self.DEEP)
 
 
 class AgyTranscriptMatchTests(unittest.TestCase):

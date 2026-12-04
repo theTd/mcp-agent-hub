@@ -566,8 +566,13 @@ class ApprovalReviewCoordinator:
         if not await recheck():
             return Verdict("escalate", "stale")
         state = await self.host.review_approve_once(snapshot, row["review_id"], recheck)
-        if state == "blocked":
-            return Verdict("escalate", "screen_changed")
+        if state == "blocked" or str(state).startswith("blocked:"):
+            # The key was held back: which part of the prompt no longer matched is the fact the
+            # parent needs (and the audit keeps), so `screen_changed` is never left bare.
+            why = str(state).split(":", 1)[1].strip() if ":" in str(state) else "no_match"
+            row["gate_detail"] = f"screen_changed: {why}"[:1000]
+            return Verdict("escalate", "screen_changed",
+                           summary=f"按批准键前重新核对失败（{why}），未发送按键")
         self._finalizing.add(asyncio.current_task())
         row.update(state="approved", executed_state=state)
         instance.digest.append((row["review_id"], True))
