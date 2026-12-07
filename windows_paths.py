@@ -89,7 +89,7 @@ def path_key(value):
     """One canonical key for a path: the realpath, separator-folded, case-folded on Windows.
 
     Two spellings of one file compare equal here even when the operating system resolves them
-    through different trees: a junction (`C:\\Users\\cui\\.gemini\\…` ↔ `E:\\.gemini\\…`) resolves
+    through different trees: a junction (`C:\\Users\\<user>\\.gemini\\…` ↔ `E:\\.gemini\\…`) resolves
     to the same target, so `realpath` folds it into one key. `windows_path_key` stays the lexical
     key (it never touches the disk); this one is the canonical key, and the price is that it can
     touch the disk.
