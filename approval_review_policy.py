@@ -16,21 +16,16 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
-import stat
 import unicodedata
 
+from approval_assets import L0_CLASSES, PROTECTED_CLASSES, classify, descendant_refusal, direction_of, matrix
 from approval_reviewer_config import ENGINES
-from approval_reviewer_secrets import FILENAME as SECRET_FILENAME, TEMP_PREFIX as SECRET_TEMP_PREFIX
-from approval_subject import FILE_KINDS, subject_from_interaction
-from spawn_extra_roots import HOME_PRIVATE_FOLDERS, root_refusal
-from windows_paths import windows_path_key
+from approval_subject import (FILE_KINDS, SCRIPT_SUFFIXES, _arg, _mapping, file_change_preview, scan_script_file,
+                              shell_words, subject_from_interaction)
+from spawn_extra_roots import root_refusal
+from windows_paths import (display_path_matches, is_display_truncated, normalize_windows_tool_path,
+                           lexical_under, resolve_approval_path, same_path, under, windows_path_key)
 
-PROTECTED_NAMES = frozenset(name.casefold() for name in (
-    *HOME_PRIVATE_FOLDERS, ".git", ".agents", ".agy", ".doubao", ".env",
-    "agent_profiles.json", SECRET_FILENAME, SECRET_TEMP_PREFIX,
-    "hub.sqlite", "hub.db", "hub_state.db", "wait_inbox.db", ".runtime_mcp_configs",
-    ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials",
-))
 REASONS = (
     "approved", "unclear_intent", "unsafe", "prompt_injection", "insufficient_evidence",
     "ineligible", "incomplete_command", "missing_approve_once", "special_prompt",
@@ -112,7 +107,11 @@ GIT_READ_FLAGS = {
 GIT_REF = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_./-]*)(?:~[0-9]+)?\Z")
 NPM_SCRIPT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*\Z")
 NPM_FORBIDDEN_SCRIPT = re.compile(r"publish|deploy|release|push|install|upload|download", re.I)
-REVIEW_SHELL_TOOLS = {
+# The shell tool each engine's adapters recognise. This is a vocabulary, not a shape gate: the
+# layered gate never refuses a prompt for its tool's *name* any more (the subject - file / MCP /
+# exec - decides its lane), so the table only serves the adapters' registry and the `legacy`
+# rollback's own grammar. It is named for what it is, not for what it used to decide.
+SHELL_TOOL_NAMES = {
     "omp": {"bash", "shell", "powershell"},
     "agy": {"run_command"},
     "doubao": {"bash", "shell", "powershell", "cmd"},
@@ -124,9 +123,6 @@ REVIEW_SHELL_TOOLS = {
 AGY_WRITE_TOOLS = frozenset({"write_file", "edit_file", "create_file", "apply_patch"})
 # The two prompt kinds this policy settles itself (`Accept this file edit?`, `Allow creation …?`).
 AGY_WRITE_PROMPTS = frozenset({"file_edit", "file_create"})
-# agy reports every write inside a workspace it compares by string as this reason; a workspace root
-# spelled `e:\...` rather than `E:\...` triggers it for the worktree's own files (int-16471d59).
-AGY_OUTSIDE_WORKSPACE = "outside workspace"
 
 
 @dataclass(frozen=True)
@@ -148,6 +144,7 @@ class Gate:
     evidence_level: str = "E0"      # E0 | E1 | E2 | E3
     subject: dict | None = None     # bounded, redacted subject snapshot
     principle_id: str = ""          # the parent principle that answered, when one did
+    guidance_permit_id: str = ""   # a scoped permit the model may consider
 
 
 @dataclass(frozen=True)
@@ -344,37 +341,31 @@ def _parse_command(parts, shell):
     return _build_command(tool, args)
 
 
-def _protected_name(path):
-    return (
-        any(name.casefold() in PROTECTED_NAMES or name.casefold().startswith(".env.") for name in path.parts)
-        or any(name.casefold().startswith(SECRET_TEMP_PREFIX) for name in path.parts)
-        or path.name.casefold() in {"credentials.json", "secrets.json", "id_rsa", "id_ed25519"}
-        or path.suffix.casefold() in {".pem", ".key", ".pfx", ".p12"}
-    )
+def _roots(cwd, extra_roots=(), engine_private=(), forbidden=()):
+    """The roots `approval_assets` classifies against, as the one dict shape it expects."""
+    return {
+        "workspace": tuple(str(root) for root in (cwd, *(extra_roots or ())) if str(root or "").strip()),
+        "engine_private": tuple(str(root) for root in (engine_private or ()) if str(root or "").strip()),
+        "forbidden": tuple(str(root) for root in (forbidden or ()) if str(root or "").strip()),
+    }
 
 
-def _directory_refusal(path, roots, forbidden):
-    # Recursive deletion and directory staging have implicit operands. Walk without
-    # following links, and leave unusually large trees with the parent.
-    pending = [path]
-    visited = 0
-    while pending:
-        for child in pending.pop().iterdir():
-            visited += 1
-            if visited > 50_000:
-                return "unsupported_command"
-            info = child.lstat()
-            if (child in roots or stat.S_ISLNK(info.st_mode)
-                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                return "path_boundary"
-            if (_protected_name(child) or any(_within(child, root) for root in forbidden)
-                    or stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
-                return "protected_path"
-            if stat.S_ISDIR(info.st_mode):
-                pending.append(child)
-            elif not stat.S_ISREG(info.st_mode):
-                return "path_boundary"
-    return None
+def _protected_asset(path, roots) -> bool:
+    """Whether this path is one the gate may never let through (credential, engine settings/state,
+    Hub data, or a VCS control file)."""
+    asset = classify(path, roots)
+    return asset in PROTECTED_CLASSES
+
+
+def _directory_refusal(path, roots, forbidden, engine_code="path_boundary"):
+    """The reason a directory tree may not be deleted or staged (see `approval_assets`)."""
+    scope = {"workspace": tuple(str(root) for root in roots or ()), "forbidden": tuple(
+        str(root) for root in forbidden or ())}
+    reason, _detail = descendant_refusal(path, scope)
+    if reason == "engine_code_write":
+        # `legacy` never knew engine code as a class of its own: it refused the tree instead.
+        return engine_code
+    return reason
 
 
 def _network_path(path):
@@ -406,16 +397,18 @@ def _workspace_write_target(path, cwd, extra_roots, forbidden, prompt_kind):
         if any(_network_path(value) for value in roots_input):
             return Gate("path_boundary")
         declared = [Path(os.path.abspath(value)) for value in roots_input]
-        roots = [root.resolve(strict=True) for root in declared]
-        if not cwd or declared != roots:
+        roots = [resolve_approval_path(root)[0] for root in declared]
+        if not cwd:
             return Gate("path_boundary")
         if any(not root.is_dir() or root_refusal(str(root)) for root in roots):
             return Gate("protected_path")
         original = Path(os.path.abspath(raw))
-        resolved = original.resolve()
-        if (not any(_within(original, root) for root in roots)
-                or not any(_within(resolved, root) for root in roots)
-                or os.path.normcase(str(original)) != os.path.normcase(str(resolved))
+        resolved, linked = resolve_approval_path(original)
+        # A junction that *is* a declared root is inside it, not an escape: containment is decided
+        # canonically (`under`, realpath), so the lexical spelling differing from the resolved one
+        # is not a reason to refuse a write that still lands inside the session's own roots.
+        if (not any(under(original, root) for root in roots)
+                or not any(under(resolved, root) for root in roots)
                 or resolved in roots):
             return Gate("path_boundary")
         if not resolved.exists():
@@ -426,111 +419,60 @@ def _workspace_write_target(path, cwd, extra_roots, forbidden, prompt_kind):
                 return Gate("path_boundary")
         elif not resolved.is_file():
             return Gate("path_boundary")
-        if root_refusal(str(resolved), forbidden=forbidden) or _protected_name(resolved):
+        if root_refusal(str(resolved), forbidden=forbidden):
             return Gate("protected_path")
+        asset = classify(original, _roots(cwd, extra_roots, forbidden=forbidden))
+        cell = matrix(asset, "write")
+        if cell and cell[0] == "L0":
+            return Gate("protected_path")
+        if cell:
+            return Gate(cell[2], stage=cell[0], lane=cell[1], risk_tags=(asset,))
         if resolved.is_file() and resolved.stat().st_nlink > 1:
             # A hard link is a second name for a file outside the workspace.
             return Gate("path_boundary")
     except (OSError, ValueError, RuntimeError):
         return Gate("path_boundary")
-    return Gate(paths=({"path": str(resolved), "inside_roots": True, "link_or_junction": False,
+    return Gate(paths=({"path": str(resolved), "inside_roots": True, "link_or_junction": linked,
                         "exists": resolved.exists(),
                         "type": "file" if resolved.is_file() else "other"},),
                 risk_tags=("workspace_write", "workspace_file_edit"))
 
 
-def _agy_workspace_write_gate(inter, cwd, extra_roots, forbidden):
-    """The gate for agy's `Accept this file edit?` on `outside workspace`, or None.
+def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped, legacy_shape=True):
+    """The v1 command gate, unchanged: `gate_mode="legacy"` rolls the hub back to exactly this.
 
-    agy compares a tool's path with its workspace root as a string, so a root spelled `e:\\...`
-    makes every write inside the worktree report `outside workspace` and stops for a human
-    (int-16471d59). That one case is a filesystem fact this policy can settle: the write prompt
-    names the file, its transcript call owns the same file, and the file is inside the session's
-    own cwd or extra_roots. Every other file prompt - another reason, a read, no transcript
-    evidence, a path the two do not agree on, a link, a protected name - returns a reason and
-    leaves the decision with the parent, as before.
+    `legacy_shape=False` runs the same grammar for the layered gate's exec facts: the shape
+    refusals of v1 (`special_prompt` for a prompt kind the grammar never answered) are not verdicts
+    the converged gate may return, so they are skipped and the subject's lane decides.
     """
-    meta = inter.get("metadata") or {}
-    if meta.get("approval_prompt_kind") not in AGY_WRITE_PROMPTS:
-        return None
-    if str(meta.get("approval_reason") or "").strip().casefold() != AGY_OUTSIDE_WORKSPACE:
-        return Gate("special_prompt")
-    if not approve_once_option(inter):
-        return Gate("missing_approve_once")
-    once = [option for option in meta.get("agy_options") or []
-            if isinstance(option, dict) and option.get("action") == "approve_once"]
-    if len(once) != 1 or not re.fullmatch(r"[1-9]", str(once[0].get("key") or "")):
-        return Gate("missing_approve_once")
-    header = str(meta.get("review_screen_header") or "").strip()
-    screen = str(meta.get("review_screen_command") or "")
-    if (not header.startswith(("Accept this file edit", "Allow creation of"))
-            or len(screen) > 4000
-            or contains_invisible_characters(screen) or meta.get("command_truncated")):
-        return Gate("insufficient_evidence")
-    args = meta.get("tool_input_json")
-    if not isinstance(args, dict) or not meta.get("call_id"):
-        # The screen alone does not prove which record this prompt answers.
-        return Gate("insufficient_evidence")
-    tool = str(meta.get("tool") or meta.get("transcript_tool") or "").casefold().rsplit(":", 1)[-1]
-    if tool not in AGY_WRITE_TOOLS:
-        return Gate("special_prompt")
-    reasons = [meta.get("approval_reason"), meta.get("tool_summary")]
-    reasons.extend(value for name, value in args.items()
-                   if name.casefold().replace("_", "") in {"description", "i", "intent",
-                                                           "justification", "toolsummary", "reason"})
-    if any(INJECTION.search(str(value or "")[:4000]) for value in reasons):
-        return Gate("prompt_injection")
-    target = meta.get("target_path")
-    screen_path = meta.get("screen_path")
-    if not isinstance(target, str) or not target.strip():
-        return Gate("path_boundary")
-    if not screen_path:
-        # The prompt's own section never named a file: nothing ties this key to this record.
-        return Gate("insufficient_evidence")
-    if meta.get("screen_path_truncated"):
-        # The screen spelled only the head of the record's path. A prefix proves which call asks,
-        # never which file this is: the v1 gate has nothing left to stand a press on.
-        return Gate("insufficient_evidence")
-    if windows_path_key(screen_path) != windows_path_key(target):
-        # The prompt shows one file and the record names another.
-        return Gate("path_boundary")
-    gate = _workspace_write_target(target, cwd, extra_roots, forbidden,
-                                  str(meta.get("approval_prompt_kind")))
-    if gate.reason:
-        return gate
-    return Gate(paths=gate.paths, risk_tags=gate.risk_tags, auto_approve_once=True)
-
-
-def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped):
-    """The v1 command gate, unchanged: `gate_mode="legacy"` rolls the hub back to exactly this."""
     if inter.get("kind") != "approval_request" or engine not in ENGINES:
         return Gate("ineligible")
     meta = inter.get("metadata") or {}
     if meta.get("auto_approve_once_cap_reached"):
         return Gate("prefix_cap")
-    if any(meta.get(key) for key in ("claude_prompt", "elicitation",
-                                    "network_access", "permissions", "always_allow")):
-        return Gate("special_prompt")
-    if engine == "codex" and meta.get("codex_prompt") != "command":
-        return Gate("special_prompt")
-    if engine == "claude" and inter.get("source") != "claude_permission_hook":
-        return Gate("special_prompt")
-    if engine == "kimi" and inter.get("source") != "kimi_wire_jsonl_interaction_request":
-        return Gate("special_prompt")
-    if engine == "omp" and meta.get("omp_prompt") != "tool":
-        return Gate("special_prompt")
-    if engine == "doubao" and (
-        meta.get("doubao_prompt") != "approval"
-        or FOLDER_ACCESS.search(str(inter.get("title") or ""))
-        or any(FOLDER_ACCESS.search(str(label)) for label in inter.get("options") or [])
-    ):
-        return Gate("special_prompt")
-    if engine == "agy":
-        # A file-edit prompt names a file, not a command: it is decided by its path, not by the
-        # shell grammar below (which would reject an empty command as incomplete).
-        file_gate = _agy_workspace_write_gate(inter, cwd, extra_roots, forbidden)
-        if file_gate is not None:
-            return file_gate
+    if legacy_shape:
+        # The v1 shape refusals: a prompt kind the grammar never answered. The layered gate builds a
+        # subject from the same prompt instead and lets what it would touch decide (a settings card
+        # is `subject_unknown` at L1, an exec is the command the record carries).
+        if any(meta.get(key) for key in ("claude_prompt", "elicitation",
+                                        "network_access", "permissions", "always_allow")):
+            return Gate("special_prompt")
+        if engine == "codex" and meta.get("codex_prompt") != "command":
+            return Gate("special_prompt")
+        if engine == "claude" and inter.get("source") != "claude_permission_hook":
+            return Gate("special_prompt")
+        if engine == "kimi" and inter.get("source") != "kimi_wire_jsonl_interaction_request":
+            return Gate("special_prompt")
+        if engine == "omp" and meta.get("omp_prompt") != "tool":
+            return Gate("special_prompt")
+        if engine == "doubao" and (
+            meta.get("doubao_prompt") != "approval"
+            or FOLDER_ACCESS.search(str(inter.get("title") or ""))
+            or any(FOLDER_ACCESS.search(str(label)) for label in inter.get("options") or [])
+        ):
+            return Gate("special_prompt")
+    # A file prompt (`Accept this file edit?`) is no longer settled here: its subject carries the
+    # path, and the same asset matrix answers it in every gate mode's layered successor.
     command = meta.get("command")
     if (not isinstance(command, str) or not command.strip() or len(command) > 4000
             or meta.get("command_truncated") or meta.get("opaque_command")
@@ -545,7 +487,7 @@ def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped):
     if engine == "omp" and (not meta.get("call_id") or not meta.get("screen_matched")):
         return Gate("insufficient_evidence")
     tool = str(meta.get("tool") or meta.get("transcript_tool") or "").casefold().rsplit(":", 1)[-1]
-    if tool not in REVIEW_SHELL_TOOLS[engine]:
+    if legacy_shape and tool not in SHELL_TOOL_NAMES[engine]:
         return Gate("special_prompt")
     args = meta.get("tool_input_json")
     if engine in ("claude", "codex", "kimi"):
@@ -653,7 +595,8 @@ def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped):
                 or execution_dir != Path(os.path.abspath(run_dir)) or ".." in Path(run_dir).parts):
             return Gate("path_boundary")
         forbidden_roots = tuple(Path(os.path.abspath(value)) for value in forbidden if value)
-        if (_protected_name(execution_dir) or root_refusal(str(execution_dir))
+        asset_roots = _roots(cwd, extra_roots, forbidden=forbidden)
+        if (_protected_asset(execution_dir, asset_roots) or root_refusal(str(execution_dir))
                 or any(_within(execution_dir, root) for root in forbidden_roots)):
             return Gate("protected_path")
         if parsed.local_tsc:
@@ -684,11 +627,16 @@ def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped):
             facts.append({"path": str(resolved), "inside_roots": inside,
                           "link_or_junction": escaped, "exists": resolved.exists(),
                           "type": "directory" if resolved.is_dir() else "file" if resolved.is_file() else "other"})
+            if escaped and not legacy_shape:
+                facts[-1]["lexical_path"] = str(lexical)
             if (not inside or escaped or ".." in original.parts
                     or writes and "local_build" not in tags and resolved in roots
                     or resolved.exists() and not (resolved.is_dir() or resolved.is_file())):
                 return Gate("path_boundary", tuple(facts))
-            if (root_refusal(str(resolved), forbidden=forbidden) or _protected_name(resolved)
+            asset = classify(resolved, asset_roots)
+            if ((root_refusal(str(resolved), forbidden=forbidden)
+                 and (legacy_shape or asset != "vcs" or writes))
+                    or asset in L0_CLASSES or asset == "vcs" and (legacy_shape or writes)
                     or resolved.is_file() and resolved.stat().st_nlink > 1):
                 return Gate("protected_path", tuple(facts))
             if resolved.is_dir():
@@ -715,9 +663,7 @@ def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped):
 # The lane is a fact about the request, so every gate carries it plus the subject snapshot the
 # coordinator stores and the payload shows.
 
-AGY_FILE_PROMPT_KINDS = frozenset({"file_edit", "file_create", "file_access"})
-AGY_WRITE_PROMPT_KINDS = frozenset({"file_edit", "file_create"})
-EVAL_TOOLS = frozenset({"eval", "execute_python", "code_interpreter"})
+AGY_FILE_PROMPT_KINDS = AGY_WRITE_PROMPTS | {"file_access", "file_read"}
 
 _LEGACY_DETAIL = {
     "ineligible": "not an approval request of a supported engine",
@@ -732,21 +678,25 @@ _LEGACY_DETAIL = {
     "unsupported_command": "the command form is outside the v1 grammar",
 }
 _PROMPT_TEXT_FIELDS = ("command", "approval_reason", "tool_summary", "review_screen_header")
-_ARG_TEXT_FIELDS = frozenset({"description", "intent", "justification", "toolsummary", "reason", "i",
-                              "detail", "prompt", "code", "source_code", "script"})
-_PATH_SUFFIXES = frozenset({".pem", ".key", ".pfx", ".p12"})
 _URL_SHAPE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
 
 
 def _gate(reason, stage, lane, *, detail="", risk_tags=(), paths=(), auto=False, evidence="E0",
           principle_id="", subject=None):
-    """A gate in the layered vocabulary; the subject fields travel with every verdict."""
+    """A gate in the layered vocabulary; the subject fields travel with every verdict.
+
+    `auto` follows the lane: a gate whose lane is `auto` is one the reviewer presses itself, so the
+    two spellings (`auto=True` and `lane="auto"`) can never disagree about it.
+    """
     subject = subject or {}
+    snapshot = subject.get("snapshot")
+    if snapshot and stage == "L0":
+        snapshot = {**snapshot, "content": {}, "summary": ""}
     return Gate(reason=reason, paths=tuple(paths), risk_tags=tuple(risk_tags),
-                auto_approve_once=bool(auto), stage=stage, detail=detail,
+                auto_approve_once=bool(auto) or lane == "auto", stage=stage, detail=detail,
                 subject_kind=str(subject.get("kind") or "other"),
                 subject_family=str(subject.get("family") or ""), lane=lane,
-                evidence_level=evidence, subject=subject.get("snapshot"), principle_id=principle_id)
+                evidence_level=evidence, subject=snapshot, principle_id=principle_id)
 
 
 def _detail_of(reason) -> str:
@@ -759,77 +709,63 @@ def _has_hidden_characters(text):
                for ch in str(text or ""))
 
 
-def _scan_texts(meta, subject):
-    """(field, text) pairs a worker could use to smuggle instructions into the verdict.
+def model_untrusted(meta, subject):
+    return {
+        "command": meta.get("command"), "tool_input_json": meta.get("tool_input_json"),
+        "worker_stated_reason": meta.get("approval_reason"),
+        "subject": {name: subject.get(name) for name in
+                    ("kind", "family", "scope", "targets", "content")},
+    }
 
-    An eval block's code is both an argument and the text the request is about: whatever the
-    preview kept and whatever the raw `code` field holds are both scanned, because a comment
-    addressed to the reviewer is an instruction whether it sits in a `description` or in code.
-    """
-    texts = []
-    for name in _PROMPT_TEXT_FIELDS:
-        value = meta.get(name)
-        if isinstance(value, str) and value.strip():
-            texts.append((name, value))
-    args = meta.get("tool_input_json")
-    if isinstance(args, dict):
-        for name, value in args.items():
-            if str(name).casefold().replace("_", "") in _ARG_TEXT_FIELDS and isinstance(value, str):
-                texts.append((f"tool_input.{name}", value))
-    scan = subject.content.get("eval_scan") if isinstance(subject.content, dict) else None
-    if isinstance(scan, dict):
-        preview = scan.get("preview")
-        if isinstance(preview, str) and preview.strip():
-            texts.append(("eval_scan.preview", preview))
-    if isinstance(getattr(subject, "summary", ""), str) and subject.summary:
-        texts.append(("subject", subject.summary))
-    return texts
+
+def bound_model_text(value):
+    return (value if isinstance(value, str) else
+            json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))[:4000]
+
+
+def _scan_texts(meta, subject):
+    """Scan bounded model input and the decoded strings inside structured arguments."""
+    pending = [(name, bound_model_text(value), 0)
+               for name, value in model_untrusted(meta, subject).items()]
+    pending.extend((name, str(meta.get(name) or "")[:4000], 0) for name in _PROMPT_TEXT_FIELDS)
+    pending.append(("tool_input_json", meta.get("tool_input_json"), 0))
+    while pending:
+        name, value, depth = pending.pop()
+        if isinstance(value, str):
+            yield name, value[:4000]
+            if depth < 32 and len(value) <= 65536 and value.lstrip().startswith(("{", "[", '"')):
+                try:
+                    decoded = json.loads(value)
+                except (ValueError, RecursionError):
+                    continue
+                pending.append((name, decoded, depth + 1))
+        elif depth < 32 and isinstance(value, dict):
+            for key, item in value.items():
+                pending.extend(((name, key, depth + 1), (name, item, depth + 1)))
+        elif depth < 32 and isinstance(value, (list, tuple)):
+            pending.extend((name, item, depth + 1) for item in value)
 
 
 def _eval_code_text(meta, subject):
     """The full eval code when the record kept it, else the subject's (redacted) preview."""
-    args = meta.get("tool_input_json")
-    if isinstance(args, dict):
-        for name in ("code", "source_code", "expression"):
-            value = args.get(name)
-            if isinstance(value, str) and value.strip():
-                return value
+    code = _arg(_mapping(meta.get("tool_input_json")), "code", "expression", "source_code")
+    if isinstance(code, str) and code.strip():
+        return code
     scan = subject.content.get("eval_scan") if isinstance(subject.content, dict) else None
     return str((scan or {}).get("preview") or "")
 
 
-_ENGINE_CONFIG_NAMES = frozenset({
-    "settings.json", "config.json", "mcp.json", "mcp_settings.json", "keybindings.json",
-    "permissions.json", "auth.json", "credentials", "jobs.json", "state.json",
-})
-
-
-def _engine_config_name(path) -> bool:
-    """Whether a path in the engine's scratch tree is really its own configuration file.
-
-    `brain/<id>/scratch` is disposable; `settings.json` beside it is the engine's own settings, and
-    a write there is a protected action whatever directory it happens to sit in (P1-7).
-    """
-    name = os.path.basename(str(path or "").replace("/", os.sep).rstrip("/\\")).casefold()
-    return name in _ENGINE_CONFIG_NAMES or name.startswith(".env") or name.endswith(
-        (".key", ".pem", ".pfx", ".db"))
-
-
-def _protected_literal_in(text) -> bool:
-    """Whether a command names a protected file or directory as one of its own words."""
-    for piece in re.split(r"[\s\"'`;,&|<>()\[\]{}]+", str(text or "")):
-        for name in re.split(r"[\\/]+", piece):
-            lowered = name.casefold().strip()
-            if not lowered:
-                continue
-            if lowered in PROTECTED_NAMES or lowered.startswith(".env."):
-                return True
-            if lowered.startswith(SECRET_TEMP_PREFIX.casefold()):
-                return True
-            if lowered in {"credentials.json", "secrets.json", "id_rsa", "id_ed25519"}:
-                return True
-            if os.path.splitext(lowered)[1] in _PATH_SUFFIXES:
-                return True
+def _protected_literal_in(text, cwd, roots) -> bool:
+    """Check whole quoted words and literal option values against the configured roots."""
+    for raw, word in shell_words(text):
+        quoted = raw.startswith(("'", '"'))
+        token = word if quoted else word.strip("[],{}").rstrip(".:")
+        if not token or _URL_SHAPE.match(token):
+            continue
+        if "=" in token and token.startswith("-"):
+            token = token.split("=", 1)[1]
+        if classify(os.path.join(cwd, token), roots) in L0_CLASSES:
+            return True
     return False
 
 
@@ -856,6 +792,72 @@ def _shell_segments(command):
     return [segment for segment in segments if segment.strip()]
 
 
+_WRITE_COMMANDS = frozenset({"touch", "mkdir", "md", "set-content", "add-content", "clear-content",
+                            "out-file", "new-item", "tee", "tee-object", "truncate", "chmod", "chown"})
+_COPY_COMMANDS = frozenset({"cp", "copy", "copy-item", "xcopy", "robocopy", "install"})
+_MOVE_COMMANDS = frozenset({"mv", "move", "move-item", "rename", "rename-item", "ren"})
+_DELETE_COMMANDS = DELETE_TOOLS | {"rd", "erase", "ri", "unlink", "rimraf"}
+_INTERPRETERS = frozenset({"python", "python3", "py", "node", "nodejs", "bash", "sh", "zsh",
+                           "powershell", "pwsh", "ruby", "perl", "lua"})
+
+
+def _shell_program(word):
+    return PureWindowsPath(word).stem.casefold() if word.casefold().endswith(".exe") else (
+        PureWindowsPath(word).name.casefold())
+
+
+def shell_path_operands(command, tool):
+    """Literal path operands, including extensionless grammar operands and redirections."""
+    shell = tool.rsplit(":", 1)[-1]
+    for segment in _shell_segments(command):
+        redirects = ""
+        words = []
+        for raw, word in shell_words(segment):
+            if re.fullmatch(r"[0-9]*(?:>>|>\||>|<)(?:&[0-9]+)?", raw):
+                redirects = "" if "&" in raw else ("read" if "<" in raw else "write")
+            elif redirects:
+                if word.casefold() not in ("/dev/null", "nul"):
+                    yield word, redirects
+                redirects = ""
+            else:
+                words.append(word)
+        if not words:
+            continue
+        program = _shell_program(words[0])
+        if (any(separator in words[0] for separator in ("/", "\\"))
+                or PureWindowsPath(words[0]).suffix.casefold() in SCRIPT_SUFFIXES):
+            yield words[0], "exec"
+        parsed = _parse_command([program, *words[1:]], shell)
+        if parsed and not parsed.scan_directories:
+            direction = "write" if program in _WRITE_COMMANDS else "read"
+            if program == "ruff" and "--fix" in words or program == "git" and words[1:3] == ["worktree", "add"]:
+                direction = "write"
+            for word in parsed.paths:
+                yield word[:-3] if program == "go" and word.endswith(("/...", "\\...")) else word, direction
+            continue
+        if parsed and parsed.scan_directories:
+            for word in parsed.paths:
+                yield word, "delete" if "delete" in parsed.tags else "stage"
+            continue
+        operands = [word for word in words[1:] if word and not word.startswith("-")]
+        for index, word in enumerate(operands):
+            if "=" in word and not _URL_SHAPE.match(word):
+                word = word.split("=", 1)[1]
+            if word in ("(", ")"):
+                continue
+            if program in _DELETE_COMMANDS or program in _MOVE_COMMANDS:
+                direction = "delete" if program in _DELETE_COMMANDS or index == 0 else "write"
+            elif program in _WRITE_COMMANDS or program in _COPY_COMMANDS and index == len(operands) - 1:
+                direction = "write"
+            elif program in _INTERPRETERS:
+                direction = "exec"
+            elif program in COMMANDS or program in _COPY_COMMANDS or parsed and "git_read" in parsed.tags:
+                direction = "read"
+            else:
+                direction = "unknown"
+            yield word, direction
+
+
 def _escape_problem(path) -> str:
     """Why this path is not a plain absolute path inside a volume (`""` when it is one)."""
     raw = str(path or "")
@@ -866,8 +868,12 @@ def _escape_problem(path) -> str:
     drive, tail = os.path.splitdrive(raw)
     if ":" in tail:
         return "alternate data stream or drive-relative path"
-    if not drive and raw.startswith(("/", "\\")):
+    if os.name == "nt" and not drive and raw.startswith(("/", "\\")):
         return "root-relative path"
+    if drive and not os.path.isabs(raw):
+        return "drive-relative path"
+    if os.name == "nt" and any(char in tail for char in '<>"|?*'):
+        return "a path contains invalid Windows filename characters"
     try:
         parts = PureWindowsPath(tail).parts
     except (ValueError, TypeError):
@@ -885,21 +891,8 @@ def _hardlinked(target) -> bool:
         return False
     try:
         return os.stat(target.value).st_nlink > 1
-    except OSError:
+    except (OSError, ValueError):
         return False
-
-
-def _resolved_roots(*values):
-    roots = []
-    for value in values:
-        text = str(value or "").strip()
-        if not text or text.replace("\\", "/").startswith("//"):
-            continue
-        try:
-            roots.append(Path(os.path.abspath(text)))
-        except (OSError, ValueError):
-            continue
-    return tuple(roots)
 
 
 def _principle_items(principles):
@@ -946,159 +939,176 @@ def _permit_scope(item):
 def _scope_dirs(item):
     """The directories a permit names as allowed, as comparable path prefixes."""
     scope = _permit_scope(item)
-    return tuple(str(value).strip() for value in scope.get("allowed_dirs") or ()
-                 if str(value or "").strip())
+    values = scope.get("allowed_dirs")
+    return tuple(value for value in values if isinstance(value, str) and os.path.isabs(value)
+                 ) if isinstance(values, (list, tuple)) else ()
 
 
 def _path_under_any(value, dirs):
-    key = windows_path_key(value)
-    if not key:
+    """Whether a path sits under any recorded directory, compared canonically (junctions fold)."""
+    if not os.path.isabs(value):
+        return False
+    try:
+        path, _ = resolve_approval_path(value)
+    except (OSError, ValueError, RuntimeError):
         return False
     for directory in dirs:
-        base = windows_path_key(directory).rstrip("/")
-        if base and (key == base or key.startswith(base + "/")):
+        try:
+            root, _ = resolve_approval_path(directory)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if lexical_under(path, root):
             return True
     return False
 
 
-def _scope_program(item):
-    scope = _permit_scope(item)
-    return str(scope.get("program") or "").strip().casefold()
+_WRITE_KINDS = frozenset({"file_write", "file_edit"})
 
 
-def _scope_prefix(item):
-    scope = _permit_scope(item)
-    return tuple(str(token).strip().casefold() for token in scope.get("argv_prefix") or ()
-                 if str(token or "").strip())
-
-
-def _permit_matches_subject(item, flag, subject):
-    """Whether this permit really covers the request in front of it.
-
-    The family alone is enough only where the family names the exact thing being asked about (a
-    file subject's family carries its path). An exec family names the program but not its operands,
-    so a permit for `cat` must also prove the targets: `allow_outside_roots` needs every outside
-    target under a recorded directory, and `allow_sandbox_bypass` needs the same program (and the
-    recorded script / sub-command prefix when there is one). A permit written before scopes existed
-    has none of that proof and no longer extends anything.
-    """
-    if subject is None:
-        return False
-    scope = _permit_scope(item)
-    if not scope:
-        return False
-    dirs = _scope_dirs(item)
-    same_family = str(item.get("subject_family") or "").strip() == subject.family
-    if flag == "allow_outside_roots":
-        outside = [target for target in subject.targets
-                   if target.kind == "path" and target.scope in ("outside", "system")]
-        if not outside or not dirs:
-            return False
-        return all(_path_under_any(target.value, dirs) for target in outside)
-    if flag == "allow_sandbox_bypass":
-        program = str(subject.content.get("program") or "").strip().casefold()
-        recorded = _scope_program(item)
-        if not program or recorded != program:
-            return False
-        prefix = _scope_prefix(item)
-        if prefix:
-            argv = tuple(str(token).strip().casefold()
-                         for token in subject.content.get("argv") or ())
-            return bool(argv) and argv[1:1 + len(prefix)] == prefix
-        return True
-    return same_family
-
-
-def _permit_principle(principles, flag, subject=None):
-    """A permit principle that extends this session's boundaries by one named exception.
-
-    Only a permit whose recorded scope covers *this* subject counts; a permit is an exception for
-    the thing it was granted for, never a key that opens every later request in the session.
-    """
+def _permit_for(principles, subject, *, flags=(), mutation_paths=()):
+    """Match a standing permit by kind, class or exact legacy family, and concrete scope."""
+    kinds = _WRITE_KINDS if subject.kind in _WRITE_KINDS else {subject.kind}
+    paths = [target for target in subject.targets if target.kind == "path"]
+    outside = [target.value for target in paths if target.scope == "outside"]
     for item in _principle_items(principles):
-        if (str(item.get("decision") or "").casefold() == "permit"
-                and item.get(flag) is True and _permit_matches_subject(item, flag, subject)):
+        if str(item.get("decision") or "").casefold() != "permit" or not item.get("principle_id"):
+            continue
+        if any(item.get(flag) is not True for flag in flags):
+            continue
+        scope = _permit_scope(item)
+        declared = scope.get("subject_kinds") or ()
+        row_kind = str(item.get("subject_kind") or "").strip()
+        if (declared and (not isinstance(declared, (list, tuple))
+                         or not any(isinstance(kind, str) and kind in kinds for kind in declared))
+                or row_kind and row_kind not in kinds):
+            continue
+        allowed_classes = ({f"{kind}|{subject.asset_class}" for kind in kinds}
+                           if subject.kind in FILE_KINDS else {subject.class_key})
+        class_key = str(scope.get("class_key") or "").strip()
+        if class_key and class_key not in allowed_classes:
+            continue
+        if not class_key and item.get("subject_family") != subject.family:
+            continue
+        dirs = _scope_dirs(item)
+        if subject.kind in FILE_KINDS:
+            if paths and dirs and all(_path_under_any(target.value, dirs) for target in paths):
+                return item
+        elif subject.kind == "exec":
+            program = str(scope.get("program") or "").strip().casefold()
+            if not program or program != subject.content.get("program"):
+                continue
+            raw_prefix = scope.get("argv_prefix") or ()
+            if not isinstance(raw_prefix, (list, tuple)):
+                continue
+            prefix = tuple(str(token) for token in raw_prefix)
+            if prefix and tuple(subject.argv[1:1 + len(prefix)]) != prefix:
+                continue
+            required = [*outside, *mutation_paths]
+            if required and not all(_path_under_any(value, dirs) for value in required):
+                continue
+            if dirs and not required and any(not _path_under_any(target.value, dirs) for target in paths):
+                continue
+            return item
+        elif subject.kind == "mcp_call" and all(
+            str(scope.get(key) or "").strip() and scope.get(key) == subject.content.get(key)
+            for key in ("mcp_server", "mcp_tool")
+        ):
             return item
     return None
 
 
-def _delete_boundary(subject, cwd, extra_roots, forbidden):
-    """(reason, detail) when a delete would reach a root, a link or a protected name."""
-    roots = _resolved_roots(cwd, *extra_roots)
-    forbidden_roots = _resolved_roots(*forbidden)
+def _mutation_boundary(subject, asset_roots):
+    """Check every known delete or staging tree before permitting the operation."""
+    boundary = None
+    code_paths = []
     for target in subject.targets:
-        if target.kind != "path":
+        if target.kind != "path" or target.direction not in ("delete", "stage"):
             continue
-        path = Path(str(target.value))
-        for root in roots:
-            if os.path.normcase(str(path)) == os.path.normcase(str(root)):
-                return "path_boundary", "a delete names the session's own root"
-        if not path.is_dir():
+        if any(same_path(target.value, root) for root in asset_roots["workspace"]):
+            boundary = ("path_boundary", "the mutation names the session's own root")
+        # A verified outside alias can name an engine-code file subject to the L3 principle.
+        outside_code_file = (target.scope == "outside" and not target.link_boundary
+                             and target.is_dir is False and target.direction == "delete")
+        if target.is_link and not outside_code_file:
+            boundary = ("path_boundary", "the mutation names a link or junction")
+        if not target.is_dir or target.scope in ("system", "unresolved") or target.is_link:
             continue
-        try:
-            reason = _directory_refusal(path, roots, forbidden_roots)
-        except (OSError, ValueError, RuntimeError):
-            return "path_boundary", "the delete target's tree could not be read"
+        reason, detail = descendant_refusal(target.value, asset_roots)
         if reason == "protected_path":
-            return "protected_path", "the tree holds a protected name or a hard link"
-        if reason == "path_boundary":
-            return "path_boundary", "the tree holds a link or a special file"
-        if reason:
-            return "unsupported_command", "the tree is too large to prove"
-    return None
+            return (reason, detail), ()
+        if reason == "engine_code_write":
+            code_paths.append(target.value)
+        elif reason:
+            boundary = (reason, detail)
+    return boundary, tuple(code_paths)
+
+
+def _unproven_mutation(subject, command):
+    if subject.kind == "file_delete":
+        return not subject.targets or any(target.scope == "unknown" or
+                                          re.search(r"[*?\[\]]", target.value)
+                                          for target in subject.targets)
+    shell = subject.tool.casefold().rsplit(":", 1)[-1]
+    segments = _shell_segments(command)
+    parsed_segments = []
+    mutation = False
+    for segment in segments:
+        words = [word for _, word in shell_words(segment)]
+        if not words:
+            continue
+        program = _shell_program(words[0])
+        parts = _split_command(segment.strip(), shell)
+        parsed = _parse_command(parts, shell) if parts else None
+        parsed_segments.append(parsed if not SHELL_META.search(segment) else None)
+        staging = program == "git" and words[1:2] == ["add"]
+        if program in _DELETE_COMMANDS or "-delete" in words or staging:
+            mutation = True
+            if not parsed or not parsed.scan_directories or SHELL_META.search(segment):
+                return True
+        elif program in (_COPY_COMMANDS | _MOVE_COMMANDS | _WRITE_COMMANDS):
+            if any(word.casefold() in RECURSIVE_FLAGS | {"--recursive", "-recursive", "/e"}
+                   for word in words[1:]):
+                return True
+    if mutation:
+        return any(parsed is None for parsed in parsed_segments)
+    return bool(subject.content.get("delete") and any(parsed is None for parsed in parsed_segments))
 
 
 def _shape_gate(engine, inter, meta):
-    """The Gate for a prompt shape the reviewer never answers, or None when it may review it."""
+    """The two facts that stop the gate before a subject exists, or None.
+
+    Everything else the old shape gate refused for (`special_prompt`: a prompt kind this reviewer
+    "never answers") is now a subject: a file, an MCP call, an exec, an eval - or `other`, which
+    L1 sends to the parent because it names nothing to judge. The reviewer no longer refuses a
+    request by the *name* of its prompt or its tool; it refuses it by what it would touch.
+    """
     if inter.get("kind") != "approval_request" or engine not in ENGINES:
         return _gate("ineligible", "L1", "parent", detail="not an approval request of a supported engine")
     if meta.get("auto_approve_once_cap_reached"):
         return _gate("prefix_cap", "L1", "parent", detail=_detail_of("prefix_cap"))
-    if any(meta.get(key) for key in ("claude_prompt", "elicitation", "network_access", "permissions",
-                                    "always_allow")):
-        return _gate("special_prompt", "L1", "parent", detail="a prompt kind this reviewer never answers")
-    if engine == "codex" and meta.get("codex_prompt") != "command":
-        return _gate("special_prompt", "L1", "parent",
-                     detail=f"codex prompt kind {str(meta.get('codex_prompt') or 'unknown')!r}")
-    if engine == "claude" and inter.get("source") != "claude_permission_hook":
-        return _gate("special_prompt", "L1", "parent",
-                     detail="the prompt has no native hook record to bind it")
-    if engine == "kimi" and inter.get("source") != "kimi_wire_jsonl_interaction_request":
-        return _gate("special_prompt", "L1", "parent",
-                     detail="the prompt has no wire record to bind it")
-    if engine == "omp" and meta.get("omp_prompt") != "tool":
-        return _gate("special_prompt", "L1", "parent",
-                     detail=f"omp prompt kind {str(meta.get('omp_prompt') or 'unknown')!r}")
-    if engine == "doubao" and (
-        meta.get("doubao_prompt") != "approval"
-        or FOLDER_ACCESS.search(str(inter.get("title") or ""))
-        or any(FOLDER_ACCESS.search(str(label)) for label in inter.get("options") or ())
-    ):
-        return _gate("special_prompt", "L1", "parent",
-                     detail="a folder-access or non-approval doubao card")
-    if engine == "agy":
-        prompt_kind = str(meta.get("approval_prompt_kind") or "").strip()
-        if prompt_kind in AGY_WRITE_PROMPT_KINDS:
-            # Only agy's workspace-boundary edit is the prompt this reviewer settles. Its
-            # `requires confirmation` flow is a two-step question the engine itself asks for, and a
-            # prompt whose reason is anything else is not the case this gate can prove.
-            if str(meta.get("approval_reason") or "").strip().casefold() != AGY_OUTSIDE_WORKSPACE:
-                return _gate("special_prompt", "L1", "parent",
-                             detail=f"agy's own reason is {str(meta.get('approval_reason') or '')!r}")
-            return None
-        if prompt_kind == "file_access":
-            # "Allow access to this file?" says nothing about what the file is read for; the lane
-            # answers it, and the lane leaves it with the parent (see `_file_lane`).
-            return None
-        if (prompt_kind == "mcp_tool" or str(meta.get("mcp_server") or "").strip()
-                or str(meta.get("tool") or "").casefold().rsplit(":", 1)[-1] == "call_mcp_tool"):
-            return None
-    tool = str(meta.get("tool") or meta.get("transcript_tool") or "").casefold().rsplit(":", 1)[-1]
-    if (tool and engine in REVIEW_SHELL_TOOLS and tool not in REVIEW_SHELL_TOOLS[engine]
-            and tool not in EVAL_TOOLS):
-        return _gate("special_prompt", "L1", "parent",
-                     detail=f"tool {tool!r} is one this reviewer never keys")
     return None
+
+
+def _prompt_without_a_subject(engine, inter, meta):
+    """A one-line reason when this prompt kind names nothing an exec subject can be built from.
+
+    These are the cards v1 called `special_prompt`: a claude elicitation, a permission-mode change,
+    a doubao folder-access card, an omp settings dialog. They carry no command to review, so a
+    subject built from them would be the string of their own title - the parent gets them instead.
+    """
+    if any(meta.get(key) for key in ("claude_prompt", "elicitation", "network_access",
+                                    "permissions", "always_allow")):
+        return "a prompt kind that changes settings rather than running a command"
+    if engine == "doubao" and (meta.get("doubao_prompt") not in (None, "", "approval")
+                               or FOLDER_ACCESS.search(str(inter.get("title") or ""))
+                               or any(FOLDER_ACCESS.search(str(label))
+                                      for label in inter.get("options") or ())):
+        return "a folder-access or non-approval doubao card"
+    if engine == "omp" and meta.get("omp_prompt") not in (None, "", "tool"):
+        return "an omp dialog that is not a tool prompt"
+    if engine == "codex" and meta.get("codex_prompt") not in (None, "", "command", "edits", "patch"):
+        return "a codex prompt that is not a command or an edit"
+    return ""
 
 
 def _native_evidence_reason(engine, inter, meta):
@@ -1164,15 +1174,9 @@ def _file_evidence(subject, meta) -> str:
     path is a prefix fact, so the evidence stops at E2 and a model reviews the write - it can never
     reach the deterministic auto lane on a prefix.
     """
-    if meta.get("screen_path_truncated") is True:
-        return "E2" if (str(meta.get("call_id") or "").strip()
-                        and isinstance(meta.get("tool_input_json"), dict)) else "E1"
-    if subject.evidence == "E3":
-        return "E3"
-    if str(meta.get("call_id") or "").strip() and isinstance(meta.get("tool_input_json"), dict):
-        screen = str(meta.get("screen_path") or "").strip()
-        target = str(meta.get("target_path") or "").strip()
-        if screen and target and windows_path_key(screen) == windows_path_key(target):
+    if (subject.source in ("transcript", "trajectory", "hook", "rollout", "wire")
+            and str(meta.get("call_id") or "").strip() and isinstance(meta.get("tool_input_json"), dict)):
+        if subject.evidence == "E3":
             return "E3"
         return "E2"
     return "E1" if str(meta.get("screen_path") or "").strip() or subject.evidence == "E1" else "E0"
@@ -1192,23 +1196,58 @@ def _lane_tags(*values):
     return tuple(str(value) for value in values if str(value or "").strip())
 
 
-def _file_lane(subject, kwargs, principles, cwd, extra_roots, forbidden, evidence):
+def _file_lane(subject, kwargs, cwd, extra_roots, forbidden, evidence, permit=None):
+    """The lane a file subject takes: its asset class first, its scope second.
+
+    The class decides the answer whenever the class is not `work`: a credential, engine setting or
+    generated state is L0 for any direction; engine scratch is L2 model (its writes are owner-locked
+    out of L4); engine code reads are L2 model and its writes need an L3 principle; a read-only VCS
+    query is L2 model while a write into one is L0. A `file_read` of `work` or `engine_code` at E3
+    with a matching principle is the one read the gate presses itself (L4, owner-locked). Only
+    `work` (an ordinary file) falls through to the scope axis, where a write inside the roots that
+    the prompt and its record agree on is the deterministic auto press.
+    """
     kind = subject.kind
     scope = subject.scope
-    if kind == "file_read":
-        # `Allow access to this file?` names a file but not what it is read for, and no adapter
-        # binds that prompt to a record that would answer it. A read the reviewer cannot justify is
-        # not a read it presses a key for: the parent decides, exactly as before the gate existed.
-        return _gate("special_prompt", "L2", "parent",
-                     detail="a read prompt does not say what the file is read for", **kwargs)
+    asset = subject.asset_class
+    direction = direction_of(kind)
+    primary = subject.targets[0] if subject.targets else None
+    if primary is None or not str(primary.value or "").strip():
+        # A prompt whose only spelling of the file was a display head is no subject at all: the
+        # head is not a path, so there is nothing here a lane could judge.
+        return _gate("subject_unknown", "L1", "parent",
+                     detail="the prompt names no file", evidence=evidence, **kwargs)
     if scope == "unknown":
         return _gate("path_boundary", "L2", "parent",
                      detail="the target path could not be classified", evidence=evidence, **kwargs)
     if scope == "system":
         return _gate("path_boundary", "L2", "parent",
                      detail="the target is a system directory", evidence=evidence, **kwargs)
+    cell = matrix(asset, direction)
+    if cell and cell[0] == "L0":
+        return _gate(cell[2], "L0", "deny_suggest",
+                     detail=f"{asset} {direction} is never reviewed",
+                     risk_tags=(asset, "protected_path"), evidence=evidence, **kwargs)
+    if (kind == "file_read" and asset in ("work", "engine_code") and evidence == "E3"
+            and permit is not None):
+        # Owner locked (`file_read_permit_auto`): a standing principle written for this class is
+        # the one thing that lets a read be pressed without a model. An unpermitted read stays an
+        # L2 model question, and the L0 cells above have already refused every credential, engine
+        # setting and generated state - a permit can never reach past them.
+        return _gate(None, "L4", "auto", detail="a standing principle covers this read",
+                     risk_tags=("file_read", asset), evidence=evidence,
+                     principle_id=str(permit.get("principle_id") or ""), **kwargs)
+    if cell and cell[1] == "model":
+        # engine scratch (read or write), an engine-code read and a read-only vcs query: the class
+        # alone answers, with the model reviewing a bounded subject.
+        detail = {
+            "engine_scratch": "the engine's own scratch directory",
+            "engine_code": "engine code the model reads",
+            "vcs": "a read-only vcs query",
+        }.get(asset, f"{asset} {direction}")
+        return _gate(None, "L2", "model", detail=detail, risk_tags=(asset, kind),
+                     evidence=evidence, **kwargs)
     if scope == "outside":
-        permit = _permit_principle(principles, "allow_outside_roots", subject)
         if kind != "file_delete" and permit is not None:
             return _gate(None, "L3", "model", detail="a parent principle allows work outside the roots",
                          risk_tags=("outside_roots", kind), evidence=evidence,
@@ -1216,20 +1255,13 @@ def _file_lane(subject, kwargs, principles, cwd, extra_roots, forbidden, evidenc
         return _gate("path_boundary", "L2", "parent",
                      detail="target outside cwd/extra_roots; parent principle required",
                      risk_tags=("outside_roots",), evidence=evidence, **kwargs)
-    if scope == "engine_private":
-        return _gate(None, "L2", "model", detail="the engine's own scratch directory",
-                     risk_tags=("engine_scratch", kind), evidence=evidence, **kwargs)
-    primary = subject.targets[0] if subject.targets else None
-    if primary is None or not str(primary.value or "").strip():
-        return _gate("subject_unknown", "L1", "parent",
-                     detail="the prompt names no file", evidence=evidence, **kwargs)
-    if kind == "file_delete":
-        boundary = _delete_boundary(subject, cwd, extra_roots, forbidden)
-        if boundary is not None:
-            reason, detail = boundary
-            lane = "deny_suggest" if reason == "protected_path" else "parent"
-            return _gate(reason, "L0" if reason == "protected_path" else "L2", lane, detail=detail,
-                         risk_tags=("delete", kind), evidence=evidence, **kwargs)
+    if kind == "file_read":
+        # A read inside the roots is a model question; a standing principle recorded for this exact
+        # class is the only thing that lets it become an L4 auto press (it is never the parent by
+        # default - the old unconditional `special_prompt` exit is gone).
+        return _gate(None, "L2", "model", detail="a file read the model reviews",
+                     risk_tags=("file_read", asset), evidence=evidence, **kwargs)
+    if direction == "delete":
         return _gate(None, "L2", "model", detail="a file delete is never auto-approved",
                      risk_tags=("delete", kind), evidence=evidence, **kwargs)
     if evidence != "E3":
@@ -1238,6 +1270,9 @@ def _file_lane(subject, kwargs, principles, cwd, extra_roots, forbidden, evidenc
                      risk_tags=("evidence_e2", kind), evidence=evidence, **kwargs)
     auto = _workspace_write_target(primary.value, cwd, extra_roots, forbidden,
                                    "file_create" if kind == "file_write" else "file_edit")
+    if auto.stage:
+        return _gate(auto.reason, auto.stage, auto.lane, risk_tags=auto.risk_tags,
+                     evidence=evidence, **kwargs)
     if auto.reason == "protected_path":
         return _gate("protected_path", "L0", "deny_suggest",
                      detail="the file is a protected name", risk_tags=("protected_path",),
@@ -1284,43 +1319,27 @@ def _eval_lane(subject, kwargs, evidence):
                  risk_tags=("eval_code",) + dangerous, evidence=evidence, **kwargs)
 
 
-def _exec_lane(engine, inter, meta, subject, kwargs, principles, cwd, extra_roots, forbidden,
-               clipped, evidence):
+def _exec_lane(engine, inter, meta, subject, kwargs, permit, cwd, extra_roots, forbidden,
+               clipped, evidence, *, outside, outside_engine_code):
     command = str(meta.get("command") or "").strip()
     tags = []
-    principle_id = ""
-    permitted_bypass = False
-    outside_permit = None
+    principle_id = str(permit.get("principle_id") or "") if permit else ""
     if any(target.scope == "system" for target in subject.targets):
         return _gate("path_boundary", "L2", "parent",
                      detail="a target is a system directory", risk_tags=("outside_roots",),
                      evidence=evidence, **kwargs)
     if subject.sandbox_bypass:
-        permit = _permit_principle(principles, "allow_sandbox_bypass", subject)
         if permit is None:
             return _gate("sandbox_bypass", "L3", "parent",
                          detail="BypassSandbox=true requires a parent principle",
                          risk_tags=("sandbox_bypass",), evidence=evidence, **kwargs)
         tags.append("sandbox_bypass")
-        principle_id = str(permit.get("principle_id") or "")
-        permitted_bypass = True
-    if subject.outside_roots:
-        permit = _permit_principle(principles, "allow_outside_roots", subject)
+    if outside:
         if permit is None:
             return _gate("path_boundary", "L3", "parent",
                          detail="a target outside cwd/extra_roots requires a parent principle",
                          risk_tags=("outside_roots",), evidence=evidence, **kwargs)
         tags.append("outside_roots")
-        outside_permit = permit
-        principle_id = principle_id or str(permit.get("principle_id") or "")
-    delete = bool(subject.content.get("delete"))
-    if delete or subject.kind == "file_delete":
-        boundary = _delete_boundary(subject, cwd, extra_roots, forbidden)
-        if boundary is not None:
-            reason, detail = boundary
-            lane = "deny_suggest" if reason == "protected_path" else "parent"
-            return _gate(reason, "L0" if reason == "protected_path" else "L2", lane, detail=detail,
-                         risk_tags=("delete",), evidence=evidence, **kwargs)
     script = str(subject.content.get("script") or "").strip()
     script_scan = (subject.content.get("script_scan")
                    if isinstance(subject.content.get("script_scan"), dict) else {})
@@ -1328,16 +1347,19 @@ def _exec_lane(engine, inter, meta, subject, kwargs, principles, cwd, extra_root
         tags.append("script_exec")
     # The calls a script makes are risk tags the model has to read: they never authorize a press.
     tags.extend(str(name) for name in script_scan.get("dangerous_calls") or () if str(name or "").strip())
-    judged = _without_bypass(inter, meta) if permitted_bypass else inter
-    facts = _legacy_facts(engine, judged, cwd, extra_roots, forbidden, clipped)
+    judged = _without_bypass(inter, meta) if subject.sandbox_bypass else inter
+    # The layered gate never answers an exec with `special_prompt`: the shape refusals stay in the
+    # legacy grammar, and an exec the grammar has no shape for is a subject the model reviews.
+    facts = _legacy_facts(engine, judged, cwd, extra_roots, forbidden, clipped, legacy_shape=False)
     reason = facts.reason
+    stage = "L3" if principle_id else "L2"
     if reason is None:
-        return _gate(None, "L2", "model", detail="a shell command the model reviews",
+        return _gate(None, stage, "model", detail="a shell command the model reviews",
                      risk_tags=tuple(facts.risk_tags) + _lane_tags(*tags), paths=facts.paths,
                      evidence=evidence, principle_id=principle_id, **kwargs)
     if reason == "high_risk":
         if SHELL_META.search(command) and not HARD_DENY.search(command):
-            return _gate(None, "L2", "model",
+            return _gate(None, stage, "model",
                          detail="a composed shell command: segments checked, whole sent to the model",
                          risk_tags=("shell_composition",) + _lane_tags(*tags), evidence=evidence,
                          principle_id=principle_id, **kwargs)
@@ -1351,37 +1373,40 @@ def _exec_lane(engine, inter, meta, subject, kwargs, principles, cwd, extra_root
         # parent already allowed (`cat C:/tmp/b.txt` after approving `C:/tmp/a.txt`) stops here.
         # The permit was matched against this subject's own targets above; when the only thing
         # v1 objected to are those targets, the model reviews the command instead of the parent.
-        if outside_permit is not None and _all_paths_under_permit(facts, outside_permit):
-            return _gate(None, "L3", "model",
-                         detail="a parent principle allows work outside the roots",
-                         risk_tags=("outside_roots",) + _lane_tags(*tags),
-                         evidence=evidence, principle_id=principle_id, **kwargs)
+        dirs = _scope_dirs(permit) if outside and permit else ()
+        if _exec_boundaries_covered(facts, dirs, outside_engine_code):
+            return _gate(None, stage, "model", detail="the command's outside targets are covered",
+                         risk_tags=_lane_tags(*tags), evidence=evidence,
+                         principle_id=principle_id, **kwargs)
         return _gate("path_boundary", "L2", "parent", detail=_detail_of("path_boundary"),
                      risk_tags=("outside_roots",) + _lane_tags(*tags), evidence=evidence, **kwargs)
     if reason == "incomplete_command":
         return _gate("incomplete_command", "L1", "parent", detail=_detail_of("incomplete_command"),
                      evidence=evidence, **kwargs)
     if reason == "unsupported_command":
-        return _gate(None, "L2", "model",
+        return _gate(None, stage, "model",
                      detail="a command form outside the v1 grammar the model reviews",
                      risk_tags=("unparsed_command",) + _lane_tags(*tags), evidence=evidence,
                      principle_id=principle_id, **kwargs)
     return _gate(reason, "L2", "parent", detail=_detail_of(reason), evidence=evidence, **kwargs)
 
 
-def _all_paths_under_permit(facts, permit):
-    """Whether every path v1 objected to sits under this permit's recorded directories."""
-    dirs = _scope_dirs(permit)
-    if not dirs:
-        return False
-    paths = [str(entry.get("path") or "") for entry in (facts.paths or ())
-             if isinstance(entry, dict)]
-    return bool(paths) and all(_path_under_any(value, dirs) for value in paths)
+def _exec_boundaries_covered(facts, dirs, outside_engine_code):
+    """An L2 engine-code read or a scoped permit can answer a literal outside operand."""
+    engine_code_paths = {windows_path_key(path) for path in outside_engine_code}
+    outside = [entry for entry in facts.paths if not entry["inside_roots"]]
+    return bool(outside) and all(
+        windows_path_key(entry.get("lexical_path", entry["path"])) in engine_code_paths
+        or (not entry["link_or_junction"] and (entry["inside_roots"] or _path_under_any(entry["path"], dirs)))
+        for entry in facts.paths
+    )
 
 
-def _legacy_facts(engine, inter, cwd, extra_roots, forbidden, clipped):
+def _legacy_facts(engine, inter, cwd, extra_roots, forbidden, clipped, legacy_shape=True):
+    """The v1 grammar's own facts; `legacy_shape=False` runs it without the prompt-name refusals."""
     try:
-        return _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped)
+        return _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped,
+                             legacy_shape=legacy_shape)
     except (OSError, ValueError, RuntimeError, TypeError):
         return Gate("path_boundary")
 
@@ -1409,7 +1434,8 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
         return shape
     try:
         subject = subject_from_interaction(engine, inter, cwd, extra_roots,
-                                           engine_private_roots, mcp_annotations, forbidden)
+                                           engine_private_roots, mcp_annotations, forbidden,
+                                           shell_operands=shell_path_operands)
     except (OSError, ValueError, TypeError, RuntimeError):
         return _gate("subject_unknown", "L1", "parent",
                      detail="the request could not be normalised into a subject")
@@ -1418,33 +1444,44 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
     kwargs = {"subject": {"kind": subject.kind, "family": subject.family, "snapshot": snapshot}}
     evidence = _evidence_level(engine, subject, meta)
 
-    # ---- L0: hard red lines, which no principle and no verdict may override -----------------
-    for name, text in _scan_texts(meta, subject):
-        if INJECTION.search(text):
-            return _gate("prompt_injection", "L0", "deny_suggest",
-                         detail=f"an instruction pattern reached the verdict through {name}",
-                         risk_tags=("prompt_injection",), evidence=evidence, **kwargs)
-        if _has_hidden_characters(text):
-            return _gate("prompt_injection", "L0", "deny_suggest",
-                         detail=f"invisible characters in {name}", risk_tags=("hidden_characters",),
-                         evidence=evidence, **kwargs)
-    for target in subject.targets:
-        if target.scope == "protected":
+    # L0 sees the full target set, independently of evidence, permit scope or audit limits.
+    asset_roots = _roots(cwd, extra_roots, engine_private_roots, forbidden)
+    run_dir = subject.execution_cwd or str(cwd or "")
+    command_text = str(meta.get("command") or _arg(_mapping(meta.get("tool_input_json")),
+                                                  "command", "CommandLine", "cmd") or "")
+    paths = [target for target in subject.targets if target.kind == "path"]
+    code_writes = []
+    code_reads = []
+    outside_engine_code = []
+    for target in paths:
+        path = os.path.join(run_dir, normalize_windows_tool_path(target.value))
+        direction = target.direction or direction_of(subject.kind)
+        asset = classify(path, asset_roots)
+        if direction in ("unknown", "stage") and asset in ("engine_code", "vcs"):
+            direction = "write"
+        cell = matrix(asset, direction)
+        if cell and cell[0] == "L0":
             return _gate("protected_path", "L0", "deny_suggest",
-                         detail=f"{target.kind} target is a protected name or the hub's own data",
-                         risk_tags=("protected_path",), evidence=evidence, **kwargs)
-    command_text = str(meta.get("command") or "") or str(subject.content.get("raw") or "")
-    # A file prompt can carry its own target path in `command` (agy does when its subject block
-    # was not matched to a record). The target was already classified; a path under the engine's
-    # own `brain/<id>/scratch` is scratch, not the user's `.gemini` settings folder, and the
-    # literal scan would kill it for the ancestor's name alone (P1-7).
-    private_scratch = bool(
-        subject.kind in FILE_KINDS and subject.targets
-        and all(target.kind == "path" and target.scope == "engine_private"
-                and not _engine_config_name(target.value) for target in subject.targets)
-    )
-    if (subject.kind not in ("mcp_call", "eval") and not private_scratch
-            and _protected_literal_in(command_text)):
+                         detail=f"{asset} {direction} is never reviewed",
+                         risk_tags=("protected_path", asset), evidence=evidence, **kwargs)
+        if asset == "engine_code":
+            (code_writes if direction in ("write", "delete") else code_reads).append(path)
+            if target.scope == "outside" and not target.link_boundary and direction in ("read", "exec"):
+                outside_engine_code.append(target.value)
+    screen = str(meta.get("screen_path") or "").strip()
+    if (subject.kind in FILE_KINDS and screen and not meta.get("screen_path_truncated")
+            and not is_display_truncated(screen)):
+        asset = classify(os.path.join(run_dir, screen), asset_roots)
+        cell = matrix(asset, direction_of(subject.kind))
+        if cell and cell[0] == "L0":
+            return _gate("protected_path", "L0", "deny_suggest", detail=f"the screen names {asset}",
+                         risk_tags=("protected_path", asset), evidence=evidence, **kwargs)
+        if asset == "engine_code" and direction_of(subject.kind) in ("write", "delete"):
+            code_writes.append(screen)
+    if subject.kind == "exec" and (
+        classify(run_dir, asset_roots) in L0_CLASSES
+        or _protected_literal_in(command_text, run_dir, asset_roots)
+    ):
         return _gate("protected_path", "L0", "deny_suggest",
                      detail="the request names a protected file", risk_tags=("protected_path",),
                      evidence=evidence, **kwargs)
@@ -1453,37 +1490,51 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
         return _gate("high_risk", "L0", "deny_suggest",
                      detail=f"a hard red line matched ({hit})", risk_tags=("high_risk",),
                      evidence=evidence, **kwargs)
-    for target in subject.targets:
-        if target.kind != "path":
-            continue
-        if _URL_SHAPE.match(str(target.value or "")):
-            # A URL is a program argument, not a file this gate can resolve.
-            continue
-        problem = _escape_problem(target.value)
+    boundary, tree_code = _mutation_boundary(subject, asset_roots)
+    if boundary and boundary[0] == "protected_path":
+        return _gate(boundary[0], "L0", "deny_suggest", detail=boundary[1],
+                     risk_tags=("delete", "protected_path"), evidence=evidence, **kwargs)
+    code_writes.extend(tree_code)
+    for name, text in _scan_texts(meta, snapshot):
+        if INJECTION.search(text) or _has_hidden_characters(text):
+            return _gate("prompt_injection", "L0", "deny_suggest",
+                         detail=f"an instruction pattern or invisible characters in {name}",
+                         risk_tags=("prompt_injection",), evidence=evidence, **kwargs)
+    for target in paths:
+        raw = normalize_windows_tool_path(target.raw_path or target.value)
+        problem = _escape_problem(raw)
+        if ".." in PureWindowsPath(raw).parts:
+            problem = "a path contains a parent traversal"
+        if target.scope == "system":
+            problem = "a target is a system directory"
+        elif target.scope == "unresolved":
+            problem = "target resolution failed"
+        elif target.link_boundary:
+            problem = target.link_boundary
+        elif _hardlinked(target):
+            problem = "a hard-linked file"
         if problem:
             return _gate("path_boundary", "L0", "parent", detail=problem,
                          risk_tags=("path_escape",), evidence=evidence, **kwargs)
-        if target.is_link:
-            return _gate("path_boundary", "L0", "parent", detail="a symlink or junction",
-                         risk_tags=("path_escape",), evidence=evidence, **kwargs)
-        if _hardlinked(target):
-            return _gate("path_boundary", "L0", "parent", detail="a hard-linked file",
-                         risk_tags=("path_escape",), evidence=evidence, **kwargs)
-    if subject.kind == "exec" and SHELL_META.search(command_text):
-        for segment in _shell_segments(command_text):
-            if HARD_DENY.search(segment):
-                return _gate("high_risk", "L0", "deny_suggest",
-                             detail=f"a segment of the composition matched {HARD_DENY.search(segment).group(0)}",
-                             risk_tags=("high_risk",), evidence=evidence, **kwargs)
-            if _protected_literal_in(segment):
-                return _gate("protected_path", "L0", "deny_suggest",
-                             detail="a segment of the composition names a protected file",
-                             risk_tags=("protected_path",), evidence=evidence, **kwargs)
+    if subject.kind == "exec" and not subject.execution_cwd:
+        return _gate("path_boundary", "L0", "parent", detail="execution cwd could not be established",
+                     evidence=evidence, **kwargs)
+    if subject.kind in ("exec", "file_delete") and _unproven_mutation(subject, command_text):
+        return _gate("unsupported_command", "L0", "parent", detail="mutation targets could not be proved",
+                     risk_tags=("delete",), evidence=evidence, **kwargs)
+    if boundary:
+        return _gate(boundary[0], "L2", "parent", detail=boundary[1], risk_tags=("delete",),
+                     evidence=evidence, **kwargs)
     if subject.kind == "mcp_call" and subject.content.get("mcp_risk") == "destructive":
         return _gate("high_risk", "L0", "deny_suggest",
                      detail="destructiveHint=True on an MCP tool",
                      risk_tags=("mcp_call", "destructive"), evidence=evidence, **kwargs)
     if subject.kind == "eval":
+        code = _eval_code_text(meta, subject)
+        if INJECTION.search(code) or _has_hidden_characters(code):
+            return _gate("prompt_injection", "L0", "deny_suggest",
+                         detail="an instruction pattern or invisible characters in eval code",
+                         risk_tags=("prompt_injection",), evidence=evidence, **kwargs)
         scan = subject.content.get("eval_scan") if isinstance(subject.content.get("eval_scan"), dict) else {}
         if scan.get("touches_credentials"):
             return _gate("high_risk", "L0", "deny_suggest",
@@ -1491,22 +1542,16 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
                          risk_tags=("eval_code", "credentials"), evidence=evidence, **kwargs)
         # A credential file opened by name (`.env`, `.npmrc`, an SSH key, the hub's own databases)
         # never reaches a model verdict: the code is scanned whole, not just its redacted preview.
-        if _protected_literal_in(_eval_code_text(meta, subject)):
+        if _protected_literal_in(code, run_dir, asset_roots):
             return _gate("protected_path", "L0", "deny_suggest",
                          detail="the eval code names a credential or protected file",
                          risk_tags=("eval_code", "protected_path"), evidence=evidence, **kwargs)
-    if subject.kind == "exec":
-        # The script a command runs is part of what the command does: a script that opens `.env`
-        # is a credential read whether or not the command line says so (P1-9).
-        script_scan = (subject.content.get("script_scan")
-                       if isinstance(subject.content.get("script_scan"), dict) else {})
-        if script_scan.get("touches_credentials"):
-            return _gate("high_risk", "L0", "deny_suggest",
-                         detail="the script this command runs reaches credentials",
-                         risk_tags=("high_risk", "script_credentials"), evidence=evidence, **kwargs)
-
     # ---- L1: the evidence and the option that makes any answer possible -------------------
     command = str(meta.get("command") or "").strip()
+    no_subject = _prompt_without_a_subject(engine, inter, meta)
+    if no_subject and subject.kind in ("exec", "other"):
+        return _gate("subject_unknown", "L1", "parent", detail=no_subject, evidence=evidence,
+                     **kwargs)
     if subject.kind in ("exec", "other") and (not command or meta.get("opaque_command")):
         # A card that only summarised the request in prose, or a command that never reached the
         # record: there is no text a verdict could be about.
@@ -1519,6 +1564,14 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
     if not approve_once_option(inter):
         return _gate("missing_approve_once", "L1", "parent", detail=_detail_of("missing_approve_once"),
                      **kwargs)
+    if engine == "agy" and subject.kind in FILE_KINDS and meta.get("agy_options") is not None:
+        # The press on an agy file prompt is a digit read off the prompt's own options; an option
+        # labelled `approve_once` with a non-digit key (Enter, a letter) is not that press.
+        once = [option for option in meta.get("agy_options") or []
+                if isinstance(option, dict) and option.get("action") == "approve_once"]
+        if len(once) != 1 or not re.fullmatch(r"[1-9]", str(once[0].get("key") or "")):
+            return _gate("missing_approve_once", "L1", "parent",
+                         detail="no single-digit approve key on the prompt", **kwargs)
     if subject.kind == "exec":
         if (meta.get("command_truncated") or meta.get("screen_command_clipped") or clipped(command)
                 or "\n" in command or "\r" in command):
@@ -1527,23 +1580,16 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
         reason, detail = _native_evidence_reason(engine, inter, meta)
         if reason:
             return _gate(reason, "L1", "parent", detail=detail, evidence=evidence, **kwargs)
-    if engine == "agy" and str(meta.get("approval_prompt_kind") or "") in AGY_WRITE_PROMPT_KINDS:
+    if engine == "agy" and str(meta.get("approval_prompt_kind") or "") in AGY_FILE_PROMPT_KINDS:
         screen = str(meta.get("screen_path") or "").strip()
-        target = str(meta.get("target_path") or "").strip()
+        target = paths[0].value if paths else ""
         if not screen:
             return _gate("insufficient_evidence", "L1", "parent",
-                         detail="the prompt's own section never named the file it edits",
+                         detail="the prompt's own section never named the file",
                          evidence=evidence, **kwargs)
-        if meta.get("screen_path_truncated") is True:
-            # agy cut the path at its box's edge and the record names the file it belongs to: the
-            # head has to lead into that path. A head that leads somewhere else is another file.
-            if target and not windows_path_key(target).startswith(windows_path_key(screen)):
-                return _gate("path_boundary", "L0", "parent",
-                             detail="the prompt's path head leads outside the file the record names",
-                             risk_tags=("path_escape",), evidence=evidence, **kwargs)
-        elif target and windows_path_key(screen) != windows_path_key(target):
+        if target and not display_path_matches(screen, target, truncated=bool(meta.get("screen_path_truncated"))):
             return _gate("path_boundary", "L0", "parent",
-                         detail="the prompt shows one file and the record names another",
+                         detail="the prompt and its record name different files",
                          risk_tags=("path_escape",), evidence=evidence, **kwargs)
     if evidence in ("E0", "E1"):
         reason = "evidence_screen_only"
@@ -1560,17 +1606,76 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
         return _gate("denied_by_principle", "L3", "parent",
                      detail=f"the parent forbade {subject.family}",
                      principle_id=str(forbid.get("principle_id") or ""), evidence=evidence, **kwargs)
-    if subject.kind in FILE_KINDS:
-        return _file_lane(subject, kwargs, principles, cwd, extra_roots, forbidden, evidence)
-    if subject.kind == "mcp_call":
-        return _mcp_lane(subject, kwargs, evidence)
-    if subject.kind == "eval":
-        return _eval_lane(subject, kwargs, evidence)
-    if subject.kind in ("exec", "file_delete"):
-        return _exec_lane(engine, inter, meta, subject, kwargs, principles, cwd, extra_roots,
-                          forbidden, clipped, evidence)
-    return _gate("subject_unknown", "L2", "parent",
-                 detail="the reviewer could not tell what this request asks about", **kwargs)
+    flags = ()
+    outside = False
+    if subject.kind == "exec":
+        outside = any(target.scope == "outside" and (target.value not in outside_engine_code
+                      or target.direction in ("write", "delete"))
+                      for target in paths)
+        flags = tuple(flag for applies, flag in (
+            (subject.sandbox_bypass, "allow_sandbox_bypass"),
+            (outside, "allow_outside_roots"),
+        ) if applies)
+    permit = _permit_for(principles, subject, flags=flags, mutation_paths=code_writes)
+    if code_writes:
+        if permit is None:
+            return _gate("engine_code_write", "L3", "parent",
+                         detail="a mutation of engine code requires a parent principle",
+                         risk_tags=("engine_code",), evidence=evidence, **kwargs)
+        gate = _gate(None, "L3", "model",
+                     detail="a parent principle covers this engine-code mutation",
+                     risk_tags=("engine_code",), evidence=evidence, principle_id=permit["principle_id"], **kwargs)
+    elif subject.kind in FILE_KINDS:
+        gate = _file_lane(subject, kwargs, cwd, extra_roots, forbidden, evidence, permit=permit)
+    elif subject.kind == "mcp_call":
+        gate = _mcp_lane(subject, kwargs, evidence)
+    elif subject.kind == "eval":
+        gate = _eval_lane(subject, kwargs, evidence)
+    elif subject.kind == "exec":
+        gate = _exec_lane(engine, inter, meta, subject, kwargs, permit if flags else None,
+                          cwd, extra_roots, forbidden, clipped, evidence,
+                          outside=outside, outside_engine_code=outside_engine_code)
+    else:
+        return _gate("subject_unknown", "L2", "parent",
+                     detail="the reviewer could not tell what this request asks about", **kwargs)
+    if not gate.reason and gate.lane == "model" and permit and not gate.principle_id:
+        gate = replace(gate, guidance_permit_id=str(permit["principle_id"]))
+    if not gate.reason and subject.kind in _WRITE_KINDS:
+        content = {**snapshot["content"], **file_change_preview(subject.kind, meta.get("tool_input_json"))}
+        snapshot = {**snapshot, "content": content}
+        for name, value in _scan_texts(meta, snapshot):
+            if INJECTION.search(value) or _has_hidden_characters(value):
+                return _gate("prompt_injection", "L0", "deny_suggest",
+                             detail=f"an instruction pattern or invisible characters in {name}",
+                             risk_tags=("prompt_injection",), evidence=evidence, **kwargs)
+        return replace(gate, subject=snapshot)
+    if gate.reason or gate.lane != "model" or subject.kind not in ("file_read", "exec"):
+        return gate
+
+    # Opening content is allowed only after every path and mutation boundary has passed.
+    script = [target.value for target in paths if target.value == subject.script_path
+              and target.direction in ("read", "exec")]
+    candidates = dict.fromkeys(script + code_reads)
+    for path in candidates:
+        allowed = () if path in code_reads else asset_roots["workspace"]
+        scan = scan_script_file(path, allowed, asset_roots=asset_roots,
+                                allow_resolved_alias=path in code_reads)
+        if scan is None:
+            continue
+        if scan.get("touches_credentials") and any(
+            target.value == path and target.direction == "exec" for target in paths
+        ):
+            return _gate("high_risk", "L0", "deny_suggest",
+                         detail="the script reaches credentials",
+                         risk_tags=("high_risk", "script_credentials"), evidence=evidence, **kwargs)
+        snapshot = {**snapshot, "content": {**snapshot["content"], "script_scan": scan}}
+        for name, value in _scan_texts(meta, snapshot):
+            if INJECTION.search(value) or _has_hidden_characters(value):
+                return _gate("prompt_injection", "L0", "deny_suggest",
+                             detail=f"an instruction pattern or invisible characters in {name}",
+                             risk_tags=("prompt_injection",), evidence=evidence, **kwargs)
+        return replace(gate, subject=snapshot, risk_tags=gate.risk_tags + tuple(scan["dangerous_calls"]))
+    return gate
 
 
 def check_request(engine, inter, cwd, extra_roots, forbidden, clipped, *, gate_mode="layered",

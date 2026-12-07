@@ -178,6 +178,11 @@ class CoordinatorTests(fixtures.IntegrationCase):
         review = await self.newest_review(sess)
         self.assertEqual((review["lane"], review["gate_stage"]), ("model", "L3"))
         self.assertEqual(review["principle_id"], stored["principle_id"])
+        # The principle that answered is counted once: the parent's standing authority is spent
+        # visibly, not silently.
+        listed = await self.hub.review_host.review_principles(sess.session_id)
+        self.assertEqual([item["principle_id"] for item in listed], [stored["principle_id"]])
+        self.assertEqual(listed[0]["uses_used"], 1)
 
     async def test_a_parent_denial_becomes_a_standing_forbid(self):
         self.backend.decision = "escalate"

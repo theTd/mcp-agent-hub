@@ -580,10 +580,23 @@ class HubDatabase:
                 revoked += int(cur.rowcount or 0)
             return revoked
 
-    def increment_principle_use(self, principle_id: str) -> None:
+    def increment_principle_use(self, principle_id: str) -> bool:
+        """Reserve capacity for one live approval if the permit is still active."""
+        with self._conn() as conn:
+            return conn.execute(
+                "UPDATE approval_principles SET uses_used=uses_used+1 WHERE principle_id=? "
+                "AND decision='permit' AND revoked_at IS NULL AND one_off=0 "
+                "AND (expires_at IS NULL OR expires_at>?) "
+                "AND (uses_limit IS NULL OR uses_used<uses_limit) RETURNING principle_id",
+                (str(principle_id), time.time()),
+            ).fetchone() is not None
+
+    def release_principle_use(self, principle_id: str) -> None:
+        """Return a reservation when the terminal key was never sent."""
         with self._conn() as conn:
             conn.execute(
-                "UPDATE approval_principles SET uses_used=uses_used+1 WHERE principle_id=?",
+                "UPDATE approval_principles SET uses_used=uses_used-1 "
+                "WHERE principle_id=? AND decision='permit' AND uses_used>0",
                 (str(principle_id),),
             )
 

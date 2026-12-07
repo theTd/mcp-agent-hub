@@ -176,7 +176,7 @@ class IntegrationCase(unittest.IsolatedAsyncioTestCase):
             "Requesting permission for command\nrm agy.txt\nRun this command?\n"
             "1. Yes, run command\n4. No, cancel\n"
         )
-        session._agy_response_tools = [{"tool_name": "run_command", "command": "rm agy.txt",
+        session._agy_response_tools = [{"tool_name": "run_command", "command": "rm agy.txt", "call_id": "agy-1",
                                         "args": {"CommandLine": "rm agy.txt"}}]
         return await self.hub.poll_tui_screen_interactions_once(session)
 
@@ -378,10 +378,14 @@ class IntegrationTests(IntegrationCase):
         self.assertEqual(self.backend.calls, 0)
 
     async def test_screen_fallbacks_and_codex_trust_are_parent_only(self):
-        for engine, screen in (
-            ("claude", CLAUDE_COMMAND_PANEL.format(command="git status")),
-            ("kimi", KIMI_COMMAND_PANEL.format(command="git status")),
-            ("codex", "Folder access\nE:\\work\n1. Trust and continue\n2. Keep current directory\nEnter continue"),
+        # Each of these stops at L1 for its own reason and never spends a model: the claude panel has
+        # no hook record to bind its command, the kimi panel's rows cannot be mapped to one
+        # approve-once key, and a codex folder-trust card names no command at all.
+        for engine, screen, reason in (
+            ("claude", CLAUDE_COMMAND_PANEL.format(command="git status"), "insufficient_evidence"),
+            ("kimi", KIMI_COMMAND_PANEL.format(command="git status"), "missing_approve_once"),
+            ("codex", "Folder access\nE:\\work\n1. Trust and continue\n2. Keep current directory\nEnter continue",
+             "subject_unknown"),
         ):
             with self.subTest(engine=engine):
                 sess = self.make_session(engine)
@@ -389,7 +393,7 @@ class IntegrationTests(IntegrationCase):
                 inter = await self.hub.poll_tui_screen_interactions_once(sess)
                 await self.finish(sess)
                 self.assertEqual(inter["waiting_on"], "parent")
-                self.assertEqual(inter["review"]["reason_code"], "special_prompt")
+                self.assertEqual(inter["review"]["reason_code"], reason)
                 self.assertEqual(self.inputs(sess), [])
         self.assertEqual(self.backend.calls, 0)
 
@@ -685,7 +689,7 @@ class IntegrationTests(IntegrationCase):
         for index, (label, title, reason) in enumerate((
             ("Always allow", "Allow PowerShell to run a command?", "missing_approve_once"),
             ("Allow once\n  Allow once", "Allow PowerShell to run a command?", "missing_approve_once"),
-            ("Allow once", "Allow access to these directories?", "special_prompt"),
+            ("Allow once", "Allow access to these directories?", "subject_unknown"),
         )):
             with self.subTest(label=label, title=title):
                 sess = self.make_session("doubao", sid=f"doubao-special-{index}")
@@ -938,16 +942,16 @@ class IntegrationTests(IntegrationCase):
         self.assertEqual(self.inputs(sess), [])
         self.assertEqual(self.backend.calls, 0)
 
-    async def test_agy_file_read_and_another_reason_keep_the_parent(self):
-        for index, (reason, header) in enumerate((("requires confirmation", "Accept this file edit?"),
-                                                  ("outside workspace", "Allow access to this file?"))):
-            with self.subTest(reason=reason, header=header):
-                sess = self.make_session("agy", f"agy-keep-{index}")
-                inter = await self.agy_edit(sess, reason=reason, header=header)
-                await self.finish(sess)
-                self.assertEqual(inter["waiting_on"], "parent")
-                self.assertEqual(self.inputs(sess), [])
-                self.assertEqual(self.backend.calls, 0)
+    async def test_agy_the_engine_s_own_reason_is_inert_for_a_file_prompt(self):
+        # `requires confirmation` is agy's own two-step wording for the same edit. The lane keys off
+        # the file the prompt and its record name, so it is the same auto press as `outside
+        # workspace` - the reason string no longer decides anything.
+        sess = self.make_session("agy", "agy-keep-reason")
+        inter = await self.agy_edit(sess, reason="requires confirmation")
+        self.assertEqual(inter["waiting_on"], "reviewer")
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+        self.assertEqual(self.backend.calls, 0)
 
     async def test_start_abandons_incomplete_reviews(self):
         for state in ("queued", "reviewing", "approving"):
@@ -1021,6 +1025,143 @@ def bypass_call(call_id, command="rm agy.txt"):
         "args": {"CommandLine": command, "WaitMsBeforeAsync": 5000,
                  "toolSummary": "Bypass sandbox", "BypassSandbox": True},
     }
+
+
+class AgyBindingRegressionTests(IntegrationCase):
+    MCP = {"tool_name": "default_api:call_mcp_tool", "command": "kb/get_status",
+           "call_id": "mcp-1", "args": {"ServerName": "kb", "ToolName": "get_status", "Arguments": {}}}
+
+    async def test_live_command_keeps_its_binding_with_an_unrelated_mcp_call(self):
+        sess = self.make_session("agy")
+        command = 'cat "a  file.txt"'
+        self.screen[sess.session_id] = (
+            'Requesting permission for command\ncat   "a  file.txt"\nRun this command?\n'
+            "1. Yes, run command\n4. No, cancel\n"
+        )
+        sess._agy_response_tools = [dict(self.MCP), {
+            "tool_name": "run_command", "command": command, "call_id": "command",
+            "args": {"CommandLine": command},
+        }]
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertEqual(inter["metadata"]["call_id"], "command")
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["1"])
+
+    async def test_live_mcp_registration_requires_a_unique_named_call(self):
+        sess = self.make_session("agy")
+        self.screen[sess.session_id] = (
+            "Requesting permission for: kb/get_status\n"
+            "1. Yes, allow once\n3. No, deny\nesc to cancel\n"
+        )
+        sess._agy_response_tools = [dict(self.MCP), {**self.MCP, "call_id": "mcp-2"}]
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        self.assertIsNone(inter["metadata"]["call_id"])
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), [])
+
+    async def test_mcp_rechecks_the_named_call_at_press_time(self):
+        for index, changed in enumerate(("kb/get_status_extra", "", "kb/get_status")):
+            with self.subTest(changed=changed):
+                sess = self.make_session("agy", sid=f"mcp-rebind-{index}")
+                self.backend = self.hub.approval_reviews.backend = FakeReviewer(hold=True)
+                def screen(subject):
+                    return (f"╭──────╮\n│ {subject}\n╰──────╯\nAllow calling this tool?\n"
+                            "1. Yes, allow once\n3. No, deny\nesc to cancel\n")
+
+                self.screen[sess.session_id] = screen("kb/get_status")
+                sess._agy_response_tools = [dict(self.MCP)]
+                inter = await self.hub.poll_tui_screen_interactions_once(sess)
+                await asyncio.wait_for(self.backend.entered.wait(), 3)
+                self.screen[sess.session_id] = screen(changed)
+                if changed == "kb/get_status":
+                    sess._agy_response_tools.append({**self.MCP, "call_id": "mcp-2"})
+                self.backend.release.set()
+                await self.finish(sess)
+                self.assertEqual(inter["review"]["reason_code"], "screen_changed")
+                self.assertEqual(self.inputs(sess), [])
+
+    async def test_file_heads_recheck_uniqueness_with_both_ellipsis_forms(self):
+        target = self.work / "source" / "long-file-name.py"
+        for index, ellipsis in enumerate(("...", "…")):
+            with self.subTest(ellipsis=ellipsis):
+                sess = self.make_session("agy", sid=f"head-{index}")
+                self.backend = self.hub.approval_reviews.backend = FakeReviewer(hold=True)
+                head = target.as_posix().removesuffix("name.py")
+                inter = await self.agy_edit(sess, target, path_spelling=head + ellipsis)
+                self.assertEqual(inter["metadata"]["screen_path_head"], head)
+                await asyncio.wait_for(self.backend.entered.wait(), 3)
+                original = sess._agy_response_tools[0]
+                alternate = target.with_name("long-file-other.py")
+                sess._agy_response_tools.append({
+                    **original, "call_id": "file-2", "args": {**original["args"], "Path": str(alternate)},
+                })
+                self.backend.release.set()
+                await self.finish(sess)
+                self.assertEqual(inter["review"]["reason_code"], "screen_changed")
+                self.assertEqual(self.inputs(sess), [])
+
+    async def permitted_read(self, sess):
+        target = self.work / "notes.txt"
+        target.write_text("notes", encoding="utf-8")
+        database = self.hub.review_host._database
+        permit = await asyncio.to_thread(database.save_approval_principle, {
+            "session_id": sess.session_id, "decision": "permit", "subject_kind": "file_read",
+            "uses_limit": 1, "scope": {"class_key": "file_read|work", "allowed_dirs": [str(self.work)]},
+        })
+        self.screen[sess.session_id] = (
+            f"╭──────╮\n│ Read: {target.as_posix()}\n╰──────╯\nAllow access to this file?\n"
+            "2. Yes, allow once\n3. No, deny\nesc to cancel\n"
+        )
+        sess._agy_response_tools = [{"tool_name": "default_api:read_file", "call_id": "read-1",
+                                     "args": {"Path": str(target)}}]
+        return database, permit["principle_id"]
+
+    async def test_an_e3_file_read_uses_its_permit_and_presses_the_live_digit(self):
+        sess = self.make_session("agy")
+        database, permit_id = await self.permitted_read(sess)
+        await self.hub.poll_tui_screen_interactions_once(sess)
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["2"])
+        self.assertEqual(self.backend.calls, 0)
+        permit = await asyncio.to_thread(database.get_approval_principle, permit_id)
+        self.assertEqual(permit["uses_used"], 1)
+
+    async def test_a_press_invalidated_during_reservation_returns_the_last_use(self):
+        sess = self.make_session("agy")
+        database, permit_id = await self.permitted_read(sess)
+        reserve = self.hub.review_host._reserve_principle_use
+
+        async def invalidate_after_reserving(principle_id):
+            reserved = await reserve(principle_id)
+            sess._agy_response_tools.append({**sess._agy_response_tools[0], "call_id": "read-2"})
+            return reserved
+
+        with patch.object(self.hub.review_host, "_reserve_principle_use", invalidate_after_reserving):
+            inter = await self.hub.poll_tui_screen_interactions_once(sess)
+            await self.finish(sess)
+        self.assertEqual(inter["review"]["reason_code"], "screen_changed")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertEqual((await asyncio.to_thread(database.get_approval_principle, permit_id))["uses_used"], 0)
+
+    async def test_shadow_read_never_reserves_a_permit(self):
+        self.hub.approval_reviews.config = validate_config({**self.config, "gate_mode": "shadow"})
+        sess = self.make_session("agy")
+        database, permit_id = await self.permitted_read(sess)
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        await self.finish(sess)
+        self.assertEqual(inter["review"]["reason_code"], "unclear_intent")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertEqual((await asyncio.to_thread(database.get_approval_principle, permit_id))["uses_used"], 0)
+
+    async def test_a_clipped_read_takes_l2_without_spending_the_permit(self):
+        sess = self.make_session("agy")
+        database, permit_id = await self.permitted_read(sess)
+        self.screen[sess.session_id] = self.screen[sess.session_id].replace("notes.txt", "notes…")
+        await self.hub.poll_tui_screen_interactions_once(sess)
+        await self.finish(sess)
+        self.assertEqual(self.inputs(sess), ["2"])
+        self.assertEqual(self.backend.calls, 1)
+        self.assertEqual((await asyncio.to_thread(database.get_approval_principle, permit_id))["uses_used"], 0)
 
 
 class PrincipleLoopTests(IntegrationCase):

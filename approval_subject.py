@@ -20,15 +20,19 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 
-from windows_paths import normalize_windows_tool_path, windows_path_key
+from approval_assets import PROTECTED_CLASSES, classify, classify_spellings, direction_of, strictest_asset
+from windows_paths import (display_path_matches, is_display_truncated, lexical_under,
+                           normalize_windows_tool_path, resolve_approval_path, windows_path_key)
 
 SUBJECT_KINDS = ("exec", "file_write", "file_edit", "file_read", "file_delete",
                  "mcp_call", "eval", "other")
 EFFECTS = ("read", "write", "delete", "execute", "network", "privilege", "unknown")
-SCOPES = ("workspace", "extra_root", "engine_private", "outside", "protected", "system", "unknown")
+SCOPES = ("workspace", "extra_root", "engine_private", "outside", "protected", "system", "unknown",
+          "unresolved")
 REVERSIBLES = ("read", "create", "overwrite", "destructive", "remote", "unknown")
 EVIDENCE_LEVELS = ("E0", "E1", "E2", "E3")
 SOURCES = ("transcript", "trajectory", "hook", "rollout", "wire", "screen", "none")
@@ -37,21 +41,21 @@ NATIVE_SOURCES = frozenset({"transcript", "trajectory", "hook", "rollout", "wire
 
 # The widest scope in a subject wins: a command that touches both the workspace and `C:\Windows`
 # is judged by the system path, not by the workspace one.
-_SCOPE_PRECEDENCE = ("protected", "system", "outside", "engine_private", "extra_root",
+_SCOPE_PRECEDENCE = ("protected", "unresolved", "system", "outside", "engine_private", "extra_root",
                     "workspace", "unknown")
 
 # Names the Hub's own hard guard already refuses (design §6.3). A subject only has to report that
 # its target is one of them; refusing is the gate's job.
-PROTECTED_NAMES = frozenset({
-    ".env", ".npmrc", ".netrc", "hub_state.db", "wait_inbox.db", "agent_profiles.json",
-    "profiles.json", "approval_reviewer_secret.json", "id_rsa", "id_ed25519", "credentials",
+_SENSITIVE_NAMES = frozenset({
+    ".env", ".npmrc", ".netrc", "hub_state.db", "wait_inbox.db", "profiles.json",
+    "agent_profiles.json", "approval_reviewer_secret.json", "credentials", "id_rsa", "id_ed25519",
+    "known_hosts",
 })
-PROTECTED_DIRS = frozenset({".git", ".agents", ".runtime_mcp_configs"})
 
 _SYSTEM_SEGMENTS = ("windows", "system32", "syswow64", "program files", "program files (x86)")
 _SYSTEM_POSIX = ("/etc/", "/usr/", "/bin/", "/sbin/", "/private/etc/", "/system/", "/library/")
 
-_SCRIPT_SUFFIXES = (".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".sh", ".ps1", ".bat", ".cmd",
+SCRIPT_SUFFIXES = (".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".sh", ".ps1", ".bat", ".cmd",
                     ".rb", ".pl", ".lua", ".jar")
 _LANGUAGE_BY_SUFFIX = {".py": "python", ".pyw": "python", ".js": "javascript", ".mjs": "javascript",
                        ".cjs": "javascript", ".ts": "typescript", ".sh": "bash", ".ps1": "powershell",
@@ -69,7 +73,8 @@ _FILE_TOOL_KINDS = {
     "edit_file": "file_edit", "editfile": "file_edit", "edit": "file_edit",
     "apply_patch": "file_edit", "patch_file": "file_edit", "notebookedit": "file_edit",
     "read_file": "file_read", "read_files": "file_read", "readfile": "file_read",
-    "read": "file_read", "view": "file_read", "open_file": "file_read",
+    "read": "file_read", "view": "file_read", "open_file": "file_read", "list_dir": "file_read",
+    "read_multiple_files": "file_read", "delete_file": "file_delete", "delete_files": "file_delete",
 }
 _AGY_PROMPT_KINDS = {"file_edit": "file_edit", "file_create": "file_write",
                      "file_access": "file_read", "file_read": "file_read"}
@@ -84,10 +89,6 @@ _MCP_DESTRUCTIVE_VERBS = ("delete", "remove", "drop", "purge", "destroy", "kill"
                           "wipe", "reset", "truncate", "format", "uninstall")
 _MCP_READ_PREFIXES = ("get_", "list_", "read_", "search_", "find_", "lookup_", "inspect_",
                       "status", "describe_", "show_", "view_", "fetch_")
-
-_SCRATCH_BRAIN_RE = re.compile(r"(?:^|[\\/])brain[\\/][^\\/]+[\\/]scratch(?:[\\/]|$)", re.I)
-_SCRATCH_ANTIGRAVITY_RE = re.compile(
-    r"(?:^|[\\/])\.gemini[\\/][^\\/]+[\\/]brain[\\/][^\\/]+[\\/]scratch(?:[\\/]|$)", re.I)
 
 _SENSITIVE_NAMES = frozenset({
     ".env", ".npmrc", ".netrc", "hub_state.db", "wait_inbox.db", "profiles.json",
@@ -152,10 +153,14 @@ class Target:
     exists: bool | None = None
     is_dir: bool | None = None
     is_link: bool = False
+    direction: str = ""
+    raw_path: str = ""
+    link_boundary: str = ""
 
     def to_dict(self):
         return {"kind": self.kind, "value": self.value, "scope": self.scope,
-                "exists": self.exists, "is_dir": self.is_dir, "is_link": self.is_link}
+                "exists": self.exists, "is_dir": self.is_dir, "is_link": self.is_link,
+                "direction": self.direction}
 
 
 @dataclass(frozen=True)
@@ -175,17 +180,29 @@ class Subject:
     outside_roots: bool = False
     family: str = ""
     summary: str = ""
+    # The asset class of the primary target (`approval_assets.classify`) and the stable
+    # `kind|class` key a parent principle is recorded and matched against. `family` names the
+    # exact thing (it carries a path key); `class_key` names the class of thing, which is what a
+    # permit's scope is written for.
+    asset_class: str = "work"
+    class_key: str = ""
+    execution_cwd: str = ""
+    argv: tuple = ()
+    script_path: str = ""
     content: dict = field(default_factory=dict, compare=False)
 
     def to_dict(self):
+        paths = [target for target in self.targets if target.kind == "path"]
+        other = [target for target in self.targets if target.kind != "path"]
         return {
             "kind": self.kind, "engine": self.engine, "tool": self.tool, "cwd": self.cwd,
-            "targets": [target.to_dict() for target in self.targets],
+            "targets": [target.to_dict() for target in (*other, *paths[:8])],
             "effect": self.effect, "scope": self.scope, "reversible": self.reversible,
             "evidence": self.evidence, "source": self.source,
             "sandbox_bypass": bool(self.sandbox_bypass),
             "outside_roots": bool(self.outside_roots),
-            "family": self.family, "summary": self.summary,
+            "family": self.family, "asset_class": self.asset_class, "class_key": self.class_key,
+            "summary": self.summary,
             "content": _bounded_json(self.content),
         }
 
@@ -268,7 +285,7 @@ def _argv(command: str):
         tokens = shlex.split(command, posix=False)
     except ValueError:
         tokens = command.split()
-    return [token[1:-1] if len(token) >= 2 and token[0] == token[-1] == '"' else token
+    return [token[1:-1] if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'" else token
             for token in tokens]
 
 
@@ -308,35 +325,43 @@ def _language_of(path: str, default: str = "python") -> str:
     return _LANGUAGE_BY_SUFFIX.get(os.path.splitext(str(path or ""))[1].casefold(), default)
 
 
-def scan_script_file(path, allowed_roots=()) -> dict | None:
+def scan_script_file(path, allowed_roots=(), *, asset_roots=None, allow_resolved_alias=False) -> dict | None:
     """The first 2KB of a regular file inside the allowed roots, or None when it is not one.
 
-    The file is never followed through a link and never read past the first block; an empty
-    `allowed_roots` means the caller has no roots to enforce (the gate passes the workspace).
+    Open the resolved file and verify its identity before reading the first block.
+    An empty `allowed_roots` leaves containment to the caller's asset checks.
     """
     if not isinstance(path, str) or not path.strip():
         return None
     candidate = normalize_windows_tool_path(str(path).strip())
     try:
-        real = os.path.abspath(candidate)
-        if os.path.islink(real) or not os.path.isfile(real):
+        real, linked = resolve_approval_path(candidate)
+        if ((linked and not allow_resolved_alias)
+                or classify(candidate, asset_roots) in PROTECTED_CLASSES
+                or classify(real, asset_roots) in PROTECTED_CLASSES or not real.is_file()):
             return None
         if allowed_roots:
-            key = windows_path_key(real)
+            # Containment is a filesystem fact, not a prefix of two spellings: a script reached
+            # through a junction lies inside its root even when the drawn names differ.
             roots = [str(root).strip() for root in allowed_roots if str(root or "").strip()]
-            if not any(_within(key, windows_path_key(os.path.abspath(root)) if root else "")
-                       for root in roots):
+            if not any(lexical_under(real, resolve_approval_path(root)[0]) for root in roots):
                 return None
-        size = os.path.getsize(real)
+        expected = real.stat()
+        if expected.st_nlink > 1:
+            return None
         with open(real, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if ((info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino)
+                    or info.st_nlink > 1 or classify(real, asset_roots) in PROTECTED_CLASSES):
+                return None
             chunk = handle.read(2048)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     text = chunk.decode("utf-8", "replace")
     scan = scan_eval_code(text, _language_of(real))
     return {
-        "path": real,
-        "size_bytes": int(size),
+        "path": str(real),
+        "size_bytes": int(info.st_size),
         "preview": scan["preview"],
         "dangerous_calls": scan["dangerous_calls"],
         "touches_credentials": scan["touches_credentials"],
@@ -364,7 +389,8 @@ def is_engine_private_scratch(path, engine_private_roots=()) -> bool:
 
     A sensitive name is never scratch, whatever directory it sits in: `.env`, a key file, a
     database or a credentials JSON that happens to land under a scratch root is still a
-    credential, not a disposable debugging script.
+    credential, not a disposable debugging script. `brain/<id>/scratch` and
+    `brain/<id>/.system_generated` are told apart by `approval_assets`, in one place.
     """
     if not isinstance(path, str) or not path.strip():
         return False
@@ -372,32 +398,12 @@ def is_engine_private_scratch(path, engine_private_roots=()) -> bool:
     name = os.path.basename(text.replace("/", "\\").rstrip("\\"))
     if _sensitive_name(name):
         return False
-    if _SCRATCH_ANTIGRAVITY_RE.search(text) or _SCRATCH_BRAIN_RE.search(text):
-        return True
-    if not engine_private_roots:
-        return False
-    key = windows_path_key(text)
-    for root in engine_private_roots:
-        root_key = windows_path_key(str(root or ""))
-        if root_key and _within(key, root_key) and key != root_key:
-            return True
-    return False
+    roots = {"engine_private": tuple(engine_private_roots or ())}
+    return classify(text, roots) == "engine_scratch"
 
 
-def _within(key: str, root_key: str) -> bool:
-    if not key or not root_key:
-        return False
-    root_key = root_key.rstrip("/")
-    return key == root_key or key.startswith(root_key + "/")
-
-
-def _is_protected_path(path: str) -> bool:
-    parts = [part for part in re.split(r"[\\/]+", str(path or "").casefold()) if part]
-    if not parts:
-        return False
-    if any(part in PROTECTED_DIRS for part in parts[:-1]):
-        return True
-    return _sensitive_name(parts[-1])
+def _is_protected_path(path: str, roots=None) -> bool:
+    return classify(path, roots) in PROTECTED_CLASSES
 
 
 def _is_system_path(key: str) -> bool:
@@ -426,7 +432,11 @@ def _abs_path(value, cwd: str) -> str:
 
 
 class _ScopeJudge:
-    """Classifies a path against the cwd, the extra roots and the engine's private roots."""
+    """Classifies a path against the cwd, the extra roots and the engine's private roots.
+
+    Scope uses canonical containment. Link boundaries additionally consider which roots the
+    original path enters and whether resolution increases the asset's protection.
+    """
 
     def __init__(self, cwd, extra_roots, engine_private_roots, forbidden=()):
         self.cwd = str(cwd or "")
@@ -435,45 +445,97 @@ class _ScopeJudge:
                              if str(root or "").strip())
         self.forbidden = tuple(str(root) for root in (forbidden or ())
                                if str(root or "").strip())
+        self.roots = {
+            "workspace": tuple(root for root in (self.cwd, *self.extra) if root),
+            "engine_private": self.private,
+            "forbidden": self.forbidden,
+        }
 
     def absolute(self, value):
         return _abs_path(value, self.cwd)
 
-    def scope_of(self, value) -> str:
+    def asset_class(self, value) -> str:
         absolute = self.absolute(value)
-        if not absolute:
-            return "unknown"
-        key = windows_path_key(absolute)
-        if _is_protected_path(absolute):
+        return classify(absolute or value, self.roots)
+
+    def scope_of(self, absolute, resolved) -> str:
+        asset = self.asset_class(absolute)
+        if asset in PROTECTED_CLASSES:
             return "protected"
-        if any(_within(key, windows_path_key(os.path.abspath(root)))
-               for root in self.forbidden if root):
-            return "protected"
-        if is_engine_private_scratch(absolute, self.private):
-            return "engine_private"
-        if _is_system_path(key):
+        if resolved is None:
+            return "unresolved"
+        if any(_is_system_path(windows_path_key(path)) for path in (absolute, resolved)):
             return "system"
-        if self.cwd and _within(key, windows_path_key(os.path.abspath(self.cwd))):
+        if self._inside(resolved, self.cwd):
             return "workspace"
-        if any(_within(key, windows_path_key(os.path.abspath(root))) for root in self.extra):
+        if any(self._inside(resolved, root) for root in self.extra):
             return "extra_root"
+        if asset == "engine_scratch" and classify(resolved, self.roots) == "engine_scratch":
+            return "engine_private"
         return "outside"
 
-    def target(self, value, kind: str = "path") -> Target:
+    @staticmethod
+    def _inside(resolved, root):
+        if not root:
+            return False
+        try:
+            base, _ = resolve_approval_path(root)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        return base.is_dir() and lexical_under(resolved, base)
+
+    def _link_boundary(self, absolute, resolved, scope):
+        roots = []
+        for root in (*self.roots["workspace"], *self.private):
+            try:
+                base, _ = resolve_approval_path(root)
+            except (OSError, ValueError, RuntimeError):
+                if lexical_under(absolute, root):
+                    raise
+                continue
+            roots.append((root, base))
+
+        path = Path(absolute)
+        entered = set()
+        # Resolve each prefix so that a later junction back into a root cannot hide an exit.
+        for prefix in (*reversed(path.parents), path):
+            canonical = resolved if prefix == path else resolve_approval_path(prefix)[0]
+            entered.update(base for root, base in roots
+                           if lexical_under(prefix, root) or lexical_under(canonical, base))
+            if any(not lexical_under(canonical, base) for base in entered):
+                return "a symlink or junction leaves a declared root"
+
+        lexical_asset, resolved_asset = classify_spellings(absolute, resolved, self.roots)
+        if (lexical_asset != resolved_asset
+                and (resolved_asset == "engine_code" or resolved_asset in PROTECTED_CLASSES)
+                and strictest_asset((lexical_asset, resolved_asset)) == resolved_asset):
+            return "a symlink or junction resolves to a more protected asset"
+        if scope == "outside" and (lexical_asset, resolved_asset) != ("engine_code", "engine_code"):
+            return "a symlink or junction leaves the session's roots"
+        return ""
+
+    def target(self, value, kind: str = "path", direction: str = "", *, cwd=None) -> Target:
         """A path target with the file facts the lane needs (existence, directory, link)."""
-        absolute = self.absolute(value)
+        absolute = _abs_path(value, self.cwd if cwd is None else cwd)
         if not absolute:
             return Target(kind, str(value or ""), "unknown")
-        scope = self.scope_of(absolute)
+        resolved = None
         exists = is_dir = None
         link = False
         try:
-            link = os.path.islink(absolute)
-            exists = os.path.exists(absolute)
-            is_dir = os.path.isdir(absolute)
-        except OSError:
+            resolved, link = resolve_approval_path(absolute)
+            exists = resolved.exists()
+            is_dir = resolved.is_dir()
+        except (OSError, ValueError, RuntimeError):
             pass
-        return Target(kind, absolute, scope, exists, is_dir, link)
+        scope = self.scope_of(absolute, resolved)
+        boundary = ""
+        if link:
+            try:
+                boundary = self._link_boundary(absolute, resolved, scope)
+            except (OSError, ValueError, RuntimeError):
+                boundary = "link containment could not be established"
+        return Target(kind, absolute, scope, exists, is_dir, link, direction, str(value), boundary)
 
 
 def _worst_scope(scopes) -> str:
@@ -564,6 +626,28 @@ def family_key(subject: Subject) -> str:
     return f"other|{subject.scope}"
 
 
+def class_key(subject: Subject) -> str:
+    """The class of thing this subject asks about: what a permit's scope is written for.
+
+    Unlike `family_key`, nothing here is a path spelling: `file_read|work` stays the same when a
+    workspace is renamed, relocated or reached through a junction, and `exec|python` stays the same
+    for a different script of the same program.
+    """
+    kind = subject.kind
+    content = subject.content or {}
+    if kind == "eval":
+        return f"eval|{content.get('language') or 'python'}"
+    if kind == "mcp_call":
+        server = str(content.get("mcp_server") or "").strip().casefold()
+        tool = str(content.get("mcp_tool") or "").strip().casefold()
+        return f"mcp_call|{server}|{tool}"
+    if kind == "exec":
+        return f"exec|{str(content.get('program') or '').strip().casefold()}"
+    if kind in FILE_KINDS:
+        return f"{kind}|{subject.asset_class}"
+    return f"other|{subject.scope}"
+
+
 # ---- adapters -------------------------------------------------------------------------------
 
 def _tool_name(meta: dict, inter: dict) -> str:
@@ -609,11 +693,11 @@ def _mcp_identity(engine: str, tool: str, meta: dict, args: dict):
 
 def _script_reference(argv, cwd: str):
     """The first argv token that names a local script file, and its absolute path."""
-    for token in argv[1:6]:
+    for token in argv:
         if token.startswith("-"):
             continue
         suffix = os.path.splitext(token)[1].casefold()
-        if suffix in _SCRIPT_SUFFIXES:
+        if suffix in SCRIPT_SUFFIXES:
             return os.path.basename(token), _abs_path(token, cwd)
     return "", ""
 
@@ -627,21 +711,30 @@ def _exec_flags(command: str) -> tuple[bool, bool]:
     return network, delete
 
 
-# A shell redirect names a path the command writes to (or reads from) without putting it in argv:
-# `echo x > C:\Windows\System32\evil.dll` has no operand that looks like a path. Every form counts
-# (`>`, `>>`, `2>`, `2>&1` excluded, `<`), anywhere in the line, because the target can sit after
-# any number of arguments.
-_REDIRECT_RE = re.compile(r"(?:[0-9]*(?:>>|>\||>|<))\s*([^\s|&;<>()]+)")
+_SHELL_WORD = re.compile(r"""[0-9]*(?:>>|>\||>|<)(?:&[0-9]+)?|[;&|()]|"""
+                         r"""(?:"[^"]*"|'[^']*'|[^\s"';&|<>()])+""")
 
 
-def _redirect_targets(command: str):
-    """The paths a command redirects to or from, in the order they appear."""
-    targets = []
-    for match in _REDIRECT_RE.finditer(str(command or "")):
-        value = match.group(1).strip().strip('"').strip("'")
-        if value and value not in ("&1", "&2", "/dev/null", "nul", "NUL"):
-            targets.append(value)
-    return targets
+def shell_words(text):
+    """Keep quoted spaces and metacharacters inside their original word."""
+    for match in _SHELL_WORD.finditer(str(text or "")):
+        raw = match[0]
+        yield raw, re.sub(r""""([^"]*)"|'([^']*)'""",
+                          lambda quoted: quoted[1] if quoted[1] is not None else quoted[2], raw)
+
+
+def execution_directory(cwd, meta, args):
+    """Use the native execution directory, rejecting conflicting or relative declarations."""
+    candidates = [meta.get("execution_cwd")]
+    candidates.extend(value for name, value in args.items()
+                      if str(name).casefold().replace("_", "") in
+                      {"cwd", "workdir", "workingdirectory", "workingdir", "directory"})
+    declared = [value for value in candidates if value not in (None, "")]
+    if any(not isinstance(value, str) or not os.path.isabs(value) for value in declared):
+        return ""
+    if len({windows_path_key(value) for value in declared}) > 1:
+        return ""
+    return str(declared[0] if declared else cwd or "")
 
 
 def _evidence(source: str, *, complete: bool, identity: bool, has_text: bool) -> str:
@@ -660,13 +753,12 @@ def _shorten(text, limit: int) -> str:
 
 
 def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_roots=(),
-                             mcp_annotations=None, forbidden=()) -> Subject:
+                             mcp_annotations=None, forbidden=(), shell_operands=None) -> Subject:
     """The subject one registered interaction asks about, from the metadata the Hub already has.
 
     `engine` names the adapter family (agy / omp / doubao / claude / codex / kimi); `inter` is the
     pending interaction (its `kind`, `title`, `prompt`, `source` and `metadata`); `cwd` is the
-    worker's working directory. Nothing is read from disk except the 2KB of a script the command
-    names, and only inside the workspace.
+    worker's working directory. Path metadata is inspected without opening file contents.
     """
     interaction = inter if isinstance(inter, dict) else {}
     meta = interaction.get("metadata") if isinstance(interaction.get("metadata"), dict) else {}
@@ -684,9 +776,10 @@ def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_
     tool_key = str(tool or "").strip().casefold()
     opaque = bool(meta.get("opaque_command"))
     request_kind = str(interaction.get("kind") or "").strip()
+    run_dir = execution_directory(cwd, meta, args)
 
     def make(kind, *, targets=(), effect="unknown", reversible="unknown", content=None,
-             identity=False, complete=True, has_text=True, tool_name=None):
+             identity=False, complete=True, has_text=True, tool_name=None, argv=(), script_path=""):
         content = dict(content or {})
         complete = bool(complete) and not truncated and not controls
         evidence = _evidence(source, complete=complete, identity=identity, has_text=has_text)
@@ -697,12 +790,19 @@ def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_
         outside = any(target.scope in ("outside", "system") for target in targets)
         summary = _subject_summary(kind, tool_name if tool_name is not None else tool, targets,
                                   scope, content)
+        paths = [target.value for target in targets
+                 if target.kind == "path" and str(target.value or "").strip()]
+        asset = strictest_asset(classify(path if os.path.isabs(path) else judge.absolute(path),
+                                         judge.roots) for path in paths)
         subject = Subject(kind=kind, engine=engine_name, tool=str(tool or ""), cwd=str(cwd or ""),
                           targets=tuple(targets), effect=effect, scope=scope,
                           reversible=reversible, evidence=evidence, source=source,
                           sandbox_bypass=bypass, outside_roots=outside, content=content,
-                          summary=summary)
-        return Subject(**{**subject.__dict__, "family": family_key(subject)})
+                          summary=summary, asset_class=asset, execution_cwd=run_dir,
+                          argv=tuple(argv), script_path=script_path)
+        subject = Subject(**{**subject.__dict__, "family": family_key(subject),
+                             "class_key": class_key(subject)})
+        return subject
 
     # ---- MCP calls (agy `call_mcp_tool`, claude `mcp__srv__tool`, generic MCP events) --------
     server, mcp_tool = _mcp_identity(engine_name, tool, meta, args)
@@ -754,14 +854,23 @@ def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_
 
     # ---- file subjects (agy write/edit/read prompts, claude Write/Edit/Read, codex patch) ----
     file_kind = _FILE_TOOL_KINDS.get(tool_key) or _AGY_PROMPT_KINDS.get(prompt_kind)
-    path_value = str(_arg(args, "Path", "path", "file_path", "TargetFile", "target_path",
-                          "filename") or "").strip()
+    # Record first: the recorded call's own argument is a real operand. The prompt's display
+    # spelling is only used when the record is missing, and never when it was cut at the box's
+    # edge (`…`/`...`): a head is not a path, and `_escape_problem` must not judge one.
+    recorded_path = str(_arg(args, "Path", "file_path", "FilePath", "TargetFile", "target_file",
+                             "target_path", "filename", "NotebookPath") or "").strip()
+    path_value = recorded_path
     if not path_value:
-        path_value = str(meta.get("target_path") or meta.get("screen_path") or "").strip()
+        path_value = str(meta.get("target_path") or "").strip()
+    if not path_value:
+        display = str(meta.get("screen_path") or "").strip()
+        if display and meta.get("screen_path_truncated") is not True \
+                and not is_display_truncated(display):
+            path_value = display
     if file_kind:
-        return _file_subject(make, judge, file_kind, path_value, args, meta, tool)
+        return _file_subject(make, judge, file_kind, path_value, args, meta, recorded_path)
     if path_value and tool_key and any(word in tool_key for word in ("delete", "remove")):
-        return _file_subject(make, judge, "file_delete", path_value, args, meta, tool)
+        return _file_subject(make, judge, "file_delete", path_value, args, meta, recorded_path)
 
     # ---- exec ----------------------------------------------------------------------------
     shellish = (tool_key in _EXEC_TOOLS or tool_key.endswith(("_shell", "_command"))
@@ -770,49 +879,37 @@ def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_
                     and not (server or mcp_tool)):
         argv = _argv(command)
         program = _program_of(command)
-        script, script_path = _script_reference(argv, str(cwd or ""))
+        script, script_path = _script_reference(argv, run_dir)
         network, delete = _exec_flags(command)
-        script_scan = None
-        if script_path:
-            roots = (str(cwd or ""),) + tuple(str(root) for root in (extra_roots or ()))
-            script_scan = scan_script_file(script_path, roots)
+        operands = shell_operands(command, tool_key) if shell_operands else ()
         path_targets = []
         seen = set()
-        # Every operand is a candidate, not just the first few: a path that sits past `argv[8]`
-        # (`echo a b c d e f g h > C:\Windows\System32\evil.dll`) still leaves the roots. Redirect
-        # targets are added because the shell never puts them in argv at all (P1-6).
-        candidates = list(argv[1:]) + _redirect_targets(command)
-        for token in candidates:
-            if token.startswith("-") or (token and token[0] in ("|", "&", ";")):
+        if not shell_operands:
+            operands = ((token, "delete" if delete else "exec") for token in argv[1:]
+                        if re.search(r"[\\/]", token)
+                        or os.path.splitext(token)[1].casefold() in SCRIPT_SUFFIXES)
+        for token, direction in operands:
+            if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", token):
                 continue
-            if not re.search(r"[\\/]", token) and os.path.splitext(token)[1].casefold() not in _SCRIPT_SUFFIXES:
-                continue
-            target = judge.target(token)
-            key = windows_path_key(target.value)
+            target = judge.target(token, direction=direction, cwd=run_dir)
+            key = (windows_path_key(target.value), direction)
             if not key or key in seen:
                 continue
             seen.add(key)
             path_targets.append(target)
-        # Bound the snapshot, never at the cost of the fact that matters: a target outside the
-        # roots is kept ahead of in-workspace operands, so a long command cannot push the one
-        # escaping path out of the gate's view.
-        risky = [target for target in path_targets
-                 if target.scope not in ("workspace", "extra_root")]
-        others = [target for target in path_targets if target not in risky]
-        ordered = (risky + others)[:8]
-        targets = ([Target("program", program, "unknown")] if program else []) + ordered
+        path_targets.sort(key=lambda target: target.scope in ("workspace", "extra_root"))
+        targets = ([Target("program", program, "unknown")] if program else []) + path_targets
         reversible = "destructive" if delete else ("remote" if network else "unknown")
         effect = "network" if network and not delete else ("delete" if delete else "execute")
         content = {"program": program, "argv": [token for token in argv[:8]],
                    "raw": redact_preview(command, 600), "network": network, "delete": delete,
                    "script": script or None,
                    "truncated": truncated,
-                   "script_scan": script_scan,
                    "command_source": source}
         return make("exec", targets=targets, effect=effect, reversible=reversible,
                     content=content, identity=bool(meta.get("call_id")),
                     complete=bool(command) and not oversized(command),
-                    has_text=bool(command))
+                    has_text=bool(command), argv=argv, script_path=script_path)
 
     # ---- nothing the engine exposed: only a summary ---------------------------------------
     title = str(interaction.get("title") or "").strip()
@@ -830,51 +927,67 @@ def oversized(value, limit: int = 65536) -> bool:
         return True
 
 
-def _file_subject(make, judge, kind: str, path_value: str, args: dict, meta: dict, tool: str):
+def _file_subject(make, judge, kind: str, path_value: str, args: dict, meta: dict, recorded_path: str):
     paths = [path_value]
     extra_paths = _arg(args, "paths", "Paths", "files")
     if isinstance(extra_paths, (list, tuple)):
         paths.extend(str(item) for item in extra_paths if str(item or "").strip())
-    targets = [judge.target(path) for path in paths if str(path or "").strip()]
+    # A relative spelling is ambiguous: the prompt's cwd and the worker's cwd need not be the same,
+    # so the subject records it as an unclassified path (`_file_lane` sends that to the parent).
+    targets = []
+    for path in paths:
+        text = str(path or "").strip()
+        if not text:
+            continue
+        candidate = normalize_windows_tool_path(text)
+        if os.path.isabs(candidate) or candidate.startswith("~"):
+            targets.append(judge.target(text, direction=direction_of(kind)))
+        else:
+            targets.append(Target("path", text, "unknown"))
     primary = targets[0] if targets else Target("path", str(path_value or ""), "unknown")
     content = {"target_path": primary.value, "path_key": windows_path_key(primary.value),
                "exists": primary.exists, "is_dir": primary.is_dir, "is_link": primary.is_link,
-               "screen_path": str(meta.get("screen_path") or "") or None}
+               "screen_path": str(meta.get("screen_path") or "") or None,
+               "screen_path_head": meta.get("screen_path_head")}
     effect = {"file_read": "read", "file_delete": "delete"}.get(kind, "write")
     reversible = {"file_read": "read", "file_delete": "destructive"}.get(
         kind, "overwrite" if primary.exists else "create")
     if kind == "file_write":
         body = _arg(args, "Content", "content", "new_string", "text", "data")
-        content["content_preview"] = redact_preview(_as_text(body), 600)
         content["bytes_written"] = len(_as_text(body).encode("utf-8", "replace")) if body is not None else None
         content["overwrite"] = bool(primary.exists)
-        content["diff_preview"] = _diff_preview(None, _as_text(body))
     elif kind == "file_edit":
-        old = _as_text(_arg(args, "Target", "old_string", "target", "search", "old_text"))
-        new = _as_text(_arg(args, "Replacement", "new_string", "replacement", "replace", "new_text"))
-        content["target_preview"] = redact_preview(old, 600)
-        content["replacement_preview"] = redact_preview(new, 600)
-        content["diff_preview"] = _diff_preview(old, new)
         content["overwrite"] = bool(primary.exists)
     elif kind == "file_delete":
         content["recursive"] = bool(_arg(args, "recursive", "Recursive", "recurse"))
-        content["paths"] = [target.value for target in targets]
+        content["paths"] = [target.value for target in targets[:8]]
     elif kind == "file_read":
-        content["paths"] = [target.value for target in targets]
+        content["paths"] = [target.value for target in targets[:8]]
     return make(kind, targets=targets, effect=effect, reversible=reversible, content=content,
-                identity=_path_identity(primary, meta),
+                identity=len(targets) == 1 and _path_identity(primary, meta, recorded_path),
                 complete=True, has_text=bool(primary.value))
 
 
-def _path_identity(primary: Target, meta: dict) -> bool:
+def _path_identity(primary: Target, meta: dict, recorded_path: str) -> bool:
     """A file prompt is identified when it names a path and the screen agrees with the record."""
     if not primary.value:
         return False
     screen = str(meta.get("screen_path") or "").strip()
-    target = str(meta.get("target_path") or "").strip()
-    if screen and target and windows_path_key(screen) != windows_path_key(target):
-        return False
-    return True
+    return bool(meta.get("call_id") and recorded_path and os.path.isabs(primary.value)
+                and not meta.get("screen_path_truncated") and not is_display_truncated(screen)
+                and display_path_matches(screen, recorded_path))
+
+
+def file_change_preview(kind, raw_args):
+    """Build previews from the recorded edit only once its paths have cleared L0."""
+    args = _mapping(raw_args)
+    if kind == "file_write":
+        body = _as_text(_arg(args, "Content", "new_string", "text", "data"))
+        return {"content_preview": redact_preview(body, 600), "diff_preview": _diff_preview(None, body)}
+    old = _as_text(_arg(args, "Target", "old_string", "search", "old_text"))
+    new = _as_text(_arg(args, "Replacement", "new_string", "replace", "new_text"))
+    return {"target_preview": redact_preview(old, 600), "replacement_preview": redact_preview(new, 600),
+            "diff_preview": _diff_preview(old, new)}
 
 
 def _diff_preview(old: str | None, new: str) -> str:

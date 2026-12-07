@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from approval_review_policy import check_request
 from approval_subject import (
     EVIDENCE_LEVELS, SCOPES, SUBJECT_KINDS, Subject, Target,
     classify_mcp_risk, classify_mcp_risk_detail, family_key, is_engine_private_scratch,
@@ -36,7 +37,8 @@ def agy_write(cwd, path, content="print('hi')", *, overwrite=False, call_id="cal
 
 class SubjectKindTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="approval-subject-", ignore_cleanup_errors=True)
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix="approval-subject-",
+                                                ignore_cleanup_errors=True)
         self.root = Path(self.temp.name)
         self.cwd = str(self.root / "work")
         Path(self.cwd).mkdir()
@@ -50,9 +52,18 @@ class SubjectKindTests(unittest.TestCase):
         kwargs.setdefault("extra_roots", (self.extra,))
         return subject_from_interaction(engine, inter, self.cwd, **kwargs)
 
-    def test_a_workspace_file_write_is_a_create_with_a_bounded_preview(self):
+    def reviewed_content(self, inter):
+        metadata = {**inter["metadata"], "option_actions": ["approve_once", "deny"]}
+        gate = check_request("agy", {**inter, "metadata": metadata, "options": ["Yes", "No"]},
+                             self.cwd, [self.extra], [], lambda _: False)
+        self.assertIsNone(gate.reason)
+        return gate.subject["content"]
+
+    def test_a_workspace_file_write_is_a_create_with_a_deferred_preview(self):
         path = os.path.join(self.cwd, "notes", "a.py")
-        subject = self.build(agy_write(self.cwd, path))
+        Path(path).parent.mkdir()
+        inter = agy_write(self.cwd, path, "print('hi')\n" + "x" * 5000)
+        subject = self.build(inter)
         self.assertEqual(subject.kind, "file_write")
         self.assertEqual(subject.scope, "workspace")
         self.assertEqual(subject.effect, "write")
@@ -60,7 +71,10 @@ class SubjectKindTests(unittest.TestCase):
         self.assertEqual(subject.evidence, "E3")
         self.assertEqual(subject.source, "transcript")
         self.assertFalse(subject.outside_roots)
-        self.assertIn("print('hi')", subject.content["content_preview"])
+        self.assertNotIn("content_preview", subject.content)
+        preview = self.reviewed_content(inter)["content_preview"]
+        self.assertIn("print('hi')", preview)
+        self.assertLessEqual(len(preview), 600)
         self.assertTrue(subject.family.startswith("file_write|workspace|"))
         self.assertEqual(subject.content["exists"], False)
 
@@ -90,8 +104,10 @@ class SubjectKindTests(unittest.TestCase):
         self.assertEqual(subject.kind, "file_edit")
         self.assertEqual(subject.effect, "write")
         self.assertEqual(subject.reversible, "overwrite")
-        self.assertIn("void main() {}", subject.content["diff_preview"])
-        self.assertIn("/* edited */", subject.content["replacement_preview"])
+        self.assertNotIn("diff_preview", subject.content)
+        content = self.reviewed_content(inter)
+        self.assertIn("void main() {}", content["diff_preview"])
+        self.assertIn("/* edited */", content["replacement_preview"])
 
     def test_a_file_read_from_a_screen_prompt_is_only_E1(self):
         target = os.path.join(self.cwd, "a.txt")
@@ -208,8 +224,9 @@ class SubjectKindTests(unittest.TestCase):
         self.assertEqual(subject.content["program"], "python")
         self.assertEqual(subject.content["script"], "mcdk_session.py")
         self.assertEqual(subject.family, "exec|python|mcdk_session.py")
-        self.assertTrue(subject.content["script_scan"])
-        self.assertIn("subprocess", subject.content["script_scan"]["dangerous_calls"])
+        self.assertEqual(subject.script_path, script)
+        self.assertNotIn("script_scan", subject.content)
+        self.assertIn("subprocess", self.reviewed_content(inter)["script_scan"]["dangerous_calls"])
 
     def test_a_deleting_command_is_destructive(self):
         inter = {
@@ -310,7 +327,6 @@ class SubjectKindTests(unittest.TestCase):
             text = json.dumps(payload, ensure_ascii=False)
             self.assertLess(len(text), 30000)
             self.assertLessEqual(len(subject.summary), 240)
-            self.assertLessEqual(len(subject.content["content_preview"] if subject.kind == "file_write" else ""), 600)
             self.assertEqual(payload["kind"], subject.kind)
             self.assertEqual(payload["targets"][0]["kind"], subject.targets[0].kind)
             self.assertIn(payload["evidence"], EVIDENCE_LEVELS)

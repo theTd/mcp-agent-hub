@@ -8,12 +8,39 @@ import secrets
 import sqlite3
 import time
 
-from approval_review_policy import AGY_WRITE_PROMPTS, approve_once_option, subject_hash
+from approval_review_policy import (AGY_WRITE_PROMPTS, approve_once_option, shell_path_operands,
+                                    subject_hash)
 from approval_review_payload import POLICY_VERSION
 from approval_reviewer_secrets import FILENAME, TEMP_PREFIX
 from approval_subject import subject_from_interaction
 from hub_persistence import PersistenceUnavailable
-from windows_paths import windows_path_key
+from windows_paths import display_path_matches, resolve_approval_path, windows_path_key
+
+
+def _real(value):
+    """A path canonicalised for comparison: the realpath, or the value when it cannot be resolved."""
+    text = str(value or "").strip()
+    if not text:
+        return text
+    try:
+        return os.path.realpath(text)
+    except (OSError, ValueError):
+        return text
+
+
+# A permit for one of these covers its sibling kind too: the same file written or edited is one
+# decision, not two.
+_KIND_SIBLINGS = {
+    "file_write": ("file_write", "file_edit"),
+    "file_edit": ("file_edit", "file_write"),
+    "file_read": ("file_read",),
+    "file_delete": ("file_delete",),
+}
+
+
+def _permitted_kinds(kind):
+    """The subject kinds one principle row's scope stands for (a write permit covers an edit)."""
+    return list(_KIND_SIBLINGS.get(str(kind or ""), (str(kind or ""),) if kind else []))
 
 ANSWERED = frozenset({"sending", "sent", "unconfirmed", "confirmed"})
 # How many recent review rows a session is counted over when the low-risk lane's own quota is
@@ -23,11 +50,12 @@ LOW_RISK_WINDOW = 400
 
 
 class HubApprovalReviewHost:
-    def __init__(self, hub, *, parsers, clipped, key_guards):
+    def __init__(self, hub, *, parsers, clipped, key_guards, agy_binding):
         self.hub = hub
         self.parsers = parsers
         self.clipped = clipped
         self.key_guards = key_guards
+        self.agy_binding = agy_binding
         # Why a prompt match was refused, per request id (`no_match:path`, …), so a key that was
         # held back says what changed instead of only "screen_changed". Reviews of several
         # sessions run side by side, so a reason is never shared between them.
@@ -84,10 +112,13 @@ class HubApprovalReviewHost:
             forbidden.append(str(hub.data_dir))
         config = getattr(hub, "approval_reviews", None)
         config = getattr(config, "config", None)
+        # Keep the declared spellings so the gate can compare lexical and resolved protection.
         return {
-            "cwd": str(session.cwd),
-            "extra_roots": list(profile.get("extra_roots") or []),
-            "forbidden": forbidden, "clipped": self.clipped,
+            "cwd": _real(str(session.cwd)),
+            "extra_roots": [str(root) for root in profile.get("extra_roots") or []
+                            if str(root or "").strip()],
+            "forbidden": forbidden,
+            "clipped": self.clipped,
             "intent": {"task_title": session.title, "task_excerpt": session.last_task,
                        "review_notes": opt.get("notes")},
             "max_auto_approvals": opt.get("max_auto_approvals"),
@@ -97,7 +128,8 @@ class HubApprovalReviewHost:
             "max_low_risk_auto": int(getattr(config, "max_low_risk_auto_per_session", 0) or 0),
             # Principles are per session unless a spawn group was declared for this one.
             "group": str(profile.get("spawn_group") or profile.get("group_name") or "").strip() or None,
-            "engine_private_roots": self._engine_private_roots(session),
+            "engine_private_roots": [str(root)
+                                     for root in self._engine_private_roots(session)],
         }
 
     @staticmethod
@@ -186,6 +218,31 @@ class HubApprovalReviewHost:
             ))
         except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
             return 0
+
+    async def _reserve_principle_use(self, principle_id):
+        database = self._database
+        if database is None:
+            return False
+        reservation = asyncio.create_task(asyncio.to_thread(database.increment_principle_use, principle_id))
+        try:
+            return await asyncio.shield(reservation)
+        except asyncio.CancelledError:
+            # Cancellation cannot stop a running SQLite update. Return any capacity it acquired.
+            if await reservation:
+                await asyncio.shield(self._release_principle_use(principle_id))
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            raise PersistenceUnavailable("Approval permit capacity could not be checked") from exc
+
+    async def _release_principle_use(self, principle_id):
+        for attempt in range(3):
+            try:
+                await asyncio.to_thread(self._database.release_principle_use, principle_id)
+                return
+            except sqlite3.OperationalError:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.05)
 
     async def record_parent_principle(self, session, inter, decision, *, text="", fallback_text="",
                                       one_off=False, group_name=None, turn_id=None):
@@ -277,10 +334,19 @@ class HubApprovalReviewHost:
         paths = [str(target.value) for target in subject.targets
                  if target.kind == "path" and str(target.value or "").strip()]
         scope = {"paths": paths[:10],
+                 # What class of thing this permit was written for. `class_key` is stable across a
+                 # renamed or relocated workspace, so the permit follows the class rather than a
+                 # path spelling (the row keeps its old `subject_family` beside it for the audit).
+                 "class_key": str(subject.class_key or "")[:120],
+                 "subject_kinds": _permitted_kinds(subject.kind),
                  "summary": str(subject.content.get("raw") or "")[:200]}
         dirs = []
         for value in paths:
-            parent = os.path.dirname(value.replace("/", os.sep))
+            try:
+                resolved, _ = resolve_approval_path(value)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            parent = str(resolved.parent) if os.path.isabs(value) else ""
             if parent and parent not in dirs:
                 dirs.append(parent)
         if dirs:
@@ -291,17 +357,21 @@ class HubApprovalReviewHost:
             program = str(content.get("program") or "").strip()
             if program:
                 scope["program"] = program
-            argv = [str(token) for token in content.get("argv") or ()]
+            argv = subject.argv
             script = str(content.get("script") or "").strip()
             prefix = []
             if script:
                 # The script file the command runs is the narrowest true key: `python run.py status`
                 # and `python run.py sessions` are one job, `python other.py` is not.
-                prefix = [token for token in argv[1:]
-                          if os.path.basename(token.replace("/", os.sep)).casefold()
-                          == script.casefold()][:1]
+                for index, token in enumerate(argv[1:], 1):
+                    if os.path.basename(token.replace("/", os.sep)).casefold() == script.casefold():
+                        prefix = list(argv[1:index + 1])
+                        break
             if prefix:
                 scope["argv_prefix"] = prefix
+        if subject.kind == "mcp_call":
+            scope.update(mcp_server=subject.content.get("mcp_server"),
+                         mcp_tool=subject.content.get("mcp_tool"))
         return scope
 
     @staticmethod
@@ -320,7 +390,7 @@ class HubApprovalReviewHost:
             return subject_from_interaction(
                 session.engine, inter, session.cwd, context["extra_roots"],
                 context.get("engine_private_roots"), metadata.get("mcp_annotations"),
-                context["forbidden"],
+                context["forbidden"], shell_operands=shell_path_operands,
             )
         except (OSError, ValueError, TypeError, RuntimeError):
             return None
@@ -431,107 +501,71 @@ class HubApprovalReviewHost:
                 return parsed, "1"
         return None
 
-    @staticmethod
-    def _collapse(value):
-        """A prompt line with every run of whitespace removed (agy folds and indents its rows)."""
-        return re.sub(r"\s+", "", str(value or ""))
+    def _agy_bound_prompt(self, session, inter, parsed, expected_kind):
+        meta = inter["metadata"]
+        kind, full, call, binding = self.agy_binding(session, parsed)
+        if kind != expected_kind or parsed.get("header") != meta.get("review_screen_header"):
+            self._note_prompt_mismatch(inter, "no_match:header")
+            return None
+        if binding and not display_path_matches(binding["path"], meta.get("target_path"),
+                                                truncated=binding["truncated"]):
+            self._note_prompt_mismatch(inter, "no_match:path")
+            return None
+        if (not call or str(call.get("call_id") or "") != meta.get("call_id")
+                or call.get("tool_name") != (meta.get("tool") or meta.get("transcript_tool"))
+                or call.get("args") != meta.get("tool_input_json")):
+            self._note_prompt_mismatch(inter, "no_match:call")
+            return None
+        options = parsed.get("options") or []
+        keys = [opt["key"] for opt in options
+                if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
+        if (options != meta.get("agy_options") or len(keys) != 1
+                or sum(opt.get("key") == keys[0] for opt in options) != 1):
+            self._note_prompt_mismatch(inter, "no_match:options")
+            return None
+        return keys[0], full, binding
 
     def _agy_file_prompt(self, session, inter, parsed):
-        """`(parsed, key)` while the screen still shows the same agy file prompt, else None.
-
-        Entering the approve key on the strength of a path means every part of the prompt that named
-        that path must still be on screen: the header, the rows recorded as its subject, the options
-        (the digit that approves is read from them), and the file itself - the prompt's own section
-        still names it (compared through `windows_path_key`, so `E:/x` and `E:\\x` are one path),
-        and the transcript call is still the one that owns it. A section the parser could not fill
-        (`command` empty, agy's framed block) compares nothing about its text: the header, the
-        options and the bound call already identify it. A path the screen could only spell as a
-        HEAD (`screen_path_truncated`) must still lead into the file the record names, and the
-        bound call proves the rest.
-        """
         meta = inter["metadata"]
-        header = str(parsed.get("header") or "")
-        command = str(parsed.get("command") or "").strip()
-        recorded = str(meta.get("review_screen_command") or "").strip()
-        if (header != meta.get("review_screen_header")
-                or not header.startswith(("Accept this file edit", "Allow creation of"))
-                or parsed.get("options") != meta.get("agy_options")
-                or self.clipped(command)):
-            self._note_prompt_mismatch(inter, "no_match:header")
+        kind = meta.get("approval_prompt_kind")
+        match = self._agy_bound_prompt(session, inter, parsed, kind)
+        if not match:
             return None
-        if command and recorded and command != recorded:
-            self._note_prompt_mismatch(inter, "no_match:command")
-            return None
-        wanted = windows_path_key(meta.get("screen_path") or meta.get("target_path"))
-        shown = windows_path_key(parsed.get("path"))
-        if not shown or not wanted:
+        key, _, binding = match
+        truncated = bool(meta.get("screen_path_truncated"))
+        if (not binding or bool(binding["truncated"]) != truncated
+                or windows_path_key(binding["path"]) != windows_path_key(meta.get("screen_path"))
+                or truncated and binding["head"] != meta.get("screen_path_head")):
             self._note_prompt_mismatch(inter, "no_match:path")
             return None
-        if meta.get("screen_path_truncated") is True:
-            if not wanted.startswith(shown):
-                self._note_prompt_mismatch(inter, "no_match:path")
-                return None
-        elif shown != wanted:
+        try:
+            path, linked = resolve_approval_path(meta["target_path"])
+            info = path.stat() if path.exists() else None
+        except (OSError, ValueError, RuntimeError):
             self._note_prompt_mismatch(inter, "no_match:path")
             return None
-        calls = [call for call in (session._agy_response_tools or [session._inflight_transcript_tool])
-                 if isinstance(call, dict)]
-        call_id = str(meta.get("call_id") or "")
-        call = next((call for call in calls if str(call.get("call_id") or "") == call_id), None)
-        if not call or call.get("args") != meta.get("tool_input_json"):
-            self._note_prompt_mismatch(inter, "no_match:call")
-            return None
-        keys = [opt["key"] for opt in parsed.get("options") or []
-                if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
-        if not keys or len(keys) > 1:
-            self._note_prompt_mismatch(inter, "no_match:options")
-            return None
-        return parsed, keys[0]
+        identity = (info.st_dev, info.st_ino, info.st_nlink) if info else None
+        return {**parsed, "target_identity": (str(path), linked, identity)}, key
+
+    def _agy_read_prompt(self, session, inter, parsed):
+        """Rebind the native file access action and its approve-once digit."""
+        return self._agy_file_prompt(session, inter, parsed)
 
     def _agy_mcp_prompt(self, session, inter, parsed):
-        """`(parsed, key)` for agy's MCP prompt: the same server and tool, still on screen.
+        match = self._agy_bound_prompt(session, inter, parsed, "mcp_tool")
+        return (parsed, match[0]) if match else None
 
-        agy frames the prompt's subject block, so the parser can leave `command` empty; the server
-        and tool are then proved by the header, the option rows and the bound call (whose recorded
-        arguments name exactly that `server/tool`), never by text the parser could not read. When
-        the parser did read the block, the pair has to appear in it, whitespace-folded.
-        """
+    def _agy_exec_prompt(self, session, inter, parsed):
         meta = inter["metadata"]
-        header = str(parsed.get("header") or "")
-        server = str(meta.get("mcp_server") or "").strip()
-        tool = str(meta.get("mcp_tool") or "").strip()
-        args = meta.get("tool_input_json") if isinstance(meta.get("tool_input_json"), dict) else {}
-        if (not server or not tool
-                or header != str(meta.get("review_screen_header") or "")
-                or not header.startswith(("Allow calling this tool", "Allow this MCP",
-                                          "Run this tool"))):
-            self._note_prompt_mismatch(inter, "no_match:header")
+        kind = meta.get("approval_prompt_kind") or "command"
+        match = self._agy_bound_prompt(session, inter, parsed, kind)
+        if not match or self.clipped(parsed.get("command")):
             return None
-        if (str(args.get("ServerName") or args.get("server") or "").strip() != server
-                or str(args.get("ToolName") or args.get("tool") or "").strip() != tool):
-            self._note_prompt_mismatch(inter, "no_match:arguments")
-            return None
-        shown = self._collapse(f"{parsed.get('command') or ''}{parsed.get('header') or ''}")
-        if str(parsed.get("command") or "").strip() and (
-                self._collapse(server) not in shown or self._collapse(tool) not in shown):
-            self._note_prompt_mismatch(inter, "no_match:subject")
-            return None
-        calls = [call for call in (session._agy_response_tools or [session._inflight_transcript_tool])
-                 if isinstance(call, dict)]
-        call = next((call for call in calls
-                     if str(call.get("call_id") or "") == str(meta.get("call_id") or "")), None)
-        if not call or call.get("args") != meta.get("tool_input_json"):
-            self._note_prompt_mismatch(inter, "no_match:call")
-            return None
-        if parsed.get("options") != meta.get("agy_options"):
-            self._note_prompt_mismatch(inter, "no_match:options")
-            return None
-        keys = [opt["key"] for opt in parsed.get("options") or []
-                if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
-        if not keys or len(keys) > 1:
-            self._note_prompt_mismatch(inter, "no_match:options")
-            return None
-        return parsed, keys[0]
+        key, command, _ = match
+        if kind == "sandbox_bypass":
+            args = meta.get("tool_input_json") or {}
+            command = args.get("CommandLine") if args.get("BypassSandbox") is True else None
+        return (parsed, key) if command and command == meta.get("command") else None
 
     def _omp_eval_prompt(self, session, inter, parsed):
         """`(parsed, key)` for omp's eval box, bound by call id and tool rather than by code text.
@@ -571,11 +605,15 @@ class HubApprovalReviewHost:
         if session.engine in ("claude", "codex", "kimi"):
             return self._native_prompt(session, inter, parsed)
         meta = inter["metadata"]
-        if session.engine == "agy" and meta.get("approval_prompt_kind") in AGY_WRITE_PROMPTS:
-            return self._agy_file_prompt(session, inter, parsed)
-        if session.engine == "agy" and (str(meta.get("approval_prompt_kind") or "") == "mcp_tool"
-                                        or str(meta.get("mcp_server") or "").strip()):
-            return self._agy_mcp_prompt(session, inter, parsed)
+        if session.engine == "agy":
+            kind = meta.get("approval_prompt_kind")
+            if kind in AGY_WRITE_PROMPTS:
+                return self._agy_file_prompt(session, inter, parsed)
+            if kind == "file_access":
+                return self._agy_read_prompt(session, inter, parsed)
+            if kind == "mcp_tool":
+                return self._agy_mcp_prompt(session, inter, parsed)
+            return self._agy_exec_prompt(session, inter, parsed)
         if session.engine == "omp" and str(meta.get("tool") or "").casefold() in (
                 "eval", "execute_python", "code_interpreter"):
             return self._omp_eval_prompt(session, inter, parsed)
@@ -616,19 +654,7 @@ class HubApprovalReviewHost:
                            for key, item in calls.items())):
                 return None
             return parsed, "\x11"
-        calls = session._agy_response_tools or [session._inflight_transcript_tool]
-        matching_calls = [call for call in calls if isinstance(call, dict)
-                          and str(call.get("command") or "").strip() == full_command]
-        if (len(matching_calls) != 1 or matching_calls[0].get("args") != meta.get("tool_input_json")
-                or parsed.get("header") != meta.get("review_screen_header")
-                or parsed.get("options") != meta.get("agy_options")
-                or not str(parsed.get("header") or "").startswith(
-                    ("Requesting permission for", "Run this command?")
-                )):
-            return None
-        keys = [opt["key"] for opt in parsed.get("options") or []
-                if opt.get("action") == "approve_once" and opt.get("key") in tuple("123456789")]
-        return (parsed, keys[0]) if len(keys) == 1 else None
+        return None
 
     async def review_stable_screen(self, snapshot):
         target = self.review_target(snapshot)
@@ -662,7 +688,7 @@ class HubApprovalReviewHost:
         target[1]["metadata"]["review_live_prompt"] = match
         return True
 
-    async def review_approve_once(self, snapshot, review_id, recheck):
+    async def review_approve_once(self, snapshot, review_id, recheck, *, principle_id=""):
         """`(the state written to the review row)`, or `"blocked:<why>"` when no key may go out."""
         target = self.review_target(snapshot)
         if not target:
@@ -712,15 +738,31 @@ class HubApprovalReviewHost:
                 return "blocked:no_match:cursor"
             key = "\r"
 
+        if principle_id:
+            if not await self._reserve_principle_use(principle_id):
+                return "blocked:permit_unavailable"
+            # The database update yielded to screen polling and human input. Rebind without
+            # yielding between this check and the terminal key.
+            try:
+                current = self.review_target(snapshot) and self._matching_prompt(session, inter)
+            except BaseException:
+                await asyncio.shield(self._release_principle_use(principle_id))
+                raise
+            if current != match:
+                await asyncio.shield(self._release_principle_use(principle_id))
+                return "blocked:no_match:after_permit"
         meta = inter["metadata"]
         meta["response_state"] = "sending"
         try:
-            if not session.write_input(key):
-                meta.pop("response_state", None)
-                return "blocked"
+            sent = session.write_input(key)
         except Exception:
             state = "unknown"
         else:
+            if not sent:
+                meta.pop("response_state", None)
+                if principle_id:
+                    await asyncio.shield(self._release_principle_use(principle_id))
+                return "blocked"
             state = "sent"
         meta.update(response_state="unconfirmed", review_id=review_id, review_sent_at=time.monotonic())
         inter["waiting_on"] = "confirmation"
