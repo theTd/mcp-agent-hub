@@ -379,12 +379,13 @@ class AgyWorkspaceWriteGateTests(unittest.TestCase):
         self.file.write_text("void main() {}\n", encoding="utf-8")
 
     def gate(self, target=None, *, cwd=None, extra_roots=None, forbidden=(), screen_path=None,
-             kind="file_edit", tool="default_api:edit_file", args=None, **metadata):
+             kind="file_edit", tool=None, args=None, **metadata):
         target = str(self.file) if target is None else target
+        tool = tool or ("default_api:create_file" if kind == "file_create" else "default_api:edit_file")
         args = {"Path": target, "StartLine": 12, "EndLine": 14, "toolSummary": "Change the light term"} \
             if args is None else args
         meta = {
-            "command": target, "command_source": "screen", "command_truncated": False,
+            "command": target, "command_source": "transcript", "command_truncated": False,
             "tool": tool, "transcript_tool": tool, "call_id": "call-1", "tool_input_json": args,
             "approval_reason": "outside workspace", "approval_prompt_kind": kind,
             "screen_path": target if screen_path is None else screen_path,
@@ -404,7 +405,7 @@ class AgyWorkspaceWriteGateTests(unittest.TestCase):
                  "options": ["Yes, accept this change", "No, reject this change"], "metadata": meta}
         return check_request("agy", inter, str(self.cwd) if cwd is None else cwd,
                              [str(self.extra)] if extra_roots is None else extra_roots,
-                             list(forbidden), lambda text: "…" in text, gate_mode="legacy")
+                             list(forbidden), lambda text: "…" in text)
 
     def test_a_write_inside_the_cwd_is_approved_once_without_a_model(self):
         gate = self.gate()
@@ -443,9 +444,11 @@ class AgyWorkspaceWriteGateTests(unittest.TestCase):
     def test_a_relative_or_ambiguous_path_is_outside(self):
         for target in ("cvt_light.fsh", "src\\cvt_light.fsh", "~\\cvt_light.fsh",
                        "\\\\server\\share\\cvt_light.fsh", "E:cvt_light.fsh",
-                       str(self.file) + ":stream", "\x00" + str(self.file)):
+                       str(self.file) + ":stream"):
             with self.subTest(target=target):
                 self.assertIn(self.gate(target).reason, ("path_boundary", "protected_path"))
+        # An invisible character in the path is a prompt-injection red line, not a boundary question.
+        self.assertEqual(self.gate("\x00" + str(self.file)).reason, "prompt_injection")
 
     def test_a_protected_or_hardlinked_file_is_refused(self):
         env = self.cwd / ".env"
@@ -492,18 +495,22 @@ class AgyWorkspaceWriteGateTests(unittest.TestCase):
         inside = data / "notes.txt"
         inside.write_text("x\n", encoding="utf-8")
         self.assertEqual(self.gate(str(inside), forbidden=[str(data)]).reason, "protected_path")
-        # Outside every root is outside, whatever the list says.
+        # Hub data remains protected outside the workspace.
         outside = self.base / "elsewhere.txt"
         outside.write_text("x\n", encoding="utf-8")
-        self.assertEqual(self.gate(str(outside), forbidden=[str(self.base)]).reason, "path_boundary")
+        self.assertEqual(self.gate(str(outside), forbidden=[str(self.base)]).reason, "protected_path")
 
-    def test_another_reason_a_read_or_a_missing_record_keeps_the_parent(self):
-        meta = {"approval_reason": "requires confirmation"}
-        self.assertEqual(self.gate(**meta).reason, "special_prompt")
-        self.assertEqual(self.gate(tool="read_file").reason, "special_prompt")
+    def test_any_reason_binds_the_same_file_subject(self):
+        # The engine's own reason string is inert now: `requires confirmation`, `outside workspace`
+        # and any other spelling of the same file prompt take the same lane.
+        auto = self.gate(approval_reason="requires confirmation")
+        self.assertIsNone(auto.reason)
+        self.assertTrue(auto.auto_approve_once)
+        # A read is a model question inside the roots (never the old unconditional parent exit).
+        read = self.gate(tool="read_file", approval_prompt_kind="file_access")
+        self.assertEqual((read.stage, read.lane, read.reason), ("L2", "model", None))
         self.assertEqual(self.gate(call_id=None).reason, "insufficient_evidence")
         self.assertEqual(self.gate(tool_input_json=None).reason, "insufficient_evidence")
-        self.assertEqual(self.gate(command_truncated=True).reason, "insufficient_evidence")
 
     def test_the_prompt_and_the_record_must_name_one_file(self):
         self.assertEqual(self.gate(screen_path="").reason, "insufficient_evidence")
@@ -513,12 +520,13 @@ class AgyWorkspaceWriteGateTests(unittest.TestCase):
         gate = self.gate(screen_path=str(self.file).replace("\\", "/"))
         self.assertTrue(gate.auto_approve_once)
 
-    def test_a_path_the_screen_could_only_head_is_never_approved_once(self):
-        # The v1 gate has nothing to stand a press on when the screen spells only the head of the
-        # record's path: a prefix is not the file.
+    def test_a_path_the_screen_could_only_head_is_a_model_question(self):
+        # The screen spells only the HEAD of the record's path, so the evidence stops at E2: a
+        # prefix is not the file, and the deterministic auto lane is never reachable from one.
         head = str(self.file)[: max(12, len(str(self.file)) - 6)].replace("\\", "/")
         gate = self.gate(screen_path=head, screen_path_truncated=True)
-        self.assertEqual(gate.reason, "insufficient_evidence")
+        self.assertIsNone(gate.reason)
+        self.assertEqual((gate.stage, gate.lane, gate.evidence_level), ("L2", "model", "E2"))
         self.assertFalse(gate.auto_approve_once)
 
     def test_injected_text_still_escalates(self):
@@ -534,14 +542,16 @@ class AgyWorkspaceWriteGateTests(unittest.TestCase):
         ])
         self.assertEqual(gate.reason, "missing_approve_once")
 
-    def test_a_command_prompt_is_untouched_by_this_gate(self):
-        # No write prompt kind: the pre-existing path decides, exactly as before. A screen-sourced
-        # command (agy's prompts are) is `incomplete_command`, whatever tool the prompt names.
-        for kind, tool in ((None, "run_command"), ("mcp_tool", "call_mcp_tool"),
-                           ("file_access", "read_file")):
-            with self.subTest(kind=kind):
-                self.assertEqual(self.gate(approval_prompt_kind=kind, tool=tool).reason,
-                                 "incomplete_command")
+    def test_a_prompt_of_another_subject_takes_that_subject_s_lane(self):
+        # No write prompt kind: the subject the prompt names decides. An agy command is still the
+        # screen's cut copy (`incomplete_command`); an MCP call and a file read are model questions.
+        self.assertEqual(self.gate(approval_prompt_kind=None, tool="run_command", command_source="screen").reason,
+                         "incomplete_command")
+        mcp = self.gate(approval_prompt_kind="mcp_tool", tool="call_mcp_tool",
+                        mcp_server="files", mcp_tool="read_notes")
+        self.assertEqual((mcp.subject_kind, mcp.lane), ("mcp_call", "model"))
+        read = self.gate(approval_prompt_kind="file_access", tool="read_file")
+        self.assertEqual((read.subject_kind, read.lane), ("file_read", "model"))
 
 
 class LayeredGateTests(unittest.TestCase):
@@ -613,7 +623,7 @@ class LayeredGateTests(unittest.TestCase):
             with self.subTest(command=command):
                 gate = self.omp(command)
                 self.assertEqual((gate.reason, gate.lane), ("path_boundary", "parent"))
-                self.assertIn(gate.stage, ("L2", "L3"))
+                self.assertIn(gate.stage, ("L0", "L2", "L3"))
 
     def test_a_script_run_is_a_model_question_with_its_scan(self):
         gate = self.omp("py -3 -B script.py")
@@ -653,7 +663,7 @@ class LayeredGateTests(unittest.TestCase):
     def agy_edit(self, target=None, *, kind="file_edit", screen_path=None, extra_roots=None,
                  principles=(), private_roots=(), **metadata):
         target = str(self.file) if target is None else str(target)
-        meta = {"command": target, "command_source": "screen", "command_truncated": False,
+        meta = {"command": target, "command_source": "transcript", "command_truncated": False,
                 "tool": "default_api:edit_file", "transcript_tool": "default_api:edit_file",
                 "call_id": "call-1", "tool_input_json": {"Path": target, "StartLine": 12,
                                                          "EndLine": 14},
@@ -687,9 +697,9 @@ class LayeredGateTests(unittest.TestCase):
         self.assertEqual(self.agy_edit(screen_path="").reason, "insufficient_evidence")
         self.assertEqual(self.agy_edit(screen_path=str(self.sibling / "other.fsh")).reason,
                          "path_boundary")
-        # agy's other reasons are its own two-step flows: only the workspace boundary is settled here.
-        self.assertEqual(self.agy_edit(approval_reason="requires confirmation").reason,
-                         "special_prompt")
+        # agy's own reason string is inert: whatever it says, the file prompt is the same subject.
+        self.assertIsNone(self.agy_edit(approval_reason="requires confirmation").reason)
+        self.assertTrue(self.agy_edit(approval_reason="requires confirmation").auto_approve_once)
 
     def head_of(self):
         """The head of the file's path, as agy draws it when the name is cut at the box's edge."""
@@ -726,7 +736,7 @@ class LayeredGateTests(unittest.TestCase):
         outside.write_text("void main() {}\n", encoding="utf-8")
         permit = {"principle_id": "pr_out", "decision": "permit", "allow_outside_roots": True,
                   "subject_kind": "file_edit", "subject_family": "file_edit|outside|x",
-                  "scope_json": {"allowed_dirs": [str(self.sibling)]}}
+                  "scope_json": {"class_key": "file_edit|work", "allowed_dirs": [str(self.sibling)]}}
         gate = self.agy_edit(str(outside), principles=[permit])
         self.assertEqual((gate.stage, gate.lane), ("L3", "model"))
         self.assertEqual(gate.principle_id, "pr_out")
@@ -748,11 +758,49 @@ class LayeredGateTests(unittest.TestCase):
         self.assertIn("engine_scratch", gate.risk_tags)
         self.assertFalse(gate.auto_approve_once)
 
-    def test_a_read_is_left_with_the_parent(self):
+    def test_a_read_inside_the_roots_is_a_model_question(self):
         gate = self.agy_edit(kind="file_access", tool="default_api:read_file",
                              review_screen_header="Allow access to this file?")
-        self.assertEqual((gate.reason, gate.lane), ("special_prompt", "parent"))
+        self.assertIsNone(gate.reason)
+        self.assertEqual((gate.stage, gate.lane), ("L2", "model"))
         self.assertFalse(gate.auto_approve_once)
+
+    def test_a_read_a_standing_principle_covers_is_the_auto_lane(self):
+        permit = {"principle_id": "pr_read", "decision": "permit",
+                  "subject_kind": "file_read", "subject_family": "file_read|workspace|f",
+                  "scope_json": {"class_key": "file_read|work", "subject_kinds": ["file_read"],
+                                 "allowed_dirs": [str(self.file.parent)]}}
+        gate = self.agy_edit(kind="file_access", tool="default_api:read_file",
+                             review_screen_header="Allow access to this file?",
+                             principles=[permit])
+        self.assertEqual((gate.stage, gate.lane), ("L4", "auto"))
+        self.assertEqual(gate.principle_id, "pr_read")
+
+    def test_file_read_auto_requires_exact_screen_and_native_record(self):
+        permit = {"principle_id": "pr_read", "decision": "permit", "subject_kind": "file_read",
+                  "scope_json": {"class_key": "file_read|work", "allowed_dirs": [str(self.cwd)]}}
+        variants = (
+            {"call_id": None}, {"command_source": "screen"}, {"screen_path": ""},
+            {"screen_path": str(self.file)[:-4] + "…"}, {"screen_path": str(self.file)[:-4] + "..."},
+        )
+        for metadata in variants:
+            with self.subTest(metadata=metadata):
+                gate = self.agy_edit(kind="file_access", tool="read_file", principles=[permit], **metadata)
+                self.assertNotEqual(gate.evidence_level, "E3")
+                self.assertFalse(gate.auto_approve_once)
+
+    def test_metadata_only_scope_and_write_permits_do_not_cover_a_read(self):
+        family = f"file_read|workspace|{windows_path_key(self.file)}"
+        scopes = (
+            {"class_key": "file_read|work", "subject_kinds": ["file_read"]},
+            {"class_key": "file_edit|work", "allowed_dirs": [str(self.cwd)]},
+        )
+        for scope in scopes:
+            with self.subTest(scope=scope):
+                permit = {"principle_id": "pr", "decision": "permit", "subject_family": family,
+                          "scope_json": scope}
+                gate = self.agy_edit(kind="file_access", tool="read_file", principles=[permit])
+                self.assertEqual((gate.stage, gate.lane, gate.principle_id), ("L2", "model", ""))
 
     def test_a_forbid_principle_stops_every_lane(self):
         forbid = {"principle_id": "pr_no", "decision": "forbid", "subject_kind": "file_edit",
@@ -937,7 +985,7 @@ class LayeredGateTests(unittest.TestCase):
         distant.write_text("void main() {}\n", encoding="utf-8")
         permit = {"principle_id": "pr_out", "decision": "permit", "allow_outside_roots": True,
                   "subject_kind": "file_edit", "subject_family": "file_edit|outside|x",
-                  "scope_json": {"allowed_dirs": [str(self.sibling)]}}
+                  "scope_json": {"class_key": "file_edit|work", "allowed_dirs": [str(self.sibling)]}}
         self.assertEqual(self.agy_edit(str(first), principles=[permit]).lane, "model")
         self.assertEqual(self.agy_edit(str(sibling), principles=[permit]).lane, "model")
         self.assertEqual(self.agy_edit(str(distant), principles=[permit]).lane, "parent")

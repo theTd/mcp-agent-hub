@@ -4,8 +4,9 @@ The Hub can ask an independent model to approve one shell operation for an opted
 Doubao, Claude, Codex or Kimi worker. The global switch defaults to off, and the separate
 `default_enabled` switch for new sessions defaults to off as well. Turn and engine capacity
 remain assigned to the worker.
-Each model call uses the current request, the supplied parent intent and up to eight structured
-entries from that session's review history.
+Each model call uses the current request, the supplied parent intent and up to twelve structured
+entries from that session's review history. Each principle entry also carries the asset class it
+was granted for, so the model reads standing authority as a class rather than as a path.
 
 Open **Profile 与模型 → 审批代理** to configure the Hub. Reviews require the global switch, an
 engine permission, a session opt-in, and an effective session approval mode of
@@ -121,9 +122,10 @@ inline interpreters, destructive or remote Git operations, and direct package in
 publication. H7 checks literal operands against the workspace and approved extra roots, rejects
 parent traversal and link or junction escapes, and prevents deletion of the roots themselves.
 Native Windows path separators are accepted in path operands for Windows shells. UNC paths,
-device paths, and ambiguous backslash escapes are rejected. H8 protects `.git`, credentials,
-engine settings, and Hub data. Cleanup and staging of directory operands also check their
-descendants for protected entries and links.
+device paths, and ambiguous backslash escapes are rejected. H8 refuses operations on credentials,
+engine settings and state, Hub data and version control metadata by what the target *is*, not by
+which folder happens to contain it (see "Assets, not folder names" below). Cleanup and staging of
+directory operands also walk their descendants for protected assets and links.
 
 A Doubao command card can include persistent or session-wide options alongside a single
 “Allow once” button. The Hub checks the live card and cursor before pressing Enter on that
@@ -152,8 +154,8 @@ default). `legacy` restores the previous behaviour exactly and records `gate_sta
 
 | Stage | What it decides | Outcome |
 | --- | --- | --- |
-| L0 | Prompt injection, a protected name, a path escape, the hard red lines | `deny_suggest` or `parent`, never a model |
-| L1 | Whether the evidence (E0-E3) and a unique single-use option exist at all | Missing evidence or an unusable prompt goes to the parent |
+| L0 | Prompt injection, a protected asset class, a path escape, the hard red lines | `deny_suggest` or `parent`, never a model |
+| L1 | Whether the evidence (E0-E3), a path this prompt actually named, and a unique single-use option exist at all | Missing evidence or an unusable prompt goes to the parent |
 | L2-L4 | The lane: `auto` (the filesystem proves a write inside the session's own roots), `model` (a bounded subject), `parent` (an escalation) | `auto` presses without a model; `model` spends one review; `parent` asks you |
 
 Evidence comes from the engine's own record wherever it exists. A screen copy is only a display
@@ -162,6 +164,73 @@ Doubao card with no command in its body is bound to the trajectory call only whi
 no result yet - once a result exists the card stays opaque and goes to the parent. An `agy` prompt
 with several calls in flight keeps them in order: a generic row consumes one counted result, a row
 that echoes a call's own command consumes that call, and diff rows are never read as a file path.
+
+A path is compared as a fact, never as text. `realpath` resolves junctions, the separators fold to
+one form and the drive-letter case folds away, so `C:\Users\me\.gemini\x` and `E:\.gemini\x`, a
+doubled separator, or a folder reached through a junction inside the workspace all name the same
+file. A path shown cut at a prompt box's edge (`…`) is a head, not the whole file: it is used only
+to bind the one call that starts with it, and never as the target itself. A relative path is not
+quietly glued onto the workspace: the prompt has to name an absolute path or the subject counts as
+unknown and stays with the parent. The same canonical form records a principle's `allowed_dirs`.
+
+## Nothing is decided by a prompt's name
+
+The gate no longer refuses a prompt for the name of its kind, header or tool. `special_prompt` is
+retired from the layered gate: it survives only in `gate_mode: "legacy"`, which is the rollback
+path and keeps its old answers. A prompt the reviewer cannot read is a subject it does not know
+(`subject_unknown`), not a special case and not a refusal, so it goes to the parent. What decides a
+request is its subject: file, MCP call, exec, eval, or other. `SHELL_TOOL_NAMES` (the old
+`REVIEW_SHELL_TOOLS`, renamed) stays as the engines' adapter registry and legacy grammar, but it
+never gates a request on its own.
+
+The `agy` workspace gate (`_agy_workspace_write_gate`, `AGY_OUTSIDE_WORKSPACE`) is gone with it:
+an `agy` file prompt is now judged by the same subject and matrix as every other file prompt, and
+`outside workspace` is an ordinary scope fact rather than a separate refusal. A file prompt carries
+no command at all - its `target_path` comes from the bound call, never from the spelling drawn on
+screen - so before the record lands the request shows its path and stays with the parent instead of
+pretending a display line is an operand. An `agy` MCP prompt headed `Requesting permission for: …`
+(`Allow calling this tool`) binds its `call_mcp_tool` only when the subject names that server and
+tool; the same header over a command keeps the command's lane. Whitespace inside a command folds
+away completely on both sides, so agy's own re-indentation and its double space before a diff stat
+both still match the record, while folding never makes two different commands look alike.
+
+## Assets, not folder names
+
+`approval_assets.py` classifies a path by the role of the leaf and its own segments; no ancestor
+folder name is a blacklist any more. The classes are `credential`, `engine_config`, `engine_state`,
+`engine_scratch`, `engine_code`, `hub_data`, `vcs` and `work`. `.env`, `id_rsa`, `.pem` and the
+credential folders (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`) are `credential` wherever
+they sit; `.git` and `.gitmodules` are `vcs`; the Hub's own data folder or its own leaf names are
+`hub_data`; anything under an engine home (`.gemini`, `.claude`, `.codex`, `.kimi`, `.doubao`,
+`.qwen`, `.agents`) is split by role: `settings.json`/`auth.json` are `engine_config`,
+`brain/<id>/scratch` is `engine_scratch`, `brain/<id>/.system_generated` and the rest of the brain
+are `engine_state`, and the skills, scripts, commands, hooks and default content are `engine_code`.
+Everything else is `work` - including a real `AppData\Local\…` path, which the old ancestor list
+refused for its folder's name alone.
+
+The gate classifies both the original path and the path reached through links or junctions, and
+uses the stronger protection. Configured Hub data roots are protected inside and outside the
+workspace. A path whose containment cannot be established stays with the parent.
+
+| Asset | read | write / delete |
+| --- | --- | --- |
+| `credential`, `engine_config`, `engine_state`, `hub_data` | L0 `deny_suggest` `protected_path` | L0 `deny_suggest` `protected_path` |
+| `vcs` | L2 `model` | L0 `deny_suggest` `protected_path` |
+| `engine_scratch` | L2 `model` | L2 `model` - never L4 auto |
+| `engine_code` | L2 `model` with a bounded preview after L0, or L4 with an E3 read permit | L3 `parent` `engine_code_write`. A covering principle moves it to L3 `model` |
+| `work` | left to the scope axis | left to the scope axis |
+
+The `engine_scratch` write and the `engine_code` write are owner-locked: no permit, confidence or
+filesystem fact may ever turn them into a press without a review. The scope axis is unchanged for
+`work`: an in-workspace read is an L2 model question unless a standing `file_read` principle for
+`file_read|work` covers the file, which makes it L4 auto; any other in-workspace write that
+`_workspace_write_target` proves is L4 auto. A target outside the roots carries a permit only when
+one names it, and stays an L2 escalation otherwise.
+
+A directory delete or stage checks its descendants. For deletion the gate must establish the
+complete target set before it considers a principle. A protected descendant takes precedence over
+an engine-code descendant. Links, junctions, hard links and trees that cannot be proved stay with
+the parent. File previews are attached after the path checks.
 
 ## Escalations need a principle
 
@@ -198,16 +267,23 @@ request of the same family past the same boundary and into the model lane, a `fo
 L3. A stored permit never auto-approves an ordinary command - it only removes the "first time"
 escalation. A permit is also bounded to what it was granted for: it records its scope (the
 directories its targets sit in, or the program and script an exec was approved for), and it only
-applies to a request inside that scope. `principle_one_off` answers are kept as history but never
-applied - `one_off` is only what `principle_one_off` says, never the key that was pressed, so an
-`approve_once` answer still stands for its scope; `principle_group_scope` shares the principle with
-the session's spawn group. Reading and withdrawing them:
+applies to a request inside that scope. A permit written by this version also records the asset
+class it was granted for (`class_key`, such as `file_edit|work`, and the `subject_kinds` it covers,
+where a file `write` covers an `edit` of the same class), so it follows the class across a renamed
+or relocated folder instead of a stale path spelling. An empty scope covers nothing. A row from an
+older database falls back to its `subject_family`. `principle_one_off` answers are kept as history
+but never applied - `one_off` is only what `principle_one_off` says, never the key that was pressed,
+so an `approve_once` answer still stands for its scope; `principle_group_scope` shares the principle
+with the session's spawn group. Reading and withdrawing them:
 
 - `GET /api/sessions/{session_id}/approval-principles` - the active principles this session's gate
 applies, including its group's shared ones. An unknown session reads as an empty list.
 - `DELETE /api/sessions/{session_id}/approval-principles/{principle_id}` - revoke one; only the
 owning session (or a group-shared principle of the matching group) may, anything else is a 404.
 - `approval_principle_recorded` and `approval_principle_revoked` appear in the session's events.
+- A live approval that relies on a permit reserves one use atomically after the policy and prompt
+  rechecks. An unavailable permit blocks the key. If the prompt changes after the reservation or
+  the terminal rejects the key, the reviewer returns the reserved use.
 - `tools/hub_wait.py --approval-principle "<one sentence>"` answers with one; add
 `--principle-one-off` or `--principle-group-scope` to narrow its reach.
 
@@ -221,7 +297,8 @@ that want the old bare-approve behaviour; the principle table and the endpoints 
 reviewer actually decided (split by the gate stage recorded at the time) and what both gates would
 decide for the same subjects replayed side by side. The difference is attributed to one fact per
 row - an L0 red line, missing evidence, a path boundary, a sandbox bypass without a principle, no
-applicable principle, a special prompt, or a subject that cannot be rebuilt.
+applicable principle, the asset class that protects it, or a subject that cannot be rebuilt.
+`special_prompt` is attributed only on a `legacy` row: the layered gate no longer produces it.
 
 Rows are told apart by who answered: `actor=approval_reviewer` is the reviewer's funnel,
 `actor=parent` is counted on its own and never replayed. A row whose stage is `None`, empty or

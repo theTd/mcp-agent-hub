@@ -27,7 +27,7 @@ from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedT
 
 from approval_review_coordinator import ApprovalReviewCoordinator
 from approval_review_host import HubApprovalReviewHost
-from approval_review_policy import REVIEW_SHELL_TOOLS, contains_invisible_characters
+from approval_review_policy import SHELL_TOOL_NAMES, contains_invisible_characters
 from approval_reviewer_config import (
     BackendConfig, ENGINES, NATIVE_AUTO_ENGINES, canonical_base_url, engine_meta,
     load_config as load_approval_reviewer_config, normalize_opt_in, serialize_config, validate_config,
@@ -64,8 +64,8 @@ from restart_resume_request import (REQUEST_NAME as RESTART_REQUEST_NAME,
 from native_session_launch import normalize_extra_args, strip_legacy_worker_bridge_args
 from spawn_extra_roots import extra_root_args, normalize_extra_roots
 from claude_trust import apply_claude_pretrust
-from windows_paths import (canonical_windows_path, normalize_windows_tool_path,
-                           windows_path_key)
+from windows_paths import (canonical_windows_path, display_path_head, display_path_matches,
+                           is_display_truncated, normalize_windows_tool_path)
 from compaction_threshold import (
     CLAUDE_PCT_ENV, CODEX_TOKEN_LIMIT_KEY, check_compaction_conflicts, check_compaction_support,
     format_compaction_threshold, normalize_compaction_threshold, write_omp_compaction_overlay,
@@ -2430,31 +2430,49 @@ def tool_call_for_approval_box(
     return fits[-1]
 
 
-def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> Optional[str]:
-    """The full command from agy's transcript when exactly one open call is this prompt's.
+def agy_command_key(value: str) -> str:
+    """Fold terminal indentation between tokens and preserve quoted or escaped whitespace."""
+    result = []
+    quote = ""
+    escaped = False
+    pending_space = False
+    for char in str(value or "").strip():
+        if char.isspace() and not quote and not escaped:
+            pending_space = True
+            continue
+        if pending_space and result:
+            result.append(" ")
+        pending_space = False
+        result.append(char)
+        if escaped:
+            escaped = False
+        elif char in ("\\", "`") and quote != "'":
+            escaped = True
+        elif char in ("'", '"'):
+            if not quote:
+                quote = char
+            elif quote == char:
+                quote = ""
+    return "".join(result)
 
-    The screen text that is not cut must equal the call's command. agy's prompt shows one command
-    per row, so a call recorded across rows is compared with its rows joined by one space (the
-    same fold `tool_call_for_approval_box` uses; spaces inside a row are never dropped). A cut
-    copy must start exactly one open call. Two open calls of one planner response that both fit
-    means the record cannot say which one asks, so the screen copy stays.
-    """
+
+def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> Optional[str]:
+    """The full native command if one open call matches the terminal's spelling."""
     screen = str(screen_command or "").strip()
-    if not screen:
+    clipped = screen_command_clipped(screen)
+    key = agy_command_key(screen.split("…", 1)[0].removesuffix("[") if clipped else screen)
+    if not key:
         return None
-    commands = [
-        str(call.get("command") or "").strip() for call in calls
-        if isinstance(call, dict) and str(call.get("command") or "").strip()
-    ]
-    if not screen_command_clipped(screen):
-        if commands.count(screen) == 1:
-            return screen
-        folded = [command for command in commands if " ".join(command.splitlines()).strip() == screen]
-        return folded[0] if len(folded) == 1 and folded[0] != screen else None
-    prefix = screen.split("…", 1)[0].removesuffix("[").rstrip()
-    if not prefix:
-        return None
-    fits = [command for command in commands if command.startswith(prefix)]
+    fits = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        if call.get("tool_name") and _agy_simple_tool(call["tool_name"]) != "run_command":
+            continue
+        command = str(call.get("command") or "").strip()
+        candidate = agy_command_key(command)
+        if (clipped and candidate.startswith(key)) or candidate == key:
+            fits.append(command)
     return fits[0] if len(fits) == 1 else None
 
 
@@ -2539,11 +2557,6 @@ def _is_agy_diff_row(text: Any) -> bool:
         return True
     # A marker row without a number (`- old line` / `+ new line`), never a drive letter or a stat.
     return bool(re.match(r"^[+\-]\s", stripped))
-
-
-def _agy_path_key(value: Any) -> str:
-    """A path as agy's screen and its transcript can both spell it (see windows_paths)."""
-    return windows_path_key(value)
 
 
 def agy_prompt_kind(header: Any) -> str:
@@ -2705,11 +2718,6 @@ def agy_prompt_path(lines: List[str], head: int) -> str:
     return best[2]
 
 
-def _agy_token_key(value: Any) -> str:
-    """A `server/tool` or tool name for a substring search in the prompt's subject."""
-    return str(value or "").strip().replace("\\", "/").casefold()
-
-
 def _agy_arg(args: Any, *names: str) -> Any:
     """The first non-empty argument among `names` (agy writes them with its own casing)."""
     if not isinstance(args, dict):
@@ -2780,13 +2788,6 @@ def _agy_subject_path(subject: str) -> str:
     return ""
 
 
-def _agy_token_in(text: str, token: str) -> bool:
-    token = _agy_token_key(token)
-    if not token or not text:
-        return False
-    return re.search(rf"(?<![0-9a-z_.\-/]){re.escape(token)}(?![0-9a-z_.\-])", text) is not None
-
-
 # The shortest screen spelling that may stand for the head of a record's path. A path cut at the
 # prompt box's edge keeps its head; a match that short could belong to too many files to be proof.
 AGY_FILE_BINDING_PREFIX_MIN = 12
@@ -2814,92 +2815,73 @@ def _agy_binding_path_candidates(path: str, subject: str, rows: Any) -> List[str
     return candidates
 
 
+_AGY_FILE_OPERATIONS = {
+    "file_access": {"read_file", "read_files", "read_multiple_files", "list_dir"},
+    "file_edit": {"edit_file", "write_file", "apply_patch"},
+    "file_create": {"create_file", "write_file", "apply_patch"},
+}
+
+
 def agy_file_binding(
     header: str, subject: str, calls: List[Dict[str, Any]], path: str = "", rows: Any = None
 ) -> Dict[str, Any]:
-    """Which open agy file call one `Allow access/creation …?` or `Accept this file edit` asks about.
-
-    Returns `{"call", "path", "truncated", "source"}`. `path` is the spelling the screen shows, and
-    `truncated` says that spelling is only the HEAD of the record's path (agy draws a long path cut
-    at its box's edge), which must never be treated as proof of the whole file.
-
-    1) An exact path match binds the one call that owns that file (`source="exact"`); two calls on
-       the same file are ambiguous and bind nothing.
-    2) A truncated screen path binds the one call whose path it is a prefix of, and only when that
-       is exactly one call (`source="prefix"`, `truncated=True`). Two or more such calls stay
-       unbound: the record cannot say which one asks.
-    3) A prompt whose section names no path at all keeps the old fallback (a call whose path sits
-       inside the block, else the single open file call).
-    """
-    result: Dict[str, Any] = {"call": None, "path": str(path or "").strip(),
-                              "truncated": False, "source": ""}
-    files = [call for call in calls or []
-             if isinstance(call, dict) and _agy_simple_tool(call.get("tool_name")) in AGY_FILE_TOOLS]
-    if not files:
-        return result
+    """Bind by operation and by the exact path or the unique head the screen displayed."""
+    result = {"call": None, "path": str(path or "").strip(), "head": "",
+              "truncated": is_display_truncated(path), "source": ""}
+    operations = _AGY_FILE_OPERATIONS.get(agy_prompt_kind(header), ())
+    files = [call for call in calls or () if isinstance(call, dict)
+             and _agy_simple_tool(call.get("tool_name")) in operations]
     candidates = _agy_binding_path_candidates(path, subject, rows)
     if not candidates:
-        # Nothing on screen names a path: a call whose own path appears inside the block is the
-        # only one that can be asking, and otherwise a single open file call is unambiguous.
-        block = _agy_path_key(subject)
-        inside = [call for call in files
-                  if (call_path := _agy_path_key(_agy_call_path(call.get("args"))))
-                  and call_path in block]
-        if len(inside) == 1:
-            return {**result, "call": inside[0], "source": "block"}
-        if len(files) == 1 and not inside:
-            return {**result, "call": files[0], "source": "single"}
         return result
-    for candidate in candidates:
-        key = _agy_path_key(candidate)
-        if not key:
-            continue
-        exact = [call for call in files
-                 if _agy_path_key(_agy_call_path(call.get("args"))) == key]
-        if len(exact) == 1:
-            return {**result, "call": exact[0], "path": candidate, "truncated": False,
-                    "source": "exact"}
-        if len(exact) > 1:
-            return {**result, "path": candidate, "source": "ambiguous"}
-    # No exact fit: the prompt shows only the head of the file the record named.
-    ordered = sorted(candidates, key=lambda value: len(_agy_path_key(value)), reverse=True)
-    for candidate in ordered:
-        key = _agy_path_key(candidate)
-        if len(key) < AGY_FILE_BINDING_PREFIX_MIN:
-            continue
-        fits = [call for call in files
-                if (record := _agy_path_key(_agy_call_path(call.get("args"))))
-                and record.startswith(key)]
-        if len(fits) > 1:
-            return {**result, "path": candidate, "truncated": True, "source": "ambiguous"}
-        if len(fits) == 1:
-            return {**result, "call": fits[0], "path": candidate, "truncated": True,
-                    "source": "prefix"}
-    return {**result, "path": candidates[0], "source": "unmatched"}
+    if is_display_truncated(candidates[0]):
+        candidates = candidates[:1]
+    for truncated in (False, True):
+        fits = {}
+        for candidate in candidates:
+            head = display_path_head(candidate)
+            if truncated and len(head) < AGY_FILE_BINDING_PREFIX_MIN:
+                continue
+            if not truncated and is_display_truncated(candidate):
+                continue
+            for index, call in enumerate(files):
+                if display_path_matches(candidate, _agy_call_path(call.get("args")), truncated=truncated):
+                    fits.setdefault(index, candidate)
+        if fits:
+            index, candidate = next(iter(fits.items()))
+            source = ("prefix" if truncated else "exact") if len(fits) == 1 else "ambiguous"
+            return {**result, "call": files[index] if len(fits) == 1 else None, "path": candidate,
+                    "head": display_path_head(candidate) if truncated else "", "truncated": truncated,
+                    "source": source}
+    shown = candidates[0]
+    return {**result, "path": shown, "truncated": is_display_truncated(shown),
+            "head": display_path_head(shown) if is_display_truncated(shown) else "",
+            "source": "unmatched"}
 
 
-def _agy_mcp_tool_call(
-    subject: str, calls: List[Dict[str, Any]]
-) -> Optional[Dict[str, Any]]:
-    """The one open `call_mcp_tool` an `Allow calling this tool?` asks about."""
-    mcp = [call for call in calls if _agy_simple_tool(call.get("tool_name")) == "call_mcp_tool"]
-    if not mcp:
+_AGY_MCP_SUBJECT = re.compile(
+    r"(?:Tool:\s*)?([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)(?:\s+Arguments:\s*.*)?\Z", re.I
+)
+
+
+def _agy_mcp_tool_call(header, subject, calls, rows=()):
+    """Match a server/tool identity from the prompt's own field."""
+    candidates = [*str(subject or "").splitlines(), *(rows or ())]
+    if header.startswith("Requesting permission for"):
+        candidates.append(header.partition(":")[2])
+    named = {match[1].casefold() for row in candidates
+             if (match := _AGY_MCP_SUBJECT.fullmatch(str(row).strip()))}
+    if len(named) != 1:
         return None
-    block = _agy_token_key(subject)
-    fits: List[Dict[str, Any]] = []
-    for call in mcp:
-        args = call.get("args") if isinstance(call.get("args"), dict) else {}
-        server = str(_agy_arg(args, "ServerName") or "").strip()
-        tool = str(_agy_arg(args, "ToolName") or "").strip()
-        keys = [f"{server}/{tool}"] if server and tool else []
-        if tool:
-            keys.append(tool)
-        if any(_agy_token_in(block, key) for key in keys):
+    fits = []
+    for call in calls:
+        if _agy_simple_tool(call.get("tool_name")) != "call_mcp_tool":
+            continue
+        args = call.get("args") or {}
+        key = f"{_agy_arg(args, 'ServerName')}/{_agy_arg(args, 'ToolName')}".casefold()
+        if key in named:
             fits.append(call)
-    if len(fits) == 1:
-        return fits[0]
-    # The subject names no server/tool the record knows: a single open MCP call is unambiguous.
-    return mcp[0] if len(mcp) == 1 and not fits else None
+    return fits[0] if len(fits) == 1 else None
 
 
 def _agy_bypass_tool_call(calls: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -2932,17 +2914,53 @@ def agy_transcript_tool_call(
     open_calls = [call for call in calls or [] if isinstance(call, dict)]
     if not open_calls:
         return None
-    if head.startswith("Allow calling this tool"):
-        return _agy_mcp_tool_call(subject, open_calls)
-    if head.startswith("Allow sandbox bypass"):
+    kind = agy_prompt_kind(head)
+    if kind == "mcp_tool" or head.startswith("Requesting permission for"):
+        return _agy_mcp_tool_call(head, subject, open_calls, rows)
+    if kind == "sandbox_bypass":
         return _agy_bypass_tool_call(open_calls)
-    if head.startswith(("Allow access to", "Allow creation of", "Accept this file edit")):
+    if kind in AGY_FILE_PROMPT_KINDS:
         return agy_file_binding(head, subject, open_calls, screen_path, rows).get("call")
-    if head.startswith("Allow ") and head.endswith("?"):
-        # A prompt worded differently still names a file or a tool; only a unique fit is used.
-        return (agy_file_binding(head, subject, open_calls, screen_path, rows).get("call")
-                or _agy_mcp_tool_call(subject, open_calls))
     return None
+
+
+def agy_open_calls(session):
+    calls = [call for call in (getattr(session, "_agy_response_tools", None) or ())
+             if isinstance(call, dict)]
+    inflight = getattr(session, "_inflight_transcript_tool", None)
+    return calls or ([inflight] if isinstance(inflight, dict) else [])
+
+
+def agy_prompt_binding(parsed, calls):
+    """The command, MCP or file binding used at registration and immediately before a key."""
+    header = str(parsed.get("header") or "")
+    subject = str(parsed.get("command") or "").strip()
+    path = str(parsed.get("path") or "").strip()
+    rows = parsed.get("subject_rows") or ()
+    kind = agy_prompt_kind(header)
+    binding = None
+    full = None
+    if kind in AGY_FILE_PROMPT_KINDS:
+        binding = agy_file_binding(header, subject, calls, path, rows)
+        call = binding["call"]
+    else:
+        call = agy_transcript_tool_call(header, subject, calls, path, rows)
+        if kind == "command":
+            full = agy_transcript_command(subject, calls)
+            if call and full is not None:
+                return kind, None, None, None
+            if call:
+                kind = "mcp_tool"
+            elif full is not None:
+                call = next((item for item in calls
+                             if _agy_simple_tool(item.get("tool_name")) == "run_command"
+                             and str(item.get("command") or "").strip() == full), None)
+    if call:
+        call_id = str(call.get("call_id") or "").strip()
+        if not call_id or sum(str(item.get("call_id") or "").strip() == call_id
+                              for item in calls) != 1:
+            return kind, None, None, binding
+    return kind, full, call, binding
 
 
 def _agy_arguments_preview(value: Any, limit: int = 600) -> str:
@@ -5175,6 +5193,7 @@ class HubSessionManager:
                            "doubao": parse_doubao_prompt, "claude": parse_claude_approval_prompt,
                            "codex": parse_codex_approval_prompt, "kimi": parse_kimi_reviewer_panel},
             clipped=screen_command_clipped,
+            agy_binding=lambda session, parsed: agy_prompt_binding(parsed, agy_open_calls(session)),
             key_guards={"omp": OMP_PROMPT_KEY_GUARD_SEC, "doubao": DOUBAO_PROMPT_KEY_GUARD_SEC},
         )
         self.approval_reviews = ApprovalReviewCoordinator(
@@ -16044,7 +16063,7 @@ class HubSessionManager:
                             continue
                         if obj.get("type") == "assistant" and part.get("type") == "tool_use":
                             tool, call_id = part.get("name"), part.get("id")
-                            if (isinstance(tool, str) and tool.casefold() in REVIEW_SHELL_TOOLS["claude"]
+                            if (isinstance(tool, str) and tool.casefold() in SHELL_TOOL_NAMES["claude"]
                                     and isinstance(call_id, str) and call_id):
                                 call = {"call_id": call_id, "tool": tool,
                                         "tool_input_json": part.get("input"), "cwd": obj.get("cwd")}
@@ -16060,7 +16079,7 @@ class HubSessionManager:
                 payload = obj.get("payload") or {}
                 record = obj.get("type"), payload.get("type")
                 call_id = payload.get("call_id")
-                if record == ("response_item", "function_call") and payload.get("name") in REVIEW_SHELL_TOOLS["codex"]:
+                if record == ("response_item", "function_call") and payload.get("name") in SHELL_TOOL_NAMES["codex"]:
                     if not isinstance(call_id, str) or not call_id or call_id in calls:
                         state["invalid"] = True
                         return None
@@ -17122,7 +17141,7 @@ class HubSessionManager:
                         cmd_str = disp.get("command") or req_obj.get("description") or req_obj.get("action") or "action"
                         wire_id, tool, command = obj.get("id"), req_obj.get("toolName"), disp.get("command")
                         native_command = (isinstance(wire_id, str) and bool(wire_id.strip())
-                                          and isinstance(tool, str) and tool.casefold() in REVIEW_SHELL_TOOLS["kimi"]
+                                          and isinstance(tool, str) and tool.casefold() in SHELL_TOOL_NAMES["kimi"]
                                           and isinstance(command, str) and bool(command.strip())
                                           and disp.get("kind", "command") == "command")
                         await self.register_pending_interaction(
@@ -17711,7 +17730,9 @@ class HubSessionManager:
                                     "tool_name": str(tname),
                                     "command": tc_cmd,
                                     "args": parsed_tc_args or targs,
-                                    "call_id": str(tc.get("id") or obj.get("step_index") or ""),
+                                    # Some AGY records identify the planner response only. Each
+                                    # call in that response needs its own lifetime identity.
+                                    "call_id": str(tc.get("id") or f"agy-call-{uuid.uuid4().hex}"),
                                 }
                                 response_calls.append(session._inflight_transcript_tool)
                                 await self.record_telemetry(
@@ -21563,37 +21584,8 @@ class HubSessionManager:
         # box's edge is still readable when the ranked reading above missed it.
         subject_rows = [str(row) for row in parsed.get("subject_rows") or [] if str(row or "").strip()]
 
-        def open_calls() -> List[Dict[str, Any]]:
-            calls = [c for c in (getattr(session, "_agy_response_tools", None) or [])
-                     if isinstance(c, dict)]
-            if not calls:
-                inflight = getattr(session, "_inflight_transcript_tool", None)
-                if isinstance(inflight, dict):
-                    calls = [inflight]
-            return calls
-
-        def resolve(calls: List[Dict[str, Any]]):
-            """(full command, its call, its file binding) for one prompt.
-
-            A command prompt's call is the one whose command is the prompt's full text; every other
-            prompt is a file / MCP / bypass question, and a file one also says how well its path is
-            known (the screen may spell only the head of the record's path).
-            """
-            if is_command_prompt:
-                full = agy_transcript_command(screen_cmd, calls)
-                matched = next(
-                    (c for c in calls if str(c.get("command") or "").strip() == full), None
-                ) if full is not None else None
-                return full, matched, None
-            if prompt_kind in AGY_FILE_PROMPT_KINDS:
-                bind = agy_file_binding(header, screen_cmd, calls, screen_path, subject_rows)
-                return None, bind.get("call"), bind
-            return None, agy_transcript_tool_call(
-                header, screen_cmd, calls, screen_path, subject_rows
-            ), None
-
-        calls = open_calls()
-        full_cmd, matched, bind = resolve(calls)
+        parsed = {**parsed, "path": screen_path, "subject_rows": subject_rows}
+        kind, full_cmd, matched, bind = agy_prompt_binding(parsed, agy_open_calls(session))
         # The screen poll can read the prompt before the transcript tail has appended its call (the
         # two run on their own schedules), so an unmatched prompt waits briefly for the record.
         # A session with no transcript to wait for returns at once: there is nothing to wait for.
@@ -21603,10 +21595,11 @@ class HubSessionManager:
             deadline = time.monotonic() + AGY_BOX_CALL_WAIT_SEC
             while time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
-                calls = open_calls()
-                full_cmd, matched, bind = resolve(calls)
+                kind, full_cmd, matched, bind = agy_prompt_binding(parsed, agy_open_calls(session))
                 if matched is not None:
                     break
+        if kind == "mcp_tool":
+            prompt_kind = "mcp_tool"
         tool_name = str((matched or {}).get("tool_name") or "").strip()
         simple_tool = _agy_simple_tool(tool_name)
         args = (matched or {}).get("args")
@@ -21617,7 +21610,7 @@ class HubSessionManager:
             # The record is the full command; a record that itself carries the cut mark is still cut,
             # and the matcher refuses it too.
             truncated = screen_command_clipped(full_cmd)
-        elif is_command_prompt:
+        elif kind == "command":
             command, command_source = screen_cmd, "screen"
             # A command prompt shows a cut copy; a record that is missing, ambiguous or names
             # another call leaves only that copy, which the parent has to treat as cut.
@@ -21627,30 +21620,25 @@ class HubSessionManager:
             command, command_source = str(_agy_arg(args, "CommandLine") or screen_cmd).strip(), "transcript"
             truncated = screen_command_clipped(command)
         else:
-            # A file / MCP prompt matched to its own recorded call carries that call as its
-            # source: the subject (the file, the `server/tool` pair) is complete in the record,
-            # so the cut screen copy is no longer what the reviewer has to judge.
-            command = screen_cmd
-            command_source = "transcript" if matched is not None else "screen"
-            truncated = screen_command_clipped(screen_cmd) if matched is None else False
+            # A file / MCP prompt carries no command at all: `command` stays empty rather than
+            # taking the prompt's display spelling for one (the subject is the path or the
+            # `server/tool` pair, and the record is its source).
+            command, command_source = "", "transcript" if matched is not None else "screen"
+            truncated = False
         tool_summary = str(_agy_arg(args, "toolSummary") or "").strip()[:240]
         # What the screen could spell about the file, and how sure that spelling is: a path cut at
         # the box's edge is only the head of the record's path, and the reviewer must never take
         # such a head for proof of the whole file (see approval_review_policy).
         binding = bind or {}
         screen_path_source = str(binding.get("source") or ("screen" if screen_path else "empty"))
-        screen_path_truncated = bool(binding.get("truncated"))
+        screen_path_truncated = bool(binding.get("truncated") or is_display_truncated(screen_path))
         shown_path = str(binding.get("path") or screen_path or "").strip()
         if shown_path:
             screen_path = shown_path
-        # The recorded call owns the path; a prompt whose call is not in the record yet keeps the
-        # path it named itself, so the parent sees which file the question is about.
+        # The recorded call owns the path; a prompt whose call is not in the record yet keeps only
+        # the display spelling as `screen_path` (never as `target_path`), so the reviewer never
+        # treats a box's cut head as the file the request would touch.
         target_path = _agy_call_path(args) if simple_tool in AGY_FILE_TOOLS else ""
-        if not target_path and prompt_kind in AGY_FILE_PROMPT_KINDS:
-            target_path = "" if screen_path_truncated else screen_path
-        if not command and not is_command_prompt and not is_bypass and target_path:
-            # A file prompt whose subject block could not be read: the file it names is the subject.
-            command = target_path
         mcp_server = mcp_tool = arguments_preview = ""
         if simple_tool == "call_mcp_tool":
             mcp_server = str(_agy_arg(args, "ServerName") or "").strip()
@@ -21673,8 +21661,10 @@ class HubSessionManager:
                 lines.append(f"MCP tool: {mcp_server or mcp_tool}")
             if arguments_preview:
                 lines.append(f"Arguments: {arguments_preview}")
-        elif target_path:
-            lines.append(f"Path: {target_path}{_agy_line_range_note(args)}")
+        elif target_path or screen_path:
+            # The parent sees the whole path the record owns when there is one, and the prompt's
+            # own spelling when the record has not arrived; the display is never a `command`.
+            lines.append(f"Path: {target_path or screen_path}{_agy_line_range_note(args)}")
         elif command:
             lines.append(f"Requesting permission for: {command}")
         if reason:
@@ -21711,10 +21701,12 @@ class HubSessionManager:
                 "mcp_tool": mcp_tool or None,
                 "arguments_preview": arguments_preview or None,
                 "sandbox_bypass": True if is_bypass else None,
-                "tool_input_json": (matched or {}).get("args"),
+                "tool_input_json": copy.deepcopy((matched or {}).get("args")),
                 "approval_prompt_kind": prompt_kind,
                 "screen_path": screen_path or None,
                 "screen_path_truncated": True if screen_path_truncated else None,
+                "screen_path_head": binding.get("head") or (
+                    display_path_head(screen_path) if screen_path_truncated else None),
                 "screen_path_source": screen_path_source,
                 # Which spellings the prompt showed and which one bound its record, for the console
                 # and the audit: the call object itself is not persisted, only what proved it.
@@ -22039,7 +22031,7 @@ class HubSessionManager:
         tinput = raw_input if isinstance(raw_input, dict) else {}
         inflight = getattr(session, "_inflight_transcript_tool", None) or {}
         raw_command = tinput.get("command")
-        shell_command = (tname.casefold() in REVIEW_SHELL_TOOLS["claude"]
+        shell_command = (tname.casefold() in SHELL_TOOL_NAMES["claude"]
                          and isinstance(raw_command, str) and bool(raw_command.strip()))
         cmd = raw_command if shell_command else str(
             tinput.get("command")

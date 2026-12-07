@@ -545,18 +545,18 @@ class AgyTranscriptMatchTests(unittest.TestCase):
         self.assertIs(agy_transcript_tool_call(
             "Allow access to this file?", r"Read: C:\work\a.txt", [read, run]
         ), read)
-        self.assertIs(agy_transcript_tool_call(
+        self.assertIsNone(agy_transcript_tool_call(
             "Accept this file edit", r"Edit: C:\work\a.txt", [read, run]
-        ), read)
+        ))
 
     def test_two_calls_on_the_same_path_are_ambiguous(self):
         first = self.call("read_file", call_id="r1", **{"Path": r"C:\work\a.txt"})
-        second = self.call("edit_file", call_id="r2", **{"Path": r"C:\work\a.txt"})
+        second = self.call("read_file", call_id="r2", **{"Path": r"C:\work\a.txt"})
         self.assertIsNone(agy_transcript_tool_call(
             "Allow access to this file?", r"Read: C:\work\a.txt", [first, second]
         ))
 
-    def test_a_path_only_inside_a_diff_block_still_matches(self):
+    def test_a_path_only_inside_diff_content_is_not_prompt_identity(self):
         edit = self.call("edit_file", call_id="e1", **{"Path": r"C:\work\a.py"})
         read = self.call("read_file", call_id="r1", **{"Path": r"C:\work\b.py"})
         subject = "\n".join((
@@ -565,7 +565,7 @@ class AgyTranscriptMatchTests(unittest.TestCase):
             "-  old line",
             "+  new line",
         ))
-        self.assertIs(agy_transcript_tool_call("Accept this file edit", subject, [edit, read]), edit)
+        self.assertIsNone(agy_transcript_tool_call("Accept this file edit", subject, [edit, read]))
 
     def test_the_screen_path_matches_a_call_the_bounded_block_no_longer_names(self):
         # int-16471d59: the path row sits above the diff, so the prompt's bounded subject block is
@@ -582,10 +582,10 @@ class AgyTranscriptMatchTests(unittest.TestCase):
             "Accept this file edit?", block, [first, second], r"E:/work/c.fsh"
         ))
 
-    def test_an_unreadable_subject_falls_back_to_a_single_file_call(self):
+    def test_an_unreadable_subject_cannot_bind_a_single_file_call(self):
         read = self.call("read_file", **{"Path": r"C:\work\a.txt"})
         run = self.call("run_command", command="ls", **{"CommandLine": "ls"})
-        self.assertIs(agy_transcript_tool_call("Allow access to this file?", "", [read, run]), read)
+        self.assertIsNone(agy_transcript_tool_call("Allow access to this file?", "", [read, run]))
 
     def test_an_unreadable_subject_fits_no_call_at_all(self):
         first = self.call("read_file", call_id="r1", **{"Path": r"C:\work\a.txt"})
@@ -711,9 +711,17 @@ class AgyTranscriptMatchTests(unittest.TestCase):
         calls = [{"command": full}, {"command": full}]
         self.assertIsNone(agy_transcript_command(r"py -3 C:\work\remote.py --task CASTAWAYL --limit 10", calls))
 
-    def test_the_row_fold_never_eats_spaces_inside_a_row(self):
+    def test_a_whitespace_run_inside_a_row_is_the_same_command(self):
+        # agy re-indents a command and draws a double space before its diff stat. Whitespace runs
+        # fold on both sides, so a re-spaced copy of one command is that command - the tokens
+        # themselves still have to agree, which is what the next test pins.
         calls = [{"command": "py  -3 x.py"}]
-        self.assertIsNone(agy_transcript_command("py -3 x.py", calls))
+        self.assertEqual(agy_transcript_command("py -3 x.py", calls), "py  -3 x.py")
+
+    def test_the_fold_never_makes_a_different_command(self):
+        calls = [{"command": "py -3 x.py"}]
+        self.assertIsNone(agy_transcript_command("py -3 y.py", calls))
+        self.assertIsNone(agy_transcript_command("py -3 x.pyz", calls))
 
     def test_a_cut_command_still_matches_by_unique_prefix(self):
         calls = [{"command": r"py -3 C:\work\remote.py --task CASTAWAYL --limit 10"}]
@@ -929,7 +937,7 @@ class AgyTranscriptCommandTests(HubCase):
 
     async def test_unclipped_screen_command_equal_to_the_record_uses_it(self):
         sess = self.session("agy")
-        sess._agy_response_tools = [{"tool_name": "run_command", "command": AGY_FULL}]
+        sess._agy_response_tools = [{"tool_name": "run_command", "command": AGY_FULL, "call_id": "agy-1"}]
         interaction = await self.hub._register_agy_screen_approval(
             sess, self.command_prompt(AGY_FULL), "screen"
         )
@@ -1107,7 +1115,9 @@ class AgyApprovalDetailTests(HubCase):
         self.assertEqual(meta["approval_reason"], "outside workspace")
         self.assertEqual(meta["approval_prompt_kind"], "file_edit")
         self.assertEqual(meta["screen_path"], r"E:/work/shaders/glsl/cvt_light.fsh")
-        self.assertEqual(meta["target_path"], r"E:/work/shaders/glsl/cvt_light.fsh")
+        # The display spelling is what the parent reads, never the recorded operand: without the
+        # call there is no `target_path`, and no display spelling becomes a `command`.
+        self.assertIsNone(meta["target_path"])
         self.assertEqual(interaction["title"], "AGY Permission: file edit")
         self.assertEqual(interaction["options"], ["Yes, accept this change", "No, reject this change"])
         self.assertEqual(interaction["prompt"].splitlines(), [
@@ -1115,8 +1125,9 @@ class AgyApprovalDetailTests(HubCase):
             "Reason: outside workspace",
             "Accept this file edit?",
         ])
-        # The reviewer is never handed an empty subject for a prompt that named a file.
-        self.assertEqual(meta["command"], r"E:/work/shaders/glsl/cvt_light.fsh")
+        # A file prompt carries no command at all; the reviewer's subject is the path, and a prompt
+        # with no bound record stays with the parent at L1.
+        self.assertEqual(meta["command"], "")
         self.assertFalse(meta["command_truncated"])
 
     async def test_a_pending_edit_carries_the_record_and_the_screen_spelling(self):

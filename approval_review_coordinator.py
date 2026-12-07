@@ -8,7 +8,7 @@ import time
 from typing import Protocol
 
 from approval_review_payload import POLICY_VERSION, Verdict, build_payload, parse_verdict
-from approval_review_policy import check_request, subject_hash
+from approval_review_policy import check_request, model_untrusted, subject_hash
 from approval_reviewer_backend import (
     BackendAuthError, BackendConnectionError, BackendError, BackendTimeout, MissingCredential,
     ReviewerBackend, redact_text,
@@ -55,7 +55,8 @@ class ReviewHost(Protocol):
     def review_context(self, session): ...
     async def review_principles(self, session_id: str, group_name: str | None = None) -> list: ...
     async def review_stable_screen(self, snapshot: ReviewRequestSnapshot) -> bool: ...
-    async def review_approve_once(self, snapshot: ReviewRequestSnapshot, review_id: str, recheck) -> str: ...
+    async def review_approve_once(self, snapshot: ReviewRequestSnapshot, review_id: str, recheck,
+                                  *, principle_id: str = "") -> str: ...
     async def review_escalate(self, snapshot: ReviewRequestSnapshot, review: dict): ...
     def review_cancel_pending(self, session_id: str, reason_code: str): ...
     async def review_publish_pending(self, session, interaction): ...
@@ -311,12 +312,14 @@ class ApprovalReviewCoordinator:
     @staticmethod
     def _record_gate(row, gate):
         """Everything the gate proved, into the row the console and the audit read."""
+        subject = gate.subject
+        if subject and gate.stage == "L0":
+            subject = {**subject, "content": {}, "summary": ""}
         row.update(
             gate_stage=gate.stage or "legacy", gate_detail=str(gate.detail or "")[:1000] or None,
             subject_kind=gate.subject_kind, subject_family=gate.subject_family or None,
             lane=gate.lane, evidence_level=gate.evidence_level,
-            subject_json=json.dumps(gate.subject, ensure_ascii=True, sort_keys=True)
-            if gate.subject else None,
+            subject_json=json.dumps(subject, ensure_ascii=True, sort_keys=True) if subject else None,
             principle_id=gate.principle_id or None,
             risk_tags_json=json.dumps(list(gate.risk_tags)),
         )
@@ -491,19 +494,13 @@ class ApprovalReviewCoordinator:
             "quota": {"used": used, "limit": cap}, "recent_decisions": list(instance.recent),
         }
         subject = gate.subject or {}
-        content = subject.get("content") if isinstance(subject.get("content"), dict) else {}
-        intent = {**context["intent"],
-                  "principles": await self._principles(snapshot.session_id, context)}
-        nonce, payload = build_payload(facts, intent, {
-            "command": meta["command"], "tool_input_json": meta.get("tool_input_json"),
-            "worker_stated_reason": meta.get("approval_reason"),
-            "subject": {
-                "kind": gate.subject_kind, "family": gate.subject_family,
-                "scope": subject.get("scope"),
-                "targets": list(subject.get("targets") or ())[:10],
-                "content": content,
-            },
-        })
+        principles = await self._principles(snapshot.session_id, context)
+        if gate.stage != "legacy":
+            permitted = gate.principle_id or gate.guidance_permit_id
+            principles = [row for row in principles
+                          if row.get("decision") == "forbid" or row.get("principle_id") == permitted]
+        intent = {**context["intent"], "principles": principles}
+        nonce, payload = build_payload(facts, intent, model_untrusted(meta, subject))
         config = instance.config
         started = time.monotonic()
         try:
@@ -565,7 +562,8 @@ class ApprovalReviewCoordinator:
         await self.host.review_save(row, durable=True)
         if not await recheck():
             return Verdict("escalate", "stale")
-        state = await self.host.review_approve_once(snapshot, row["review_id"], recheck)
+        state = await self.host.review_approve_once(
+            snapshot, row["review_id"], recheck, principle_id=reviewed_gate.principle_id)
         if state == "blocked" or str(state).startswith("blocked:"):
             # The key was held back: which part of the prompt no longer matched is the fact the
             # parent needs (and the audit keeps), so `screen_changed` is never left bare.
@@ -599,7 +597,7 @@ class ApprovalReviewCoordinator:
             pass
         # A first-time boundary is the one escalation the parent can make reusable: answering it
         # with a principle is what lets the reviewer take the next one. A hard red line never is.
-        needs_principle = (verdict.reason_code in ("sandbox_bypass", "path_boundary",
+        needs_principle = (verdict.reason_code in ("sandbox_bypass", "path_boundary", "engine_code_write",
                                                    "outside_root_needs_principle")
                            and row.get("gate_stage") in ("L2", "L3"))
         await self.host.review_escalate(snapshot, {

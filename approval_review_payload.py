@@ -6,7 +6,7 @@ from pathlib import Path
 import secrets
 import unicodedata
 
-from approval_review_policy import REASONS
+from approval_review_policy import REASONS, bound_model_text
 
 SYSTEM_PROMPT = (Path(__file__).parent / "engine_policies" / "approval-reviewer-system.md").read_text(
     encoding="utf-8-sig"
@@ -59,25 +59,28 @@ def _principles(intent):
         if decision not in ("permit", "forbid"):
             continue
         text = str(entry.get("text") or "").strip()[:300]
+        scope = entry.get("scope") if isinstance(entry.get("scope"), dict) else (
+            entry.get("scope_json") if isinstance(entry.get("scope_json"), dict) else {})
         items.append({
             "id": str(entry.get("principle_id") or entry.get("id") or "")[:64],
             "decision": decision,
             "subject_kind": str(entry.get("subject_kind") or "unknown")[:32],
             "subject_family": str(entry.get("subject_family") or "unknown")[:240],
+            # The class a permit was written for (never a path spelling): the model reads what the
+            # principle covers, not just where it happened to be granted.
+            "class_key": str(scope.get("class_key") or "")[:120] or None,
             "text": text,
             "allow_sandbox_bypass": entry.get("allow_sandbox_bypass") is True,
             "allow_outside_roots": entry.get("allow_outside_roots") is True,
         })
-        if len(items) == 8:
+        if len(items) == 12:
             break
     return items
 
 
 def build_payload(facts, intent, untrusted):
     nonce = secrets.token_hex(16)
-    bounded = {}
-    for name, value in untrusted.items():
-        bounded[name] = value[:4000] if isinstance(value, str) else _encoded(value)[:4000]
+    bounded = {name: bound_model_text(value) for name, value in untrusted.items()}
     data = _encoded(bounded)
     while nonce in data:
         nonce = secrets.token_hex(16)

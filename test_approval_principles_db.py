@@ -8,8 +8,10 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 
 from hub_database import HubDatabase
 
@@ -219,6 +221,21 @@ class PrincipleStoreTests(unittest.TestCase):
         self.db.increment_principle_use("pr_short")
         self.assertEqual(self.db.list_approval_principles("s1", now=self.now), [])
         self.assertEqual(self.db.get_approval_principle("pr_short")["uses_used"], 2)
+
+    def test_only_one_concurrent_reservation_can_take_the_last_use(self):
+        self.permit("pr_last", uses_limit=1)
+        barrier = Barrier(2)
+
+        def reserve():
+            barrier.wait()
+            return self.db.increment_principle_use("pr_last")
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = [workers.submit(reserve) for _ in range(2)]
+            self.assertEqual(sorted(result.result(timeout=5) for result in results), [False, True])
+        self.assertEqual(self.db.get_approval_principle("pr_last")["uses_used"], 1)
+        self.db.release_principle_use("pr_last")
+        self.assertTrue(self.db.increment_principle_use("pr_last"))
 
     def test_a_revoked_principle_stops_applying_and_revoking_twice_reports_nothing(self):
         self.permit("pr_1")
