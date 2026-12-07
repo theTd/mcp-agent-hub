@@ -5,6 +5,7 @@ agent_guidance.py
 concurrency_policy.py
 approval_reviewer_config.py
 approval_reviewer_secrets.py
+approval_assets.py
 approval_subject.py
 approval_review_policy.py
 approval_review_payload.py
