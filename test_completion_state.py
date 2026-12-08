@@ -316,7 +316,11 @@ class CompletionStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sess.final_response, "The demo passed.")
         done = self.events(sess.session_id, "turn_completed")
         self.assertEqual(len(done), 1)
-        self.assertNotIn("data", done[0])
+        # A finish that arrives on its own leaves no hold markers behind (no ``outcome``, no
+        # ``task_ids``); every turn_completed also carries the approval-review digest, empty here.
+        self.assertEqual(list(done[0]["data"]), ["approval_review_digest"])
+        self.assertEqual(done[0]["data"]["approval_review_digest"],
+                         {"approved": 0, "escalated": 0, "review_ids": []})
 
 
 if __name__ == "__main__":

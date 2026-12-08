@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import quote
 import zipfile
 import zlib
@@ -25,6 +26,7 @@ MANIFEST = "latest.json"
 TAURI_CONFIG = "desktop/src-tauri/tauri.conf.json"
 ZIP_EXE = "MCP Agent Hub.exe"
 ZIP_NAMES = {ZIP_EXE, "README.zh-CN.md", "config.example.json"}
+VISIBILITY_RETRY_DELAYS = (0.5, 1, 2, 4)
 RFC3339 = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}:[0-9]{2})"
     r"(\.[0-9]+)?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
@@ -213,6 +215,38 @@ def validate(dist: Path, repo: str, *, tag: str | None = None) -> dict:
     return data
 
 
+class GitHubError(ValueError):
+    def __init__(self, args, detail):
+        super().__init__(f"gh {' '.join(args[:3])} failed: {detail}")
+        self.detail = detail
+        self.uploading = args[:2] == ["release", "upload"]
+        status = re.search(r"\bHTTP ([0-9]{3})\b", detail, re.IGNORECASE)
+        self.status = int(status[1]) if status else None
+
+    def may_be_visibility_lag(self):
+        if self.status is not None:
+            # A transfer failure may follow successful uploads in the same command.
+            return self.status == 404 and "https://uploads.github.com/" not in self.detail
+        return self.uploading and self.detail.lower().removeprefix("gh: ") == "release not found"
+
+
+class AssetsNotVisible(ValueError):
+    """An expected asset is missing or its upload is still starting."""
+
+
+def retry_visibility(operation, *args, sleep):
+    for delay in (*VISIBILITY_RETRY_DELAYS, None):
+        try:
+            return operation(*args)
+        except AssetsNotVisible:
+            if delay is None:
+                raise
+        except GitHubError as exc:
+            if delay is None or not exc.may_be_visibility_lag():
+                raise
+        sleep(delay)
+
+
 class GitHub:
     def __init__(self, repo: str, runner):
         self.repo = repo
@@ -222,9 +256,10 @@ class GitHub:
         result = self.runner(["gh", *args], stdout=stdout, stderr=subprocess.PIPE, **kwargs)
         if result.returncode:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
-            if missing_ok and re.search(r"\bHTTP 404\b", detail):
+            error = GitHubError(args, detail)
+            if missing_ok and error.status == 404:
                 return None
-            raise ValueError(f"gh {' '.join(args[:3])} failed: {detail}")
+            raise error
         return result
 
     def api(self, endpoint, *args, missing_ok=False, **kwargs):
@@ -233,8 +268,8 @@ class GitHub:
             missing_ok=missing_ok, **kwargs,
         )
 
-    def json(self, endpoint, *args, missing_ok=False):
-        result = self.api(endpoint, *args, missing_ok=missing_ok)
+    def json(self, endpoint, *args, missing_ok=False, **kwargs):
+        result = self.api(endpoint, *args, missing_ok=missing_ok, **kwargs)
         return json.loads(result.stdout) if result is not None else None
 
     def list(self, endpoint):
@@ -250,6 +285,23 @@ class GitHub:
 
     def release_command(self, action, tag, *args):
         self.run(["release", action, tag, "--repo", f"github.com/{self.repo}", *args])
+
+    def create_draft(self, tag, commit, prerelease):
+        # GitHub ignores target_commitish when the verified tag already exists.
+        draft = self.json(
+            "releases", "-X", "POST", "--input", "-",
+            input=json.dumps({
+                "tag_name": tag, "target_commitish": commit, "name": tag, "draft": True,
+                "prerelease": prerelease, "generate_release_notes": True,
+            }).encode("utf-8"),
+        )
+        if (
+            not isinstance(draft, dict)
+            or type(draft.get("id")) is not int or draft["id"] <= 0
+            or draft.get("tag_name") != tag or draft.get("draft") is not True
+        ):
+            raise ValueError(f"GitHub returned an invalid draft release for {tag}")
+        return draft
 
     def verify_tag(self, tag, commit):
         obj = self.json(f"git/ref/tags/{quote(tag, safe='')}")["object"]
@@ -285,12 +337,19 @@ class GitHub:
 
 def verify_assets(gh: GitHub, release: dict, expected: dict) -> None:
     assets = gh.assets(release)
-    if assets.keys() != expected.keys():
-        missing, extra = expected.keys() - assets.keys(), assets.keys() - expected.keys()
+    missing, extra = expected.keys() - assets.keys(), assets.keys() - expected.keys()
+    if extra:
         raise ValueError(f"release asset names differ (missing {sorted(missing)}, extra {sorted(extra)})")
+    starter = None
     for name, asset in assets.items():
-        if not gh.asset_matches(asset, expected[name]):
+        if asset["state"] == "starter":
+            starter = name
+        elif not gh.asset_matches(asset, expected[name]):
             raise ValueError(f"release asset {name} differs in upload state, size or SHA-256")
+    if missing:
+        raise AssetsNotVisible(f"release asset names differ (missing {sorted(missing)}, extra [])")
+    if starter is not None:
+        raise AssetsNotVisible(f"release asset {starter} differs in upload state, size or SHA-256")
 
 
 def check_stable_feed(gh: GitHub, data: dict) -> None:
@@ -312,8 +371,11 @@ def check_stable_feed(gh: GitHub, data: dict) -> None:
             raise ValueError(f"stable release {current} has different EXE bytes at equal SemVer precedence")
 
 
-def upload_draft(gh: GitHub, draft: dict, dist: Path, names: tuple[str, ...], expected: dict) -> None:
-    assets = gh.assets(draft)
+def upload_draft(
+    gh: GitHub, draft: dict, dist: Path, names: tuple[str, ...], expected: dict,
+    *, sleep=time.sleep, newly_created=False,
+) -> None:
+    assets = retry_visibility(gh.assets, draft, sleep=sleep) if newly_created else gh.assets(draft)
     extra = assets.keys() - expected.keys()
     if extra:
         raise ValueError(f"unexpected draft assets: {', '.join(sorted(extra))}")
@@ -321,21 +383,23 @@ def upload_draft(gh: GitHub, draft: dict, dist: Path, names: tuple[str, ...], ex
         name for name in names
         if name not in assets or not gh.asset_matches(assets[name], expected[name])
     }
-    if pending:
-        # If any binary needs to be replaced, put the manifest back last.
-        pending.add(MANIFEST)
+    if not pending:
+        verify_assets(gh, draft, expected)
+        return
+
+    # If any binary needs to be replaced, put the manifest back last.
+    pending.add(MANIFEST)
     for name in reversed(names):
         if name in pending and name in assets:
             gh.api(f"releases/assets/{assets[name]['id']}", "-X", "DELETE")
     binaries = [str(dist / name) for name in names[:-1] if name in pending]
     if binaries:
-        gh.release_command("upload", draft["tag_name"], *binaries)
-    if MANIFEST in pending:
-        gh.release_command("upload", draft["tag_name"], str(dist / MANIFEST))
-    verify_assets(gh, draft, expected)
+        retry_visibility(gh.release_command, "upload", draft["tag_name"], *binaries, sleep=sleep)
+    retry_visibility(gh.release_command, "upload", draft["tag_name"], str(dist / MANIFEST), sleep=sleep)
+    retry_visibility(verify_assets, gh, draft, expected, sleep=sleep)
 
 
-def publish(dist: Path, repo: str, tag: str, commit: str, *, runner=subprocess.run) -> None:
+def publish(dist: Path, repo: str, tag: str, commit: str, *, runner=subprocess.run, sleep=time.sleep) -> None:
     data = validate(dist, repo, tag=tag)
     gh = GitHub(repo, runner)
     gh.verify_tag(tag, commit)
@@ -356,13 +420,10 @@ def publish(dist: Path, repo: str, tag: str, commit: str, *, runner=subprocess.r
 
     if not prerelease:
         check_stable_feed(gh, data)
-    if release is None:
-        gh.release_command("create", tag, "--draft", "--verify-tag", "--title", tag, "--generate-notes")
-        matches = [release for release in gh.list("releases") if release["tag_name"] == tag]
-        if len(matches) != 1 or not matches[0]["draft"]:
-            raise ValueError(f"cannot find the newly created draft for {tag}")
-        release = matches[0]
-    upload_draft(gh, release, dist.resolve(), names, expected)
+    newly_created = release is None
+    if newly_created:
+        release = gh.create_draft(tag, commit, prerelease)
+    upload_draft(gh, release, dist.resolve(), names, expected, sleep=sleep, newly_created=newly_created)
     gh.verify_tag(tag, commit)
     gh.api(
         f"releases/{release['id']}", "-X", "PATCH", "--input", "-",

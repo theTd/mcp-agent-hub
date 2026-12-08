@@ -302,9 +302,13 @@ class HubIntegrationAndFixesTests(unittest.IsolatedAsyncioTestCase):
         work = self.root / "codex-work"
         work.mkdir()
         rollout = work / "rollout-1.jsonl"
-        rollout.write_text("", encoding="utf-8")
+        thread_id = "s1"
+        rollout.write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": thread_id, "cwd": sess.cwd}}) + "\n",
+            encoding="utf-8",
+        )
         sess.resume_attach = True
-        sess.conversation_ref = {"session_id": "s1", "rollout_path": str(rollout)}
+        sess.conversation_ref = {"session_id": thread_id, "rollout_path": str(rollout)}
 
         feed1 = await self.hub.get_transcript_view(sess.session_id)
         v1 = feed1["version"]
