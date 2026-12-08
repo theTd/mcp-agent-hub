@@ -11,6 +11,7 @@ pub const LIVE_STATUSES: [&str; 3] = ["starting", "running", "waiting_parent"];
 #[derive(Debug, Clone, Deserialize)]
 pub struct HubInfo {
     pub service: String,
+    pub version: Option<String>,
     #[serde(default)]
     pub pid: u32,
     #[serde(default)]
@@ -84,6 +85,71 @@ pub fn count_sessions(sessions: &[SessionSummary]) -> SessionCounts {
 struct SessionsReply {
     #[serde(default)]
     sessions: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestartPreview {
+    pub live_session_count: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RestartRequest<'a> {
+    pub mode: &'a str,
+    pub restart_id: Option<&'a str>,
+    pub continue_unfinished_turns: bool,
+    pub resume_crashed: bool,
+    pub session_ids: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_live_session_count: Option<usize>,
+}
+
+impl<'a> RestartRequest<'a> {
+    pub fn new(mode: &'a str, restart_id: Option<&'a str>) -> Self {
+        Self {
+            mode,
+            restart_id,
+            continue_unfinished_turns: true,
+            resume_crashed: false,
+            session_ids: None,
+            expected_live_session_count: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestartAccepted {
+    #[serde(default)]
+    pub session_count: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestartError {
+    SessionCountChanged,
+    Refused(String),
+    Unconfirmed,
+}
+
+impl std::fmt::Display for RestartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionCountChanged => f.write_str("活跃会话数量已变化，请重新确认"),
+            Self::Refused(reason) => write!(f, "优雅重启已中止（{reason}）"),
+            Self::Unconfirmed => f.write_str("无法确认 Hub 已接受优雅重启，操作已中止"),
+        }
+    }
+}
+
+fn restart_error(code: u16, body: &str) -> RestartError {
+    if code == 409
+        && serde_json::from_str::<Value>(body)
+            .is_ok_and(|body| body["code"] == "live_session_count_changed")
+    {
+        RestartError::SessionCountChanged
+    } else if (400..500).contains(&code) {
+        RestartError::Refused(http_error_text("graceful-restart", code, body))
+    } else {
+        RestartError::Unconfirmed
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,9 +227,10 @@ impl HubApi {
     pub fn new(port: u16) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("build direct loopback Hub client");
         HubApi {
             client,
             base: format!("http://127.0.0.1:{port}"),
@@ -222,33 +289,40 @@ impl HubApi {
     pub async fn graceful_restart(
         &self,
         token: &str,
-        mode: &str,
-        restart_id: Option<&str>,
-    ) -> Result<Value, String> {
-        let body = serde_json::json!({
-            "mode": mode,
-            "restart_id": restart_id,
-            "continue_unfinished_turns": true,
-        });
+        request: &RestartRequest<'_>,
+    ) -> Result<RestartAccepted, RestartError> {
         let resp = self
             .client
             .post(format!("{}/api/hub/graceful-restart", self.base))
             .header("X-Hub-Shutdown-Token", token)
-            .json(&body)
+            .json(request)
             .timeout(Duration::from_secs(5))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| RestartError::Unconfirmed)?;
         let code = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if (200..300).contains(&code) {
-            if text.trim().is_empty() {
-                return Ok(Value::Null);
-            }
-            return serde_json::from_str(&text)
-                .map_err(|e| format!("Hub 返回的不是 JSON：{e}（{text}）"));
+            return Ok(serde_json::from_str(&text).unwrap_or(RestartAccepted { session_count: 0 }));
         }
-        Err(http_error_text("graceful-restart", code, &text))
+        Err(restart_error(code, &text))
+    }
+
+    pub async fn restart_preview(&self, token: &str) -> Result<RestartPreview, String> {
+        self.client
+            .get(format!(
+                "{}/api/hub/desktop-update/restart-preview",
+                self.base
+            ))
+            .header("X-Hub-Shutdown-Token", token)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// `GET /api/hub/restart-status`: how far the hub got with resuming after a planned restart.
@@ -265,8 +339,7 @@ impl HubApi {
         if !(200..300).contains(&code) {
             return Err(http_error_text("restart-status", code, &text));
         }
-        serde_json::from_str(&text)
-            .map_err(|e| format!("restart-status 不是 JSON：{e}（{text}）"))
+        serde_json::from_str(&text).map_err(|e| format!("restart-status 不是 JSON：{e}（{text}）"))
     }
 
     /// Console-only telemetry. This cursor is independent from parent wait handles.
@@ -368,11 +441,7 @@ mod tests {
     #[test]
     fn error_text_keeps_the_hub_detail_and_names_the_code() {
         assert_eq!(
-            http_error_text(
-                "graceful-restart",
-                404,
-                r#"{"detail":"Not Found"}"#
-            ),
+            http_error_text("graceful-restart", 404, r#"{"detail":"Not Found"}"#),
             "HTTP 404 graceful-restart: Not Found（Hub 可能是旧版本，不支持优雅重启）"
         );
         assert_eq!(
@@ -383,5 +452,24 @@ mod tests {
             http_error_text("restart-status", 500, ""),
             "HTTP 500 restart-status"
         );
+    }
+
+    #[test]
+    fn restart_count_conflict_is_distinct_and_zero_is_sent() {
+        let mut request = RestartRequest::new("replace-exe", Some("example"));
+        request.expected_live_session_count = Some(0);
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["expected_live_session_count"],
+            0
+        );
+        assert_eq!(
+            restart_error(
+                409,
+                r#"{"code":"live_session_count_changed","actual_live_session_count":1}"#
+            ),
+            RestartError::SessionCountChanged
+        );
+        assert!(matches!(restart_error(409, "{}"), RestartError::Refused(_)));
+        assert_eq!(restart_error(500, "{}"), RestartError::Unconfirmed);
     }
 }

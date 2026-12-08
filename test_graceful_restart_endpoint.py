@@ -109,6 +109,16 @@ class _HubCase(unittest.IsolatedAsyncioTestCase):
 
 
 class TokenTests(_HubCase):
+    async def test_desktop_restart_preview_uses_the_shutdown_token(self):
+        path = "/api/hub/desktop-update/restart-preview"
+        with patch.object(server, "_HUB_SHUTDOWN_TOKEN", ""):
+            self.assertEqual((await self.request("GET", path)).status_code, 404)
+        for headers in (None, {"x-hub-shutdown-token": "wrong"}):
+            self.assertEqual((await self.request("GET", path, headers=headers)).status_code, 403)
+        preview = await self.request("GET", path, headers={"x-hub-shutdown-token": TOKEN})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json(), {"live_session_count": 0})
+
     async def test_a_hub_without_a_token_is_404(self):
         with patch.object(server, "_HUB_SHUTDOWN_TOKEN", ""):
             answer = await self.request("POST", "/api/hub/graceful-restart")
@@ -181,6 +191,68 @@ class GracefulRestartTests(_HubCase):
         self.assertFalse(request["resume_crashed"])
         self.assertNotIn("session_ids", request, "every live session is the default")
 
+    async def test_preview_counts_the_same_live_sessions_as_a_guarded_restart(self):
+        self.live(self.hub, "doubao-recovering", "doubao", "recovering", alive=False)
+        self.live(self.hub, "kimi-waiting", "kimi", "waiting_parent", alive=False)
+        headers = {"x-hub-shutdown-token": TOKEN}
+        preview = await self.request("GET", "/api/hub/desktop-update/restart-preview", headers=headers)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json(), {"live_session_count": 4})
+        restart = await self.request(
+            "POST", "/api/hub/graceful-restart", headers=headers,
+            json_body={"expected_live_session_count": preview.json()["live_session_count"]})
+        self.assertEqual(restart.status_code, 202, restart.text)
+        self.assertEqual(restart.json()["session_count"], 4)
+        self.assertEqual(set(self.resume_request()["sessions"]),
+                         {"codex-run", "claude-idle", "doubao-recovering", "kimi-waiting"})
+        self.bg.assert_awaited_once_with(planned=True)
+
+    async def test_changed_count_rejects_without_freezing_recovery_or_writing_a_snapshot(self):
+        headers = {"x-hub-shutdown-token": TOKEN}
+        preview = await self.request("GET", "/api/hub/desktop-update/restart-preview", headers=headers)
+        self.assertEqual(preview.json(), {"live_session_count": 2})
+        self.live(self.hub, "new-session", "codex", "running")
+        with (patch.dict(self.hub._recovery_tasks, {"doubao-recovering": object()}),
+              patch.object(self.hub, "_cancel_recovery_now") as cancel):
+            restart = await self.request(
+                "POST", "/api/hub/graceful-restart", headers=headers,
+                json_body={"expected_live_session_count": 2})
+            cancel.assert_not_called()
+            self.assertIn("doubao-recovering", self.hub._recovery_tasks)
+        self.assertEqual(restart.status_code, 409, restart.text)
+        self.assertEqual(restart.json(), {
+            "detail": "预览后运行中的会话数量已变化",
+            "code": "live_session_count_changed",
+            "expected_live_session_count": 2,
+            "actual_live_session_count": 3,
+        })
+        self.assertFalse(self.hub._recovery_frozen)
+        self.assertFalse(self.hub._shutting_down)
+        self.assertFalse(self.hub._planned_restart)
+        self.assertFalse(self.hub._stop_live_at)
+        self.assertFalse((self.root / REQUEST_NAME).exists())
+        self.assertEqual(self.hub.restart_status()["phase"], "idle")
+        self.bg.assert_not_awaited()
+
+    async def test_invalid_expected_count_is_400(self):
+        for value in (-1, True, 2.0, "2", []):
+            with self.subTest(value=value):
+                answer = await self.request(
+                    "POST", "/api/hub/graceful-restart",
+                    headers={"x-hub-shutdown-token": TOKEN},
+                    json_body={"expected_live_session_count": value})
+                self.assertEqual(answer.status_code, 400, answer.text)
+                self.assertIn("expected_live_session_count", answer.json()["detail"])
+        self.assertFalse((self.root / REQUEST_NAME).exists())
+        self.bg.assert_not_awaited()
+
+    async def test_null_expected_count_allows_legacy_restart(self):
+        answer = await self.request(
+            "POST", "/api/hub/graceful-restart",
+            headers={"x-hub-shutdown-token": TOKEN}, json_body={"expected_live_session_count": None})
+        self.assertEqual(answer.status_code, 202, answer.text)
+        self.assertEqual(answer.json()["session_count"], 2)
+
     async def test_a_second_request_while_restarting_is_409(self):
         first = await self.request("POST", "/api/hub/graceful-restart",
                                    headers={"x-hub-shutdown-token": TOKEN}, json_body={})
@@ -197,6 +269,28 @@ class GracefulRestartTests(_HubCase):
         answer = await self.request("POST", "/api/hub/graceful-restart",
                                     headers={"x-hub-shutdown-token": TOKEN}, json_body={})
         self.assertEqual(answer.status_code, 409)
+
+    async def test_update_status_bypasses_the_gates_but_shutdown_refuses_writes(self):
+        path = "/api/hub/desktop-update"
+        bridge = server._DESKTOP_UPDATE_BRIDGE
+        self.hub.restart_resume_gate.close()
+        with patch.multiple(bridge, directory=self.root, bridge_id="test-bridge-id"):
+            resuming = await asyncio.wait_for(self.request("GET", path), 2)
+            self.assertEqual(resuming.status_code, 200)
+            self.hub._shutting_down = True
+            stopping = await asyncio.wait_for(self.request("GET", path), 2)
+            self.assertEqual(stopping.status_code, 200)
+            self.assertEqual(stopping.headers["cache-control"], "no-store")
+            self.assertEqual(stopping.json(), resuming.json())
+            console = await asyncio.wait_for(self.request(
+                "POST", f"{path}/request", headers={"Origin": BASE_URL},
+                json_body={"action": "check"}), 2)
+            cli = await asyncio.wait_for(self.request(
+                "POST", f"{path}/cli", headers={"x-hub-shutdown-token": TOKEN},
+                json_body={"request_id": "test-request", "command": {"operation": "restart"}}), 2)
+        self.assertEqual(console.status_code, 409, console.text)
+        self.assertEqual(cli.status_code, 409, cli.text)
+        self.assertFalse(list(self.root.glob("*-request.json")))
 
     async def test_an_unknown_mode_is_400(self):
         answer = await self.request(

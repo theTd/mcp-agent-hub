@@ -36,6 +36,44 @@ fn a_foreign_listener_is_reported_busy_with_its_pid() {
     ));
 }
 
+#[test]
+fn restart_preview_sends_the_owned_token_and_returns_zero_sessions() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = socket.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut first = String::new();
+        request.read_line(&mut first).unwrap();
+        assert_eq!(
+            first.trim_end(),
+            "GET /api/hub/desktop-update/restart-preview HTTP/1.1"
+        );
+        let mut token_seen = false;
+        loop {
+            let mut line = String::new();
+            if request.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                break;
+            }
+            token_seen |= line
+                .trim_end()
+                .eq_ignore_ascii_case("x-hub-shutdown-token: preview-test-token");
+        }
+        assert!(token_seen, "restart preview must be token-authenticated");
+        let body = r#"{"live_session_count":0}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let preview = block_on(HubApi::new(port).restart_preview("preview-test-token")).unwrap();
+    server.join().unwrap();
+    assert_eq!(preview.live_session_count, 0);
+}
+
 fn live_config() -> Option<HubConfig> {
     let env = |n: &str| std::env::var(n).ok();
     let mut cfg =

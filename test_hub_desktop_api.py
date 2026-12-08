@@ -1,4 +1,4 @@
-"""Desktop-shell hub API: /api/hub/info and the token-guarded /api/hub/shutdown.
+"""Desktop-shell hub API: hub info, desktop update status, and token-guarded shutdown.
 
 Starts two throwaway hubs from this checkout on test ports (never 4444):
   - without HUB_SHUTDOWN_TOKEN: info answers, shutdown is 404;
@@ -47,7 +47,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" -- {detail}" if detail else ""))
 
 
-def start_hub(port: int, token: str, log_path: Path) -> subprocess.Popen:
+def start_hub(port: int, token: str, log_path: Path, *, bridge_id: str = "") -> subprocess.Popen:
     env = dict(os.environ)
     env["HUB_PORT"] = str(port)
     data_dir = log_path.parent / log_path.stem
@@ -57,14 +57,20 @@ def start_hub(port: int, token: str, log_path: Path) -> subprocess.Popen:
     env["HUB_DATA_DIR"] = str(data_dir)
     env["HUB_PROFILES_PATH"] = str(profiles)
     env.pop("HUB_SHUTDOWN_TOKEN", None)
+    env.pop("HUB_UPDATE_DIR", None)
+    env.pop("HUB_UPDATE_BRIDGE_ID", None)
     if token:
         env["HUB_SHUTDOWN_TOKEN"] = token
+    if bridge_id:
+        env["HUB_UPDATE_DIR"] = str(log_path.parent / "updates")
+        env["HUB_UPDATE_BRIDGE_ID"] = bridge_id
     # Exercise the real entry point and signal path without CLI/model discovery.
     entry = (
-        "import runpy, session_manager; "
+        "import os, runpy, session_manager; "
         "session_manager.HubSessionManager._initial_discovery = "
         "lambda manager: manager._discovery_ready.set(); "
-        "runpy.run_path('server.py', run_name='__main__')"
+        "runpy.run_path('server.py', run_name='__main__'); "
+        "assert not {'HUB_UPDATE_DIR', 'HUB_UPDATE_BRIDGE_ID', 'HUB_SHUTDOWN_TOKEN'} & os.environ.keys()"
     )
     with open(log_path, "wb") as log:
         return subprocess.Popen(
@@ -91,7 +97,9 @@ def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 60.0) -> dict
 
 def stop(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+        killed = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+        if killed.returncode and proc.poll() is None:
+            proc.kill()
         proc.wait(timeout=10)
 
 
@@ -101,11 +109,17 @@ def scenario_no_token(log_dir: Path) -> None:
     try:
         info = wait_ready(PORT_NO_TOKEN, proc)
         check("info.service", info.get("service") == "mcp-agent-hub", repr(info.get("service")))
+        check("info.version", info.get("version") == "1.0.0", repr(info.get("version")))
         check("info.port", info.get("port") == PORT_NO_TOKEN, repr(info.get("port")))
         check("info.pid is an int", isinstance(info.get("pid"), int), repr(info.get("pid")))
         check("info.repo", Path(str(info.get("repo"))).resolve() == HUB_DIR, repr(info.get("repo")))
         check("info.started_at", bool(info.get("started_at")), repr(info.get("started_at")))
         check("info.shutdown_enabled false", info.get("shutdown_enabled") is False)
+        status = httpx.get(f"http://127.0.0.1:{PORT_NO_TOKEN}/api/hub/desktop-update", timeout=5.0)
+        check("desktop update status in source mode", status.status_code == 200
+              and status.json()["supported"] is False and status.json()["activity"] == "unsupported"
+              and status.json()["current_version"] == info["version"]
+              and status.headers.get("Cache-Control") == "no-store", status.text)
         r = httpx.post(
             f"http://127.0.0.1:{PORT_NO_TOKEN}/api/hub/shutdown",
             headers={"X-Hub-Shutdown-Token": "anything"},
@@ -121,11 +135,16 @@ def scenario_no_token(log_dir: Path) -> None:
 def scenario_token(log_dir: Path) -> None:
     print(f"\n--- hub with HUB_SHUTDOWN_TOKEN on {PORT_TOKEN} ---")
     token = secrets.token_hex(16)
+    bridge_id = secrets.token_hex(16)
     log_path = log_dir / "hub-token.log"
-    proc = start_hub(PORT_TOKEN, token, log_path)
+    proc = start_hub(PORT_TOKEN, token, log_path, bridge_id=bridge_id)
     try:
         info = wait_ready(PORT_TOKEN, proc)
         check("info.shutdown_enabled true", info.get("shutdown_enabled") is True)
+        status = httpx.get(f"http://127.0.0.1:{PORT_TOKEN}/api/hub/desktop-update", timeout=5.0)
+        check("desktop update status uses the startup handoff", status.status_code == 200
+              and status.json()["supported"] is True and status.json()["activity"] == "idle"
+              and status.json()["bridge_id"] == bridge_id, status.text)
         url = f"http://127.0.0.1:{PORT_TOKEN}/api/hub/shutdown"
         r = httpx.post(url, timeout=5.0)
         check("shutdown without header -> 403", r.status_code == 403, str(r.status_code))

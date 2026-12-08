@@ -12,14 +12,16 @@ use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::desktop_toast::{self, ToastClick};
-use crate::hub_api::{count_sessions, HubApi, RestartStatus, SessionCounts};
 #[cfg(not(feature = "portable"))]
 use crate::hub_api::HubInfo;
+use crate::hub_api::{
+    count_sessions, HubApi, RestartError, RestartRequest, RestartStatus, SessionCounts,
+};
 use crate::hub_config::{self, HubConfig};
 use crate::hub_log;
-use crate::owned_hub::{self, OwnedHub, ReadyError, PORT_RELEASE_WAIT};
 #[cfg(not(feature = "portable"))]
 use crate::owned_hub::PortProbe;
+use crate::owned_hub::{self, OwnedHub, ReadyError, PORT_RELEASE_WAIT};
 use crate::tray_menu;
 use crate::update_helper::{self, RestartPlan};
 use crate::webview_recovery::{self, PendingRecovery, Trigger};
@@ -117,28 +119,6 @@ fn upgrade_handoff_is_ready(plan: &RestartPlan) -> bool {
     }
 }
 
-/// The files an EXE swap needs, prepared before anything is stopped.
-#[cfg(feature = "portable")]
-struct PreparedUpgrade {
-    plan_path: PathBuf,
-    helper_exe: PathBuf,
-    staged_exe: PathBuf,
-    target_exe: PathBuf,
-}
-
-/// Two paths naming the same file (`current_exe()` and a user-picked path can differ in case, `/`
-/// vs `\\` or a `\\\\?\\` prefix).
-#[cfg(feature = "portable")]
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => a
-            .to_string_lossy()
-            .replace('/', "\\")
-            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\")),
-    }
-}
-
 /// What the bundled splash page shows (it polls this through the `splash_state` command).
 #[derive(Debug, Clone, Serialize)]
 pub struct SplashView {
@@ -205,7 +185,7 @@ pub struct ReadyTarget {
 
 pub struct HubShell {
     state: Mutex<ShellState>,
-    ops: tokio::sync::Mutex<()>,
+    pub(crate) ops: tokio::sync::Mutex<()>,
     generation: tokio::sync::watch::Sender<u64>,
     cancel_start: AtomicBool,
     close_hint_shown: AtomicBool,
@@ -251,13 +231,24 @@ pub fn reveal_main_window(app: &AppHandle) -> bool {
     }
     match webview_recovery::take_pending() {
         PendingRecovery::Rebuild => {
-            log_from(app, "reveal: a WebView2 failure still needs a rebuild; rebuilding \"main\"");
-            webview_recovery::rebuild_main_window(app, true, Trigger::Manual, "reveal_pending_rebuild");
+            log_from(
+                app,
+                "reveal: a WebView2 failure still needs a rebuild; rebuilding \"main\"",
+            );
+            webview_recovery::rebuild_main_window(
+                app,
+                true,
+                Trigger::Manual,
+                "reveal_pending_rebuild",
+            );
             return false;
         }
         PendingRecovery::Reload => {
             if let Some(window) = app.get_webview_window("main") {
-                log_from(app, "reveal: reloading \"main\" for a pending renderer recovery");
+                log_from(
+                    app,
+                    "reveal: reloading \"main\" for a pending renderer recovery",
+                );
                 match webview_recovery::reload_webview(app, &window) {
                     Ok(()) => {
                         show_main_window(&window);
@@ -266,7 +257,10 @@ pub fn reveal_main_window(app: &AppHandle) -> bool {
                     }
                     Err(error) => {
                         // The reload could not even be started: a rebuild is the only repair left.
-                        log_from(app, &format!("reveal: reloading \"main\" failed ({error}); rebuilding it"));
+                        log_from(
+                            app,
+                            &format!("reveal: reloading \"main\" failed ({error}); rebuilding it"),
+                        );
                         webview_recovery::record_reload_failure(app);
                         webview_recovery::rebuild_main_window(
                             app,
@@ -278,7 +272,10 @@ pub fn reveal_main_window(app: &AppHandle) -> bool {
                     }
                 }
             }
-            log_from(app, "reveal: pending reload but \"main\" is gone; rebuilding it");
+            log_from(
+                app,
+                "reveal: pending reload but \"main\" is gone; rebuilding it",
+            );
             webview_recovery::rebuild_main_window(
                 app,
                 true,
@@ -330,7 +327,7 @@ fn show_main_window(w: &tauri::WebviewWindow) {
     }
 }
 
-async fn confirm(app: &AppHandle, title: &str, message: &str, ok_label: &str) -> bool {
+pub(crate) async fn confirm(app: &AppHandle, title: &str, message: &str, ok_label: &str) -> bool {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .message(message)
@@ -344,6 +341,15 @@ async fn confirm(app: &AppHandle, title: &str, message: &str, ok_label: &str) ->
             let _ = tx.send(answer);
         });
     rx.await.unwrap_or(false)
+}
+
+pub(crate) fn show_restart_error(app: &AppHandle, title: &str, reason: &str) {
+    app.dialog()
+        .message(reason)
+        .title(title)
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::Ok)
+        .show(|_| {});
 }
 
 impl HubShell {
@@ -526,10 +532,7 @@ impl HubShell {
         let Some(w) = app.get_webview_window("main") else {
             return;
         };
-        let on_console = w
-            .url()
-            .map(|c| c.origin() == url.origin())
-            .unwrap_or(false);
+        let on_console = w.url().map(|c| c.origin() == url.origin()).unwrap_or(false);
         if on_console {
             return;
         }
@@ -565,7 +568,7 @@ impl HubShell {
 
     /// 优雅重启 / 重启并升级: the splash keeps its "starting" phase (the page knows how to render a
     /// spinner) while the message, the tray tooltip and the tray menu say restart.
-    fn set_restarting(&self, app: &AppHandle, message: &str, detail: &str) {
+    pub(crate) fn set_restarting(&self, app: &AppHandle, message: &str, detail: &str) {
         self.set_phase_state(HubMode::Restarting, "starting", message, detail);
         self.navigate_splash(app);
         tray_menu::refresh(app);
@@ -667,15 +670,24 @@ impl HubShell {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let _guard = shell.ops.lock().await;
-            shell.set_starting(&app, "正在清理已验证的残留 Hub…", "不会结束无法验证归属的进程");
+            shell.set_starting(
+                &app,
+                "正在清理已验证的残留 Hub…",
+                "不会结束无法验证归属的进程",
+            );
             match crate::portable_runtime::recover_stale().await {
                 Ok(report) => {
-                    shell.log(&format!("stale hub recovery: live_peer={:?}, stopped={:?}", report.live_peer, report.stopped));
+                    shell.log(&format!(
+                        "stale hub recovery: live_peer={:?}, stopped={:?}",
+                        report.live_peer, report.stopped
+                    ));
                     if report.live_peer.is_some() {
                         shell.fail(&app, "另一个便携版实例仍在运行，请先关闭它", false);
                         return;
                     }
-                    let payload = crate::hub_config::portable_root().join("resources").join(crate::portable_runtime::PAYLOAD_ID);
+                    let payload = crate::hub_config::portable_root()
+                        .join("resources")
+                        .join(crate::portable_runtime::PAYLOAD_ID);
                     let holders = crate::portable_runtime::payload_holders(&payload);
                     match crate::portable_runtime::stop_holders(&holders).await {
                         Ok(_) => shell.start_locked(&app).await,
@@ -690,7 +702,13 @@ impl HubShell {
     #[cfg(not(feature = "portable"))]
     pub fn recover_stale(self: &Arc<Self>, _app: &AppHandle) {}
 
-    async fn start_locked(self: &Arc<Self>, app: &AppHandle) {
+    pub(crate) async fn start_locked(self: &Arc<Self>, app: &AppHandle) {
+        #[cfg(feature = "portable")]
+        if let Some(updater) = crate::update_controller::controller(app) {
+            if let Err(error) = updater.allow_hub_start() {
+                return self.fail(app, &error, false);
+            }
+        }
         self.cancel_start.store(false, Ordering::SeqCst);
         // An owned hub can still be running here (the error view for a hub that stopped listening
         // keeps it, and its sessions, until 重试). Stop it first: a second hub would take the free
@@ -745,9 +763,29 @@ impl HubShell {
         match owned_hub::wait_ready(&api, &self.cancel_start, || self.owned_exit()).await {
             Ok(info) => {
                 #[cfg(feature = "portable")]
-                if !self.st().owned.as_ref().is_some_and(|owned| owned.owns_server(info.pid)) {
-                    if let Some(owned) = self.st().owned.take() { owned.terminate(); }
-                    return self.fail(app, "启动期间端口被其他 Hub 占用，请重试。便携版不会连接外部 Hub。", false);
+                if !self
+                    .st()
+                    .owned
+                    .as_ref()
+                    .is_some_and(|owned| owned.owns_server(info.pid))
+                {
+                    if let Some(owned) = self.st().owned.take() {
+                        owned.terminate();
+                    }
+                    return self.fail(
+                        app,
+                        "启动期间端口被其他 Hub 占用，请重试。便携版不会连接外部 Hub。",
+                        false,
+                    );
+                }
+                #[cfg(feature = "portable")]
+                if let Some(updater) = crate::update_controller::controller(app) {
+                    if let Err(error) = updater.trial_ready(&info) {
+                        if let Some(owned) = self.st().owned.take() {
+                            owned.terminate();
+                        }
+                        return self.fail(app, &error, false);
+                    }
                 }
                 self.mark_ready_state(HubMode::Owned, &cfg);
                 self.bump_generation();
@@ -771,7 +809,8 @@ impl HubShell {
 
     /// Load the console without forcing a hidden window into view.
     fn open_console_quietly(&self, app: &AppHandle, cfg: &HubConfig) {
-        let pending = self.st().pending_session.take();        if let (Some(w), Ok(url)) = (
+        let pending = self.st().pending_session.take();
+        if let (Some(w), Ok(url)) = (
             app.get_webview_window("main"),
             Url::parse(&cfg.console_url(pending.as_deref())),
         ) {
@@ -863,7 +902,9 @@ impl HubShell {
             && !confirm(
                 app,
                 "优雅重启 Hub",
-                &format!("当前有 {n} 个活跃会话。优雅重启会重启 Hub 并自动恢复这些会话，是否继续？"),
+                &format!(
+                    "当前有 {n} 个活跃会话。优雅重启会重启 Hub 并自动恢复这些会话，是否继续？"
+                ),
                 "优雅重启",
             )
             .await
@@ -876,22 +917,54 @@ impl HubShell {
         if !matches!(self.mode(), HubMode::Owned | HubMode::Failed) {
             return;
         }
-        self.log("graceful restart requested");
-        self.set_restarting(app, "正在优雅重启并恢复会话…", "");
-        let restart_id = new_restart_id();
-        let port = self.write_restart_plan(&restart_id, "hub");
-        // Fail-closed: without a confirmed graceful stop the hub has not archived the sessions in
-        // `resume_on_start.json`, so starting a new one would silently drop every live session.
-        // Keep the running hub, its sessions and the shell exactly as they are.
-        if let Err(reason) = self.stop_owned_for_restart("hub", Some(&restart_id)).await {
-            update_helper::remove_restart_plan(&update_helper::restart_plan_path());
-            self.abort_planned_stop(app, "优雅重启已中止", &reason);
+        if self.mode() == HubMode::Failed && self.st().owned.is_none() {
+            self.start_locked(app).await;
             return;
         }
+        let restart_id = new_restart_id();
+        let request = RestartRequest::new("hub", Some(&restart_id));
+        if let Err(error) = self.restart_hub_locked(app, &request, |_| {}).await {
+            show_restart_error(app, "优雅重启已中止", &error.to_string());
+        }
+    }
+
+    pub(crate) async fn restart_hub_locked(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        request: &RestartRequest<'_>,
+        accepted: impl FnOnce(usize),
+    ) -> Result<bool, RestartError> {
+        let restart_id = request.restart_id.expect("shell restart ID");
+        self.log("graceful restart requested");
+        self.set_restarting(app, "正在优雅重启并恢复会话…", "");
+        let port = self.write_restart_plan(restart_id, "hub");
+        if let Err(error) = self.stop_owned_for_restart(request, accepted).await {
+            update_helper::remove_restart_plan(&update_helper::restart_plan_path());
+            self.abort_planned_stop(Some(app), &error.to_string());
+            return Err(error);
+        }
         self.start_locked(app).await;
-        self.settle_restart(app, &restart_id, port).await;
+        let completed =
+            self.mode() == HubMode::Owned && self.settle_restart(app, restart_id, port).await;
         update_helper::remove_restart_plan(&update_helper::restart_plan_path());
         tray_menu::refresh(app);
+        Ok(completed)
+    }
+
+    #[cfg(feature = "portable")]
+    pub(crate) fn update_hub(&self) -> Option<crate::update_controller::UpdateHub> {
+        let st = self.st();
+        if st.mode != HubMode::Owned {
+            return None;
+        }
+        let owned = st.owned.as_ref()?;
+        let (port, token) = owned.restart_endpoint();
+        Some(crate::update_controller::UpdateHub {
+            bridge_id: owned.bridge_id.clone(),
+            port,
+            token,
+            process: owned.hub_identity()?,
+        })
     }
 
     /// `restart_plan.json` for an in-place restart. Returns the port the new hub will listen on.
@@ -952,75 +1025,71 @@ impl HubShell {
     /// **Fail-closed**: when the hub does not confirm the graceful restart, this puts the untouched
     /// hub back into the shell state (mode `Owned`, so this app keeps supervising it) and returns
     /// the reason. The caller must then abort the restart / upgrade and leave the live hub alone.
-    async fn stop_owned_for_restart(
+    pub(crate) async fn stop_owned_for_restart(
         &self,
-        mode: &str,
-        restart_id: Option<&str>,
-    ) -> Result<(), String> {
-        let Some(owned) = self.st().owned.take() else {
-            self.log("planned restart: there is no owned hub to stop");
-            return Ok(());
-        };
-        {
+        request: &RestartRequest<'_>,
+        accepted: impl FnOnce(usize),
+    ) -> Result<(), RestartError> {
+        let owned = {
             let mut st = self.st();
+            let Some(owned) = st.owned.take() else {
+                return Err(RestartError::Refused("当前没有应用托管的 Hub".into()));
+            };
             st.mode = HubMode::Restarting;
             st.counts = SessionCounts::default();
-        }
-        // Ends the notifier's long-poll, so the hub has no open request holding up its shutdown.
+            owned
+        };
         self.bump_generation();
         let log = |line: &str| self.log(line);
-        match owned.stop_for_graceful_restart(mode, restart_id, &log).await {
+        match owned
+            .stop_for_graceful_restart(request, accepted, &log)
+            .await
+        {
             Ok(report) => {
                 self.log(&format!(
                     "planned stop finished: graceful={}, restart_endpoint={}, exit={}",
                     report.graceful,
                     report.graceful_restart_supported,
-                    report
-                        .exit
-                        .as_deref()
-                        .unwrap_or("terminated by the job")
+                    report.exit.as_deref().unwrap_or("terminated by the job")
                 ));
                 Ok(())
             }
-            Err((owned, reason)) => {
-                // Not a single file was touched and the hub never got a stop request: keep owning it.
-                {
-                    let mut st = self.st();
-                    st.owned = Some(owned);
-                    st.mode = HubMode::Owned;
-                }
-                Err(reason)
+            Err((owned, error)) => {
+                self.st().owned = Some(owned);
+                Err(error)
             }
         }
     }
 
-    /// A planned stop was refused: restore the shell to a normal owned-hub state (splash, console,
-    /// notifier), then tell the user why nothing happened. The live hub keeps serving its sessions.
-    fn abort_planned_stop(&self, app: &AppHandle, title: &str, reason: &str) {
-        self.log(&format!("{title}: {reason}"));
+    pub(crate) fn abort_planned_stop(&self, app: Option<&AppHandle>, reason: &str) {
+        self.log(&format!("planned stop aborted: {reason}"));
         self.bump_generation();
-        if let Some(cfg) = self.st().config.clone() {
+        let config = { self.st().config.clone() };
+        if let Some(cfg) = config {
             self.mark_ready_state(HubMode::Owned, &cfg);
-            self.open_console_quietly(app, &cfg);
+            if let Some(app) = app {
+                self.open_console_quietly(app, &cfg);
+            }
         } else {
             self.set_starting_state("正在启动 Hub…", "");
         }
-        tray_menu::refresh(app);
-        app.dialog()
-            .message(reason)
-            .title(title)
-            .kind(MessageDialogKind::Error)
-            .buttons(MessageDialogButtons::Ok)
-            .show(|_| {});
+        if let Some(app) = app {
+            tray_menu::refresh(app);
+        }
     }
 
     /// Poll `/api/hub/restart-status` until the restarted hub says the resume finished, then log it,
     /// toast the counts and refresh the tray. `idle` only counts after a few polls, because a
     /// brand-new hub answers `idle` before it starts resuming.
-    async fn settle_restart(&self, app: &AppHandle, restart_id: &str, port: u16) {
+    pub(crate) async fn settle_restart(
+        &self,
+        app: &AppHandle,
+        restart_id: &str,
+        port: u16,
+    ) -> bool {
         if port == 0 {
             self.log("restart: no port to probe for restart status");
-            return;
+            return false;
         }
         let api = HubApi::new(port);
         let deadline = Instant::now() + RESTART_STATUS_TIMEOUT;
@@ -1030,10 +1099,16 @@ impl HubShell {
             match api.restart_status(Duration::from_secs(2)).await {
                 Ok(status) => {
                     self.log(&format!("restart {restart_id} status: {status:?}"));
-                    idle_polls = if status.phase == "idle" { idle_polls + 1 } else { 0 };
+                    idle_polls = if status.phase == "idle" {
+                        idle_polls + 1
+                    } else {
+                        0
+                    };
                     let finished = status.is_terminal()
                         && (status.phase != "idle" || idle_polls >= RESTART_IDLE_POLLS);
-                    last = Some(status);
+                    if status.restart_id.as_deref() == Some(restart_id) {
+                        last = Some(status);
+                    }
                     if finished {
                         break;
                     }
@@ -1051,9 +1126,15 @@ impl HubShell {
         }
         self.report_restart_result(app, restart_id, last.as_ref());
         self.refresh_counts_and_tray(app).await;
+        last.is_some_and(|status| status.phase == "ready")
     }
 
-    fn report_restart_result(&self, app: &AppHandle, restart_id: &str, status: Option<&RestartStatus>) {
+    fn report_restart_result(
+        &self,
+        app: &AppHandle,
+        restart_id: &str,
+        status: Option<&RestartStatus>,
+    ) {
         let Some(status) = status else {
             self.log(&format!(
                 "restart {restart_id}: the new hub never reported a restart status"
@@ -1111,195 +1192,6 @@ impl HubShell {
                 self.log(&format!("restart {restart_id} ended in phase {other}"));
             }
         }
-    }
-
-    /// 重启并升级…: validate and stage the chosen EXE, stop the hub gracefully, hand the swap to a
-    /// detached helper, then exit so the helper is the only thing touching the file.
-    #[cfg(feature = "portable")]
-    pub async fn restart_and_upgrade(self: &Arc<Self>, app: &AppHandle, new_exe: PathBuf) {
-        if self.mode() != HubMode::Owned {
-            self.log("upgrade ignored: this app does not own the hub");
-            return;
-        }
-        let name = new_exe
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| new_exe.display().to_string());
-        if !confirm(
-            app,
-            "重启并升级",
-            &format!(
-                "将用 {name} 替换当前程序。Hub 会先优雅停止，随后由新版本恢复会话，应用会自动退出。确定继续？"
-            ),
-            "升级",
-        )
-        .await
-        {
-            self.log("upgrade cancelled");
-            return;
-        }
-        let _guard = self.ops.lock().await;
-        if self.mode() != HubMode::Owned {
-            return;
-        }
-        let restart_id = new_restart_id();
-        let prepared = match self.prepare_upgrade(&new_exe, &restart_id) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                // Nothing was stopped and no file was touched.
-                self.log(&format!("upgrade aborted before any change: {error}"));
-                app.dialog()
-                    .message(&error)
-                    .title("无法升级")
-                    .kind(MessageDialogKind::Error)
-                    .buttons(MessageDialogButtons::Ok)
-                    .show(|_| {});
-                return;
-            }
-        };
-        self.log(&format!(
-            "upgrade staged: target {}, staged {}, helper {}, plan {}",
-            prepared.target_exe.display(),
-            prepared.staged_exe.display(),
-            prepared.helper_exe.display(),
-            prepared.plan_path.display()
-        ));
-        self.set_restarting(app, "正在重启并升级…", &format!("新版本：{name}"));
-        // Fail-closed: when the hub does not confirm the graceful restart, the sessions were never
-        // archived. Handing the EXE to the helper here would lose them, so drop every staged
-        // artefact of this attempt and keep the current build running.
-        if let Err(reason) = self
-            .stop_owned_for_restart("replace-exe", Some(&restart_id))
-            .await
-        {
-            update_helper::remove_restart_plan(&prepared.plan_path);
-            let _ = std::fs::remove_file(&prepared.staged_exe);
-            let _ = std::fs::remove_file(&prepared.helper_exe);
-            self.abort_planned_stop(app, "升级已中止", &reason);
-            return;
-        }
-        if let Err(error) = update_helper::launch_detached_helper(&prepared.helper_exe, &prepared.plan_path) {
-            self.log(&format!("upgrade helper did not start: {error}"));
-            let _ = std::fs::remove_file(&prepared.plan_path);
-            let _ = std::fs::remove_file(&prepared.staged_exe);
-            app.dialog()
-                .message(&format!(
-                    "无法启动升级助手：{error}\n\n当前版本会重新启动。"
-                ))
-                .title("升级中止")
-                .kind(MessageDialogKind::Warning)
-                .show(|_| {});
-            self.start_locked(app).await;
-            return;
-        }
-        self.log("upgrade helper launched; exiting so the EXE is no longer locked");
-        app.exit(0);
-    }
-
-    #[cfg(not(feature = "portable"))]
-    pub async fn restart_and_upgrade(self: &Arc<Self>, app: &AppHandle, new_exe: PathBuf) {
-        let _ = new_exe;
-        self.log("upgrade ignored: the installed build does not replace its EXE");
-        app.dialog()
-            .message("只有便携版（单个 EXE）支持“重启并升级…”。安装版请用新的安装包升级。")
-            .title("重启并升级")
-            .kind(MessageDialogKind::Info)
-            .show(|_| {});
-    }
-
-    /// Precheck + staging for an EXE swap. Every step fails closed: a rejected file leaves the hub
-    /// running and no file touched.
-    #[cfg(feature = "portable")]
-    fn prepare_upgrade(&self, new_exe: &Path, restart_id: &str) -> Result<PreparedUpgrade, String> {
-        if !new_exe.is_file() {
-            return Err(format!("找不到所选文件：{}", new_exe.display()));
-        }
-        let current = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
-        if same_file(&current, new_exe) {
-            return Err("所选文件就是当前正在运行的程序".to_string());
-        }
-        let new_sha = update_helper::sha256_file(new_exe)?;
-        let current_sha = update_helper::sha256_file(&current)?;
-        let (port, hub) = {
-            let st = self.st();
-            (
-                st.config.as_ref().map(|c| c.port).unwrap_or(0),
-                st.owned.as_ref().and_then(|owned| owned.hub_identity()),
-            )
-        };
-        if port == 0 {
-            // The helper verifies the upgrade through `/api/hub/info`; without a port it must not
-            // swap anything, so refuse here rather than stage a plan it will reject.
-            return Err("Hub 端口未知，无法校验升级结果".to_string());
-        }
-        let sidecar = PathBuf::from(format!("{}.sha256", new_exe.display()));
-        if sidecar.is_file() {
-            let text = std::fs::read_to_string(&sidecar)
-                .map_err(|e| format!("无法读取 {}：{e}", sidecar.display()))?;
-            let expected = text
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_lowercase();
-            if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err(format!("{} 不是有效的 SHA-256 清单", sidecar.display()));
-            }
-            if expected != new_sha.to_lowercase() {
-                return Err(format!(
-                    "新程序的 SHA-256（{new_sha}）与 {} 不一致",
-                    sidecar.display()
-                ));
-            }
-            self.log(&format!("upgrade: sha256 sidecar verified ({new_sha})"));
-        }
-        let nonce = update_helper::random_nonce()?;
-        let staged = update_helper::staged_exe_path(&current, &nonce);
-        let helper = update_helper::helper_exe_path(&nonce);
-        let backup = update_helper::backup_exe_path(&current);
-        std::fs::copy(new_exe, &staged)
-            .map_err(|e| format!("无法暂存到 {}：{e}", staged.display()))?;
-        let staged_sha = update_helper::sha256_file(&staged)?;
-        if !staged_sha.eq_ignore_ascii_case(&new_sha) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("暂存副本校验失败：{staged_sha} != {new_sha}"));
-        }
-        std::fs::copy(&current, &helper)
-            .map_err(|e| format!("无法复制升级助手到 {}：{e}", helper.display()))?;
-        let helper_sha = update_helper::sha256_file(&helper)?;
-        if helper_sha != current_sha {
-            let _ = std::fs::remove_file(&helper);
-            let _ = std::fs::remove_file(&staged);
-            return Err("复制到临时目录的升级助手与当前程序不一致".to_string());
-        }
-        let app_pid = std::process::id();
-        let now = update_helper::now_secs();
-        let plan = RestartPlan {
-            version: update_helper::PLAN_VERSION,
-            restart_id: restart_id.to_string(),
-            mode: "replace-exe".to_string(),
-            requested_at: now,
-            expires_at: now + update_helper::RESTART_PLAN_TTL_SECS,
-            port,
-            app_pid,
-            app_creation_time: windows_process::creation_time(app_pid).unwrap_or(0),
-            hub_pid: hub.map(|identity| identity.pid).unwrap_or(0),
-            hub_creation_time: hub.map(|identity| identity.creation_time).unwrap_or(0),
-            data_dir: self.data_dir_for_plan(),
-            target_exe: Some(current.clone()),
-            old_exe_sha256: Some(current_sha),
-            new_exe: Some(new_exe.to_path_buf()),
-            new_exe_sha256: Some(new_sha),
-            staged_exe: Some(staged.clone()),
-            backup_exe: Some(backup),
-        };
-        let plan_path = update_helper::restart_plan_path();
-        update_helper::write_restart_plan(&plan_path, &plan)?;
-        Ok(PreparedUpgrade {
-            plan_path,
-            helper_exe: helper,
-            staged_exe: staged,
-            target_exe: current,
-        })
     }
 
     /// Tray 接管 Hub: stop the external hub (its pid from /api/hub/info and its process tree) and
@@ -1394,8 +1286,9 @@ impl HubShell {
                     if let Ok(_guard) = self.ops.try_lock() {
                         if let Some(code) = self.owned_exit() {
                             not_listening = 0;
-                            let plan =
-                                update_helper::read_restart_plan(&update_helper::restart_plan_path());
+                            let plan = update_helper::read_restart_plan(
+                                &update_helper::restart_plan_path(),
+                            );
                             match classify_owned_exit(
                                 plan.as_ref(),
                                 std::process::id(),
@@ -1422,11 +1315,7 @@ impl HubShell {
                                     let _ = std::fs::remove_file(
                                         hub_config::portable_root().join("launch.json"),
                                     );
-                                    self.set_restarting(
-                                        &app,
-                                        "正在优雅重启并恢复会话…",
-                                        "",
-                                    );
+                                    self.set_restarting(&app, "正在优雅重启并恢复会话…", "");
                                     self.start_locked(&app).await;
                                     self.settle_restart(&app, &restart_id, port).await;
                                     update_helper::remove_restart_plan(
@@ -1576,6 +1465,24 @@ mod tests {
             python: PathBuf::from("C:/repo/.venv/Scripts/python.exe"),
             port,
         }
+    }
+
+    #[test]
+    fn abort_planned_stop_with_config_releases_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = HubShell::new(dir.path().to_path_buf());
+        shell.st().config = Some(cfg(4444));
+        shell.st().mode = HubMode::Restarting;
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = shell.clone();
+        std::thread::spawn(move || {
+            worker.abort_planned_stop(None, "test refusal");
+            send.send(worker.mode()).unwrap();
+        });
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+            HubMode::Owned
+        );
     }
 
     #[test]
@@ -1739,7 +1646,12 @@ mod tests {
             PlannedExit::UnexpectedFailure
         );
         assert_eq!(
-            classify_owned_exit(Some(&plan("hub", me + 1, 1_795_470_600.0)), me, Some(1), now),
+            classify_owned_exit(
+                Some(&plan("hub", me + 1, 1_795_470_600.0)),
+                me,
+                Some(1),
+                now
+            ),
             PlannedExit::UnexpectedFailure
         );
         assert_eq!(
@@ -1751,7 +1663,12 @@ mod tests {
             PlannedExit::UnexpectedFailure
         );
         assert_eq!(
-            classify_owned_exit(Some(&plan("shutdown", me, 1_795_470_600.0)), me, Some(1), now),
+            classify_owned_exit(
+                Some(&plan("shutdown", me, 1_795_470_600.0)),
+                me,
+                Some(1),
+                now
+            ),
             PlannedExit::UnexpectedFailure
         );
         // A plan with no deadline at all can never justify skipping the error view.
@@ -1762,7 +1679,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_app_pid_never_turns_a_crash_into_a_planned_exit() {        let me = std::process::id();
+    fn a_reused_app_pid_never_turns_a_crash_into_a_planned_exit() {
+        let me = std::process::id();
         let now = 1_795_470_500.0;
         let mut reuse = plan("replace-exe", me, now + 100.0);
         reuse.app_creation_time = 7;
@@ -1800,12 +1718,18 @@ mod tests {
         assert!(upgrade_handoff_is_ready(&handoff));
 
         std::fs::remove_file(&staged).unwrap();
-        assert!(!upgrade_handoff_is_ready(&handoff), "the staged build is gone");
+        assert!(
+            !upgrade_handoff_is_ready(&handoff),
+            "the staged build is gone"
+        );
         // The helper may have finished the swap already: a target with the new bytes is ready too.
         std::fs::write(&target, b"NEW").unwrap();
         assert!(upgrade_handoff_is_ready(&handoff));
 
         handoff.new_exe_sha256 = Some("zz".into());
-        assert!(!upgrade_handoff_is_ready(&handoff), "a malformed hash never counts");
+        assert!(
+            !upgrade_handoff_is_ready(&handoff),
+            "a malformed hash never counts"
+        );
     }
 }

@@ -26,9 +26,15 @@ from fastmcp.utilities.logging import configure_logging as configure_fastmcp_log
 import uvicorn
 
 from concurrency_policy import CapacityError, ConcurrencyValidationError
+from desktop_update_bridge import (
+    DESKTOP_UPDATE_PATH,
+    DESKTOP_UPDATE_WRITE_PATHS,
+    DesktopUpdateBridge,
+)
 from session_manager import (
     ApprovalPrincipleRequired,
     HubSessionManager,
+    LiveSessionCountChanged,
     MCP_CALLER_TOKEN_HEADER,
     QueuedLaunch,
     default_profiles_path,
@@ -51,6 +57,15 @@ BASE_DIR = Path(__file__).parent.resolve()
 PROFILES_PATH = default_profiles_path(BASE_DIR)
 STATIC_DIR = BASE_DIR / "static"
 STATIC_INDEX = STATIC_DIR / "index.html"
+
+HUB_VERSION = "1.0.0"
+# Consume the owning desktop shell's handoff before starting discovery or any child process.
+_HUB_SHUTDOWN_TOKEN = os.environ.pop("HUB_SHUTDOWN_TOKEN", "")
+_DESKTOP_UPDATE_BRIDGE = DesktopUpdateBridge(
+    os.environ.pop("HUB_UPDATE_DIR", ""),
+    os.environ.pop("HUB_UPDATE_BRIDGE_ID", ""),
+    HUB_VERSION,
+)
 
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR") or BASE_DIR).resolve()
 hub = HubSessionManager(PROFILES_PATH, base_dir=BASE_DIR, data_dir=DATA_DIR)
@@ -214,9 +229,6 @@ def _injection_report(session, pending: bool = False, submit_id: Optional[str] =
             "injection_hint": INJECTION_PENDING_HINT,
         }
     return {"injection": "none", "last_injection": None}
-
-
-HUB_VERSION = "4.1.7"
 
 
 async def _wait_contract(session_ids, *, turn_ids=None, existing_handle=None, mode="all_settled"):
@@ -1731,12 +1743,19 @@ async def persistence_unavailable_handler(request: Request, exc: PersistenceUnav
     return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "1"})
 
 
+def _is_hub_probe(request: Request) -> bool:
+    return (request.url.path in {"/health", "/api/hub/info", "/api/hub/shutdown",
+                                 "/api/hub/graceful-restart", "/api/hub/restart-status"}
+            or (request.method == "GET" and request.url.path == DESKTOP_UPDATE_PATH))
+
+
+def _is_desktop_update_write(request: Request) -> bool:
+    return request.method == "POST" and request.url.path in DESKTOP_UPDATE_WRITE_PATHS
+
+
 @app.middleware("http")
 async def reject_work_during_shutdown(request: Request, call_next):
-    if hub._shutting_down and request.url.path not in {"/health", "/api/hub/info",
-                                                       "/api/hub/shutdown",
-                                                       "/api/hub/graceful-restart",
-                                                       "/api/hub/restart-status"}:
+    if hub._shutting_down and not (_is_hub_probe(request) or _is_desktop_update_write(request)):
         if getattr(hub, "_planned_restart", False):
             # A restart, not a stop: the caller should retry, not treat the hub as gone for good.
             return JSONResponse({"detail": "Hub 正在重启", "restarting": True},
@@ -1751,10 +1770,8 @@ async def hold_requests_during_restart_resume(request: Request, call_next):
     # After a deliberate restart (resume_on_start.json) the hub resumes the interrupted sessions
     # once its port is open. Until that is done (at most 30 s) callers wait here instead of
     # seeing those sessions interrupted or racing the resume; the desktop app's probes do not.
-    if hub.restart_resume_gate.is_open or request.url.path in {"/health", "/api/hub/info",
-                                                              "/api/hub/shutdown",
-                                                              "/api/hub/graceful-restart",
-                                                              "/api/hub/restart-status"}:
+    if (hub.restart_resume_gate.is_open or _is_hub_probe(request)
+            or (hub._shutting_down and _is_desktop_update_write(request))):
         return await call_next(request)
     if request.url.path.startswith("/api/wait/"):
         # A long poll is the one request that must not hang for the whole resume: answer 503 with
@@ -2602,9 +2619,6 @@ async def api_terminal_ticket(session_id: str):
 # 5. Desktop shell (desktop/): hub identity and a token-guarded graceful stop
 # ============================================================================
 HUB_STARTED_AT = datetime.now().astimezone().isoformat(timespec="seconds")
-# Set only by a launcher that owns this hub (the desktop app). Read once at start and removed from
-# the environment, so no agent process the hub spawns inherits it. Never logged.
-_HUB_SHUTDOWN_TOKEN = os.environ.pop("HUB_SHUTDOWN_TOKEN", "")
 
 
 @app.get("/health")
@@ -2664,6 +2678,13 @@ def _shutdown_token_error(req: Request):
     return None
 
 
+app.include_router(_DESKTOP_UPDATE_BRIDGE.routes(
+    token_error=_shutdown_token_error,
+    live_session_count=lambda: hub.restart_live_session_count(),
+    restart_in_progress=lambda: hub.restart_in_progress,
+))
+
+
 async def _json_object_body(req: Request) -> Optional[Dict[str, Any]]:
     """The request body as a JSON object, or None when it is not one (an empty body is {})."""
     raw = await req.body()
@@ -2692,6 +2713,9 @@ def _restart_fields(body: Dict[str, Any]) -> Dict[str, Any]:
     text = body.get("continue_text")
     if text is not None and not isinstance(text, str):
         raise ValueError("continue_text 必须是字符串")
+    expected = body.get("expected_live_session_count")
+    if expected is not None and (type(expected) is not int or expected < 0):
+        raise ValueError("expected_live_session_count 必须是非负整数")
     return {
         "mode": mode,
         "restart_id": str(body.get("restart_id") or "").strip() or None,
@@ -2700,6 +2724,7 @@ def _restart_fields(body: Dict[str, Any]) -> Dict[str, Any]:
         "session_ids": body.get("session_ids"),
         "continue_session_ids": body.get("continue_session_ids"),
         "continue_text": text,
+        "expected_live_session_count": expected,
     }
 
 
@@ -2722,6 +2747,13 @@ async def _prepare_restart_or_error(fields: Dict[str, Any]):
         return None, JSONResponse({"detail": "Hub 已在关闭或重启中"}, status_code=409)
     try:
         prepared = await hub.prepare_graceful_restart(**fields)
+    except LiveSessionCountChanged as exc:
+        return None, JSONResponse({
+            "detail": str(exc),
+            "code": "live_session_count_changed",
+            "expected_live_session_count": exc.expected,
+            "actual_live_session_count": exc.actual,
+        }, status_code=409)
     except RuntimeError:
         return None, JSONResponse({"detail": "Hub 已在关闭或重启中"}, status_code=409)
     return _restart_payload(prepared), None

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -33,7 +34,7 @@ class FakeHub:
 
     def __init__(self, port: int):
         self.port = port
-        self.info = {"service": "mcp-agent-hub", "pid": 4242, "port": port,
+        self.info = {"service": "mcp-agent-hub", "version": "1.0.0", "pid": 4242, "port": port,
                      "started_at": "2026-11-24T10:00:00+08:00", "shutdown_enabled": True}
         self.status = {"ok": True, "phase": "ready", "restart_id": None, "mode": None,
                        "requested_at": None, "started_at": self.info["started_at"],
@@ -48,8 +49,17 @@ class FakeHub:
         self.posts = []
         self.on_post = None  # (path, body, headers) -> (status, answer)
         self.dead = False    # the hub accepted a stop and is gone: no route answers any more
+        # The desktop update bridge: `None` means the route does not exist (an older hub).
+        self.desktop_update = None
+        self.cli_posts = []
+        self.on_cli = None   # (body, headers) -> (status, answer)
 
     def default_post(self, path, body, headers):
+        if path == "/api/hub/desktop-update/cli":
+            self.cli_posts.append(body)
+            if self.on_cli is not None:
+                return self.on_cli(body, headers)
+            return 202, {"request_id": body.get("request_id"), "replayed": False}
         self.posts.append(body)
         self.info["started_at"] = "2026-11-24T10:01:00+08:00"
         self.status.update({"phase": "ready", "restart_id": body.get("restart_id"),
@@ -71,7 +81,21 @@ class FakeHub:
             return 200, self.status
         if path == "/api/sessions":
             return 200, {"sessions": self.sessions}
+        if path == "/api/hub/desktop-update":
+            if self.desktop_update is None:
+                return 404, {"detail": "no such route"}
+            return 200, self.desktop_update
         return 404, {"detail": "no such route"}
+
+
+def desktop_status(**overrides):
+    """One `GET /api/hub/desktop-update` payload, as desktop_update_bridge.py returns it."""
+    body = {"schema_version": 1, "bridge_id": "b" * 32, "supported": True,
+            "current_version": "1.0.0", "activity": "idle", "available_version": None,
+            "staged_version": None, "stage_id": None, "received_bytes": 0, "total_bytes": 0,
+            "auto_apply_eligible": False, "checked_at": None, "error_code": None}
+    body.update(overrides)
+    return body
 
 
 class HubServer:
@@ -135,6 +159,20 @@ class _PostFailsOpener:
         return self.inner.open(request, timeout=timeout)
 
 
+class _PathFailsOpener:
+    """The real opener, except that one URL never gets an answer."""
+
+    def __init__(self, inner, path: str, error: BaseException):
+        self.inner = inner
+        self.path = path
+        self.error = error
+
+    def open(self, request, timeout=None):
+        if self.path in request.full_url:
+            raise self.error
+        return self.inner.open(request, timeout=timeout)
+
+
 class _RootCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="restart-cli-")
@@ -167,6 +205,80 @@ class _RootCase(unittest.TestCase):
 
     def plan(self):
         return json.loads((self.root / "restart_plan.json").read_text(encoding="utf-8"))
+
+    def write_replace_files(self):
+        """The old EXE in place and a different new build next to it."""
+        self.target = self.root / "app" / "mcp-agent-hub-windows-x64-portable.exe"
+        self.target.parent.mkdir()
+        self.target.write_bytes(b"old exe payload")
+        self.new_exe = self.root / "build" / "mcp-agent-hub-windows-x64-portable.exe"
+        self.new_exe.parent.mkdir()
+        self.new_exe.write_bytes(b"new exe payload, a different build")
+        self.new_sha = sha(self.new_exe)
+
+    # --- desktop update bridge evidence ------------------------------------------------------
+    def write_receipt(self, request_id: str, **fields) -> dict:
+        """`<portable_root>/updates/cli/<request_id>.result.json`, exactly as the shell writes it."""
+        body = {
+            "schema_version": 1, "request_id": request_id, "ok": True, "mode": "hub",
+            "operation": "restart", "dry_run": False, "auto_upgraded": False,
+            "from_version": "1.0.0", "to_version": "1.0.0", "restart_id": None,
+            "stage_id": None, "phase": "accepted", "rolled_back": False, "error_code": None,
+            "error": None, "plan_path": None, "target_exe": None, "new_exe_sha256": None,
+            "session_count": 0, "updated_at": "2026-12-08T00:00:00Z",
+        }
+        body.update(fields)
+        path = self.root / "updates" / "cli" / f"{request_id}.result.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(body), encoding="utf-8")
+        return body
+
+    def write_journal(self, restart_id: str, phase: str = "committed", *,
+                      error=None, plan: dict | None = None) -> dict:
+        """`<portable_root>/updates/attempts/<restart_id>/journal.json`."""
+        plan_body = {"version": 2, "restart_id": restart_id, "mode": "replace-exe",
+                     "requested_at": 0.0, "expires_at": 9e9, "port": self.server.port,
+                     "target_exe": None, "old_exe_sha256": None, "new_exe": None,
+                     "new_exe_sha256": None, "staged_exe": None, "backup_exe": None,
+                     "source": "staged", "from_version": "1.0.0", "to_version": "2.0.0",
+                     "stage_id": None, "new_exe_bytes": 0, "expected_payload_id": "test"}
+        plan_body.update(plan or {})
+        body = {"schema_version": 1, "restart_id": restart_id, "phase": phase,
+                "plan": plan_body, "helper": None, "replacement": None,
+                "updated_at": "2026-12-08T00:00:00Z", "error": error}
+        path = self.root / "updates" / "attempts" / restart_id / "journal.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(body), encoding="utf-8")
+        return body
+
+    def mark_hub_restarted(self, restart_id: str, phase: str = "ready", **extra):
+        """The new hub answers with a later `started_at` and this restart's id."""
+        self.fake.info["started_at"] = "2026-11-24T10:03:00+08:00"
+        self.fake.status.update({"phase": phase, "restart_id": restart_id, "mode": "replace-exe",
+                                 "target_count": 2, "resumed_count": 2, "failed_count": 0,
+                                 "result": {"sessions": {"codex-run": {"ok": True}}}, **extra})
+
+    def main_json(self, *argv):
+        """`cli.main` once, its exit code, and the one JSON object it printed."""
+        import io
+        from contextlib import redirect_stdout
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = cli.main([argv[0], "--portable-root", str(self.root), *argv[1:]])
+        return code, json.loads(buffer.getvalue()), buffer.getvalue()
+
+    def patch_get(self, overrides):
+        """A `FakeHub.get` that answers the listed paths first, then the stub's own table."""
+        original = self.fake.get
+
+        def get(path):
+            if path in overrides:
+                answer = overrides[path]
+                return answer() if callable(answer) else answer
+            return original(path)
+
+        self.fake.get = get
+        return original
 
 
 class StatusTests(_RootCase):
@@ -335,9 +447,15 @@ class RestartTests(_RootCase):
         def swallow(path, body, headers):
             return 202, {"ok": True, "restart_id": body.get("restart_id"), "mode": "hub"}
 
+        def get(path):
+            if path == "/api/hub/info":
+                return 200, self.fake.info
+            if path == "/api/hub/desktop-update":
+                return 404, {"detail": "no such route"}
+            return 503, {}
+
         self.fake.on_post = swallow
-        with patch.object(self.fake, "get", lambda path: (503, {}) if path != "/api/hub/info"
-                         else (200, self.fake.info)):
+        with patch.object(self.fake, "get", get):
             with self.assertRaises(cli.CliError) as caught:
                 cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
                                           "--timeout-seconds", "1"))
@@ -347,13 +465,7 @@ class RestartTests(_RootCase):
 class ReplaceExeTests(_RootCase):
     def setUp(self):
         super().setUp()
-        self.target = self.root / "app" / "mcp-agent-hub-windows-x64-portable.exe"
-        self.target.parent.mkdir()
-        self.target.write_bytes(b"old exe payload")
-        self.new_exe = self.root / "build" / "mcp-agent-hub-windows-x64-portable.exe"
-        self.new_exe.parent.mkdir()
-        self.new_exe.write_bytes(b"new exe payload, a different build")
-        self.new_sha = sha(self.new_exe)
+        self.write_replace_files()
 
     def replace_args(self, *extra):
         return self.args("replace-exe", str(self.new_exe), "--target-exe", str(self.target),
@@ -574,6 +686,704 @@ class ReplaceExeTests(_RootCase):
         self.assertEqual(launched, [], "a hub is already answering: no fallback needed")
 
 
+STAGE_ID = "0123456789abcdef0123456789abcdef"
+RESTART_ID = "f" * 32
+
+
+class BridgeRestartTests(_RootCase):
+    """`restart` against a v2 shell: queue on /api/hub/desktop-update/cli, follow the receipt."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake.desktop_update = desktop_status(
+            current_version="1.0.0", activity="staged", available_version="2.0.0",
+            staged_version="2.0.0", stage_id=STAGE_ID, auto_apply_eligible=True,
+            received_bytes=10, total_bytes=10, checked_at="2026-12-08T00:00:00Z")
+
+    def accept(self, **receipt_fields):
+        """A shell that writes this receipt the moment it queues the request."""
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], **receipt_fields)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+        self.fake.on_cli = on_cli
+        return on_cli
+
+    def test_restart_applies_the_staged_update_and_returns_true(self):
+        seen = {}
+
+        def on_cli(body, headers):
+            seen["body"], seen["headers"] = body, headers
+            self.write_receipt(body["request_id"], mode="replace-exe", operation="restart",
+                               auto_upgraded=True, from_version="1.0.0", to_version="2.0.0",
+                               restart_id=RESTART_ID, stage_id=STAGE_ID, phase="accepted")
+            self.write_journal(RESTART_ID, "committed")
+            self.mark_hub_restarted(RESTART_ID)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                             "--timeout-seconds", "20"))
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["auto_upgraded"], True)
+        self.assertEqual(out["from_version"], "1.0.0")
+        self.assertEqual(out["to_version"], "2.0.0")
+        self.assertEqual(out["restart_id"], RESTART_ID)
+        self.assertEqual(out["route"], "desktop-update-cli")
+        command = seen["body"]["command"]
+        self.assertEqual(command["operation"], "restart")
+        self.assertEqual(command["candidate"], {"stage_id": STAGE_ID, "version": "2.0.0"})
+        self.assertFalse(command["no_auto_upgrade"])
+        self.assertEqual(seen["headers"]["x-hub-shutdown-token"], TOKEN)
+        self.assertNotIn("origin", seen["headers"], "the bridge refuses a browser Origin")
+        self.assertFalse((self.root / "restart_plan.json").exists(),
+                         "the v2 shell owns restart_plan.json")
+
+    def test_no_auto_upgrade_forces_a_plain_hub_restart(self):
+        seen = {}
+
+        def on_cli(body, headers):
+            seen.update(body["command"])
+            self.write_receipt(body["request_id"], mode="hub", auto_upgraded=False,
+                               from_version="1.0.0", to_version="1.0.0",
+                               restart_id=RESTART_ID, phase="completed")
+            self.mark_hub_restarted(RESTART_ID)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--no-auto-upgrade",
+                                              "--poll-seconds", "0.01", "--timeout-seconds", "20"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["auto_upgraded"], False)
+        self.assertEqual(out["route"], "desktop-update-cli")
+        self.assertIsNone(seen["candidate"])
+        self.assertTrue(seen["no_auto_upgrade"])
+        self.assertFalse(out["auto_upgrade_requested"])
+
+    def test_a_hub_without_the_cli_route_falls_back_to_the_legacy_restart(self):
+        def on_cli(body, headers):
+            return 404, {"detail": "Not Found"}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                             "--timeout-seconds", "20"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["route"], "legacy")
+        self.assertEqual(out["auto_upgraded"], False)
+        self.assertEqual(out["from_version"], "1.0.0")
+        self.assertEqual(out["to_version"], "1.0.0")
+        self.assertFalse(out["rolled_back"])
+        self.assertIn("404", out["note"])
+        posts = [row for row in self.fake.requests if row[0] == "POST"]
+        self.assertEqual([row[1] for row in posts],
+                         ["/api/hub/desktop-update/cli", "/api/hub/graceful-restart"])
+        self.assertEqual(self.fake.posts[-1]["mode"], "hub")
+        self.assertFalse((self.root / "restart_plan.json").exists(),
+                         "the legacy run removes its own plan once the hub is ready")
+
+    def test_a_stale_stage_refused_by_the_bridge_exits_1(self):
+        self.fake.on_cli = lambda body, headers: (409, {"detail": "Desktop update stage has changed"})
+        code, out, text = self.main_json("restart")
+        self.assertEqual(code, 1)
+        self.assertFalse(out["ok"])
+        self.assertIn("stage has changed", out["error"])
+        self.assertFalse((self.root / "restart_plan.json").exists())
+
+    def test_a_receipt_rejected_for_a_stale_stage_exits_1(self):
+        self.accept(mode="replace-exe", ok=False, phase="rejected", auto_upgraded=False,
+                    error_code="stale_stage", error="staged update is gone",
+                    from_version="1.0.0", to_version="2.0.0", restart_id=None)
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01"))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["phase"], "rejected")
+        self.assertEqual(out["auto_upgraded"], False)
+        self.assertEqual(out["error_code"], "stale_stage")
+        self.assertIn("staged update is gone", out["error"])
+
+    def test_no_wait_answers_with_an_unknown_upgrade_state(self):
+        self.accept(mode="replace-exe", phase="accepted", auto_upgraded=None,
+                    restart_id=RESTART_ID, from_version="1.0.0", to_version="2.0.0")
+        code, out = cli.cmd_restart(self.args("restart", "--no-wait", "--poll-seconds", "0.01"))
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(out["auto_upgraded"])
+        self.assertEqual(out["phase"], "accepted")
+        self.assertEqual(out["restart_id"], RESTART_ID)
+        self.assertEqual(out["to_version"], "2.0.0")
+
+    def test_a_restart_that_never_reports_times_out_with_an_unknown_state(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="replace-exe", phase="accepted",
+                               auto_upgraded=None, restart_id=RESTART_ID,
+                               from_version="1.0.0", to_version="2.0.0")
+            self.fake.dead = True
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.02",
+                                             "--timeout-seconds", "1"))
+        self.assertEqual(code, 1, out)
+        self.assertIsNone(out["auto_upgraded"])
+        self.assertFalse(out["ok"])
+        self.assertIn("超时", out["error"])
+
+    def test_a_rolled_back_attempt_exits_1_and_says_so(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="replace-exe", phase="accepted",
+                               auto_upgraded=None, restart_id=RESTART_ID,
+                               from_version="1.0.0", to_version="2.0.0")
+            self.write_journal(RESTART_ID, "rolled_back", error="update_io_5")
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.02",
+                                             "--timeout-seconds", "20"))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["phase"], "rolled_back")
+        self.assertTrue(out["rolled_back"])
+        self.assertEqual(out["auto_upgraded"], False)
+        self.assertEqual(out["error_code"], "update_rolled_back")
+        self.assertEqual(out["journal_error"], "update_io_5")
+        self.assertIn("update_io_5", out["error"])
+
+    def test_a_committed_update_with_a_failed_resume_exits_2(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="replace-exe", phase="accepted",
+                               auto_upgraded=None, restart_id=RESTART_ID,
+                               from_version="1.0.0", to_version="2.0.0")
+            self.write_journal(RESTART_ID, "committed")
+            self.mark_hub_restarted(RESTART_ID, phase="failed", failed_count=1, resumed_count=1)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.02",
+                                             "--timeout-seconds", "20"))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["auto_upgraded"], True)
+        self.assertEqual(out["phase"], "failed")
+        self.assertFalse(out["ok"])
+
+    def test_a_timed_out_post_resubmits_the_same_request_id(self):
+        """A read timeout may still have queued the command: the retry must be the same id."""
+        class FirstPostTimeout:
+            def __init__(self, inner):
+                self.inner = inner
+                self.failed = False
+
+            def open(self, request, timeout=None):
+                if getattr(request, "method", "GET") == "POST" and not self.failed:
+                    # The hub really received it — only the answer never came back.
+                    self.failed = True
+                    self.inner.open(request, timeout=timeout).close()
+                    raise TimeoutError("the read timed out")
+                return self.inner.open(request, timeout=timeout)
+
+        def on_cli(body, headers):
+            if len(self.fake.cli_posts) == 1:
+                return 202, {"request_id": body["request_id"], "replayed": False}
+            self.write_receipt(body["request_id"], mode="hub", phase="completed",
+                               restart_id=RESTART_ID, auto_upgraded=False)
+            self.mark_hub_restarted(RESTART_ID)
+            return 202, {"request_id": body["request_id"], "replayed": True}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.02",
+                                             "--timeout-seconds", "20"),
+                                    opener=FirstPostTimeout(cli.make_opener()))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.fake.cli_posts), 2, "one queued, one replay")
+        first, second = self.fake.cli_posts
+        self.assertEqual(first["request_id"], second["request_id"])
+        self.assertEqual(out["request_id"], first["request_id"])
+        self.assertEqual(out["route"], "desktop-update-cli")
+
+    def test_a_hub_that_is_not_newer_does_not_answer_a_stale_ready(self):
+        """A `ready` the old hub already showed must not end this restart."""
+        self.fake.status.update({"phase": "ready", "restart_id": RESTART_ID})
+
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="hub", phase="completed",
+                               restart_id=RESTART_ID)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.02",
+                                             "--timeout-seconds", "1"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("超时", out["error"])
+
+
+class BridgeReplaceTests(_RootCase):
+    """`replace-exe` against a v2 shell: the shell owns the plan, the journal and the swap."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_replace_files()
+        self.fake.desktop_update = desktop_status(
+            current_version="1.0.0", activity="staged", available_version="2.0.0",
+            staged_version="2.0.0", stage_id=STAGE_ID, auto_apply_eligible=True)
+
+    def replace_args(self, *extra):
+        return self.args("replace-exe", str(self.new_exe), "--target-exe", str(self.target),
+                         "--skip-build-probe", *extra)
+
+    def test_dry_run_through_the_bridge_exits_0(self):
+        seen = {}
+
+        def on_cli(body, headers):
+            seen.update(body["command"])
+            self.write_receipt(body["request_id"], mode="replace-exe", operation="replace-exe",
+                               dry_run=True, phase="dry_run_ok", auto_upgraded=False,
+                               from_version="1.0.0", to_version="2.0.0", restart_id=None)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_replace_exe(self.replace_args("--dry-run"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["phase"], "dry_run_ok")
+        self.assertEqual(out["route"], "desktop-update-cli")
+        self.assertTrue(out["dry_run"])
+        self.assertTrue(seen["dry_run"])
+        self.assertEqual(seen["local_exe"], str(self.new_exe.resolve()))
+        self.assertEqual(seen["sha256"], self.new_sha)
+        self.assertFalse((self.root / "restart_plan.json").exists())
+        self.assertEqual(list(self.target.parent.glob(".hub-update-*")), [])
+        self.assertEqual(self.target.read_bytes(), b"old exe payload")
+
+    def test_staged_upgrade_needs_no_local_exe(self):
+        seen = {}
+
+        def on_cli(body, headers):
+            seen.update(body["command"])
+            self.write_receipt(body["request_id"], mode="replace-exe", operation="replace-exe",
+                               phase="accepted", auto_upgraded=None, restart_id=RESTART_ID,
+                               from_version="1.0.0", to_version="2.0.0",
+                               target_exe=str(self.target))
+            self.write_journal(RESTART_ID, "committed")
+            self.mark_hub_restarted(RESTART_ID)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_replace_exe(self.args(
+            "replace-exe", "--staged", "--target-exe", str(self.target),
+            "--poll-seconds", "0.01", "--timeout-seconds", "20"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["auto_upgraded"], True)
+        self.assertEqual(out["staged_version"], "2.0.0")
+        self.assertEqual(out["stage_id"], STAGE_ID)
+        self.assertEqual(seen["candidate"], {"stage_id": STAGE_ID, "version": "2.0.0"})
+        self.assertIsNone(seen["local_exe"])
+
+    def test_staged_without_a_bridge_is_a_clear_error(self):
+        self.fake.desktop_update = None
+        code, out, text = self.main_json("replace-exe", "--staged")
+        self.assertEqual(code, 1)
+        self.assertFalse(out["ok"])
+        self.assertIn("--staged", out["error"])
+
+    def test_new_exe_option_is_equivalent_to_the_positional_argument(self):
+        self.fake.desktop_update = None  # the legacy dry run, which needs no shell receipt
+        code, out = cli.cmd_replace_exe(self.args(
+            "replace-exe", "--new-exe", str(self.new_exe), "--target-exe", str(self.target),
+            "--skip-build-probe", "--dry-run"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["phase"], "dry-run")
+        self.assertEqual(out["new_exe_sha256"], self.new_sha)
+
+    def test_staged_and_a_local_exe_are_mutually_exclusive(self):
+        code, out, text = self.main_json("replace-exe", "--staged", str(self.new_exe))
+        self.assertEqual(code, 1)
+        self.assertIn("二选一", out["error"])
+
+    def test_a_receipt_that_reports_a_rollback_exits_1(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="replace-exe", ok=False,
+                               phase="rolled_back", auto_upgraded=False, rolled_back=True,
+                               restart_id=RESTART_ID, error_code="swap_failed",
+                               error="ReplaceFileW failed", from_version="1.0.0",
+                               to_version="2.0.0", target_exe=str(self.target))
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_replace_exe(self.replace_args("--poll-seconds", "0.01",
+                                                         "--timeout-seconds", "20"))
+        self.assertEqual(code, 1, out)
+        self.assertTrue(out["rolled_back"])
+        self.assertEqual(out["auto_upgraded"], False)
+        self.assertEqual(out["error_code"], "swap_failed")
+        self.assertEqual(self.target.read_bytes(), b"old exe payload")
+
+
+class BridgeOrderingTests(_RootCase):
+    """The journal decides `committed`; the hub only reports how the resume went."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake.desktop_update = desktop_status(
+            current_version="1.0.0", activity="staged", available_version="2.0.0",
+            staged_version="2.0.0", stage_id=STAGE_ID, auto_apply_eligible=True)
+
+    def accept_replace(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="replace-exe", operation="restart",
+                               phase="accepted", auto_upgraded=None, restart_id=RESTART_ID,
+                               from_version="1.0.0", to_version="2.0.0")
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+
+    def test_a_trial_ready_while_booting_is_never_committed(self):
+        self.accept_replace()
+        self.write_journal(RESTART_ID, "booting")
+        self.mark_hub_restarted(RESTART_ID)  # the trial hub already answers `ready`
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                              "--timeout-seconds", "1"))
+        self.assertEqual(code, 1, out)
+        self.assertFalse(out["ok"])
+        self.assertIsNone(out["auto_upgraded"], "the helper can still roll the trial build back")
+        self.assertEqual(out["phase"], "booting")
+        self.assertNotEqual(out["phase"], "ready")
+
+    def test_booting_then_rolled_back_is_never_committed(self):
+        self.accept_replace()
+        self.write_journal(RESTART_ID, "booting")
+        self.mark_hub_restarted(RESTART_ID)
+        reads = {"n": 0}
+        original = self.fake.get
+
+        def get(path):
+            answer = original(path)
+            if path == "/api/hub/restart-status":
+                reads["n"] += 1
+                if reads["n"] >= 2:
+                    # The trial build never became ready; the helper rolled the old EXE back.
+                    self.write_journal(RESTART_ID, "rolled_back", error="trial_failed")
+            return answer
+
+        self.fake.get = get
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                              "--timeout-seconds", "5"))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["phase"], "rolled_back")
+        self.assertTrue(out["rolled_back"])
+        self.assertEqual(out["auto_upgraded"], False)
+        self.assertEqual(out["error_code"], "update_rolled_back")
+        self.assertEqual(out["journal_error"], "trial_failed")
+
+    def test_a_v1_root_result_never_ends_a_v2_journal_wait(self):
+        self.accept_replace()
+        self.write_journal(RESTART_ID, "booting")
+        # A v1 leftover in the portable root: same id, a failure this attempt knows nothing of.
+        (self.root / "restart_plan.result.json").write_text(json.dumps(
+            {"restart_id": RESTART_ID, "ok": False, "phase": "rolled_back",
+             "detail": "v1 leftover"}), encoding="utf-8")
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                              "--timeout-seconds", "1"))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["phase"], "booting")
+        self.assertIsNone(out["auto_upgraded"])
+
+    def test_a_committed_journal_without_a_matching_status_id_is_not_ready(self):
+        self.accept_replace()
+        self.write_journal(RESTART_ID, "committed")
+        self.mark_hub_restarted(RESTART_ID)
+        self.fake.status["restart_id"] = None  # terminal, but it names no restart
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                              "--timeout-seconds", "1"))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["phase"], "committed")
+        self.assertIsNone(out.get("status"), "a status without this restart's id is no answer")
+
+
+class BridgeProbeTests(_RootCase):
+    """An absent bridge and a probe that never answered are different facts."""
+
+    def test_a_500_probe_error_never_falls_back_and_never_stops(self):
+        self.patch_get({"/api/hub/desktop-update": (503, {"detail": "proxy hiccup"})})
+        code, out, text = self.main_json("restart")
+        self.assertEqual(code, 1)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["phase"], "failed")
+        self.assertIn("桌面更新", out["error"])
+        self.assertEqual([r for r in self.fake.requests if r[0] == "POST"], [])
+        self.assertFalse((self.root / "restart_plan.json").exists())
+
+    def test_an_unreachable_probe_is_not_a_legacy_fallback(self):
+        opener = _PathFailsOpener(cli.make_opener(), "/api/hub/desktop-update",
+                                  urllib.error.URLError("connection reset by peer"))
+        with self.assertRaises(cli.CliError) as caught:
+            cli.cmd_restart(self.args("restart"), opener=opener)
+        self.assertIn("桌面更新", str(caught.exception))
+        self.assertEqual([r for r in self.fake.requests if r[0] == "POST"], [])
+
+    def test_a_non_json_probe_body_is_a_probe_error(self):
+        self.fake.desktop_update = ["not", "the", "bridge"]
+        code, out, text = self.main_json("restart")
+        self.assertEqual(code, 1)
+        self.assertIn("JSON", out["error"])
+        self.assertEqual([r for r in self.fake.requests if r[0] == "POST"], [])
+
+    def test_a_supported_false_bridge_is_absent(self):
+        self.fake.desktop_update = desktop_status(supported=False)
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                              "--timeout-seconds", "20"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["route"], "legacy")
+
+    def test_a_replace_exe_probe_error_does_not_stage_or_stop(self):
+        self.write_replace_files()
+        self.patch_get({"/api/hub/desktop-update": (500, {"detail": "boom"})})
+        code, out, text = self.main_json(
+            "replace-exe", str(self.new_exe), "--target-exe", str(self.target),
+            "--skip-build-probe")
+        self.assertEqual(code, 1)
+        self.assertIn("桌面更新", out["error"])
+        self.assertEqual(self.target.read_bytes(), b"old exe payload")
+        self.assertEqual(list(self.target.parent.glob(".hub-update-*")), [])
+        self.assertEqual([r for r in self.fake.requests if r[0] == "POST"], [])
+        self.assertFalse((self.root / "restart_plan.json").exists())
+
+
+class LegacyHelperGuardTests(_RootCase):
+    """A v2-only EXE must never be started as the helper of a v1 hub."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_replace_files()
+
+    def test_a_v2_only_candidate_is_refused_before_the_hub_is_stopped(self):
+        def probe(path):
+            return {"version": "2.0.0", "payload_id": "abc", "portable": True,
+                    "exe_sha256": self.new_sha, "update_plan_versions": [2]}
+
+        with self.assertRaises(cli.CliError) as caught:
+            cli.cmd_replace_exe(self.args("replace-exe", str(self.new_exe),
+                                          "--target-exe", str(self.target)), probe=probe)
+        message = str(caught.exception)
+        self.assertIn("v2", message)
+        self.assertIn("update_plan_versions", message)
+        self.assertEqual(self.target.read_bytes(), b"old exe payload")
+        self.assertEqual([r for r in self.fake.requests if r[0] == "POST"], [])
+        self.assertFalse((self.root / "restart_plan.json").exists())
+        self.assertEqual(list(self.target.parent.glob(".hub-update-*")), [])
+
+    def test_a_v1_candidate_still_takes_the_legacy_path(self):
+        def probe(path):
+            return {"version": "1.5.0", "payload_id": "abc", "portable": True,
+                    "exe_sha256": self.new_sha, "update_plan_versions": [1]}
+
+        code, out = cli.cmd_replace_exe(
+            self.args("replace-exe", str(self.new_exe), "--target-exe", str(self.target),
+                      "--dry-run"), probe=probe)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["phase"], "dry-run")
+
+    def test_a_candidate_without_the_field_is_assumed_v1(self):
+        code, out = cli.cmd_replace_exe(
+            self.args("replace-exe", str(self.new_exe), "--target-exe", str(self.target),
+                      "--dry-run"),
+            probe=lambda path: {"version": "1.5.0", "payload_id": "abc", "portable": True,
+                                "exe_sha256": self.new_sha})
+        self.assertEqual(code, 0, out)
+
+
+class TokenRotationTests(_RootCase):
+    def test_every_used_token_and_a_token_key_are_scrubbed(self):
+        rotated = "rotated-token-after-the-restart"
+
+        def on_cli(body, headers):
+            # The shell rewrites launch.json for the hub it starts: a different token.
+            self.write_launch(shutdown_token=rotated)
+            self.write_receipt(body["request_id"], mode="hub", phase="failed",
+                               error_code="invalid_token", restart_id=RESTART_ID,
+                               error={TOKEN: f"old {TOKEN}", rotated: rotated})
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.desktop_update = desktop_status()
+        self.fake.on_cli = on_cli
+        code, out, text = self.main_json("restart", "--timeout-seconds", "1")
+        self.assertEqual(code, 1)
+        self.assertNotIn(TOKEN, text, "the token this run sent must never be printed")
+        self.assertNotIn(rotated, text, "a rotated token must never be printed either")
+        self.assertIn("***", text)
+        self.assertEqual(out["error_code"], "invalid_token")
+
+    def test_status_matches_needs_the_exact_restart_id(self):
+        self.assertTrue(cli.status_matches({"restart_id": "abc"}, "abc"))
+        self.assertFalse(cli.status_matches({"restart_id": "other"}, "abc"))
+        self.assertFalse(cli.status_matches({"restart_id": None}, "abc"))
+        self.assertFalse(cli.status_matches({"restart_id": "abc"}, ""))
+
+
+class NoWaitTests(_RootCase):
+    def setUp(self):
+        super().setUp()
+        self.fake.desktop_update = desktop_status()
+
+    def test_a_timed_out_post_is_unconfirmed_not_queued(self):
+        opener = _PostFailsOpener(cli.make_opener(), TimeoutError("read timed out"))
+        code, out = cli.cmd_restart(self.args("restart", "--no-wait", "--timeout-seconds", "1",
+                                              "--poll-seconds", "0.05"), opener=opener)
+        self.assertEqual(code, 1, out)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["phase"], "unconfirmed")
+        self.assertIsNone(out["auto_upgraded"])
+        self.assertIn("无法确认", out["error"])
+        self.assertEqual([r for r in self.fake.requests if r[0] == "POST"], [],
+                         "the stub never received the command")
+
+    def test_a_202_without_a_receipt_is_queued_but_the_upgrade_is_unknown(self):
+        self.fake.on_cli = lambda body, headers: (202, {"request_id": body["request_id"],
+                                                        "replayed": False})
+        code, out = cli.cmd_restart(self.args("restart", "--no-wait", "--timeout-seconds", "1",
+                                              "--poll-seconds", "0.05"))
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["phase"], "queued")
+        self.assertIsNone(out["auto_upgraded"])
+
+    def test_one_deadline_bounds_the_receipt_and_the_resume_wait(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="hub", phase="accepted",
+                               restart_id=RESTART_ID)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        started = time.monotonic()
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.05",
+                                              "--timeout-seconds", "1"))
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 1, out)
+        self.assertLess(elapsed, 1.7, "--timeout-seconds 必须约束整条命令的墙钟时间")
+
+
+class ExitCodeConsistencyTests(_RootCase):
+    def setUp(self):
+        super().setUp()
+        self.fake.desktop_update = desktop_status()
+
+    def test_a_failed_hub_receipt_and_a_failed_status_exit_2(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="hub", phase="failed",
+                               error_code="hub_restart_incomplete", restart_id=RESTART_ID)
+            self.mark_hub_restarted(RESTART_ID, phase="failed", failed_count=1, resumed_count=1)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                              "--timeout-seconds", "20"))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["phase"], "failed")
+        self.assertEqual(out["auto_upgraded"], False)
+        self.assertEqual(out["error_code"], "resume_failed")
+
+    def test_an_accepted_receipt_and_a_failed_status_exit_2(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="hub", phase="completed",
+                               restart_id=RESTART_ID)
+            self.mark_hub_restarted(RESTART_ID, phase="failed", failed_count=1, resumed_count=1)
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.on_cli = on_cli
+        code, out = cli.cmd_restart(self.args("restart", "--poll-seconds", "0.01",
+                                              "--timeout-seconds", "20"))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["phase"], "failed")
+
+    def test_every_terminal_answer_names_a_phase(self):
+        self.patch_get({"/api/hub/desktop-update": (503, {"detail": "hiccup"})})
+        for argv in (("restart",), ("replace-exe", "missing.exe", "--skip-build-probe")):
+            code, out, text = self.main_json(*argv)
+            self.assertEqual(code, 1)
+            self.assertIn("phase", out, f"{argv[0]} 的失败输出必须带 phase")
+
+
+class RedirectGuardTests(unittest.TestCase):
+    def test_a_redirect_is_an_answer_and_never_a_second_request(self):
+        hits = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        target = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        thread = threading.Thread(target=target.serve_forever, daemon=True)
+        thread.start()
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        redirect = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_thread = threading.Thread(target=redirect.serve_forever, daemon=True)
+        redirect_thread.start()
+        try:
+            code, body = cli.request_json(
+                cli.make_opener(),
+                f"http://127.0.0.1:{redirect.server_port}/api/hub/info")
+        finally:
+            redirect.shutdown()
+            redirect.server_close()
+            target.shutdown()
+            target.server_close()
+        self.assertEqual(code, 302, body)
+        self.assertEqual(hits, [], "a 3xx must never re-send the authenticated request")
+
+
+class BridgeRedactionTests(_RootCase):
+    def test_status_summarises_the_bridge_without_the_token(self):
+        self.fake.desktop_update = desktop_status(
+            activity="staged", staged_version="2.0.0", stage_id=STAGE_ID,
+            auto_apply_eligible=True, checked_at="2026-12-08T00:00:00Z")
+        code, out = cli.cmd_status(self.args("status"))
+        self.assertEqual(code, 0)
+        self.assertTrue(out["desktop_update"]["available"])
+        self.assertTrue(out["desktop_update"]["supported"])
+        self.assertEqual(out["desktop_update"]["staged_version"], "2.0.0")
+        self.assertEqual(out["desktop_update"]["stage_id"], STAGE_ID)
+        self.assertTrue(out["desktop_update"]["auto_apply_eligible"])
+        self.assertNotIn(TOKEN, json.dumps(out, ensure_ascii=False))
+
+    def test_status_without_a_bridge_says_so(self):
+        code, out = cli.cmd_status(self.args("status"))
+        self.assertEqual(code, 0)
+        self.assertEqual(out["desktop_update"], {"available": False})
+
+    def test_a_refusal_that_echoes_the_token_is_scrubbed(self):
+        self.fake.desktop_update = desktop_status()
+        self.fake.on_cli = lambda body, headers: (403, {"detail": f"停止令牌无效：{TOKEN}"})
+        code, out, text = self.main_json("restart")
+        self.assertEqual(code, 1)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("403", out["error"])
+
+    def test_a_receipt_error_that_echoes_the_token_is_scrubbed(self):
+        def on_cli(body, headers):
+            self.write_receipt(body["request_id"], mode="hub", ok=False, phase="failed",
+                               auto_upgraded=False, error=f"bad token {TOKEN}",
+                               error_code="invalid_token")
+            return 202, {"request_id": body["request_id"], "replayed": False}
+
+        self.fake.desktop_update = desktop_status()
+        self.fake.on_cli = on_cli
+        code, out, text = self.main_json("restart")
+        self.assertEqual(code, 1)
+        self.assertNotIn(TOKEN, text)
+        self.assertEqual(out["error_code"], "invalid_token")
+
+
 class MainTests(_RootCase):
     def test_main_prints_one_json_object_and_sets_the_exit_code(self):
         import io
@@ -626,3 +1436,4 @@ class ProcessImageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

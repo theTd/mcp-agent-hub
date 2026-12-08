@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::update_feed::FeedPolicy;
+pub use crate::update_store::UpdateChannel;
+
 pub const DEFAULT_PORT: u16 = 4444;
 #[cfg(not(feature = "portable"))]
 pub const APP_DIR_NAME: &str = "mcp-agent-hub-desktop";
@@ -38,19 +41,96 @@ impl HubConfig {
     }
 }
 
-/// The optional `config.json`: `{"repo_dir", "python", "port"}`, every key optional.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct UpdaterConfig {
+    pub auto_update: bool,
+    pub auto_download: bool,
+    pub auto_apply_on_restart: bool,
+    pub update_channel: UpdateChannel,
+    pub update_check_interval_minutes: u32,
+    pub update_feed_url: Option<String>,
+}
+
+impl Default for UpdaterConfig {
+    fn default() -> Self {
+        Self {
+            auto_update: true,
+            auto_download: true,
+            auto_apply_on_restart: true,
+            update_channel: UpdateChannel::Stable,
+            update_check_interval_minutes: 360,
+            update_feed_url: None,
+        }
+    }
+}
+
+/// Hub settings and updater settings share a flat file but have independent validation.
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(from = "RawFileConfig")]
 pub struct FileConfig {
-    #[serde(default)]
     pub repo_dir: Option<String>,
-    #[serde(default)]
     pub python: Option<String>,
-    #[serde(default)]
     pub port: Option<Value>,
+    pub updater: UpdaterConfig,
+    pub updater_config_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawFileConfig {
+    #[serde(default)]
+    repo_dir: Option<String>,
+    #[serde(default)]
+    python: Option<String>,
+    #[serde(default)]
+    port: Option<Value>,
+    #[serde(flatten)]
+    updater_fields: serde_json::Map<String, Value>,
+}
+
+impl From<RawFileConfig> for FileConfig {
+    fn from(raw: RawFileConfig) -> Self {
+        let result = parse_updater_config(raw.updater_fields);
+        let (updater, updater_config_error) = match result {
+            Ok(updater) => (updater, None),
+            Err(error) => (UpdaterConfig {
+                auto_update: false,
+                auto_download: false,
+                auto_apply_on_restart: false,
+                ..UpdaterConfig::default()
+            }, Some(error)),
+        };
+        Self { repo_dir: raw.repo_dir, python: raw.python, port: raw.port, updater, updater_config_error }
+    }
+}
+
+fn parse_updater_config(mut fields: serde_json::Map<String, Value>) -> Result<UpdaterConfig, String> {
+    fn field<T: serde::de::DeserializeOwned>(fields: &mut serde_json::Map<String, Value>, name: &str, default: T) -> Result<T, String> {
+        fields.remove(name).map_or(Ok(default), |value| {
+            serde_json::from_value(value).map_err(|_| format!("config.json 的 {name} 无效"))
+        })
+    }
+    let defaults = UpdaterConfig::default();
+    let config = UpdaterConfig {
+        auto_update: field(&mut fields, "auto_update", defaults.auto_update)?,
+        auto_download: field(&mut fields, "auto_download", defaults.auto_download)?,
+        auto_apply_on_restart: field(&mut fields, "auto_apply_on_restart", defaults.auto_apply_on_restart)?,
+        update_channel: field(&mut fields, "update_channel", defaults.update_channel)?,
+        update_check_interval_minutes: field(&mut fields, "update_check_interval_minutes", defaults.update_check_interval_minutes)?,
+        update_feed_url: field(&mut fields, "update_feed_url", defaults.update_feed_url)?,
+    };
+    if !(15..=10080).contains(&config.update_check_interval_minutes) {
+        return Err("config.json 的 update_check_interval_minutes 必须在 15..=10080 范围内".into());
+    }
+    if let Some(url) = &config.update_feed_url {
+        FeedPolicy::production().validate_manifest_url(url)
+            .map_err(|_| "config.json 的 update_feed_url 必须是本仓库的规范 HTTPS latest.json 地址")?;
+    }
+    Ok(config)
 }
 
 pub fn parse_file_config(text: &str) -> Result<FileConfig, String> {
-    serde_json::from_str(text).map_err(|e| format!("config.json 无法解析：{e}"))
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("config.json 无法解析：{e}"))
 }
 
 /// The portable startup record next to `prepare.lock`. Version 0 is the old record with only
@@ -577,7 +657,22 @@ pub fn log_dir() -> PathBuf {
 
 #[cfg(feature = "portable")]
 pub fn portable_root() -> PathBuf {
-    env_dir("LOCALAPPDATA").join(APP_DIR_NAME).join("portable")
+    resolved_portable_root().unwrap_or_else(|_| portable_root_path())
+}
+
+pub(crate) fn portable_root_path() -> PathBuf {
+    portable_base().join("portable")
+}
+
+fn portable_base() -> PathBuf {
+    env_dir("LOCALAPPDATA").join("mcp-agent-hub-portable")
+}
+
+pub fn resolved_portable_root() -> Result<PathBuf, String> {
+    let base = crate::update_store::resolve_real_root(&portable_base())?;
+    let root = base.join("portable");
+    crate::update_store::ensure_dir(&root)?;
+    Ok(root)
 }
 
 /// Load and resolve the live configuration (process env + config.json if present).
@@ -728,6 +823,55 @@ mod tests {
     fn unknown_keys_and_bad_json() {
         assert!(parse_file_config(r#"{"other": 1}"#).is_ok());
         assert!(parse_file_config("{not json").is_err());
+    }
+
+    #[test]
+    fn updater_defaults_and_example_config_agree() {
+        let empty = parse_file_config("{}").unwrap();
+        let example = parse_file_config(include_str!("../../portable/config.example.json")).unwrap();
+        assert_eq!(empty.updater, UpdaterConfig::default());
+        assert_eq!(empty, example);
+        assert_eq!(empty.updater_config_error, None);
+    }
+
+    #[test]
+    fn invalid_updater_fields_are_isolated_from_hub_config() {
+        for (name, value) in [
+            ("auto_update", "\"yes\""),
+            ("auto_download", "null"),
+            ("auto_apply_on_restart", "3"),
+            ("update_channel", "\"nightly\""),
+            ("update_check_interval_minutes", "14"),
+            ("update_check_interval_minutes", "10081"),
+            ("update_feed_url", "\"http://127.0.0.1:9/latest.json?token=private\""),
+        ] {
+            let input = format!("\u{feff}{{\"python\":\"python.exe\",\"repo_dir\":\"repo\",\"port\":4500,\"unknown\":true,\"{name}\":{value}}}");
+            let file = parse_file_config(&input).unwrap();
+            let error = file.updater_config_error.as_deref().unwrap();
+            assert!(error.contains(name));
+            assert!(!error.contains("private"));
+            assert!(!file.updater.auto_update);
+            assert!(!file.updater.auto_download);
+            assert!(!file.updater.auto_apply_on_restart);
+            let hub = resolve(&env_of(&[]), &file, &repo()).unwrap();
+            assert_eq!(hub.port, 4500);
+            assert_eq!(hub.python, PathBuf::from("python.exe"));
+            assert_eq!(hub.repo_dir, PathBuf::from("repo"));
+        }
+    }
+
+    #[test]
+    fn updater_accepts_the_canonical_release_url_and_interval_bounds() {
+        for minutes in [15, 10080] {
+            let raw = format!(r#"{{"update_channel":"prerelease","update_check_interval_minutes":{minutes},"update_feed_url":"https://github.com/theTd/mcp-agent-hub/releases/download/v2.0.0-rc.1/latest.json","auto_download":false}}"#);
+            let file = parse_file_config(&raw).unwrap();
+            assert_eq!(file.updater.update_channel, UpdateChannel::Prerelease);
+            assert_eq!(file.updater.update_check_interval_minutes, minutes);
+            assert!(file.updater.auto_update);
+            assert!(!file.updater.auto_download);
+            assert!(file.updater.update_feed_url.is_some());
+            assert!(file.updater_config_error.is_none());
+        }
     }
 
     #[test]

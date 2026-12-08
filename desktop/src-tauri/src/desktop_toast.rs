@@ -19,8 +19,8 @@ use windows::UI::Notifications::{
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
@@ -44,18 +44,27 @@ const LIVE_TOAST_CAPACITY: usize = 64;
 const CLICK_DEDUP_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToastClick {
+pub enum ToastAction {
     /// Show and focus the main window.
     ShowWindow,
     /// Show and focus the main window on `?session=<id>`.
     OpenSession(String),
+    PromptUpdate {
+        stage_id: String,
+        version: String,
+    },
 }
 
-impl ToastClick {
+pub type ToastClick = ToastAction;
+
+impl ToastAction {
     pub fn to_launch_arg(&self) -> String {
         match self {
             ToastClick::ShowWindow => "show".to_string(),
             ToastClick::OpenSession(id) => format!("session={id}"),
+            ToastClick::PromptUpdate { stage_id, version } => {
+                format!("update={stage_id}:{version}")
+            }
         }
     }
 
@@ -63,6 +72,16 @@ impl ToastClick {
         let trimmed = arg.trim();
         if trimmed == "show" || trimmed == "mcp-agent-hub://show" {
             return Some(ToastClick::ShowWindow);
+        }
+        if let Some(value) = trimmed.strip_prefix("update=") {
+            let (stage_id, version) = value.split_once(':')?;
+            if crate::update_store::is_id(stage_id) && semver::Version::parse(version).is_ok() {
+                return Some(ToastClick::PromptUpdate {
+                    stage_id: stage_id.into(),
+                    version: version.into(),
+                });
+            }
+            return None;
         }
         if let Some(id) = trimmed
             .strip_prefix("session=")
@@ -178,7 +197,10 @@ fn reg_delete_tree(subkey: &str) {
     let subkey_w = wide_null(subkey);
     // SAFETY: deleting our own legacy HKCU subkey if present.
     unsafe {
-            let _ = windows_sys::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, subkey_w.as_ptr());
+        let _ = windows_sys::Win32::System::Registry::RegDeleteTreeW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+        );
     }
 }
 
@@ -339,10 +361,15 @@ fn create_toast_notification(
     xml_visual.AppendChild(&xml_binding)?;
     xml_toast.AppendChild(&xml_visual)?;
 
-    if matches!(click, ToastClick::OpenSession(_)) {
+    let button = match click {
+        ToastClick::OpenSession(_) => Some("查看并处理"),
+        ToastClick::PromptUpdate { .. } => Some("重启并升级"),
+        ToastClick::ShowWindow => None,
+    };
+    if let Some(button) = button {
         let xml_actions = xml_doc.CreateElement(h!("actions"))?;
         let xml_action = xml_doc.CreateElement(h!("action"))?;
-        xml_action.SetAttribute(h!("content"), h!("查看并处理"))?;
+        xml_action.SetAttribute(h!("content"), &HSTRING::from(button))?;
         xml_action.SetAttribute(h!("arguments"), &launch_arg)?;
         xml_actions.AppendChild(&xml_action)?;
         xml_toast.AppendChild(&xml_actions)?;
@@ -362,6 +389,81 @@ pub fn show(app: &AppHandle, title: &str, line1: &str, line2: Option<&str>, clic
         click,
         icon_path,
     });
+}
+
+#[cfg(feature = "portable")]
+pub fn update_staged(app: &AppHandle, stage_id: &str, version: &str) {
+    show(
+        app,
+        APP_DISPLAY_NAME,
+        &format!("更新 v{version} 已就绪"),
+        Some("点击以重启并升级"),
+        ToastAction::PromptUpdate {
+            stage_id: stage_id.into(),
+            version: version.into(),
+        },
+    );
+}
+
+#[cfg(feature = "portable")]
+pub fn update_committed(app: &AppHandle, from: &str, to: &str) {
+    show(
+        app,
+        APP_DISPLAY_NAME,
+        &format!("已从 v{from} 升级到 v{to}"),
+        None,
+        ToastAction::ShowWindow,
+    );
+}
+
+#[cfg(feature = "portable")]
+pub fn update_started(app: &AppHandle, version: &str) {
+    show(
+        app,
+        APP_DISPLAY_NAME,
+        &format!("已启动更新后的 v{version}"),
+        None,
+        ToastAction::ShowWindow,
+    );
+}
+
+#[cfg(feature = "portable")]
+pub fn update_rolled_back(app: &AppHandle, version: Option<&str>) {
+    let message = version.map_or_else(|| "已恢复之前的版本".into(), |v| format!("已恢复 v{v}"));
+    show(
+        app,
+        APP_DISPLAY_NAME,
+        "升级失败，已回滚",
+        Some(&message),
+        ToastAction::ShowWindow,
+    );
+}
+
+#[cfg(feature = "portable")]
+pub fn update_failed(app: &AppHandle, recovery_required: bool) {
+    let (title, detail) = if recovery_required {
+        ("更新需要恢复", "请查看桌面日志及更新记录")
+    } else {
+        ("升级未完成", "可在桌面日志中查看原因")
+    };
+    show(
+        app,
+        APP_DISPLAY_NAME,
+        title,
+        Some(detail),
+        ToastAction::ShowWindow,
+    );
+}
+
+#[cfg(feature = "portable")]
+pub fn resume_failed(app: &AppHandle, count: u32) {
+    show(
+        app,
+        APP_DISPLAY_NAME,
+        &format!("{count} 个会话未能恢复"),
+        Some("可在「归档」里手动恢复"),
+        ToastAction::ShowWindow,
+    );
 }
 
 pub fn dispatch_click(app: &AppHandle, click: ToastClick, source: &'static str) {
@@ -394,6 +496,19 @@ fn on_toast_clicked(app: &AppHandle, click: ToastClick, source: &'static str) {
             ));
             shell.open_console(app, Some(&session_id));
         }
+        ToastClick::PromptUpdate { stage_id, version } => {
+            #[cfg(feature = "portable")]
+            if let Some(updater) = crate::update_controller::controller(app) {
+                updater.prompt_stage(
+                    app,
+                    &shell,
+                    crate::update_controller::StageRef { stage_id, version },
+                    crate::update_helper::UpdateSource::Toast,
+                );
+            }
+            #[cfg(not(feature = "portable"))]
+            let _ = (stage_id, version);
+        }
     }
 }
 
@@ -418,6 +533,23 @@ mod tests {
             Some(open)
         );
         assert_eq!(ToastClick::from_launch_arg(""), None);
+    }
+
+    #[test]
+    fn prompt_update_round_trips_only_valid_stage_and_semver() {
+        let action = ToastAction::PromptUpdate {
+            stage_id: "0123456789abcdef0123456789abcdef".into(),
+            version: "2.3.4-rc.1+abc".into(),
+        };
+        assert_eq!(
+            ToastAction::from_launch_arg(&action.to_launch_arg()),
+            Some(action)
+        );
+        assert_eq!(ToastAction::from_launch_arg("update=bad:2.3.4"), None);
+        assert_eq!(
+            ToastAction::from_launch_arg("update=0123456789abcdef0123456789abcdef:latest"),
+            None
+        );
     }
 
     #[test]

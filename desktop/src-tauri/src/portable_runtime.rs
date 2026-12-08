@@ -97,6 +97,33 @@ impl std::fmt::Display for PortableError {
 
 impl std::error::Error for PortableError {}
 
+pub fn updates_dir() -> PathBuf {
+    hub_config::portable_root().join("updates")
+}
+
+pub fn data_lock_path() -> PathBuf {
+    hub_config::portable_root().join("data.lock")
+}
+
+fn bootstrap_progress_path(root: &Path) -> PathBuf {
+    use crate::update_store::{AttemptPhase, UpdateStore};
+    let mut args = std::env::args();
+    if args.any(|arg| arg == "--update-boot") {
+        if let Some(id) = args.next() {
+            let store = UpdateStore::from_resolved_root(root);
+            let app = windows_process::process_identity(std::process::id());
+            if let Ok(Some(journal)) = store.read_journal(&id) {
+                if journal.phase == AttemptPhase::Booting && app.is_some() && journal.replacement == app {
+                    if let Ok(path) = crate::update_helper::trial_progress_path(&store, &id) {
+                        return path;
+                    }
+                }
+            }
+        }
+    }
+    root.join("progress.json")
+}
+
 fn holder_for(pid: u32, name: Option<String>) -> Option<ProcessHolder> {
     let identity = windows_process::process_identity(pid)?;
     Some(ProcessHolder {
@@ -514,7 +541,7 @@ fn plan_recovery(
 
 /// Recovery for the app's own portable root, for the shell's "结束残留 Hub" action.
 pub async fn recover_stale() -> Result<RecoveryReport, PortableError> {
-    recover_stale_hub(&hub_config::portable_root()).await
+    recover_stale_hub(&hub_config::resolved_portable_root()?).await
 }
 
 /// Stop exactly the verified holders returned by `payload_holders`/`port_holders`, identity-checked
@@ -757,8 +784,7 @@ pub async fn prepare_detailed(
     progress: impl Fn(&str, &str),
     cancel: &AtomicBool,
 ) -> Result<HubConfig, PortableError> {
-    let root = hub_config::portable_root();
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let root = hub_config::resolved_portable_root()?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -800,7 +826,7 @@ pub async fn prepare_detailed(
     let mut cfg = hub_config::resolve_portable(&file, &resources)?;
     let explicit_python = file.python.clone().filter(|v| !v.trim().is_empty());
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let progress_path = root.join("progress.json");
+    let progress_path = bootstrap_progress_path(&root);
     let result_path = root.join("prepared.json");
     let _ = fs::remove_file(&result_path);
     let _ = fs::remove_file(&progress_path);

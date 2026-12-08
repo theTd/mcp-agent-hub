@@ -1,4 +1,5 @@
 server.py
+desktop_update_bridge.py
 cwd_git_status.py
 loopback_request_guard.py
 agent_guidance.py
@@ -54,6 +55,7 @@ static/index.html
 static/css/hub-console.css
 static/css/transcript-view.css
 static/js/console-state.js
+static/js/desktop-update.js
 static/js/engine-catalog.js
 static/js/event-feed.js
 static/js/hub-api.js
