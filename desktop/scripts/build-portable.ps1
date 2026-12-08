@@ -25,10 +25,17 @@ try {
     }
 
     $repoDir = Split-Path -Parent $desktopDir
-    $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+    # Get-Command can return several application matches (toolcache Python plus the WindowsApps
+    # alias); an array stringifies to "a b" and breaks "& $python", so take the first single path.
+    $python = if ($env:PYO3_PYTHON -and (Test-Path -LiteralPath $env:PYO3_PYTHON -PathType Leaf)) {
+        $env:PYO3_PYTHON
+    } else {
+        @(Get-Command python.exe -CommandType Application -ErrorAction Stop)[0].Source
+    }
     & $python (Join-Path $repoDir 'tools/version_sync.py') --check
     if ($LASTEXITCODE -ne 0) { throw 'Version parity check failed.' }
-    $version = Get-Content -LiteralPath (Join-Path $repoDir 'VERSION') -Encoding UTF8
+    # -Raw plus Trim keeps the version a single line even if the file gains a trailing newline.
+    $version = (Get-Content -LiteralPath (Join-Path $repoDir 'VERSION') -Raw -Encoding UTF8).Trim()
     $repoSlug = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'theTd/mcp-agent-hub' }
     # Keep the output deterministic even when the caller has a different Cargo target directory.
     $env:CARGO_TARGET_DIR = Join-Path $desktopDir "src-tauri/target"
