@@ -170,11 +170,34 @@ fn needs_curdir(command: &str) -> bool {
     unsafe { NeedCurrentDirectoryForExePathW(PCWSTR(wide.as_ptr())).as_bool() }
 }
 
+/// The session's `PATH`, looked up case-insensitively like the Windows environment itself: the
+/// mapping pywinpty reads from the OS keeps the platform's casing (`Path` on a stock Windows box),
+/// so a case-sensitive `get("PATH")` would miss it and silently fall back to `os.defpath` instead of
+/// the session's real search path.
+///
+/// An exact `"PATH"` key wins; otherwise the lexicographically smallest case-variant key is chosen,
+/// so a malformed map holding several variants (`Path` + `pAtH`) resolves deterministically instead
+/// of depending on `HashMap` iteration order. An empty value is returned as `Some("")`, which
+/// `resolve_with` treats as an empty `PATH` (matches nothing) rather than a missing one.
+fn session_path(env: &HashMap<String, String>) -> Option<&str> {
+    if let Some(value) = env.get("PATH") {
+        return Some(value.as_str());
+    }
+    env.iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .min_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()))
+        .map(|(_, value)| value.as_str())
+}
+
 /// `shutil.which(command, path=env.get("PATH", os.defpath))`, the resolution pywinpty performs on
-/// `argv[0]` (pywinpty builds `path = env.get('PATH', os.defpath)`). A session env without `PATH` uses
-/// `os.defpath`, not this process's `PATH` (nit); `PATHEXT` always comes from the process environment.
+/// `argv[0]` (pywinpty builds `path = env.get('PATH', os.defpath)`).
+///
+/// `PATH` is matched case-insensitively (`session_path`), because Windows environment variable names
+/// are case-insensitive and the OS hands the session env a `Path` key. A session env with no `PATH`
+/// variant at all uses `os.defpath`, not this process's `PATH` (nit); an explicitly empty `PATH`
+/// matches nothing; `PATHEXT` always comes from the process environment.
 pub fn resolve_application(command: &str, env: &HashMap<String, String>) -> Option<String> {
-    resolve_with(command, env.get("PATH").map(String::as_str), &pathext())
+    resolve_with(command, session_path(env), &pathext())
 }
 
 /// Resolution with its two inputs explicit, so the parity test can pin the rule against a captured
@@ -392,5 +415,125 @@ mod tests {
         // `cmdline` entirely for a one-element argv).
         let (app, line) = build_command_line(&args(&["cmd.exe"]), &env).expect("cmd.exe resolves");
         assert_eq!(line, app);
+    }
+
+    /// The env a Windows host actually hands us: `std::env::vars()` keeps the OS casing, so the key
+    /// is usually `Path`, never `PATH`. (CI's `windows-latest` failed here before the case-insensitive
+    /// lookup: `UnresolvedCommand("cmd.exe")`.)
+    ///
+    /// System32 comes from the machine, like `test_claude_trust.py`'s
+    /// `os.environ["SystemRoot"] / "System32"`, so a boot volume that is not `C:` (or a relocated
+    /// `SystemRoot`) still resolves to the `cmd.exe` the OS actually ships.
+    fn system_root() -> String {
+        std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(|root| root.to_string_lossy().into_owned())
+            .filter(|root| !root.is_empty())
+            .unwrap_or_else(|| r"C:\Windows".to_string())
+    }
+
+    fn system32() -> String {
+        Path::new(&system_root())
+            .join("System32")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A directory beside `SystemRoot` that never exists: still an absolute path on the boot volume,
+    /// without assuming the volume letter.
+    fn no_such_dir() -> String {
+        Path::new(&system_root())
+            .join("hub-terminal-core-no-such-dir")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn env_with(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn assert_resolves_cmd_exe_from_system32(env: &HashMap<String, String>) {
+        let system32 = system32();
+        let expected = Path::new(&system32)
+            .join("cmd.exe")
+            .to_string_lossy()
+            .into_owned();
+        let app = resolve_application("cmd.exe", env).expect("cmd.exe must resolve");
+        assert!(app.eq_ignore_ascii_case(&expected), "{app} != {expected}");
+        assert_eq!(
+            app,
+            resolve_with("cmd.exe", Some(&system32), &pathext())
+                .expect("System32 must hold cmd.exe")
+        );
+    }
+
+    #[test]
+    fn title_case_path_key_resolves_cmd_exe() {
+        let system32 = system32();
+        assert_resolves_cmd_exe_from_system32(&env_with(&[("Path", &system32)]));
+    }
+
+    #[test]
+    fn mixed_case_path_key_resolves_cmd_exe() {
+        let system32 = system32();
+        assert_resolves_cmd_exe_from_system32(&env_with(&[("pAtH", &system32)]));
+    }
+
+    #[test]
+    fn an_empty_title_case_path_matches_nothing() {
+        // Explicitly empty `Path`: a falsy `path`, so `shutil.which` returns None and never substitutes
+        // `os.defpath` (which would otherwise search `.` and `C:\bin`).
+        assert_eq!(
+            resolve_application("cmd.exe", &env_with(&[("Path", "")])),
+            None,
+            "an empty `Path` must not fall back to os.defpath"
+        );
+        assert_eq!(
+            resolve_application(
+                "hub-terminal-core-no-such-command",
+                &env_with(&[("Path", "")])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn session_path_prefers_the_exact_key_then_the_smallest_variant() {
+        let mut env = env_with(&[("Path", "title"), ("PATH", "exact")]);
+        assert_eq!(session_path(&env), Some("exact"));
+        env.remove("PATH");
+        assert_eq!(session_path(&env), Some("title"));
+        // No exact key: `"Path"` < `"pAtH"`, so the title-case variant wins.
+        env.insert("pAtH".to_string(), "mixed".to_string());
+        assert_eq!(session_path(&env), Some("title"));
+        env.remove("Path");
+        assert_eq!(session_path(&env), Some("mixed"));
+        assert_eq!(session_path(&HashMap::new()), None);
+        // A key that only shares a prefix (`PATHX`) is not `PATH`.
+        let system32 = system32();
+        assert_eq!(session_path(&env_with(&[("PATHX", &system32)])), None);
+    }
+
+    #[test]
+    fn malformed_duplicate_path_keys_resolve_deterministically() {
+        let system32 = system32();
+        let absent = no_such_dir();
+        // An exact `PATH` beats any case variant, independent of insertion order.
+        for entries in [
+            [("Path", absent.as_str()), ("PATH", system32.as_str())],
+            [("PATH", system32.as_str()), ("Path", absent.as_str())],
+        ] {
+            assert_resolves_cmd_exe_from_system32(&env_with(&entries));
+        }
+        // Several case variants and no exact `PATH`: the smallest key name wins, not `HashMap` order.
+        for entries in [
+            [("pAtH", absent.as_str()), ("Path", system32.as_str())],
+            [("Path", system32.as_str()), ("pAtH", absent.as_str())],
+        ] {
+            assert_resolves_cmd_exe_from_system32(&env_with(&entries));
+        }
     }
 }

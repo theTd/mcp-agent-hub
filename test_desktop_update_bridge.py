@@ -1,0 +1,427 @@
+"""Desktop handoff contract tests that run without the native terminal core."""
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.responses import JSONResponse
+
+from desktop_update_bridge import DESKTOP_UPDATE_PATH, DesktopUpdateBridge
+from loopback_request_guard import LoopbackRequestGuard
+
+ORIGIN = "http://127.0.0.1:4444"
+BRIDGE_ID = "b" * 32
+STAGE_ID = "a" * 32
+VERSION = "1.2.3-rc.1+test"
+TOKEN = "desktop-shutdown-token"
+TOKEN_HEADERS = {"X-Hub-Shutdown-Token": TOKEN}
+REQUEST_ID = "test-request_01"
+STATUS_FIELDS = {
+    "schema_version": 1, "bridge_id": BRIDGE_ID, "supported": True,
+    "current_version": "1.0.0", "activity": "idle", "available_version": None,
+    "staged_version": None, "stage_id": None, "received_bytes": 0, "total_bytes": 0,
+    "auto_apply_eligible": False, "checked_at": None, "error_code": None,
+}
+
+
+class DesktopUpdateBridgeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="desktop-update-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.token = TOKEN
+        self.live_count = 4
+        self.restarting = False
+        self.bridge = DesktopUpdateBridge(str(self.root), BRIDGE_ID, "1.0.0", allow_testclient=True)
+        self.client = self.make_client(self.bridge)
+
+    def make_client(self, bridge, *, peer=("testclient", 50000), base_url=ORIGIN):
+        app = FastAPI()
+        app.add_middleware(LoopbackRequestGuard, allowed_hosts=[], allowed_origins=[])
+        app.include_router(bridge.routes(
+            self.token_error, lambda: self.live_count, lambda: self.restarting))
+        client = TestClient(app, base_url=base_url, client=peer)
+        self.addCleanup(client.close)
+        return client
+
+    def make_bare_client(self, bridge, *, peer=("127.0.0.1", 50000), base_url=ORIGIN):
+        """The bridge router with no middleware: only the bridge's own checks stand in the way."""
+        app = FastAPI()
+        app.include_router(bridge.routes(
+            self.token_error, lambda: self.live_count, lambda: self.restarting))
+        client = TestClient(app, base_url=base_url, client=peer)
+        self.addCleanup(client.close)
+        return client
+
+    def token_error(self, request):
+        if not self.token:
+            return JSONResponse({"detail": "Shutdown disabled"}, status_code=404)
+        if request.headers.get("X-Hub-Shutdown-Token") != self.token:
+            return JSONResponse({"detail": "Invalid token"}, status_code=403)
+        return None
+
+    def console(self, body):
+        return self.client.post(f"{DESKTOP_UPDATE_PATH}/request", headers={"Origin": ORIGIN}, json=body)
+
+    def cli(self, request_id=REQUEST_ID, **command):
+        return self.client.post(f"{DESKTOP_UPDATE_PATH}/cli", headers=TOKEN_HEADERS,
+                                json={"request_id": request_id, "command": command})
+
+    def write(self, path, body):
+        dest = self.root / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(body), encoding="utf-8")
+
+    def read(self, path):
+        return json.loads((self.root / path).read_text(encoding="utf-8"))
+
+    def set_stage(self, **fields):
+        self.write("status.json", {
+            **STATUS_FIELDS, "activity": "staged", "stage_id": STAGE_ID, "staged_version": VERSION,
+            **fields,
+        })
+
+    def assert_envelope(self, envelope, request_id):
+        self.assertEqual(envelope["schema_version"], 1)
+        self.assertEqual(envelope["bridge_id"], BRIDGE_ID)
+        self.assertEqual(envelope["request_id"], request_id)
+        for key in ("created_at", "expires_at"):
+            self.assertTrue(envelope[key].endswith("Z"))
+        created, expires = (datetime.fromisoformat(envelope[key].replace("Z", "+00:00"))
+                            for key in ("created_at", "expires_at"))
+        self.assertEqual(expires - created, timedelta(seconds=30))
+
+    def test_status_and_mutations_in_source_mode(self):
+        self.set_stage()
+        for directory, bridge_id in (("", ""), ("", BRIDGE_ID), (str(self.root), "")):
+            with self.subTest(directory=directory, bridge_id=bridge_id):
+                source = self.make_client(DesktopUpdateBridge(directory, bridge_id, "1.0.0",
+                                                              allow_testclient=True))
+                status = source.get(DESKTOP_UPDATE_PATH)
+                self.assertEqual(status.status_code, 200)
+                self.assertEqual(status.json(), {
+                    **STATUS_FIELDS, "bridge_id": None, "supported": False, "activity": "unsupported",
+                })
+                self.assertEqual(status.headers["Cache-Control"], "no-store")
+                console = source.post(f"{DESKTOP_UPDATE_PATH}/request", headers={"Origin": ORIGIN},
+                                      json={"action": "check"})
+                cli = source.post(f"{DESKTOP_UPDATE_PATH}/cli", headers=TOKEN_HEADERS,
+                                  json={"request_id": REQUEST_ID, "command": {"operation": "restart"}})
+                self.assertEqual(console.status_code, 404)
+                self.assertEqual(cli.status_code, 404)
+        self.assertFalse(list(self.root.glob("*-request.json")))
+
+    def test_missing_corrupt_and_stale_status_return_current_idle_status(self):
+        status_path = self.root / "status.json"
+        stale = {**STATUS_FIELDS, "bridge_id": "previous-launch", "activity": "staged",
+                 "stage_id": STAGE_ID, "staged_version": VERSION}
+        for raw in (None, b"\xff", b"{broken", b"[]", b'{"activity":"staged"}',
+                    json.dumps(stale).encode("utf-8")):
+            with self.subTest(raw=raw):
+                if raw is not None:
+                    status_path.write_bytes(raw)
+                result = self.client.get(DESKTOP_UPDATE_PATH)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json(), STATUS_FIELDS)
+                self.assertEqual(result.headers["Cache-Control"], "no-store")
+
+    def test_status_projects_only_public_fields(self):
+        signed_url = "https://cdn.example.invalid/file?token=private"
+        self.set_stage(available_version=VERSION, received_bytes=17, total_bytes=99,
+                       auto_apply_eligible=True, checked_at="2026-01-02T03:04:05Z",
+                       error_code="download_failed", shutdown_token=TOKEN,
+                       update_dir=str(self.root), download_url=signed_url)
+        # Neither command details nor a receipt are included in public status.
+        self.assertEqual(self.cli(operation="replace-exe", local_exe="C:/private/candidate.exe")
+                         .status_code, 202)
+        self.write(f"cli/{REQUEST_ID}.result.json", {"local_exe": "C:/private/candidate.exe"})
+        response = self.client.get(DESKTOP_UPDATE_PATH)
+        self.assertEqual(response.json(), {
+            **STATUS_FIELDS, "activity": "staged", "stage_id": STAGE_ID, "staged_version": VERSION,
+            "available_version": VERSION, "received_bytes": 17, "total_bytes": 99,
+            "auto_apply_eligible": True, "checked_at": "2026-01-02T03:04:05Z",
+            "error_code": "download_failed",
+        })
+        for secret in (TOKEN, str(self.root), signed_url, "candidate.exe"):
+            self.assertNotIn(secret, response.text)
+        self.set_stage(available_version=signed_url, stage_id="C:/private/candidate.exe",
+                       received_bytes=-1, total_bytes=True, error_code=signed_url)
+        filtered = self.client.get(DESKTOP_UPDATE_PATH).json()
+        self.assertEqual(filtered, {**STATUS_FIELDS, "activity": "staged", "staged_version": VERSION})
+
+    def test_only_local_address_peers_can_use_the_bridge(self):
+        for address in ("192.0.2.10", "localhost", "example.invalid"):
+            with self.subTest(address=address):
+                remote = self.make_client(self.bridge, peer=(address, 12345))
+                for method, path, headers in (
+                    ("GET", "", {}),
+                    ("POST", "/request", {"Origin": ORIGIN}),
+                    ("GET", "/restart-preview", TOKEN_HEADERS),
+                    ("POST", "/cli", TOKEN_HEADERS),
+                ):
+                    self.assertEqual(remote.request(method, DESKTOP_UPDATE_PATH + path,
+                                                    headers=headers).status_code, 403)
+        for address in ("127.0.0.1", "::1"):
+            with self.subTest(address=address):
+                loopback = self.make_client(self.bridge, peer=(address, 12345))
+                self.assertEqual(loopback.get(DESKTOP_UPDATE_PATH).status_code, 200)
+        forwarded = self.client.get(DESKTOP_UPDATE_PATH, headers={"X-Forwarded-For": "127.0.0.1"})
+        self.assertEqual(forwarded.status_code, 403)
+
+    def test_the_testclient_pseudo_host_is_opt_in_only(self):
+        """`TestClient` reports the peer as `testclient`; production must not trust that spelling."""
+        production = self.make_client(DesktopUpdateBridge(str(self.root), BRIDGE_ID, "1.0.0"))
+        self.assertEqual(production.get(DESKTOP_UPDATE_PATH).status_code, 403)
+        self.assertEqual(production.post(f"{DESKTOP_UPDATE_PATH}/request",
+                                         headers={"Origin": ORIGIN},
+                                         json={"action": "check"}).status_code, 403)
+        self.assertEqual(production.post(f"{DESKTOP_UPDATE_PATH}/cli", headers=TOKEN_HEADERS,
+                                         json={"request_id": REQUEST_ID,
+                                               "command": {"operation": "restart"}}).status_code, 403)
+        self.assertFalse(list(self.root.glob("*-request.json")))
+        # A real loopback peer needs no flag at all.
+        loopback = self.make_client(self.bridge, peer=("127.0.0.1", 50000))
+        self.assertEqual(loopback.get(DESKTOP_UPDATE_PATH).status_code, 200)
+
+    def test_a_stage_id_must_be_lowercase_hex_like_update_store_is_id(self):
+        self.set_stage(stage_id="A" * 32)
+        # The shell writes lowercase hex only, so an uppercase report is not a stage at all.
+        self.assertIsNone(self.client.get(DESKTOP_UPDATE_PATH).json()["stage_id"])
+        for stage_id in ("A" * 32, "a" * 31, "a" * 33, "a" * 16 + "-" + "a" * 15):
+            with self.subTest(stage_id=stage_id):
+                answer = self.console({"action": "prompt", "stage_id": stage_id, "version": VERSION})
+                self.assertEqual(answer.status_code, 400, answer.text)
+        self.assertFalse((self.root / "console-request.json").exists())
+
+    def test_a_semver_component_must_fit_in_an_unsigned_64_bit_integer(self):
+        overflow = str(2 ** 64)
+        for version in (f"{overflow}.0.0", f"1.{overflow}.0", f"1.0.{overflow}", "9" * 25 + ".0.0"):
+            with self.subTest(version=version):
+                self.set_stage(staged_version=version)
+                self.assertIsNone(self.client.get(DESKTOP_UPDATE_PATH).json()["staged_version"])
+                answer = self.console({"action": "prompt", "stage_id": STAGE_ID, "version": version})
+                self.assertEqual(answer.status_code, 400, answer.text)
+        # Exactly `u64::MAX` is still a version the shell can hold.
+        limit = f"{2 ** 64 - 1}.0.0"
+        self.set_stage(staged_version=limit)
+        with patch("desktop_update_bridge.monotonic", return_value=0):
+            accepted = self.console({"action": "prompt", "stage_id": STAGE_ID, "version": limit})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        self.assertEqual(self.read("console-request.json")["version"], limit)
+
+    def test_console_requires_a_single_origin_matching_scheme_host_and_port(self):
+        for origin in (None, "", "null", "http://localhost:4444", "https://127.0.0.1:4444",
+                       "http://127.0.0.1:4445", ORIGIN + "/"):
+            with self.subTest(origin=origin):
+                headers = {} if origin is None else {"Origin": origin}
+                answer = self.client.post(f"{DESKTOP_UPDATE_PATH}/request",
+                                          headers=headers, json={"action": "check"})
+                self.assertEqual(answer.status_code, 403)
+        answer = self.client.post(f"{DESKTOP_UPDATE_PATH}/request",
+                                  headers=[("Origin", ORIGIN), ("Origin", ORIGIN)],
+                                  json={"action": "check"})
+        self.assertEqual(answer.status_code, 403)
+        self.assertFalse((self.root / "console-request.json").exists())
+        local = self.make_client(self.bridge, peer=("::1", 12345), base_url="http://[::1]")
+        malformed = local.post(f"{DESKTOP_UPDATE_PATH}/request",
+                               headers={"Origin": "http://[::1]suffix"}, json={"action": "check"})
+        self.assertEqual(malformed.status_code, 403)
+        answer = local.post(f"{DESKTOP_UPDATE_PATH}/request",
+                            headers={"Origin": "http://[::1]:80"}, json={"action": "check"})
+        self.assertEqual(answer.status_code, 202, answer.text)
+
+    def test_a_dns_rebinding_host_and_origin_pair_is_refused(self):
+        """Both headers are attacker-controlled once a rebinding domain resolves to 127.0.0.1."""
+        # Mounted without the hub-wide LoopbackRequestGuard: the bridge has to refuse this itself.
+        bare = self.make_bare_client(self.bridge)
+        for host, origin in (("evil.example", "http://evil.example"),
+                             ("evil.example:4444", "http://evil.example:4444"),
+                             ("127.0.0.1.evil.example:4444", "http://127.0.0.1.evil.example:4444")):
+            with self.subTest(host=host):
+                answer = bare.post(f"{DESKTOP_UPDATE_PATH}/request",
+                                   headers={"Origin": origin, "Host": host},
+                                   json={"action": "check"})
+                self.assertEqual(answer.status_code, 403)
+        self.assertFalse((self.root / "console-request.json").exists())
+        # An explicit loopback host:port pair still queues, and `Host` names are case-insensitive.
+        with patch("desktop_update_bridge.monotonic", side_effect=[0, 40]):
+            first = bare.post(f"{DESKTOP_UPDATE_PATH}/request",
+                              headers={"Origin": "http://localhost:4444",
+                                       "Host": "localhost:4444"},
+                              json={"action": "check"})
+            self.assertEqual(first.status_code, 202, first.text)
+            (self.root / "console-request.json").unlink()
+            second = bare.post(f"{DESKTOP_UPDATE_PATH}/request",
+                               headers={"Origin": "http://LOCALHOST:4444",
+                                        "Host": "LOCALHOST:4444"},
+                               json={"action": "check"})
+            self.assertEqual(second.status_code, 202, second.text)
+
+    def test_console_validates_action_shape_content_type_and_stream_size(self):
+        path = f"{DESKTOP_UPDATE_PATH}/request"
+        headers = {"Origin": ORIGIN, "Content-Type": "application/json"}
+        for body in ([], {}, {"action": "restart"}, {"action": ["check"]},
+                     {"action": "check", "dry_run": True}, {"action": "check", "stage_id": STAGE_ID},
+                     {"action": "prompt", "stage_id": "..", "version": VERSION},
+                     {"action": "prompt", "stage_id": STAGE_ID, "version": "1.02.3"}):
+            with self.subTest(body=body):
+                self.assertEqual(self.console(body).status_code, 400)
+        for content in (b'{', b'{"action":"check","action":"prompt"}', b'{"action":NaN}'):
+            self.assertEqual(self.client.post(path, headers=headers, content=content).status_code, 400)
+        plain = self.client.post(path, headers={"Origin": ORIGIN}, content=b'{"action":"check"}')
+        self.assertEqual(plain.status_code, 400)
+        padded = b'{"action":"check"}' + b" " * 2048
+        for body in (padded, iter((padded[:100], padded[100:]))):
+            self.assertEqual(self.client.post(path, headers=headers, content=body).status_code, 413)
+        self.assertFalse((self.root / "console-request.json").exists())
+
+    def test_check_envelope_and_thirty_second_debounce(self):
+        path = self.root / "console-request.json"
+        with patch("desktop_update_bridge.monotonic", side_effect=[100, 100, 129.25, 130]):
+            first = self.console({"action": "check", "stage_id": None, "version": None})
+            self.assertEqual(first.status_code, 202, first.text)
+            request_id = first.json()["request_id"]
+            self.assertRegex(request_id, r"^[0-9a-f]{32}$")
+            envelope = self.read(path.name)
+            self.assert_envelope(envelope, request_id)
+            self.assertEqual(set(envelope), {"schema_version", "request_id", "bridge_id", "created_at",
+                                             "expires_at", "action", "stage_id", "version"})
+            self.assertEqual((envelope["action"], envelope["stage_id"], envelope["version"]),
+                             ("check", None, None))
+            self.assertNotIn(TOKEN, path.read_text(encoding="utf-8"))
+            path.unlink()
+            for retry_after in ("30", "1"):
+                retry = self.console({"action": "check"})
+                self.assertEqual(retry.status_code, 429)
+                self.assertEqual(retry.headers["Retry-After"], retry_after)
+            self.assertEqual(self.console({"action": "check"}).status_code, 202)
+
+    def test_prompt_requires_current_stage_and_debounces_for_five_seconds(self):
+        payload = {"action": "prompt", "stage_id": STAGE_ID, "version": VERSION}
+        self.assertEqual(self.console(payload).status_code, 409)
+        for stale in ({"bridge_id": "old"}, {"stage_id": "c" * 32}, {"staged_version": "2.0.0"},
+                      {"activity": "downloading"}):
+            with self.subTest(stale=stale):
+                self.set_stage(**stale)
+                self.assertEqual(self.console(payload).status_code, 409)
+        self.set_stage()
+        with patch("desktop_update_bridge.monotonic", side_effect=[0, 0, 5]):
+            first = self.console(payload)
+            self.assertEqual(first.status_code, 202, first.text)
+            envelope = self.read("console-request.json")
+            self.assert_envelope(envelope, first.json()["request_id"])
+            for name, value in payload.items():
+                self.assertEqual(envelope[name], value)
+            (self.root / "console-request.json").unlink()
+            retry = self.console(payload)
+            self.assertEqual(retry.status_code, 429)
+            self.assertEqual(retry.headers["Retry-After"], "5")
+            self.assertEqual(self.console(payload).status_code, 202)
+
+    def test_console_preserves_unexpired_occupied_slot_and_reuses_expired_slot(self):
+        self.set_stage()
+        self.assertEqual(self.console({"action": "check"}).status_code, 202)
+        envelope = self.read("console-request.json")
+        prompt = {"action": "prompt", "stage_id": STAGE_ID, "version": VERSION}
+        self.assertEqual(self.console(prompt).status_code, 409)
+        self.assertEqual(self.read("console-request.json"), envelope)
+        envelope["expires_at"] = "2020-01-01T00:00:00Z"
+        self.write("console-request.json", envelope)
+        self.set_stage(activity="checking", auto_apply_eligible=True)
+        self.assertEqual(self.console(prompt).status_code, 202)
+        self.assertEqual(self.read("console-request.json")["action"], "prompt")
+
+    def test_failed_atomic_replace_does_not_consume_the_slot_or_rate_limit(self):
+        with patch("desktop_update_bridge.os.replace", side_effect=OSError(str(self.root))):
+            refused = self.console({"action": "check"})
+        self.assertEqual(refused.status_code, 503)
+        self.assertNotIn(str(self.root), refused.text)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.console({"action": "check"}).status_code, 202)
+
+    def test_preview_and_cli_require_shutdown_token_and_cli_rejects_an_origin(self):
+        preview_path = f"{DESKTOP_UPDATE_PATH}/restart-preview"
+        cli_path = f"{DESKTOP_UPDATE_PATH}/cli"
+        for method, path in (("GET", preview_path), ("POST", cli_path)):
+            self.token = ""
+            self.assertEqual(self.client.request(method, path, headers=TOKEN_HEADERS).status_code, 404)
+            self.token = TOKEN
+            for headers in ({}, {"X-Hub-Shutdown-Token": "wrong"}):
+                self.assertEqual(self.client.request(method, path, headers=headers).status_code, 403)
+        preview = self.client.get(preview_path, headers=TOKEN_HEADERS)
+        self.assertEqual(preview.json(), {"live_session_count": self.live_count})
+        self.assertEqual(preview.headers["Cache-Control"], "no-store")
+        for origin in (ORIGIN, "", "null"):
+            response = self.client.post(cli_path, headers={**TOKEN_HEADERS, "Origin": origin},
+                                        json={"request_id": REQUEST_ID, "command": {"operation": "restart"}})
+            self.assertEqual(response.status_code, 403)
+        self.assertFalse((self.root / "cli-request.json").exists())
+
+    def test_cli_validation_and_body_limit(self):
+        for request_id in ("", "short", "../escape", "dot.name", "x" * 65):
+            self.assertEqual(self.cli(request_id, operation="restart").status_code, 400)
+        for fields in ({}, {"operation": "update"}, {"operation": "restart", "dry_run": 1},
+                       {"operation": "restart", "token": TOKEN},
+                       {"operation": "replace-exe", "candidate": {"stage_id": STAGE_ID}},
+                       {"operation": "replace-exe", "local_exe": ["file"]},
+                       {"operation": "replace-exe", "sha256": "a" * 63},
+                       {"operation": "restart", "session_ids": ["good", 1]}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.cli(**fields).status_code, 400)
+        result = self.cli(operation="replace-exe", local_exe="x" * 16384)
+        self.assertEqual(result.status_code, 413)
+        self.assertFalse((self.root / "cli-request.json").exists())
+
+    def test_cli_idempotent_replay_receipt_and_occupied_slot(self):
+        command = {
+            "operation": "replace-exe", "no_auto_upgrade": True,
+            "candidate": {"stage_id": STAGE_ID, "version": VERSION},
+            "local_exe": "C:/downloads/hub.exe", "target_exe": "C:/apps/hub.exe",
+            "sha256": "a" * 64, "dry_run": True, "continue_unfinished_turns": False,
+            "resume_crashed": True, "session_ids": ["codex-abc"],
+        }
+        first = self.cli(**command)
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertEqual(first.json(), {"request_id": REQUEST_ID, "replayed": False})
+        envelope = self.read("cli-request.json")
+        self.assert_envelope(envelope, REQUEST_ID)
+        self.assertEqual(set(envelope), {"schema_version", "request_id", "bridge_id",
+                                         "created_at", "expires_at", "command"})
+        self.assertEqual(envelope["command"], command)
+        self.assertNotIn(TOKEN, (self.root / "cli-request.json").read_text(encoding="utf-8"))
+
+        pending = self.cli(operation="restart")
+        self.assertEqual(pending.status_code, 202)
+        self.assertEqual(pending.json(), {"request_id": REQUEST_ID, "replayed": True})
+        self.assertEqual(self.cli("another-request", operation="restart").status_code, 409)
+        self.assertEqual(self.read("cli-request.json"), envelope)
+
+        envelope["expires_at"] = "2020-01-01T00:00:00Z"
+        self.write("cli-request.json", envelope)
+        self.assertEqual(self.cli("another-request", operation="restart").status_code, 202)
+        newer = self.read("cli-request.json")
+        self.assertEqual(newer["command"]["continue_unfinished_turns"], True)
+        self.assertFalse(newer["command"]["dry_run"])
+        receipt = {"request_id": REQUEST_ID, "outcome": "done"}
+        self.write(f"cli/{REQUEST_ID}.result.json", receipt)
+        replay = self.cli(**command)
+        self.assertEqual(replay.status_code, 202)
+        self.assertEqual(replay.json(), {"request_id": REQUEST_ID, "replayed": True, "result": receipt})
+        self.assertEqual(self.read("cli-request.json"), newer)
+        self.assertEqual(self.read(f"cli/{REQUEST_ID}.result.json"), receipt)
+
+    def test_active_restart_keeps_status_readable_and_refuses_console_and_cli_writes(self):
+        self.restarting = True
+        self.assertEqual(self.client.get(DESKTOP_UPDATE_PATH).status_code, 200)
+        self.assertEqual(self.console({"action": "check"}).status_code, 409)
+        self.assertEqual(self.cli(operation="restart").status_code, 409)
+        self.assertFalse(list(self.root.glob("*-request.json")))
+
+
+if __name__ == "__main__":
+    unittest.main()

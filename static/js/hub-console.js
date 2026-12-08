@@ -7,6 +7,7 @@ import { initSessionWorkspace } from './session-workspace.js';
 import { initSessionBoard, setBoardOpen, isBoardOpen } from './session-board.js';
 import { initEventFeed } from './event-feed.js';
 import { initProfileManager, openProfileManager } from './profile-manager.js';
+import { createUpdateController, createDomView } from './desktop-update.js';
 
 const POLL_MS = 2500;
 const POLL_HIDDEN_MS = 10000;
@@ -261,6 +262,53 @@ function initTopbar() {
   $$('[data-layout]').forEach((b) => b.addEventListener('click', () => setLayout(b.dataset.layout)));
 }
 
+// ------------------------------------------------------------ desktop update
+/**
+ * Top-bar desktop update surface. The controller owns polling, click de-duplication and the
+ * 409/429 recovery; this function only hands it the elements and the console's toast helper.
+ */
+function initDesktopUpdate() {
+  const view = createDomView({
+    cluster: $('#updateCluster'),
+    versionPill: $('#updateVersionPill'),
+    checkButton: $('#updateCheckBtn'),
+    progress: $('#updateProgress'),
+    stagePill: $('#updateStagePill'),
+    stageText: $('#updateStageText'),
+    banner: $('#updateBanner'),
+    bannerText: $('#updateBannerText'),
+    upgradeButton: $('#updateUpgradeBtn'),
+    dismissButton: $('#updateDismissBtn'),
+    hint: $('#updateHint'),
+    hintText: $('#updateHintText'),
+  });
+
+  const controller = createUpdateController({
+    api: hubApi,
+    view,
+    toast,
+    timers: {
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: (id) => window.clearTimeout(id),
+    },
+    visibility: {
+      get: () => document.visibilityState,
+      subscribe: (handler) => {
+        document.addEventListener('visibilitychange', handler);
+        return () => document.removeEventListener('visibilitychange', handler);
+      },
+    },
+  });
+
+  $('#updateCheckBtn')?.addEventListener('click', () => { void controller.check(); });
+  $('#updateUpgradeBtn')?.addEventListener('click', () => { void controller.prompt(); });
+  $('#updateDismissBtn')?.addEventListener('click', () => { controller.dismiss(); });
+  // The bar keeps a compact "v1.2.3 可升级" indicator after 稍后; clicking it brings the banner back.
+  $('#updateStagePill')?.addEventListener('click', () => { controller.showBanner(); });
+  void controller.start();
+  return controller;
+}
+
 // ---------------------------------------------------------------------- init
 async function init() {
   initModalSystem();
@@ -277,6 +325,7 @@ async function init() {
   initSessionBoard();
   initEventFeed();
   initProfileManager();
+  initDesktopUpdate();
 
   on('sessions:refresh-request', requestRefresh);
   on('layout:set', setLayout);

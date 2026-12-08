@@ -1,1 +1,8 @@
-{}
+{
+  "auto_update": true,
+  "auto_download": true,
+  "auto_apply_on_restart": true,
+  "update_channel": "stable",
+  "update_check_interval_minutes": 360,
+  "update_feed_url": null
+}

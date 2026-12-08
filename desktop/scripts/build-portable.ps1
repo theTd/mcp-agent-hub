@@ -24,13 +24,12 @@ try {
         throw "The portable release must be built on Windows."
     }
 
-    $config = Get-Content -LiteralPath "src-tauri/tauri.conf.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-    $version = [string]$config.version
-    if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
-        throw "Expected a literal semantic version in tauri.conf.json."
-    }
-
     $repoDir = Split-Path -Parent $desktopDir
+    $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+    & $python (Join-Path $repoDir 'tools/version_sync.py') --check
+    if ($LASTEXITCODE -ne 0) { throw 'Version parity check failed.' }
+    $version = Get-Content -LiteralPath (Join-Path $repoDir 'VERSION') -Encoding UTF8
+    $repoSlug = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'theTd/mcp-agent-hub' }
     # Keep the output deterministic even when the caller has a different Cargo target directory.
     $env:CARGO_TARGET_DIR = Join-Path $desktopDir "src-tauri/target"
     # Release linking can be expensive; default to a single Cargo job on this workstation.
@@ -82,6 +81,9 @@ try {
     [IO.File]::WriteAllText(($singleExe + '.sha256'), ($hash + '  ' + (Split-Path -Leaf $singleExe) + "`n"))
     Write-Host "Portable EXE: $singleExe"
     Write-Host "Optional ZIP with documentation: $archivePath"
+    & $python (Join-Path $repoDir 'tools/portable_release.py') manifest --dist $outputDir --repo $repoSlug
+    if ($LASTEXITCODE -ne 0) { throw 'Portable release manifest verification failed.' }
+    Write-Host "Update manifest: $(Join-Path $outputDir 'latest.json')"
 }
 finally {
     # Only remove the unique staging directory created above, after checking its absolute parent.

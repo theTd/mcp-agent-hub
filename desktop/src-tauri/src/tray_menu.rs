@@ -9,6 +9,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt;
+#[cfg(feature = "portable")]
 use tauri_plugin_dialog::DialogExt;
 
 use crate::hub_api::SessionCounts;
@@ -196,12 +197,39 @@ fn shell(app: &AppHandle) -> Option<Arc<HubShell>> {
     app.try_state::<Arc<HubShell>>().map(|s| s.inner().clone())
 }
 
+fn restart_label(staged_version: Option<&str>) -> String {
+    staged_version.map_or_else(
+        || "优雅重启 Hub（保留会话）".into(),
+        |version| format!("优雅重启并升级到 v{version}…"),
+    )
+}
+
 fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
     let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
     let external = mode == HubMode::External;
     // A restart (in-place or an EXE swap) is in flight: offer neither, so a second click cannot
     // re-enter the same stop/start path.
     let can_restart = mode == HubMode::Owned;
+    #[cfg(feature = "portable")]
+    let updater = crate::update_controller::controller(app).map(|updater| updater.menu_state());
+    #[cfg(feature = "portable")]
+    let can_restart = can_restart && updater.as_ref().is_none_or(|update| !update.busy);
+    #[cfg(feature = "portable")]
+    let stage = updater
+        .as_ref()
+        .and_then(|update| update.restart_stage.as_ref());
+    #[cfg(feature = "portable")]
+    let (restart_id, label) = stage.map_or_else(
+        || ("restart".to_string(), restart_label(None)),
+        |stage| {
+            (
+                format!("restart-update={}:{}", stage.stage_id, stage.version),
+                restart_label(Some(&stage.version)),
+            )
+        },
+    );
+    #[cfg(not(feature = "portable"))]
+    let (restart_id, label) = ("restart", restart_label(None));
     let menu = Menu::new(app)?;
     if external {
         menu.append(&MenuItem::with_id(
@@ -232,16 +260,33 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
     )?)?;
     menu.append(&MenuItem::with_id(
         app,
-        "restart",
-        "优雅重启 Hub（保留会话）",
+        restart_id,
+        label,
         can_restart,
         None::<&str>,
     )?)?;
-    if cfg!(feature = "portable") {
+    #[cfg(feature = "portable")]
+    if let Some(updater) = updater {
+        menu.append(&MenuItem::with_id(
+            app,
+            "check-update",
+            "检查更新",
+            can_restart && updater.can_check,
+            None::<&str>,
+        )?)?;
+        if let Some(version) = updater.available {
+            menu.append(&MenuItem::with_id(
+                app,
+                "download-update",
+                format!("下载 v{version}"),
+                can_restart && updater.can_check,
+                None::<&str>,
+            )?)?;
+        }
         menu.append(&MenuItem::with_id(
             app,
             "upgrade",
-            "重启并升级…",
+            "手动选择 EXE 升级…",
             can_restart,
             None::<&str>,
         )?)?;
@@ -355,6 +400,37 @@ fn on_menu(app: &AppHandle, id: &str) {
     let Some(shell) = shell(app) else {
         return;
     };
+    #[cfg(feature = "portable")]
+    if let Some(updater) = crate::update_controller::controller(app) {
+        use crate::update_controller::StageRef;
+        use crate::update_helper::UpdateSource;
+        match id {
+            "check-update" | "download-update" => {
+                updater.check(app, &shell, id == "download-update");
+                return;
+            }
+            "upgrade" => {
+                pick_new_exe(app, &shell);
+                return;
+            }
+            "restart" => {
+                let menu = updater.menu_state();
+                if menu.busy {
+                    return;
+                }
+                if let Some(stage) = menu.restart_stage {
+                    updater.prompt_stage(app, &shell, stage, UpdateSource::Tray);
+                    return;
+                }
+            }
+            _ => {
+                if let Some(stage) = id.strip_prefix("restart-update=").and_then(StageRef::parse) {
+                    updater.prompt_stage(app, &shell, stage, UpdateSource::Tray);
+                    return;
+                }
+            }
+        }
+    }
     match id {
         "open" => shell.open_console(app, None),
         "rebuild_window" => shell.rebuild_console_window(app, "tray_menu"),
@@ -362,7 +438,6 @@ fn on_menu(app: &AppHandle, id: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { shell.restart(&app).await });
         }
-        "upgrade" => pick_new_exe(app, &shell),
         "takeover" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { shell.takeover(&app).await });
@@ -383,8 +458,7 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
-/// 重启并升级…: choose the new EXE, then hand it to `HubShell::restart_and_upgrade` (which
-/// confirms and does the preflight/staging itself). Only portable builds install this item.
+#[cfg(feature = "portable")]
 fn pick_new_exe(app: &AppHandle, shell: &Arc<HubShell>) {
     let app = app.clone();
     let shell = shell.clone();
@@ -393,22 +467,11 @@ fn pick_new_exe(app: &AppHandle, shell: &Arc<HubShell>) {
         .set_title("选择新版本的 MCP Agent Hub 程序")
         .add_filter("可执行文件", &["exe"])
         .pick_file(move |path| {
-            let Some(path) = path else {
-                shell.log("upgrade file picker cancelled");
-                return;
-            };
-            let picked = match path.into_path() {
-                Ok(path) => path,
-                Err(error) => {
-                    shell.log(&format!("upgrade file picker returned an unusable path: {error}"));
-                    return;
+            if let Some(Ok(path)) = path.map(|path| path.into_path()) {
+                if let Some(updater) = crate::update_controller::controller(&app) {
+                    updater.prompt_local(&app, &shell, path);
                 }
-            };
-            let app = app.clone();
-            let shell = shell.clone();
-            tauri::async_runtime::spawn(async move {
-                shell.restart_and_upgrade(&app, picked).await
-            });
+            }
         });
 }
 
@@ -433,6 +496,12 @@ fn toggle_autostart(app: &AppHandle, shell: &HubShell) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_label_names_the_exact_stage_version() {
+        assert_eq!(restart_label(None), "优雅重启 Hub（保留会话）");
+        assert_eq!(restart_label(Some("2.1.0")), "优雅重启并升级到 v2.1.0…");
+    }
 
     #[test]
     fn tooltip_shows_counts() {

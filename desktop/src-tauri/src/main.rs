@@ -14,7 +14,11 @@ mod owned_hub;
 #[cfg(feature = "portable")]
 mod portable_runtime;
 mod tray_menu;
+#[cfg(feature = "portable")]
+mod update_controller;
+mod update_feed;
 mod update_helper;
+mod update_store;
 mod waiting_notifier;
 mod webview_recovery;
 mod windows_process;
@@ -59,6 +63,13 @@ fn main() {
         };
         std::process::exit(update_helper::apply_update(std::path::Path::new(plan)));
     }
+    if let Some(index) = args.iter().position(|arg| arg == "--recover-update") {
+        let Some(id) = args.get(index + 1).filter(|id| update_store::is_id(id)) else {
+            eprintln!("--recover-update 需要有效的重启 ID");
+            std::process::exit(2);
+        };
+        std::process::exit(update_helper::recover_update(id));
+    }
     #[cfg(feature = "portable")]
     if std::env::args().any(|arg| arg == "--portable-prepare-only") {
         // Non-GUI diagnostics can verify bootstrap without touching a live Hub.
@@ -75,6 +86,15 @@ fn main() {
         }
         return;
     }
+    #[cfg(feature = "portable")]
+    let boot = update_controller::Boot::parse(&args).unwrap_or_else(|error| {
+        hub_log::desktop_log(&hub_config::log_dir(), &error);
+        std::process::exit(2);
+    });
+    let initial_click = args
+        .iter()
+        .skip(1)
+        .find_map(|arg| ToastClick::from_launch_arg(arg));
     // Allow a second instance (e.g. launched by a shortcut or toast activation) to transfer
     // foreground activation rights to the running first instance before single-instance exits.
     unsafe {
@@ -114,7 +134,7 @@ fn main() {
         // Must be first: a second launch hands over to this one and exits.
         .plugin(tauri_plugin_single_instance::init(
             move |app, argv, _cwd| {
-                instance_shell.log(&format!("second launch: {argv:?}"));
+                instance_shell.log("second launch");
                 if let Some(click) = argv
                     .iter()
                     .skip(1)
@@ -138,11 +158,34 @@ fn main() {
         )
         .plugin(tauri_plugin_dialog::init())
         .manage(shell.clone())
-        .invoke_handler(tauri::generate_handler![splash_state, retry_hub, recover_hub])
+        .invoke_handler(tauri::generate_handler![
+            splash_state,
+            retry_hub,
+            recover_hub
+        ])
         .setup(move |app| {
             #[cfg(feature = "portable")]
-            assert_eq!(app.config().identifier, desktop_toast::APP_USER_MODEL_ID, "portable build requires tauri.portable.conf.json");
+            assert_eq!(
+                app.config().identifier,
+                desktop_toast::APP_USER_MODEL_ID,
+                "portable build requires tauri.portable.conf.json"
+            );
             let handle = app.handle().clone();
+            #[cfg(feature = "portable")]
+            let updater = {
+                if update_controller::handoff_in_progress(&boot) {
+                    setup_shell.log(
+                        "update handoff in progress; leaving the singleton for the trial boot",
+                    );
+                    std::process::exit(0);
+                }
+                let updater = update_controller::UpdateController::new(&setup_shell, &boot)
+                    .map_err(std::io::Error::other)?;
+                // Runs in the winning instance before payload preparation or Python launch.
+                updater.apply_at_cold_launch(&setup_shell, &boot);
+                app.manage(updater.clone());
+                updater
+            };
             desktop_toast::init(&handle);
             if let Some(window) = app.get_webview_window("main") {
                 if let Ok(url) = window.url() {
@@ -159,13 +202,20 @@ fn main() {
                 }
             }
             tray_menu::create(&handle)?;
+            #[cfg(feature = "portable")]
+            updater.start(&handle, &setup_shell);
             // Best effort: a helper copy left behind by an interrupted upgrade is never needed again.
             let _ = std::thread::Builder::new()
                 .name("hub-update-cleanup".into())
                 .spawn(update_helper::cleanup_stale_helpers);
             let s = setup_shell.clone();
             let h = handle.clone();
-            tauri::async_runtime::spawn(async move { s.start(&h).await });
+            tauri::async_runtime::spawn(async move {
+                s.start(&h).await;
+                if let Some(click) = initial_click {
+                    desktop_toast::dispatch_click(&h, click, "startup");
+                }
+            });
             tauri::async_runtime::spawn(waiting_notifier::run(handle.clone(), setup_shell.clone()));
             tauri::async_runtime::spawn(setup_shell.clone().watch(handle));
             Ok(())

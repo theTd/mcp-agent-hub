@@ -11,7 +11,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::hub_api::{HubApi, HubInfo};
+use crate::hub_api::{HubApi, HubInfo, RestartError, RestartRequest};
 use crate::hub_config::HubConfig;
 use crate::hub_log;
 use crate::windows_process::{self, HubJob};
@@ -133,11 +133,15 @@ pub struct OwnedHub {
     _data_lock: File,
     #[cfg(feature = "portable")]
     launch_path: PathBuf,
+    #[cfg(feature = "portable")]
+    pub bridge_id: String,
 }
 
 impl OwnedHub {
     #[cfg(feature = "portable")]
-    pub fn owns_server(&self, pid: u32) -> bool { self.job.contains_pid(pid) }
+    pub fn owns_server(&self, pid: u32) -> bool {
+        self.job.contains_pid(pid)
+    }
 
     /// `python server.py` with cwd = repo, `HUB_PORT`, a per-launch `HUB_SHUTDOWN_TOKEN`, no console
     /// window, stdout+stderr appended to `<log_dir>\hub.log` (rotated first when past 10 MB).
@@ -162,8 +166,11 @@ impl OwnedHub {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);
+        #[cfg(not(feature = "portable"))]
+        cmd.env_remove("HUB_UPDATE_DIR")
+            .env_remove("HUB_UPDATE_BRIDGE_ID");
         #[cfg(feature = "portable")]
-        let (data_lock, launch_path) = {
+        let (data_lock, launch_path, bridge_id) = {
             let portable_root = crate::hub_config::portable_root();
             let data = portable_root.join("data");
             std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
@@ -178,11 +185,16 @@ impl OwnedHub {
             match data_lock.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err("便携版数据目录已被另一个 Hub 实例占用，请先关闭它或使用恢复按钮".into())
+                    return Err(
+                        "便携版数据目录已被另一个 Hub 实例占用，请先关闭它或使用恢复按钮".into(),
+                    )
                 }
                 Err(e) => return Err(format!("无法取得便携版数据锁：{e}")),
             }
+            let bridge_id = crate::update_store::new_update_id()?;
             cmd.env("HUB_DATA_DIR", &data)
+                .env("HUB_UPDATE_DIR", crate::portable_runtime::updates_dir())
+                .env("HUB_UPDATE_BRIDGE_ID", &bridge_id)
                 .env("HUB_PROFILES_PATH", &data.join("agent_profiles.json"))
                 .env("HUB_API_URL", format!("http://127.0.0.1:{}", cfg.port))
                 .env_remove("AGENT_HUB_REPO")
@@ -190,7 +202,7 @@ impl OwnedHub {
                 .env_remove("AGENT_HUB_PORT")
                 .env_remove("PYTHONHOME")
                 .env_remove("PYTHONPATH");
-            (data_lock, portable_root.join("launch.json"))
+            (data_lock, portable_root.join("launch.json"), bridge_id)
         };
         let child = windows_process::spawn_in_job(&mut cmd, &job).map_err(|e| {
             format!(
@@ -241,7 +253,14 @@ impl OwnedHub {
             _data_lock: data_lock,
             #[cfg(feature = "portable")]
             launch_path,
+            #[cfg(feature = "portable")]
+            bridge_id,
         })
+    }
+
+    #[cfg(feature = "portable")]
+    pub fn restart_endpoint(&self) -> (u16, String) {
+        (self.port, self.token.clone())
     }
 
     /// PID of the launched process (the venv launcher; the real python is its child, also in the job).
@@ -283,45 +302,47 @@ impl OwnedHub {
         self.finish_stop(GRACEFUL_STOP_WAIT, log).await
     }
 
-    /// 优雅重启 / 重启并升级: `POST /api/hub/graceful-restart`, and only a confirmed acceptance
-    /// (2xx) lets the stop proceed. **Fail-closed**: a 403/404/409, a network error or any other
-    /// rejection returns the untouched hub to the caller together with the reason — this method
-    /// never falls back to a plain `/shutdown`, never terminates the job and never removes
-    /// `launch.json`, because the hub has most likely not archived `resume_on_start.json` and a
-    /// stop there would discard every live session.
-    ///
-    /// After the confirmation the hub is expected to archive the live sessions, lock its
-    /// `_stop_live_at` fence and exit; from there on the usual wait / terminate / port-release /
-    /// launch-record cleanup applies.
+    /// Only a confirmed plan permits job cleanup. A transport error may mean the Hub accepted
+    /// the request and disconnected before sending the response.
     pub async fn stop_for_graceful_restart(
         self,
-        mode: &str,
-        restart_id: Option<&str>,
+        request: &RestartRequest<'_>,
+        accepted: impl FnOnce(usize),
         log: LogFn<'_>,
-    ) -> Result<StopReport, (Self, String)> {
+    ) -> Result<StopReport, (Self, RestartError)> {
         log(&format!(
-            "stopping hub pid {} (planned restart, mode {mode})",
-            self.child.id()
+            "stopping hub pid {} (planned restart, mode {})",
+            self.child.id(),
+            request.mode
         ));
         let api = HubApi::new(self.port);
-        match api.graceful_restart(&self.token, mode, restart_id).await {
-            Ok(_) => log(&format!(
-                "graceful restart accepted (mode {mode}, restart_id {})",
-                restart_id.unwrap_or("none")
-            )),
-            Err(error) => {
-                log(&format!(
-                    "graceful restart request failed: {error}; keeping the hub running (fail-closed)"
-                ));
-                let reason = format!(
-                    "Hub 未确认优雅重启（{error}）。为保证会话不丢失，本次已中止{}：\
-                     当前 Hub（PID {}）与全部会话继续运行，未发送普通关停请求，也未结束任何进程。",
-                    if mode == "replace-exe" { "升级" } else { "重启" },
-                    self.child.id()
-                );
-                return Err((self, reason));
+        let count = match api.graceful_restart(&self.token, request).await {
+            Ok(reply) => reply.session_count,
+            Err(RestartError::Unconfirmed) => {
+                let status = if request.restart_id.is_some() {
+                    api.restart_status(Duration::from_secs(2)).await.ok()
+                } else {
+                    None
+                };
+                match status {
+                    Some(status)
+                        if status.restart_id.as_deref() == request.restart_id
+                            && status.mode.as_deref() == Some(request.mode)
+                            && status.phase == "stopping" =>
+                    {
+                        status.target_count as usize
+                    }
+                    _ => return Err((self, RestartError::Unconfirmed)),
+                }
             }
-        }
+            Err(RestartError::Refused(reason)) => {
+                let reason = reason.replace(&self.token, "[REDACTED]");
+                return Err((self, RestartError::Refused(reason)));
+            }
+            Err(error) => return Err((self, error)),
+        };
+        log("graceful restart accepted");
+        accepted(count);
         Ok(self.finish_stop(GRACEFUL_RESTART_WAIT, log).await)
     }
 
@@ -389,7 +410,12 @@ mod restart_guard_tests {
     /// Answer one request with `status`. Fully drained and half-closed on purpose: closing a socket
     /// that still holds unread request bytes makes Windows reset the connection, and the client
     /// would report a send error instead of the status line these tests assert on.
-    fn serve_request(mut stream: TcpStream, status: u16, paths: &Arc<Mutex<Vec<String>>>) {
+    fn serve_request(
+        mut stream: TcpStream,
+        status: u16,
+        text: &str,
+        paths: &Arc<Mutex<Vec<String>>>,
+    ) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let Ok(copy) = stream.try_clone() else {
@@ -412,7 +438,6 @@ mod restart_guard_tests {
         }
         let mut body = vec![0u8; length];
         let _ = reader.read_exact(&mut body);
-        let text = "{\"detail\":\"test rejection\"}";
         let reply = format!(
             "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
             text.len()
@@ -438,6 +463,10 @@ mod restart_guard_tests {
 
     impl FakeHub {
         fn new(status: u16) -> FakeHub {
+            Self::with_body(status, r#"{"detail":"test rejection"}"#)
+        }
+
+        fn with_body(status: u16, body: &'static str) -> FakeHub {
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a fake hub");
             let port = listener.local_addr().unwrap().port();
             let paths = Arc::new(Mutex::new(Vec::new()));
@@ -449,7 +478,7 @@ mod restart_guard_tests {
                 // connection, so a loaded machine cannot turn a rejection into a timeout.
                 while !stopping.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((stream, _)) => serve_request(stream, status, &seen),
+                        Ok((stream, _)) => serve_request(stream, status, body, &seen),
                         Err(_) => break,
                     }
                 }
@@ -516,6 +545,8 @@ mod restart_guard_tests {
             _data_lock: data_lock,
             #[cfg(feature = "portable")]
             launch_path: launch_path.to_path_buf(),
+            #[cfg(feature = "portable")]
+            bridge_id: "0123456789abcdef0123456789abcdef".into(),
         }
     }
 
@@ -524,8 +555,8 @@ mod restart_guard_tests {
         let owned = owned_for_test(port, launch_path);
         let log = |line: &str| eprintln!("{line}");
         let result = tauri::async_runtime::block_on(owned.stop_for_graceful_restart(
-            "hub",
-            Some("test-restart"),
+            &RestartRequest::new("hub", Some("test-restart")),
+            |_| {},
             &log,
         ));
         match result {
@@ -535,7 +566,7 @@ mod restart_guard_tests {
                     owned.exit_text().is_none(),
                     "the hub must keep running after a rejected graceful restart: {reason}"
                 );
-                Some(reason)
+                Some(reason.to_string())
             }
         }
     }
@@ -567,6 +598,32 @@ mod restart_guard_tests {
                 "no /shutdown fallback and no second request"
             );
         }
+    }
+
+    #[test]
+    fn changed_session_count_keeps_the_owned_hub_and_never_accepts() {
+        let hub = FakeHub::with_body(
+            409,
+            r#"{"code":"live_session_count_changed","actual_live_session_count":2}"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let launch_path = dir.path().join("launch.json");
+        std::fs::write(&launch_path, "{}").unwrap();
+        let owned = owned_for_test(hub.port, &launch_path);
+        let mut request = RestartRequest::new("replace-exe", Some("test-restart"));
+        request.expected_live_session_count = Some(1);
+        let result = tauri::async_runtime::block_on(owned.stop_for_graceful_restart(
+            &request,
+            |_| panic!("conflicting preview must never be accepted"),
+            &|_| {},
+        ));
+        let Err((mut owned, reason)) = result else {
+            panic!("session conflict accepted")
+        };
+        assert_eq!(reason, RestartError::SessionCountChanged);
+        assert!(owned.exit_text().is_none());
+        assert!(launch_path.is_file());
+        assert_eq!(&*hub.paths.lock().unwrap(), &["/api/hub/graceful-restart"]);
     }
 
     #[test]

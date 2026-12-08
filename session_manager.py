@@ -5155,6 +5155,13 @@ def _serialize_profile_write(method):
     return locked
 
 
+class LiveSessionCountChanged(RuntimeError):
+    def __init__(self, expected: int, actual: int):
+        super().__init__("预览后运行中的会话数量已变化")
+        self.expected = expected
+        self.actual = actual
+
+
 class HubSessionManager:
     """Central manager for Sub-Agent profiles, ConPTY sessions, 4-Layer Telemetry, and SQLite Post-Lifecycle Persistence."""
 
@@ -11626,8 +11633,8 @@ class HubSessionManager:
     def _restart_live_snapshot(self) -> Dict[str, Dict[str, str]]:
         """The sessions a stop would cut off right now, with the status each really has.
 
-        The same predicate `_shutdown` uses for `_stop_live_at`: a status may say `completed`
-        while the object still holds a live process (or a text session's core entry).
+        A status may say `completed` while the object still holds a live process
+        (or a text session's core entry).
         """
         return {
             sid: {"engine": str(sess.engine or "").strip().lower(), "status": str(sess.status or "")}
@@ -11635,6 +11642,9 @@ class HubSessionManager:
             if sess.is_process_alive() or str(sess.status or "") in LIVE_STATUSES
             or str(sess.status or "") == RECOVERING_STATUS
         }
+
+    def restart_live_session_count(self) -> int:
+        return len(self._restart_live_snapshot())
 
     @property
     def restart_in_progress(self) -> bool:
@@ -11649,6 +11659,7 @@ class HubSessionManager:
                                        session_ids: Optional[Iterable[str]] = None,
                                        continue_session_ids: Optional[Iterable[str]] = None,
                                        continue_text: Optional[str] = None,
+                                       expected_live_session_count: Optional[int] = None,
                                        ) -> Dict[str, Any]:
         """Write the request the next start resumes from, and mark this stop as a restart.
 
@@ -11659,10 +11670,11 @@ class HubSessionManager:
         """
         if self.restart_in_progress:
             raise RuntimeError("Hub 已在关闭或重启中")
-        # Doubao auto-recovery: nothing may spawn a Doubao CLI after a restart was accepted. The
-        # freeze goes first, then the pending recovery tasks are cancelled -- a session that is
-        # `recovering` right now is part of the snapshot below and is archived as interrupted, not
-        # left to a recovery that would fight the stop.
+        sessions = self._restart_live_snapshot()
+        if expected_live_session_count is not None and len(sessions) != expected_live_session_count:
+            raise LiveSessionCountChanged(expected_live_session_count, len(sessions))
+        # Freeze Doubao auto-recovery before cancelling its pending tasks. The snapshot includes
+        # sessions still marked `recovering`, which the stop archives as interrupted.
         self._recovery_frozen = True
         for sid in list(self._recovery_tasks):
             try:
@@ -11671,7 +11683,6 @@ class HubSessionManager:
                 logger.exception("[%s] could not cancel its recovery before the restart", sid)
         restart_id = str(restart_id or "").strip() or uuid.uuid4().hex
         requested_at = time.time()
-        sessions = self._restart_live_snapshot()
         body: Dict[str, Any] = {
             "restart_id": restart_id,
             "requested_at": requested_at,
@@ -11848,12 +11859,7 @@ class HubSessionManager:
         # the status each really had (`completed` idle vs `running` mid-turn). A planned restart
         # restores them with this status, and a death inside the stop window never downgrades one
         # of them to `crashed`.
-        snapshot = {
-            sid: {"engine": str(sess.engine or "").strip().lower(), "status": str(sess.status or "")}
-            for sid, sess in self.sessions.items()
-            if sess.is_process_alive() or str(sess.status or "") in LIVE_STATUSES
-            or str(sess.status or "") == RECOVERING_STATUS
-        }
+        snapshot = self._restart_live_snapshot()
         if self._planned_restart and self._stop_live_at:
             # `prepare_graceful_restart` already fenced this restart and recorded what was live
             # *then*, with the status it had at the request; a session that started or finished

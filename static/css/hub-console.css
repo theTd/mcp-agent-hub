@@ -1721,6 +1721,61 @@ body.board-open #gridContainer { display: none; }
 }
 .preview-capacity .icon { flex: none; margin-top: 1px; }
 
+/* --------------------------------------------------------- desktop update */
+.update-cluster { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; }
+.update-version { flex: none; font-variant-numeric: tabular-nums; }
+.update-progress {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid rgba(77, 141, 255, 0.25);
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: 500 11px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.update-stage { color: var(--success-text); font-variant-numeric: tabular-nums; }
+.update-stage .icon { color: var(--success); }
+#updateCheckBtn[data-busy="true"] .icon { animation: spin 1s linear infinite; }
+
+.update-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--success-soft);
+  color: var(--success-text);
+  font-size: 12.5px;
+}
+.update-banner .icon { flex: none; color: var(--success); }
+.update-banner[data-tone="pending"] { background: var(--accent-soft); color: var(--accent-text); }
+.update-banner[data-tone="pending"] .icon { color: var(--accent); }
+.update-banner-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.update-banner .btn { flex: none; height: 26px; }
+
+.update-hint {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.update-hint .icon { flex: none; }
+.update-hint[data-tone="pending"] { background: var(--accent-soft); color: var(--accent-text); }
+.update-hint[data-tone="warning"] { background: var(--warning-soft); color: var(--warning-text); }
+.update-hint[data-tone="danger"] { background: var(--danger-soft); color: var(--danger-text); }
+.update-hint[data-tone="success"] { background: var(--success-soft); color: var(--success-text); }
+
 /* ------------------------------------------------------------- responsive */
 @media (max-width: 1360px) {
   .brand-sub { display: none; }
@@ -1736,6 +1791,7 @@ body.board-open #gridContainer { display: none; }
 @media (max-width: 980px) {
   :root { --sidebar-w: 280px; }
   .endpoint-chip code, .endpoint-chip .chip-tag { display: none; }
+  .update-progress { display: none; }
   .pm-list-col { width: 250px; }
   .form-grid, .routing { grid-template-columns: 1fr; }
   .routing-col + .routing-col { border-left: 0; border-top: 1px solid var(--line); }

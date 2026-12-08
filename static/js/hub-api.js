@@ -20,6 +20,11 @@ async function request(method, url, body, { timeoutMs } = {}) {
     err.status = res.status;
     // The payload rides along: a 409's `capacity` block has to reach whoever explains the refusal.
     err.data = data ?? null;
+    // Desktop-update throttling answers 429 with Retry-After; the caller has to say how long.
+    const retryAfterHeader = res.headers?.get?.('Retry-After');
+    const retryAfter = retryAfterHeader === null || retryAfterHeader === undefined || retryAfterHeader === ''
+      ? Number.NaN : Number(retryAfterHeader);
+    if (Number.isFinite(retryAfter) && retryAfter >= 0) err.retryAfter = retryAfter;
     throw err;
   }
   return data ?? {};
@@ -147,4 +152,14 @@ export const hubApi = {
   // pane's reconnect path instead of stalling the pane forever.
   terminalTicket: (id) => request('GET', `/api/sessions/${enc(id)}/terminal-ticket`, undefined, { timeoutMs: 5000 }),
   mcpEndpointUrl: () => `${location.origin}/mcp`,
+
+  // Desktop update bridge (desktop_update_bridge.py): read the cached status, then queue one
+  // console request. The console never restarts anything itself — `prompt` only asks the desktop
+  // shell to show its own native confirmation dialog for that exact staged (stage_id, version).
+  fetchDesktopUpdateStatus: () => request('GET', '/api/hub/desktop-update', undefined, { timeoutMs: 5000 }),
+  requestDesktopUpdateCheck: () =>
+    request('POST', '/api/hub/desktop-update/request', { action: 'check' }, { timeoutMs: 5000 }),
+  requestDesktopUpdatePrompt: (stageId, version) =>
+    request('POST', '/api/hub/desktop-update/request',
+      { action: 'prompt', stage_id: stageId, version }, { timeoutMs: 5000 }),
 };
