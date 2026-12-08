@@ -63,6 +63,26 @@ fn wait_dead(core: &Core, id: &str, within: Duration) -> Option<conpty_session::
     None
 }
 
+/// The session's raw tail once it carries `needle`: the client's `wait_for`, used as the "the child is
+/// past ConPTY's start-up" signal. A cold console on Windows Server takes seconds, so a case that waits
+/// for output with a fixed short deadline measures the host's speed rather than the behaviour it pins.
+///
+/// `raw_tail` consumes no drain record, so a death published while this waits is still in a later drain.
+fn wait_for_output(core: &Core, id: &str, needle: &str, within: Duration) -> String {
+    let end = Instant::now() + within;
+    let mut tail = String::new();
+    while Instant::now() < end {
+        tail = core
+            .raw_tail(id, 64 * 1024, Duration::from_millis(50))
+            .unwrap_or_default();
+        if tail.contains(needle) {
+            return tail;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("session {id}: {needle:?} never reached the raw buffer within {within:?}; tail was {tail:?}")
+}
+
 /// B1: a child that exits on its own is reported, its last output is in the buffer first, and the id can
 /// be spawned again — releasing the replaced session's console instead of leaking an HPCON, a conhost and
 /// a thread. On `0a4111a` the reader blocked in `ReadFile` forever, so no record ever arrived.
@@ -70,9 +90,15 @@ fn wait_dead(core: &Core, id: &str, within: Duration) -> Option<conpty_session::
 fn natural_exit_is_reported_with_its_code_and_output() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     core.spawn(request("natural", &["cmd.exe", "/c", "echo natural-exit", "&", "exit", "7"]))
         .expect("spawn");
 
+    // The command's own output is what says the child got past ConPTY's start-up, so wait for that first:
+    // a fixed 1 s from `spawn` measured the console's cold start on Windows Server instead of the exit
+    // this case is about (`test_terminal_core_client.py` waits for the output the same way). `raw_tail`
+    // consumes no drain record, so the death of this same run is still in a drain afterwards.
+    wait_for_output(&core, "natural", "natural-exit", Duration::from_secs(15));
     let record = wait_dead(&core, "natural", Duration::from_secs(1))
         .expect("no dead record within 1 s of a child that exited on its own");
     assert_eq!(record.exit_code, Some(7), "record: {record:?}");
@@ -103,7 +129,9 @@ fn natural_exit_is_reported_with_its_code_and_output() {
     core.spawn(request("natural", &["cmd.exe"]))
         .expect("respawn of a naturally exited id");
     let self_pid = std::process::id();
-    let end = Instant::now() + Duration::from_secs(3);
+    // `ClosePseudoConsole` makes conhost exit asynchronously, and a cold Windows Server can take seconds
+    // over two consoles; 3 s measured the host's scheduler rather than the console release this pins.
+    let end = Instant::now() + Duration::from_secs(10);
     while count_processes_named_by_parent(self_pid, "conhost.exe") > 1 && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -122,6 +150,7 @@ fn natural_exit_is_reported_with_its_code_and_output() {
 fn failed_spawns_leak_no_handles_and_no_conhost() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     // Warm up once so first-use lazily loaded modules are not counted as a leak.
     let _ = core.spawn(SpawnRequest {
         cwd: Some("Z:\\hub-terminal-core-no-such-dir".to_string()),
@@ -174,6 +203,7 @@ fn failed_spawns_leak_no_handles_and_no_conhost() {
 fn kill_still_terminates_a_tree_that_was_marked_dead() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     let reply = core.spawn(request("dead-then-kill", &["cmd.exe"])).expect("spawn");
     let pid = reply.pid;
     assert!(job_tree_alive(pid), "cmd.exe {pid} did not start");
@@ -203,6 +233,7 @@ fn kill_still_terminates_a_tree_that_was_marked_dead() {
 fn kill_all_over_ten_sessions_returns_within_its_budget() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     let mut pids = Vec::new();
     for index in 0..10 {
         let reply = core
@@ -229,14 +260,38 @@ fn kill_all_over_ten_sessions_returns_within_its_budget() {
 fn a_full_write_queue_times_out_with_nothing_queued() {
     let _serial = serialized();
     let core = core();
-    // `ping` never reads stdin: the input pipe backs up as soon as the console's buffer is full.
-    core.spawn(request("full-queue", &["cmd.exe", "/c", "ping", "-n", "60", "127.0.0.1"]))
-        .expect("spawn");
-    let payload = vec![b'x'; 64 * 1024];
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    // `ping` never reads stdin, but the input pipe only backs up once the console's own input buffer is
+    // full, and ConPTY can move a small write into that buffer by itself. So the child announces that it
+    // is past start-up and only then starts the `ping` that leaves stdin unread
+    // (`test_terminal_core_client.py::test_gil_is_released_while_write_blocks` waits for the same
+    // announcement). `cmd.exe /c` receives this one quoted argument, and cmd strips its quotes because
+    // the string holds `&`/`>`, so the child runs both commands.
+    core.spawn(request(
+        "full-queue",
+        &[
+            "cmd.exe",
+            "/d",
+            "/c",
+            "echo writer-ready & ping -n 60 127.0.0.1 >nul",
+        ],
+    ))
+    .expect("spawn");
+    wait_for_output(&core, "full-queue", "writer-ready", Duration::from_secs(15));
+
+    // A 4 MiB write is accepted whole while the 1 MiB queue is empty (SF2) and keeps it over the cap for
+    // as long as `WriteFile` blocks on the pipe, so the next one cannot fit and must time out. If ConPTY
+    // finishes a write before its deadline, keep feeding it — the queue only has to stay full for one
+    // whole deadline, never for every call.
+    let payload = vec![b'x'; 4 * 1024 * 1024];
     let mut refused = None;
-    for _ in 0..128 {
-        match core.write("full-queue", &payload, Duration::from_millis(100)) {
-            Ok(_) => {}
+    for _ in 0..16 {
+        match core.write("full-queue", &payload, Duration::from_millis(250)) {
+            Ok(queued) => assert_eq!(
+                queued,
+                payload.len(),
+                "a write is queued whole or not at all"
+            ),
             Err(error) => {
                 refused = Some(error);
                 break;
@@ -248,7 +303,7 @@ fn a_full_write_queue_times_out_with_nothing_queued() {
             assert!(message.contains("nothing queued"), "{message}")
         }
         Some(other) => panic!("expected a deadline error, got {other:?}"),
-        None => panic!("the write queue never filled"),
+        None => panic!("the write queue never stayed full for a whole deadline"),
     }
     // Nothing was queued by the refused call, so the same bytes can be retried without duplication.
     assert!(
@@ -288,6 +343,7 @@ fn shutdown_does_not_wait_for_a_notify_in_flight() {
         },
     )
     .expect("core");
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     core.spawn(request("notify", &["cmd.exe", "/c", "echo tick & ping -n 5 127.0.0.1"]))
         .expect("spawn");
     started_rx
@@ -336,6 +392,7 @@ fn assert_death_keeps_every_byte(core: &Core, id: &str) -> conpty_session::Drain
 fn kill_during_a_natural_exit_keeps_every_byte() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     // A delayed close helper holds the "closing" window open, so `kill` really races the teardown.
     #[cfg(feature = "test-hooks")]
     conpty_session::test_hooks::set_close_delay(Duration::from_millis(400));
@@ -366,6 +423,7 @@ fn kill_during_a_natural_exit_keeps_every_byte() {
 fn an_exit_right_after_a_burst_keeps_every_byte() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     #[cfg(feature = "test-hooks")]
     conpty_session::test_hooks::set_close_delay(Duration::from_millis(400));
     let reply = core
@@ -401,6 +459,7 @@ fn an_exit_right_after_a_burst_keeps_every_byte() {
 fn an_oversize_write_is_accepted_on_an_idle_session() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     // `ping` never reads stdin, so the input pipe backs up and the chunk stays queued.
     core.spawn(request("paste", &["cmd.exe", "/c", "ping", "-n", "60", "127.0.0.1"]))
         .expect("spawn");
@@ -431,6 +490,7 @@ fn an_oversize_write_is_accepted_on_an_idle_session() {
 fn kill_all_with_a_held_console_slot_still_returns_and_publishes() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     let mut ids = Vec::new();
     for index in 0..3 {
         let id = format!("held-kill-all-{index}");
@@ -478,6 +538,7 @@ fn kill_all_with_a_held_console_slot_still_returns_and_publishes() {
 fn a_held_console_slot_does_not_stop_the_death_record() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     core.spawn(request("held-exit", &["cmd.exe"])).expect("spawn");
     conpty_session::test_hooks::hold_resize();
     let resizing = std::sync::Arc::clone(&core);
@@ -505,6 +566,7 @@ fn a_held_console_slot_does_not_stop_the_death_record() {
 fn a_late_exit_code_reaches_the_next_drain() {
     let _serial = serialized();
     let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     core.spawn(request("late-code", &["cmd.exe"])).expect("spawn");
     // The shape of a reader panic: crashed and dead, no code, process still alive.
     session_of(&core, "late-code").mark_crashed_for_test("reader thread panicked");
@@ -635,6 +697,11 @@ impl Drop for KillChild {
 /// open handles) are process-wide, so one leaked console makes the *next* case fail. `kill_all` is what
 /// terminates the clients (the job's kill-on-close only follows the last job handle, which the session's
 /// own threads hold), and `shutdown` stops the ticker; the core is then dropped with the guard.
+///
+/// Every case holds one, declared right after `core()` and therefore dropped before `_serial` releases
+/// the process-wide lock. Both calls are idempotent (`Core::shutdown` says so, and a second `kill_all`
+/// over dead sessions only answers their cached codes), so a case that cleaned up explicitly — including
+/// the ones that measure `shutdown` or `kill_all` themselves — pays nothing for the guard.
 struct ShutdownOnDrop(std::sync::Arc<Core>);
 
 impl Drop for ShutdownOnDrop {
