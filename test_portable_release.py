@@ -269,7 +269,9 @@ class PortableReleaseTests(unittest.TestCase):
         }
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(info).encode()))
         release.probe_build(exe, "1.0.0", digest(PAYLOAD), runner=runner)
-        runner.assert_called_once_with([str(exe), "--print-build-info"], capture_output=True, timeout=30, check=True)
+        # probe_build runs the resolved absolute path, so compare against str(exe.resolve()):
+        # tempfile may live under an 8.3 short path (e.g. C:\Users\RUNNER~1\...) that expands.
+        runner.assert_called_once_with([str(exe.resolve()), "--print-build-info"], capture_output=True, timeout=30, check=True)
         for key, value in (
             ("portable", False), ("version", "1.0.0+different"), ("exe_sha256", "0" * 64),
             ("update_plan_versions", [1, 2.0]), ("update_boot_protocol", True),

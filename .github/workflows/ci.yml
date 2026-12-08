@@ -257,17 +257,28 @@ jobs:
         shell: pwsh
         env:
           HUB_DATA_DIR: ${{ runner.temp }}\hub-data
+          # Keep tempfiles off GitHub's default C:\Users\RUNNER~1\AppData\Local\Temp: the
+          # RUNNER~1 8.3 short name breaks Path.resolve() round-trips, and paths under
+          # AppData are rejected by the spawn_extra_roots allowlist.
+          TEMP: ${{ runner.temp }}\tmp
+          TMP: ${{ runner.temp }}\tmp
         run: |
           $ErrorActionPreference = "Stop"
           if (-not (Test-Path -LiteralPath $env:HUB_DATA_DIR)) {
             New-Item -ItemType Directory -Path $env:HUB_DATA_DIR -Force | Out-Null
           }
+          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
           python -m unittest discover -s . -t . -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run the standalone desktop API smoke test
         shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}\tmp
+          TMP: ${{ runner.temp }}\tmp
         run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
           python test_hub_desktop_api.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
