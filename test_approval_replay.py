@@ -1,4 +1,4 @@
-﻿"""The read-only approval replay: it never writes, and it says where the two gates disagree."""
+"""The read-only approval replay: it never writes, and it says where the two gates disagree."""
 import csv
 import json
 import os

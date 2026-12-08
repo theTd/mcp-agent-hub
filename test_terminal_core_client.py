@@ -108,9 +108,9 @@ class CoreClientTests(unittest.TestCase):
         self.fail(f"{needle!r} never reached raw_tail; tail was {tail[-400:]!r}")
 
     def drain_until(self, predicate, timeout=5.0):
-        end = time.time() + timeout
+        end = time.monotonic() + timeout
         seen = []
-        while time.time() < end:
+        while time.monotonic() < end:
             for record in self.core.drain():
                 seen.append(record)
                 if predicate(record):
@@ -161,30 +161,37 @@ class CoreClientTests(unittest.TestCase):
 
     def test_natural_exit_is_reported_without_kill(self):
         """B1: a child that exits by itself is reported, with its code, without `kill`."""
-        self.spawn(["cmd.exe", "/c", "echo natural-exit & exit 7"])
-        # The 1 s bound belongs to the death report, not to the spawn: on a loaded machine `cmd.exe`
-        # can take a while to start and to print, and that delay is not the reaper's. Wait for the
-        # first sign of life generously, then hold the report itself to a second.
-        self.drain_until(
-            lambda record: record["session_id"] == self.session
-            and (record["bytes_total"] > 0 or not record["alive"]),
-            timeout=10.0,
-        )
-        started = time.monotonic()
+        self.spawn(["cmd.exe", "/d", "/c", "echo natural-exit & exit 7"])
+        # Wait for the command's own output so ConPTY's startup bytes don't start the exit timer.
+        # If the first record already carries the death, keep it: drain clears the dirty flag.
         dead = self.drain_until(
-            lambda record: record["session_id"] == self.session and not record["alive"],
-            timeout=1.0,
+            lambda record: record["session_id"] == self.session
+            and (not record["alive"] or (
+                record["bytes_total"] > 0
+                and "natural-exit" in self.core.raw_tail(self.session, 4096)
+            )),
+            timeout=15.0,
         )
-        self.assertLess(time.monotonic() - started, 1.0, "the death record took more than 1 s after output")
+        if dead["alive"]:
+            started = time.monotonic()
+            dead = self.drain_until(
+                lambda record: record["session_id"] == self.session and not record["alive"],
+                timeout=1.0,
+            )
+            self.assertLess(time.monotonic() - started, 1.0, "the death record took more than 1 s after output")
         self.assertEqual(dead["exit_code"], 7, dead)
         self.assertFalse(dead["crashed"], dead)
         self.assertGreater(dead["bytes_total"], 0, dead)
         # The reader published after its last bytes, so the output is already in the buffer.
         self.assertIn("natural-exit", self.core.raw_tail(self.session, 4096))
         # A naturally exited id is spawnable again, and the old session is released.
-        again = self.spawn(["cmd.exe", "/c", "exit", "0"])
+        again = self.spawn(["cmd.exe", "/d", "/c", "exit", "0"])
         self.assertGreater(again["pid"], 0)
-        dead = self.drain_until(lambda record: not record["alive"], timeout=1.0)
+        # This command prints no readiness marker. Allow for both startup and ConPTY teardown.
+        dead = self.drain_until(
+            lambda record: record["session_id"] == self.session and not record["alive"],
+            timeout=3.0,
+        )
         self.assertEqual(dead["exit_code"], 0, dead)
 
     def test_kill_during_a_burst_keeps_every_byte(self):
@@ -228,52 +235,45 @@ class CoreClientTests(unittest.TestCase):
             self.core.kill("no-such-session", 100)
 
     def test_gil_is_released_while_write_blocks(self):
-        # `ping` never reads stdin, so the console input pipe backs up and the writer queue fills.
-        self.spawn(["cmd.exe", "/c", "ping -n 60 127.0.0.1"])
-        time.sleep(0.5)
-        payload = "x" * 64 * 1024
-        blocked = False
-        for _ in range(96):
-            try:
-                self.core.write(self.session, payload, 100)
-            except TimeoutError:
-                blocked = True
-                break
-        self.assertTrue(blocked, "the writer queue never filled")
-
-        ticks = [0]
+        self.spawn([
+            sys.executable, "-u", "-c",
+            "import time; print('writer-ready'); time.sleep(60)",
+        ])
+        self.wait_for("writer-ready", timeout=15.0)
+        # ConPTY can move small writes from the pipe into its own input buffer even if the child
+        # never reads stdin. An oversized write keeps the 1 MiB queue full until WriteFile finishes.
+        payload = "x" * (4 * 1024 * 1024)
+        self.assertEqual(self.core.write(self.session, payload), len(payload))
+        ticks = []
         stop = threading.Event()
 
-        def spin():
-            while not stop.is_set():
-                ticks[0] += 1
+        def sample():
+            while not stop.wait(0.01):
+                ticks.append(time.perf_counter())
 
-        thread = threading.Thread(target=spin, daemon=True)
+        thread = threading.Thread(target=sample, daemon=True)
         thread.start()
         try:
-            time.sleep(0.05)
-            before = ticks[0]
-            # The console drains at most one chunk between attempts, so a retry loop is what makes this
-            # deterministic: the first call that has to wait for the deadline is the one measured.
-            caught = None
-            window = time.perf_counter() + 5.0
-            while time.perf_counter() < window:
+            # If ConPTY finishes a write before its deadline, keep feeding it until one times out.
+            for _ in range(16):
                 started = time.perf_counter()
                 try:
-                    self.core.write(self.session, payload, 150)
+                    self.assertEqual(self.core.write(self.session, payload, 250), len(payload))
                 except TimeoutError as error:
-                    caught = (error, time.perf_counter() - started)
+                    finished = time.perf_counter()
+                    self.assertIn("nothing queued", str(error))
                     break
-            after = ticks[0]
+            else:
+                self.fail("the writer queue never stayed full for a whole deadline")
         finally:
             stop.set()
             thread.join(2)
-        self.assertIsNotNone(caught, "the writer queue never stayed full for a whole deadline")
-        error, elapsed = caught
-        # §5.2 (SF4): a full queue at the deadline is a TimeoutError with nothing queued, not a silent 0.
-        self.assertIn("nothing queued", str(error))
-        self.assertGreaterEqual(elapsed, 0.10, "the call was expected to wait for its deadline")
-        self.assertGreater(after, before, "another Python thread made no progress: the GIL was held")
+        self.assertGreaterEqual(finished - started, 0.20, "the call was expected to wait for its deadline")
+        # Ignore time near the call boundaries, where a regular GIL handoff could run the sampler.
+        self.assertTrue(
+            any(started + 0.025 < tick < finished - 0.025 for tick in ticks),
+            "another Python thread made no progress during the blocked write",
+        )
         # An empty write is not a timeout.
         self.assertEqual(self.core.write(self.session, ""), 0)
 
@@ -410,25 +410,26 @@ class CoreClientTests(unittest.TestCase):
         self.core.kill(self.session, 2000)
 
     def test_spawn_flags_bound_the_ring_and_the_history(self):
+        rows, history_rows, raw_cap = 24, 10, 64
         self.core.spawn(
             self.session,
-            ["cmd.exe"],
+            ["cmd.exe", "/d", "/c", "for /L %i in (1,1,50) do @echo history-row-%i"],
             cols=80,
-            rows=24,
-            flags={"raw_cap_bytes": 64, "raw_slack_bytes": 0, "history_rows": 10},
+            rows=rows,
+            flags={"raw_cap_bytes": raw_cap, "raw_slack_bytes": 0, "history_rows": history_rows},
         )
-        self.wait_for(">", timeout=15.0)
-        line = "echo " + "0123456789" * 20 + "\r\n"
-        self.core.write(self.session, line)
-        deadline = time.time() + 10.0
+        # A ConPTY title update can evict the prompt from the tiny raw ring. The command starts on
+        # its own, and the death record arrives after the reader has filed its output.
+        dead = self.drain_until(lambda record: not record["alive"], timeout=15.0)
+        self.assertEqual(dead["exit_code"], 0, dead)
         raw = self.core.raw(self.session)
-        while time.time() < deadline and "较早的输出已截断" not in raw["text"]:
-            time.sleep(0.02)
-            raw = self.core.raw(self.session)
         self.assertIn("较早的输出已截断", raw["text"])
         # A trimmed ring may exceed its cap by less than the banner line (`HISTORY_BANNER_LINE_MAX_BYTES`).
-        self.assertLessEqual(raw["bytes"], 64 + 128, raw["bytes"])
-        self.assertLessEqual(len(self.core.scrollback(self.session, 250)["text"].splitlines()), 250)
+        self.assertLessEqual(raw["bytes"], raw_cap + 128, raw["bytes"])
+        lines = self.core.scrollback(self.session, 0)["text"].splitlines()
+        self.assertIn("history-row-25", lines)
+        self.assertIn("history-row-50", lines)
+        self.assertLessEqual(len(lines), rows + history_rows, lines)
 
 
 class TextSessionTests(unittest.TestCase):

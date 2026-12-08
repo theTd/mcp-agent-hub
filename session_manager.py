@@ -11881,6 +11881,9 @@ class HubSessionManager:
             except Exception:
                 logger.exception("Shutdown could not drain the terminal core before stopping")
                 break
+        # A reconcile drain can queue an exit callback that starts at the first await below.
+        # Let those callbacks through the shutdown guard before they can run.
+        self._pre_shutdown_exits = {sid for sid, task in self._exit_tasks.items() if not task.done()}
         self._shutting_down = True
         try:
             await asyncio.wait_for(self.approval_reviews.close(), timeout=0.3)
@@ -11932,7 +11935,6 @@ class HubSessionManager:
         # finalization (native transcript drain, final row, one lifecycle event). Those tasks run
         # their body instead of being cancelled and meeting a `_shutting_down` early return; only
         # the deaths `kill_all` is about to cause are the shutdown's own.
-        self._pre_shutdown_exits = {sid for sid, task in self._exit_tasks.items() if not task.done()}
         pre = [task for sid, task in self._exit_tasks.items()
                if sid in self._pre_shutdown_exits and not task.done()]
         if pre:

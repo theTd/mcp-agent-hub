@@ -32,7 +32,12 @@ class FakeGitHub:
         self.annotated = False
         self.assets = {}
         self.calls = []
+        self.creates = []
         self.edits = []
+        self.hide_drafts_from_list = False
+        self.create_response = lambda row: row
+        self.asset_views = []
+        self.upload_errors = []
         self.upload_name = lambda name: name
         self.upload_state = "uploaded"
         self.upload_size_offset = 0
@@ -59,14 +64,15 @@ class FakeGitHub:
         def result(body):
             return subprocess.CompletedProcess(args, 0, json.dumps(body).encode(), b"")
 
+        def error(detail):
+            return subprocess.CompletedProcess(args, 1, b"", detail)
+
         if args[1] == "release":
             action, tag = args[2:4]
             self.assert_command(args[4:6] == ["--repo", f"github.com/{REPO}"], args)
-            if action == "create":
-                self.assert_command(tag not in self.releases and "--verify-tag" in args, args)
-                self.add_release(tag, draft=True)
-                return result(None)
             if action == "upload":
+                if self.upload_errors:
+                    return error(self.upload_errors.pop(0))
                 row = self.releases[tag]
                 self.assert_command(row["draft"] and "--clobber" not in args, args)
                 for path in map(Path, args[6:]):
@@ -86,18 +92,33 @@ class FakeGitHub:
             return result({"object": obj})
         if endpoint == f"git/tags/{ANNOTATED}":
             return result({"object": {"type": "commit", "sha": self.remote_commit}})
+        if endpoint == "releases":
+            self.assert_command(args[5:] == ["-X", "POST", "--input", "-"], args)
+            create = json.loads(input)
+            tag = create["tag_name"]
+            self.assert_command(tag not in self.releases, args)
+            self.creates.append(create)
+            row = self.add_release(tag, draft=create["draft"], prerelease=create["prerelease"])
+            return result(self.create_response(row))
         if endpoint == "releases?per_page=100":
             self.assert_command(args[5:] == ["--paginate", "--slurp"], args)
-            rows = list(self.releases.values())
+            rows = [row for row in self.releases.values() if not (self.hide_drafts_from_list and row["draft"])]
             return result([rows[:1], rows[1:]])
         if endpoint == "releases/latest":
             if self.latest is None:
-                return subprocess.CompletedProcess(args, 1, b"", b"gh: Not Found (HTTP 404)")
+                return error(b"gh: Not Found (HTTP 404)")
             return result(self.releases[self.latest])
         if endpoint.endswith("/assets?per_page=100"):
             self.assert_command(args[5:] == ["--paginate", "--slurp"], args)
-            assets = self.assets[int(endpoint.split("/")[1])]
-            return result([[asset for asset, _ in assets.values()]])
+            entries = self.assets[int(endpoint.split("/")[1])]
+            assets = [asset for asset, _ in entries.values()]
+            if self.asset_views:
+                view = self.asset_views.pop(0)
+                if isinstance(view, bytes):
+                    return error(view)
+                if view is not None:
+                    assets = view(assets)
+            return result([assets])
         if endpoint.startswith("releases/assets/"):
             target = int(endpoint.split("/")[-1])
             for entries in self.assets.values():
@@ -131,12 +152,13 @@ class FakeGitHub:
     def mutations(self):
         return [
             args for args in self.calls
-            if args[1] == "release" or any(flag in args for flag in ("DELETE", "PATCH"))
+            if args[1] == "release" or any(flag in args for flag in ("DELETE", "PATCH", "POST"))
         ]
 
 
 class PortableReleaseTests(unittest.TestCase):
     def setUp(self):
+        self.sleep = mock.Mock()
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -172,7 +194,7 @@ class PortableReleaseTests(unittest.TestCase):
         return self.manifest()
 
     def publish(self, gh, tag="v1.0.0"):
-        return release.publish(self.dist, REPO, tag, COMMIT, runner=gh)
+        return release.publish(self.dist, REPO, tag, COMMIT, runner=gh, sleep=self.sleep)
 
     def test_check_tag_cli_exactly_matches_version(self):
         self.set_version("1.0.0")
@@ -311,11 +333,99 @@ class PortableReleaseTests(unittest.TestCase):
         self.package(version)
         gh = FakeGitHub()
         gh.annotated = True
-        self.publish(gh, f"v{version}")
+        release.publish(self.dist, REPO, f"v{version}", COMMIT, runner=gh)
         self.assertEqual(gh.uploads(), [list(release.binary_names(version)), ["latest.json"]])
+        self.assertEqual(gh.creates, [{
+            "tag_name": f"v{version}", "target_commitish": COMMIT, "name": f"v{version}",
+            "draft": True, "prerelease": True, "generate_release_notes": True,
+        }])
         self.assertEqual(gh.edits, [{"draft": False, "prerelease": True, "make_latest": "false"}])
         self.assertFalse(any("releases/latest" in arg for args in gh.calls for arg in args))
         self.assertTrue(any("v1.1.0-rc.1%2Btest" in arg for args in gh.calls for arg in args))
+        tag_checks = [index for index, args in enumerate(gh.calls) if args[4].endswith(f"git/tags/{ANNOTATED}")]
+        create_index = next(index for index, args in enumerate(gh.calls) if "POST" in args)
+        self.assertEqual(len(tag_checks), 2)
+        self.assertLess(tag_checks[0], create_index)
+        self.assertIn("PATCH", gh.calls[tag_checks[1] + 1])
+
+    def test_create_uses_draft_response_when_release_list_lags(self):
+        self.package()
+        gh = FakeGitHub()
+        gh.hide_drafts_from_list = True
+        self.publish(gh)
+        self.assertEqual(sum(args[4].endswith("/releases?per_page=100") for args in gh.calls), 1)
+        self.assertEqual(gh.uploads(), [list(release.binary_names("1.0.0")), ["latest.json"]])
+        self.assertEqual(gh.edits, [{"draft": False, "prerelease": False, "make_latest": "true"}])
+        self.sleep.assert_not_called()
+
+    def test_invalid_draft_response_stops_before_upload(self):
+        self.package()
+        for invalid in ({"id": None}, {"id": True}, {"id": 0}, {"tag_name": "v1.0.1"}, {"draft": False}):
+            with self.subTest(invalid=invalid):
+                gh = FakeGitHub()
+                gh.create_response = lambda row: {**row, **invalid}
+                with self.assertRaisesRegex(ValueError, "invalid draft release"):
+                    self.publish(gh)
+                self.assertEqual(gh.uploads(), [])
+                self.assertEqual(gh.edits, [])
+                self.sleep.assert_not_called()
+
+    def test_retry_upload_when_release_is_not_yet_visible(self):
+        self.package()
+        gh = FakeGitHub()
+        gh.upload_errors = [b"gh: Not Found (HTTP 404)", b"release not found"]
+        self.publish(gh)
+        binaries = list(release.binary_names("1.0.0"))
+        self.assertEqual(gh.uploads(), [binaries, binaries, binaries, ["latest.json"]])
+        self.assertEqual(self.sleep.call_args_list, [mock.call(0.5), mock.call(1)])
+        self.assertFalse(gh.releases["v1.0.0"]["draft"])
+
+    def test_upload_lookup_retries_are_bounded(self):
+        self.package()
+        gh = FakeGitHub()
+        gh.upload_errors = [b"release not found"] * 6
+        with self.assertRaisesRegex(ValueError, "release not found"):
+            self.publish(gh)
+        self.assertEqual(len(gh.uploads()), 5)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(0.5), mock.call(1), mock.call(2), mock.call(4)])
+        self.assertEqual(gh.edits, [])
+
+    def test_upload_rejects_permanent_errors_without_retrying(self):
+        self.package()
+        for detail in (
+            b"HTTP 401: Unauthorized", b"HTTP 403: release not found", b"HTTP 422: Validation Failed",
+            b"HTTP 404: Not Found (https://uploads.github.com/repos/owner/repo/releases/1/assets)",
+        ):
+            with self.subTest(detail=detail):
+                gh = FakeGitHub()
+                gh.upload_errors = [detail]
+                with self.assertRaisesRegex(ValueError, detail.decode().split(":")[0]):
+                    self.publish(gh)
+                self.assertEqual(gh.uploads(), [list(release.binary_names("1.0.0"))])
+                self.assertEqual(gh.edits, [])
+                self.sleep.assert_not_called()
+
+    def test_retry_asset_visibility_without_uploading_again(self):
+        self.package()
+        gh = FakeGitHub()
+        gh.asset_views = [
+            b"gh: Not Found (HTTP 404)", None,
+            lambda assets: assets[:-1],
+            lambda assets: [*assets[:-1], {**assets[-1], "state": "starter", "size": 0}],
+        ]
+        self.publish(gh)
+        self.assertEqual(gh.uploads(), [list(release.binary_names("1.0.0")), ["latest.json"]])
+        self.assertEqual(self.sleep.call_args_list, [mock.call(0.5), mock.call(0.5), mock.call(1)])
+        self.assertFalse(gh.releases["v1.0.0"]["draft"])
+
+    def test_uploaded_hash_mismatch_fails_even_when_another_asset_is_missing(self):
+        self.package()
+        gh = FakeGitHub()
+        gh.asset_views = [None, lambda assets: [{**assets[0], "digest": f"sha256:{'0' * 64}"}, *assets[1:-1]]]
+        with self.assertRaisesRegex(ValueError, "differs in upload state, size or SHA-256"):
+            self.publish(gh)
+        self.sleep.assert_not_called()
+        self.assertEqual(gh.edits, [])
 
     def test_draft_is_verified_after_upload_before_publication(self):
         self.package()
@@ -328,8 +438,13 @@ class PortableReleaseTests(unittest.TestCase):
                     gh.upload_size_offset = 1
                 else:
                     gh.upload_state = "starter"
+                self.sleep.reset_mock()
                 with self.assertRaisesRegex(ValueError, "release asset"):
                     self.publish(gh)
+                if problem == "state":
+                    self.assertEqual(self.sleep.call_count, 4)
+                else:
+                    self.sleep.assert_not_called()
                 self.assertTrue(gh.releases["v1.0.0"]["draft"])
                 self.assertEqual(gh.edits, [])
 
