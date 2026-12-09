@@ -109,7 +109,8 @@ def scenario_no_token(log_dir: Path) -> None:
     try:
         info = wait_ready(PORT_NO_TOKEN, proc)
         check("info.service", info.get("service") == "mcp-agent-hub", repr(info.get("service")))
-        check("info.version", info.get("version") == "1.0.0", repr(info.get("version")))
+        expected_version = (HUB_DIR / "VERSION").read_text(encoding="utf-8").strip()
+        check("info.version", info.get("version") == expected_version, repr(info.get("version")))
         check("info.port", info.get("port") == PORT_NO_TOKEN, repr(info.get("port")))
         check("info.pid is an int", isinstance(info.get("pid"), int), repr(info.get("pid")))
         check("info.repo", Path(str(info.get("repo"))).resolve() == HUB_DIR, repr(info.get("repo")))
