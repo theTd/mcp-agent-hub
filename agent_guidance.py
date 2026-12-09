@@ -6,72 +6,46 @@ HUB_WAIT_CLI = Path(__file__).resolve().parent / "tools" / "hub_wait.py"
 
 CLEANUP_HINT = (
     "After collecting a result, close the session: collect_and_terminate(wait_handle) collects and closes every "
-    "finished session in one call, terminate_subagent one. Completion leaves the session open; close started "
-    "sessions before finishing unless handed off or cancelled. Results remain readable and resumable."
+    "finished session in one call, terminate_subagent one. Completion leaves it open; close started sessions unless "
+    "handed off or cancelled. Results stay readable and resumable."
 )
 
 WAIT_HANDLE_HINT = (
-    "Waiting: spawn, send, resume and respond return at once with wait_url, one URL per session or spawn group "
-    "for all its turns, with no cursor or session parameters; a timeout GET returns state=waiting (states: waiting, "
-    "ask, undelivered, done, failed). "
-    "Default: any host that can run a background command, including a shell that auto-backgrounds after 10 seconds "
-    "(AGY) and notifies you on exit, runs the hub's waiter as ONE background shell command: "
-    f'python "{HUB_WAIT_CLI}" <wait_url> [--max-seconds N] (Python 3.8+) exits 0 with the JSON on ask, undelivered, '
-    "done or failed, 2 after N seconds (default 3000) still waiting (run it again; that cap is a heartbeat), 3 at once "
-    "on a non-retryable HTTP error (a 4xx such as 401 or 404: the handle is unknown or not this caller's, and retrying "
-    "cannot change that; report it instead of retrying), and 3 only after the waiter's own retry budget (default 300 s) "
-    "is spent on 5xx, a cut or refused connection, an unreachable hub or a superseded poll. "
-    "Do not call wait_for_hub instead. "
-    "Answering in the same command: on such a host, when an ask arrives while any task is still unfinished, prefer the "
-    "ONE-command respond-and-wait path so answering and re-arming happen in a single turn: "
-    f'python "{HUB_WAIT_CLI}" --respond-session <session_id> --request-id <request_id> --decision <approve|approve_session|deny> '
-    "(or --option-index N, --answer TEXT, --custom-input TEXT). For free text or several open asks pass "
-    '--respond-file <json_file> ("-" reads stdin) or --respond-json <json>: one object, a list of objects, or '
-    '{"responses": [...]}, at most 50. It submits the response(s) in order, checks every receipt, and then waits on the '
-    "wait_url that receipt confirmed. state=respond_error (exit 3) means a call failed and the waiter was NOT started: "
-    "read responses before acting, and never blindly resend an ambiguous or unconfirmed entry. "
-    "state=responded_multiple_handles (exit 0) means every answer landed across several handles: start one waiter per "
-    "wait_url in wait_urls. "
-    "MCP respond_to_subagent / respond_to_subagents still answer without waiting: use them on a host with no background "
-    "shell (wait_for_hub afterwards), or when you are not continuing to wait. "
-    "Fallback only, for a host with no background shell or async tasks at all: call "
-    "wait_for_hub(wait_handle, timeout_seconds=50), shorter if the MCP call itself is capped, repeating on each "
-    "state=waiting. "
-    "A hub restart is handled for you: HTTP 429/502/503/504, a cut or refused connection and a 200 state=superseded "
-    "are retried inside that budget (500-ish answers carry Retry-After), and a planned restart answers "
-    'state=waiting with "hub_restarting": true; keep waiting through all of them, never respawn or resend the task '
-    "because one appeared. "
-    "undelivered lists every sent message the worker never read (the hub could not submit or confirm it); the worker "
-    "still works: follow each entry's recovery_hint, then GET wait_url again; a done result lists them under "
-    "undelivered_messages. "
-    "Every ask is an open approval or question: answer it at once with respond_to_subagent and its request_id "
-    "(idempotent), or respond_to_subagents for several. An ask answer lists every open request in requests: answer "
-    "every entry. After answering, and while any task is unfinished, wait again; it returns the next ask or the "
-    "result. After a response with response_state=unconfirmed, GET wait_url; never inspect or resend. "
-    "Reviewer escalations: an ask entry can carry escalated_by_reviewer=true with gate_stage, escalation_reason, "
-    "subject_summary and principle_required. When principle_required is true, answer with approval_principle: one "
-    "sentence saying WHAT you vouch for (the scope, the risk you accept, why) - the CLI flag --approval-principle, "
-    "the MCP argument approval_principle, or the HTTP body field. A bare approve is refused with error="
-    "principle_required and no key is pressed; a deny never needs one. The principle becomes standing guidance for "
-    "that session (a deny records a forbid and revokes the permits it contradicts), so later same-family requests "
-    "can clear the gate; read them with GET /api/sessions/{id}/approval-principles, withdraw one with DELETE on that "
-    "path plus its principle_id, and expect an approval_principle_recorded event for each stored answer. "
-    "An answered request never comes back: never make a waiter skip, filter or dedupe asks by request_id (that hides "
-    "the next request); if wait_url repeats one, call get_subagent_status_and_trace and report a hub fault. "
-    "A done result whose outcome is error (also in engine_errors) means the engine stopped on an error, not an "
-    "answer: quota and auth need the user, rate_limit, network and server retry by sending a message, request needs "
-    "a smaller or changed request. "
-    "Wait only on wait_url or wait_for_hub; polling /api/sessions is never waiting. Call "
-    "get_subagent_status_and_trace only when you need to see progress, not to wait. "
+    "Waiting: spawn/send/resume/respond return wait_url at once, one URL per session/group, all turns, no "
+    "cursor/session params; timeout GET = state=waiting (states: waiting/ask/undelivered/done/failed). Default "
+    "with any background shell, even auto-backgrounding after 10 s (AGY): ONE background "
+    f'command python "{HUB_WAIT_CLI}" <wait_url> [--max-seconds N]: 0 = JSON (ask/undelivered/done/failed); 2 = '
+    "still waiting at N s (default 3000, a heartbeat: run it again); 3 = non-retryable 4xx (report, no retry), "
+    "or after the 300 s budget on 5xx, disconnect, unreachable hub, superseded poll. Do not call wait_for_hub "
+    "instead. Ask with tasks unfinished: prefer ONE-command respond-and-wait python "
+    f'"{HUB_WAIT_CLI}" --respond-session <session_id> --request-id <request_id> --decision '
+    "<approve|approve_session|deny> (or --option-index N, --answer TEXT, --custom-input TEXT); free text/several "
+    'asks: --respond-file <json_file> ("-" stdin) / --respond-json <json> (object, list or {"responses":[...]}, '
+    "max 50): submits in order, checks receipts, waits on the confirmed wait_url. respond_error (exit 3) = a call "
+    "failed, no waiter started: read responses; never resend an ambiguous/unconfirmed entry. "
+    "responded_multiple_handles (exit 0) = every answer landed across several handles: one waiter per wait_url in "
+    "wait_urls, no resubmit. MCP respond_to_subagent(s) answer without waiting (fallback host: wait_for_hub "
+    "after; or not continuing). Fallback only, no background shell/async tasks: wait_for_hub(wait_handle, "
+    "timeout_seconds=50), shorter if capped, repeat on state=waiting. Restarts/429/502/503/504/disconnects/"
+    'superseded: retried in-budget (500s: Retry-After); planned restart = state=waiting "hub_restarting": true; '
+    "keep waiting, never respawn/resend. undelivered = messages the worker never read; it still runs: follow "
+    "each recovery_hint, GET wait_url again; done lists them in undelivered_messages. Every ask lists ALL open "
+    "requests in requests: answer all at once (respond_to_subagent+request_id, idempotent; respond_to_subagents "
+    "for several), then re-wait while any task is unfinished. response_state=unconfirmed: GET wait_url; never "
+    "inspect or resend. An answered request never returns: never make a waiter skip, filter or dedupe asks by "
+    "request_id (that hides the next); a repeated answered ask is a hub fault: call get_subagent_status_and_trace "
+    "and report it, never change or filter the waiter. done outcome=error (engine_errors too) = engine stopped: "
+    "quota/auth need the user; rate_limit/network/server retry by message; request: smaller/changed request. "
+    "Wait only on wait_url or wait_for_hub; /api/sessions polling never waits; get_subagent_status_and_trace "
+    "only for progress. "
     + CLEANUP_HINT
 )
 
 # list_active_sessions is intentionally compact for routine orchestration; request the legacy payload only
 # when a diagnostic caller needs it.
 SESSION_LIST_HINT = (
-    "list_active_sessions returns a compact view by default; view=\"full\" gives the legacy payload. Each entry "
-    "names spawned_by (the spawning hub session's id and title, or an outside parent's process); mine=true lists "
-    "only the sessions you spawned."
+    "list_active_sessions: compact by default, view=\"full\" = legacy payload; spawned_by = spawning session "
+    "id+title or outside parent; mine=true = only your spawns."
 )
 
 # Prepended to a spawn's task when the parent passes leaf_worker=true. Advice only: nothing blocks the
@@ -88,63 +62,61 @@ def with_leaf_worker_note(task: str) -> str:
 
 ROUTING_RULES = (
     "Use a short title.",
-    "leaf_worker is required on every spawn: true (the usual choice for a self-contained job) puts a note before "
-    "the task telling it to do the job itself and never spawn subagents; false, only for a worker meant to "
-    "dispatch others, sends the task unchanged. The note is advice, not a block: Codex/Claude also take "
-    'disabled_mcp_servers=["agent-hub"] to remove the tools.',
-    'env={"KEY":"VALUE"} overrides profile env across resume; extra_args=["--flag","value"] '
-    "are literal per-session TUI argv (non-TUI launches reject them).",
-    'Codex/Claude mcp_servers use HTTP {"url","headers"} or stdio {"command","args","env"}; '
-    'Doubao TUI takes the same mcp_servers and strict_mcp_config through the Hub session proxy, but '
-    "refuses disabled_mcp_servers (no inherited source). Session-only: do not mix with native overrides, and "
-    "config does not prove connection/authentication.",
-    "Approvals: leave approval_mode unset, even to be explicit or careful: the default, auto, is the safe choice. Codex and Claude then run their own auto-approval reviewer (Codex --approve-for-me, Claude auto mode) and only what it escalates comes to you; other engines bring you their high-risk actions. "
-    'Set approval_mode="ask" only when you or the user want to approve every high-risk action yourselves, "bypass" (no checks) only when the user asked for it or the task needs it. '
-    "bypass_approvals is the legacy switch (true = bypass, false = the default); never pass both.",
+    "leaf_worker required on every spawn: true (usual, self-contained) prepends \"do the job yourself, never "
+    "spawn subagents\"; false only for a dispatcher, task unchanged. Advice, not a block: Codex/Claude take "
+    'disabled_mcp_servers=["agent-hub"].',
+    'env={"KEY":"VALUE"} overrides profile env across resume; extra_args=["--flag","value"] are literal '
+    "per-session TUI argv (non-TUI launches reject them).",
+    "Codex/Claude mcp_servers: HTTP {url,headers} or stdio {command,args,env}; Doubao TUI takes them + "
+    "strict_mcp_config via the Hub proxy, refuses disabled_mcp_servers. Session-only, no native overrides; "
+    "config proves no connection/auth.",
+    "Approvals: approval_mode unset is the default and safe; ask is not safer. Codex (--approve-for-me) and "
+    "Claude auto mode run a reviewer that presses what it proves and escalates only open items, judged L0-L4: "
+    "L0 hard red lines/refusals, no principle may override; L1 evidence + approve-once option exist; L2 model "
+    "review of a bounded subject; L3 a boundary a parent principle covers, still model-reviewed; L4 a "
+    "deterministic auto press the filesystem proves. Escalations carry "
+    "escalated_by_reviewer=true, gate_stage, escalation_reason, subject_summary, principle_required; other "
+    "engines send their high-risk actions. ask only if you/user approve every high-risk action yourselves; "
+    "bypass (no checks) only if the user asked or the task needs none; bypass_approvals (legacy: true=bypass, "
+    "false=default) never combined with approval_mode (any value). Prefer Allow once to session. "
+    "principle_required=true needs approval_principle: one sentence on scope/risk/why, via --approval-principle "
+    "/ MCP argument / HTTP body; bare approve = error=principle_required, no key; deny needs none. Per-session "
+    "standing guidance (deny = forbid, revokes conflicting permits): later same-family asks can clear the gate. "
+    "GET /api/sessions/{id}/approval-principles, DELETE + principle_id withdraws, approval_principle_recorded "
+    "per answer. No principle: reviewer keeps asking (safe default).",
     WAIT_HANDLE_HINT,
-    "The approval reviewer is on by default where it applies: with approval_mode unset it reads every high-risk "
-    "prompt an engine raises and decides what it can prove (L0 hard red lines and refusals no principle may "
-    "override; L1 whether the evidence and the approve-once option exist at all; L2 the model reviewing a bounded "
-    "subject; L3 a boundary a parent principle already covers, still reviewed by the model; L4 a deterministic "
-    "auto press the filesystem itself proves) and escalates to you only what stays open. An escalation you approve "
-    "needs approval_principle, and that answer is what the next same-family request is judged against; without one "
-    "the reviewer keeps asking you, which is the safe default, not a bug.",
     SESSION_LIST_HINT,
-    "For every engine, create the task's own worktree, scratch, logs and results under cwd before spawning: sandboxes and auto-accept cover only cwd (Codex workspace-write, Claude acceptEdits in ask mode), so work outside it turns into approvals (the engine reviewer's in auto mode, yours in ask mode). "
-    "Only what the task creates belongs there: leave files it did not create (sources, shared or others' data, credentials) in place, and never widen cwd to a parent, home or drive root to cover them. "
-    "When the task must use a folder outside cwd (a shared lock folder, say), pass extra_roots=[absolute folders] (claude, codex, omp, kimi, agy): "
-    "the worker may then read AND write there as in cwd, so list each folder the task needs, never a parent that holds them (it grants everything inside); "
-    "drive roots, home, credential, system and hub-data folders are refused.",
-    "Repeated approvals outside cwd mean a wrong layout: answer the pending one, then move only files the task created under cwd, or respawn from a task folder holding them. "
-    "Never set auto_approval_rules to stop them: rules match only structured-argv approvals inside cwd, which no engine reports yet; to reduce approvals, spawn omp or agy with auto_approve_once_prefixes.",
-    "auto_approve_once_prefixes (omp and agy only): the hub answers approve once, never for the session, when a high-risk command starts with one of these prefixes, each starting with the program's absolute path. "
-    "A command with ; | & > <, a backtick, $(, ( or ) or a control character is never approved automatically. "
-    "At most 20 automatic approvals per session. "
-    "Only the prefix is checked, so name a specific program and subcommand, never a shell or interpreter alone (python.exe, cmd.exe /c, env). "
-    "Each automatic approval leaves an approval_auto_resolved event.",
-    "brief_markdown: for a task description longer than a few lines. The hub writes it to its data folder, starts the task with a one-line pointer to the file, and deletes it when the session closes. Limit: 200 000 characters.",
-    "Concurrency: each engine caps its live turns (one per session with a turn in flight, not per "
-    "process), and a model group on top caps the turns sharing one aggregator prefix. A spawn that "
-    "finds the limit full and the queue enabled returns status queued with its queue ticket (position, "
-    "ahead, the limits in force): wait on the same wait_url as any turn; it starts by itself and the "
-    "handle then waits on that turn. queued is not an error and needs no resend. A refused spawn "
-    "(capacity_full, or queue_full) reports the capacity snapshot; retry after a turn ends. Answering an "
-    "approval or steering an open turn never needs a slot.",
-    "A live measurement brief (numbers read from a running game, device or service under the worker's conditions) must make the worker "
-    "read back every controlled variable it set (setting, mode, build, scene, load) on every recorded row, write those values into the row, "
-    "and mark a row whose readback differs from the intended value invalid, not keep it.",
-    "delivered=true means sent, not accepted. Native records are authoritative; intermediate text is not completion—wait for done.",
+    "Layout: create the task's own worktree, scratch, logs, results under cwd before spawning; cwd-only "
+    "sandbox/auto-accept makes outside work an approval (auto: reviewer; ask: yours). Only task-created files "
+    "belong there: leave files it didn't create (sources, shared/others' data, credentials) in place; never "
+    "widen cwd to a parent, home or drive root. Outside folders: extra_roots=[exact absolute "
+    "folders] (claude/codex/omp/kimi/agy), read/write as cwd; list each folder, never its parent; drive roots, "
+    "home, credential, system, hub-data refused. One outside file stays put: read it on approval, never copy or "
+    "widen.",
+    "Repeated outside-cwd approvals = wrong layout: answer the pending one, move only task-created files under cwd, or respawn from a folder holding them. Never set auto_approval_rules: they match only structured-argv approvals inside cwd, unreported by any engine; cut them by spawning omp or agy with auto_approve_once_prefixes.",
+    "auto_approve_once_prefixes (omp and agy only): approve once, never session, a high-risk command matching "
+    "a listed prefix (absolute path each). Never auto-approved: ; | & > <, backtick, $(, (, ), control chars. "
+    "Max 20/session. Only the prefix counts: name a program+subcommand, never a bare shell or interpreter "
+    "like python.exe, cmd.exe /c, env; logs approval_auto_resolved.",
+    "brief_markdown: for descriptions over a few lines; hub writes a temp file, starts with a one-line pointer, "
+    "deletes it on close. Limit 200 000 chars.",
+    "Concurrency: each engine caps live turns (one in flight/session); a model group caps turns per aggregator "
+    "prefix. Over the limit with queue on: status=queued + ticket (position, ahead, limits); wait on the same "
+    "wait_url, no resend, starts by itself. Refused spawn (capacity_full/queue_full): capacity snapshot, retry "
+    "after a turn ends. Answering/steering needs no slot.",
+    "Live measurements (running game/device/service, worker's conditions): the brief must make the worker read "
+    "back every variable it set per recorded row, write those values into the row, and mark a readback mismatch "
+    "invalid.",
+    "delivered=true = sent, not accepted; native records are authoritative; intermediate text is not "
+    "completion, wait for done.",
 )
 
 SERVER_INSTRUCTIONS = (
-    "Manage interactive subagents in the Hub console. Call list_agent_profiles for enabled "
-    "profiles, models, thinking levels and routing guidance. spawn_subagent starts work, "
-    "send_to_subagent steers it, resume_subagent restores an ended session. "
-    "Never blindly resend a failed/unconfirmed Codex submission: inspect it, then clear an idle "
-    "nonempty draft with send_to_subagent(text='', clear_input=true) before sending new text. "
-    "Keep sent text short: put a follow-up longer than a few lines in a file under the session cwd "
-    "and send a one-line pointer; long text is typed into the terminal slowly and can fail to land. "
-    "Retrieve persisted answers with get_subagent_final_response only when an HTTP result is unavailable.\n"
+    "Manage subagents. list_agent_profiles gives profiles, models, thinking levels, routing guidance; "
+    "spawn_subagent starts, send_to_subagent steers, resume_subagent resumes. Never blindly resend a "
+    "failed/unconfirmed Codex submission: inspect it, then clear an idle nonempty draft with "
+    "send_to_subagent(text='', clear_input=true). Keep sent text short: long follow-ups go in a file under cwd "
+    "with a pointer; long text types slowly. get_subagent_final_response only when an HTTP result is unavailable.\n"
     + "\n".join(f"- {rule}" for rule in ROUTING_RULES)
 )
 
