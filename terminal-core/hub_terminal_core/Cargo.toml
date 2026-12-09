@@ -1,6 +1,6 @@
 [package]
 name = "hub_terminal_core"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "PyO3 binding of the hub's terminal core (thin: Python types in, conpty_session calls out)"
 publish = false

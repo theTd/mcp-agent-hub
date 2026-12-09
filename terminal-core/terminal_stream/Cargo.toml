@@ -1,6 +1,6 @@
 [package]
 name = "terminal_stream"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "VT parsing, screen rendering, the W8/OSC strips and the W9 ring of the hub's terminal core"
 publish = false
