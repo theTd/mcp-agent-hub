@@ -46,7 +46,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "conpty_session"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "hmac",
@@ -148,7 +148,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hub_terminal_core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "conpty_session",
  "pyo3",
@@ -439,7 +439,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "terminal_stream"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "regex",

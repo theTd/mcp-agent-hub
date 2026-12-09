@@ -1,6 +1,6 @@
 [package]
 name = "mcp-agent-hub-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "MCP Agent Hub desktop shell: owns the hub process, tray, waiting-session notifications"
 edition = "2021"
 publish = false
