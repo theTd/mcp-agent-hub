@@ -6,10 +6,23 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fake_terminal_core import FakeTerminal
-from session_manager import AgentSession, HubSessionManager, ScreenRead
+from session_manager import AgentSession, HubSessionManager, ScreenRead, agy_user_request
+from test_session_approvals import APP_MODAL
+from transcript_summarizer import sanitize_tui_screen_text
+
+
+AGY_RULE = "─" * 30
+AGY_COMPOSER = f"{AGY_RULE}\n> \n{AGY_RULE}\n  status"
+AGY_PERMISSION = """Requesting permission for
+git status
+
+Run this command?
+> 1. Yes, allow
+  2. No, deny"""
 
 
 class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -128,7 +141,7 @@ class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_clear_is_guarded_and_confirmed_without_submitting_draft(self):
         result = await self.hub._clear_tui_draft(self.sess)
         self.assertEqual(result["reason"], "input_already_empty")
-        self.screen = "› leftover text\n\n  ? for shortcuts"
+        self.screen = "› 1. Fix it\n\n  ? for shortcuts"
         self.sess._tui_draft_pending = {"reason": "failure"}
         self.sess.status = "running"
         with self.assertRaises(ValueError): await self.hub._clear_tui_draft(self.sess)
@@ -347,6 +360,324 @@ class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["delivery"]["reason"], "input_recovery_required")
         self.assertFalse(result["delivery"]["delivered"])
 
+    async def test_unregistered_codex_app_approval_blocks_before_write(self):
+        self.screen = APP_MODAL
+        result = await self.hub._submit_codex_text(self.sess, "canary", "\r")
+        self.assertEqual(result["reason"], "blocked_by_dialog")
+        self.assertEqual(result["dialog"], "codex_approval_modal")
+        self.assertEqual(result["attempts"], 0)
+        self.assertEqual(self.pty_inputs, [])
+
+    async def test_app_approval_appearing_during_paste_blocks_enter(self):
+        with patch.object(self.hub, "_await_typed_text_settled",
+                          AsyncMock(return_value=(APP_MODAL, True, True, .1))):
+            result = await self.hub._submit_codex_text(self.sess, "canary", "\r")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["attempts"], 0)
+        self.assertEqual(self.pty_inputs, ["\x1b[200~canary\x1b[201~"])
+
+    async def test_trust_modal_suppresses_generic_extra_enter(self):
+        self.sess.engine = "custom"
+        screen = "Trust this folder?\n> 1. Continue\n  2. Back"
+        with patch.object(self.hub, "_await_typed_text_settled",
+                          AsyncMock(return_value=(self.screen, True, True, .1))), \
+             patch.object(self.hub, "_confirm_tui_submit", AsyncMock(return_value=("unknown", "unconfirmed"))):
+            self.screen = screen
+            result = await self.hub._submit_text_to_tui(self.sess, "canary", "\r")
+        self.assertFalse(result["extra_press"])
+        self.assertEqual(result["dialog"], "Trust this folder?")
+        self.assertEqual(self.pty_inputs, ["canary", "\r"])
+
+
+class TuiComposerAndDialogTests(unittest.TestCase):
+    def test_selector_row_is_not_a_codex_composer_even_at_zero_indent(self):
+        for glyph in ("›", ">"):
+            screen = f"› History\n  • Answer\n{glyph} 1. Allow\n  2. Allow for this session"
+            self.assertIsNone(HubSessionManager._tui_input_line(screen, "codex"))
+
+    def test_numbered_draft_is_the_composer_across_glyph_engines(self):
+        for engine, glyph in (("codex", "›"), ("agy", ">"), ("claude", "❯"), ("omp", "❯")):
+            draft = f"{glyph} 1. Fix it"
+            with self.subTest(engine=engine):
+                framed = [AGY_RULE, draft, AGY_RULE] if engine != "codex" else [draft, ""]
+                self.assertEqual(HubSessionManager._tui_composer_span(
+                    [f"{glyph} earlier task", "  • Answer", *framed, "  status"], engine),
+                    ("1. Fix it", 2 if engine == "codex" else 3, 2 if engine == "codex" else 3, 0))
+                if engine != "claude":
+                    self.assertEqual(HubSessionManager._tui_input_line(draft, engine), "1. Fix it")
+
+    def test_selector_footer_and_work_indicator_are_distinct(self):
+        self.assertFalse(HubSessionManager._tui_agent_active(APP_MODAL))
+        self.assertTrue(HubSessionManager._tui_agent_active("Working... (esc to cancel)"))
+        dialog = HubSessionManager._tui_blocking_dialog
+        codex = SimpleNamespace(engine="codex")
+        field = "Field 1/2\nenter to submit"
+        options = "› 1. Continue\n  2. Cancel\nesc to cancel"
+        for screen in (field, options, APP_MODAL):
+            self.assertEqual(dialog(screen, codex), "codex_approval_modal")
+            self.assertEqual(dialog(screen + "\n› Ask Codex to do anything", codex), "")
+            for engine in ("agy", "claude", "omp", "custom"):
+                self.assertNotEqual(dialog(screen, SimpleNamespace(engine=engine)), "codex_approval_modal")
+        for engine in ("agy", "claude", "omp", "custom"):
+            quoted = "The sample footer says enter to submit | esc to cancel"
+            self.assertEqual(dialog(quoted, SimpleNamespace(engine=engine)), "")
+        for screen in ("› 1. Fix the parser\n  Working... (esc to cancel)",
+                       "› 1. Fix the parser\nenter to submit",
+                       "› 1. Fix the parser\n\n  2. Back\nesc to cancel",
+                       "Allow Codex to use java?"):
+            self.assertEqual(dialog(screen, codex), "")
+
+    def test_sanitized_screen_keeps_selected_numbered_option(self):
+        screen = "  › 1. Allow   Run the tool and continue\n  › Ask Codex to do anything\n› hi\n> "
+        self.assertEqual(sanitize_tui_screen_text(screen, engine="codex"),
+                         ["› 1. Allow   Run the tool and continue"])
+
+    def test_agy_wrapped_composer_excludes_background_task_footer(self):
+        # agy-4e9f56cb had five visible text rows, two running tasks and an overflow row.
+        prompt = [AGY_RULE, "> first row", "  second row", "  third row", "  fourth row", "  fifth row"]
+        tasks = ["  ● [03:00:14] first command… running", "  ● [03:00:04] second command… running", "  ↓ 1 more"]
+        for footer in ([AGY_RULE] + tasks, tasks + [AGY_RULE]):
+            # Extra status rows put the start of the prompt above the ten-row scan window.
+            rows = prompt + footer + ["  status", "  hint", "  working"]
+            with self.subTest(footer=footer):
+                self.assertEqual(HubSessionManager._tui_composer_span(rows, "agy"),
+                                 ("first row second row third row fourth row fifth row", 1, 5, 4))
+        scrolled = ["  wrapped row"] * 12 + [AGY_RULE] + tasks + ["  status"]
+        self.assertEqual(HubSessionManager._tui_composer_span(scrolled, "agy"),
+                         (" ".join(["wrapped row"] * 12), 0, 11, 11))
+
+    def test_agy_background_task_exemption_still_rejects_real_history(self):
+        for row in ("  ● Edited 1 file", "  ● Ran git status", "  • Answer", "  ✗ Tool failed", "  ⏺ Tool output"):
+            with self.subTest(row=row):
+                self.assertIsNone(HubSessionManager._tui_input_line(AGY_COMPOSER + "\n" + row, "agy"))
+
+    def test_agy_paste_placeholder_count_and_slack(self):
+        holds = HubSessionManager._tui_paste_placeholder_holds
+        self.assertTrue(holds("agy", "[Pasted text #1 1320 chars]", 1320))
+        self.assertTrue(holds("agy", "[Pasted text #1 1320 chars]", 1336))
+        self.assertFalse(holds("agy", "[Pasted text #1 1320 chars]", 1337))
+        self.assertTrue(holds("agy", "[Pasted text #1 +20 lines]", 1320))
+
+
+class AgyDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    asyncTearDown = CodexDeliveryTests.asyncTearDown
+
+    async def asyncSetUp(self):
+        await CodexDeliveryTests.asyncSetUp(self)
+        self.sess.engine = "agy"
+        self.sess.status = "running"
+        self.sess.turn_open = True
+        self.screen = AGY_COMPOSER
+
+    def append_user(self, text, *, wrapped=True):
+        if wrapped:
+            text = (f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\nThe current local time is: now\n</ADDITIONAL_METADATA>\n"
+                    "<USER_SETTINGS_CHANGE>\nAllow session only\n</USER_SETTINGS_CHANGE>")
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": text}, ensure_ascii=False) + "\n")
+
+    async def test_full_native_proof_unwraps_and_normalizes_agy_user_records(self):
+        expected = "LIVE_STEER_PROBE — test 1–2"
+        self.append_user("LIVE_STEER_PROBE  test 12")
+        probe = self.hub._probe_transcript_for_user_submit
+        self.assertTrue(probe(self.sess, 0, "", "", expected_text=expected))
+        size_before = self.path.stat().st_size
+        for content in ("LIVE_STEER_PROBE WRONG test 12", "LIVE_STEER_PROBE  test 12 next steer", "—"):
+            self.append_user(content)
+        self.assertFalse(probe(self.sess, size_before, "", "", expected_text=expected))
+        self.assertFalse(probe(self.sess, size_before, "", "", expected_text="–"))
+        self.assertFalse(probe(self.sess, 0, "", "", expected_text="The current local time is: now"))
+        self.append_user(expected, wrapped=False)
+        self.assertTrue(probe(self.sess, size_before, "", "", expected_text=expected))
+
+    async def test_agy_submit_pre_write_guards(self):
+        self.sess.pending_interaction = {"request_id": "permission"}
+        result = await self.hub._submit_text_to_tui(self.sess, "steer", "\r")
+        self.assertEqual((result["reason"], result["attempts"]), ("waiting_for_interaction", 0))
+        self.assertFalse(result.get("recovery_required"))
+        self.sess.pending_interaction = None
+        for screen, reason, dialog in ((AGY_PERMISSION, "blocked_by_dialog", "agy_approval_modal"),
+                                       ("Generating...", "composer_unavailable", None)):
+            with self.subTest(reason=reason):
+                self.screen = screen
+                result = await self.hub._submit_text_to_tui(self.sess, "steer", "\r")
+                self.assertEqual((result["reason"], result["attempts"], result.get("dialog")), (reason, 0, dialog))
+                self.assertFalse(result.get("recovery_required"))
+        self.assertEqual(self.pty_inputs, [])
+
+    async def test_queued_agy_message_never_uses_blind_write(self):
+        self.screen = AGY_PERMISSION
+        handle = (await self.hub.wait_inbox.create([self.sess.session_id]))["wait_handle"]
+        reply = await self.hub.deliver_parent_message(self.sess.session_id, "do something")
+        woke = await self.hub.wait_inbox.wait(handle, 2)
+        self.assertEqual(woke["state"], "undelivered")
+        self.assertEqual(woke["messages"][0]["message_id"], reply["submit_id"])
+        self.assertEqual(woke["messages"][0]["reason"], "blocked_by_dialog")
+        self.assertEqual(self.pty_inputs, [])
+
+    async def test_agy_does_not_press_enter_without_composer_echo(self):
+        self.screen += "\n  ● [03:00:14] steer running"
+        with patch("session_manager.TUI_TYPE_SETTLE_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_CAP_SEC", .03), \
+             patch("session_manager.TUI_TYPE_SETTLE_POLL_SEC", .01):
+            result = await self.hub._submit_text_to_tui(self.sess, "steer", "\r")
+        self.assertEqual((result["reason"], result["attempts"]), ("typed_text_not_settled", 0))
+        self.assertFalse(result["echoed"])
+        self.assertFalse(result["echo_settled"])
+        self.assertTrue(result["recovery_required"])
+        self.assertEqual(self.pty_inputs, ["\x1b[200~steer\x1b[201~"])
+
+    async def test_agy_post_paste_dialog_wakes_parent_and_blocks_resend_into_draft(self):
+        self.screen = AGY_COMPOSER.replace("> ", "> Auto mode: Task")
+        ring = self.fake.session(self.sess.session_id).ring
+        handle = (await self.hub.wait_inbox.create([self.sess.session_id]))["wait_handle"]
+        with patch.object(self.hub, "_await_typed_text_settled",
+                          AsyncMock(return_value=(AGY_PERMISSION, True, True, .1))):
+            await self.hub.deliver_parent_message(self.sess.session_id, "steer")
+            woke = await self.hub.wait_inbox.wait(handle, 2)
+        self.assertEqual(woke["state"], "undelivered")
+        self.assertEqual(woke["messages"][0]["reason"], "blocked_by_dialog")
+        self.assertIn("Do not resend", woke["messages"][0]["recovery_hint"])
+        self.assertNotIn("clear_input", woke["messages"][0]["recovery_hint"])
+        self.assertTrue(self.sess.last_injection["recovery_required"])
+        self.assertEqual(self.fake.session(self.sess.session_id).ring, ring)
+        self.screen = AGY_COMPOSER.replace("> ", "> steer")
+        result = await self.hub._submit_text_to_tui(self.sess, "steer", "\r")
+        self.assertEqual((result["reason"], result["attempts"]), ("input_recovery_required", 0))
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["recovery_required"])
+        self.assertEqual(self.pty_inputs, ["\x1b[200~steer\x1b[201~"])
+
+    async def test_agy_unclosed_frame_keeps_wrapped_rows_and_drops_the_task_list(self):
+        # Minor 1 (R2): an unclosed composer frame is a ONE-ROW span, so the rows below it are the
+        # wrapped continuation of the draft -- unless they are the closing rule, the task list (which
+        # can repeat the message in a command description) or the status chrome.
+        tail = "wrapped tail marker"
+        self.screen = "\n".join([
+            "  earlier output",
+            AGY_RULE,
+            "> first row of a long steer",
+            f"  {tail}",
+            "  ● [03:00:14] steer running",
+            "  ↓ 1 more",
+        ])
+        with patch("session_manager.TUI_TYPE_SETTLE_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_POLL_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_CAP_SEC", .2):
+            screen, echoed, settled, _waited = await self.hub._await_typed_text_settled(
+                self.sess, "agy", "steer", tail, typed_len=40)
+        self.assertEqual(screen, self.screen)
+        self.assertTrue(echoed)
+        self.assertTrue(settled)
+        # The same tail inside a task row under the closing rule is not the composer's echo.
+        self.screen = f"{AGY_RULE}\n> \n{AGY_RULE}\n  ● [03:00:14] {tail}"
+        with patch("session_manager.TUI_TYPE_SETTLE_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_POLL_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_CAP_SEC", .2):
+            _screen, echoed, settled, _waited = await self.hub._await_typed_text_settled(
+                self.sess, "agy", "steer", tail, typed_len=40)
+        self.assertFalse(echoed)
+        self.assertFalse(settled)
+        # R3: AGY wraps the draft onto 2-space-indented rows, so a bullet row under the prompt row is
+        # a continuation of the typed text (its end is still shown) -- while column-0 history and an
+        # indented task row stop the echo.
+        self.screen = f"{AGY_RULE}\n> steer the composer and confirm the\n  • final checklist item"
+        with patch("session_manager.TUI_TYPE_SETTLE_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_POLL_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_CAP_SEC", .2):
+            _screen, echoed, settled, _waited = await self.hub._await_typed_text_settled(
+                self.sess, "agy", "steer", "final checklist item", typed_len=40)
+        self.assertTrue(echoed)
+        self.assertTrue(settled)
+        self.assertTrue(HubSessionManager._agy_echo_tail_stop("● Edited 1 file"))
+        self.assertTrue(HubSessionManager._agy_echo_tail_stop("  ● [03:00:14] steer running"))
+
+    async def test_agy_partial_echo_is_not_settled(self):
+        with patch.object(self.hub, "_await_typed_text_settled",
+                          AsyncMock(return_value=(self.screen, True, False, .1))):
+            result = await self.hub._submit_text_to_tui(self.sess, "steer", "\r")
+        self.assertEqual(result["reason"], "typed_text_not_settled")
+        self.assertTrue(result["echoed"])
+        self.assertTrue(result["recovery_required"])
+        self.assertEqual(self.pty_inputs, ["\x1b[200~steer\x1b[201~"])
+
+    def test_agy_request_keeps_literal_closing_tag_and_ignores_extra_metadata(self):
+        content = ("<FIRST_1>ahead</FIRST_1>\r\n<USER_REQUEST>\r\n"
+                   "keep </USER_REQUEST>\nthis line\n</USER_REQUEST>\n"
+                   "<OTHER>after</OTHER>\n<THIRD_3>after again</THIRD_3>")
+        self.assertEqual(agy_user_request(content), "keep </USER_REQUEST>\nthis line")
+        plain = "Review this literal block:\n<USER_REQUEST>\nhello\n</USER_REQUEST>"
+        self.assertEqual(agy_user_request(plain), plain)
+
+    async def test_agy_enters_only_once_and_confirms_wrapped_transcript(self):
+        expected = "LIVE_STEER_PROBE — test 1–2"
+
+        def write(data):
+            self.pty_inputs.append(data)
+            if data == "\r":
+                self.append_user("LIVE_STEER_PROBE  test 12")
+            else:
+                self.screen = f"{AGY_RULE}\n> LIVE_STEER_PROBE  test 12\n{AGY_RULE}\n  status"
+            return True
+
+        with patch.object(self.sess, "write_input", write), patch("session_manager.TUI_TYPE_SETTLE_SEC", .01), \
+             patch("session_manager.TUI_TYPE_SETTLE_POLL_SEC", .01):
+            result = await self.hub._submit_text_to_tui(self.sess, expected, "\r")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reason"], "transcript_user_message")
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{expected}\x1b[201~", "\r"])
+
+    async def test_agy_late_proof_removes_only_the_matched_steer_from_done(self):
+        self.append_user("second steer")  # history predates both submissions
+        handle = (await self.hub.wait_inbox.create([self.sess.session_id]))["wait_handle"]
+        with patch.object(self.hub, "_await_typed_text_settled",
+                          AsyncMock(return_value=(self.screen, True, True, .1))), \
+             patch("session_manager.TUI_SUBMIT_EVIDENCE_SEC", .02):
+            for text in ("first steer — now", "second steer"):
+                reply = await self.hub.deliver_parent_message(self.sess.session_id, text)
+                woke = await self.hub.wait_inbox.wait(handle, 2)
+                self.assertEqual(woke["state"], "undelivered")
+                self.assertEqual(woke["messages"][0]["message_id"], reply["submit_id"])
+                self.assertIn("AGY queues mid-turn messages", woke["messages"][0]["recovery_hint"])
+                self.assertFalse(woke["messages"][0]["confirmed_failure"])
+                self.assertNotIn("_agy_submit_proof", self.sess.last_injection)
+        self.assertEqual(self.pty_inputs.count("\r"), 2)
+        self.append_user("first steer  now")
+        await self.hub.record_worker_event(self.sess.session_id, {"type": "turn_completed", "content": "Done."})
+        done = await self.hub.wait_inbox.wait(handle, 2)
+        self.assertEqual(done["state"], "done")
+        remaining = done["results"][0]["undelivered_messages"]
+        self.assertEqual([m["message_id"] for m in remaining], [reply["submit_id"]])
+
+    async def test_agy_late_attachment_ignores_identical_history_then_checks_appends(self):
+        self.append_user("same steer")
+        self.sess.transcript_path = None
+        handle = (await self.hub.wait_inbox.create([self.sess.session_id]))["wait_handle"]
+        with patch.object(self.hub, "_await_typed_text_settled",
+                          AsyncMock(return_value=(self.screen, True, True, .1))), \
+             patch("session_manager.TUI_SUBMIT_EVIDENCE_SEC", .02):
+            reply = await self.hub.deliver_parent_message(self.sess.session_id, "same steer")
+            self.assertEqual((await self.hub.wait_inbox.wait(handle, 2))["state"], "undelivered")
+        self.sess.transcript_path = self.path
+        remaining = self.hub._undelivered_view(self.sess)
+        self.assertEqual([item["message_id"] for item in remaining], [reply["submit_id"]])
+        self.assertEqual(self.hub._undelivered_view(self.sess), remaining)
+        self.append_user("same steer")
+        self.assertEqual(self.hub._undelivered_view(self.sess), [])
+
+    async def test_recovery_hints_follow_engine_capabilities(self):
+        for engine, words in (("agy", "AGY queues"), ("codex", "Codex holds"), ("omp", "worker's transcript")):
+            with self.subTest(engine=engine):
+                self.sess.engine = engine
+                hint = self.hub._undelivered_recovery_hint(self.sess, {"ok": None, "reason": "unconfirmed"})
+                self.assertIn(words, hint)
+                if engine == "omp":
+                    self.assertNotIn("Codex", hint)
+                    self.assertNotIn("AGY", hint)
+                hint = self.hub._undelivered_recovery_hint(self.sess, {"ok": False, "recovery_required": True})
+                self.assertEqual("clear_input=true" in hint, engine == "codex")
+
 
 class UndeliveredWakeTests(unittest.IsolatedAsyncioTestCase):
     """Owner decision hub-friction-1116 (undelivered-wake): a live message the worker never read wakes
@@ -397,6 +728,26 @@ class UndeliveredWakeTests(unittest.IsolatedAsyncioTestCase):
         done = await self.hub.wait_inbox.wait(self.handle, 1)
         self.assertNotIn("undelivered_messages", done["results"][0])
         self.assertIsNone(self.sess._tui_draft_pending)
+
+    async def test_failed_steer_restores_activity_only_if_it_still_owns_it(self):
+        with patch("session_manager.HubSessionManager", return_value=self.hub):
+            server = importlib.import_module("server")
+        for newer in (None, "Running a tool"):
+            self.sess.current_activity = "Previous progress"
+
+            async def fail(*args):
+                self.assertEqual(self.sess.current_activity, "Steering message from parent: steer")
+                if newer:
+                    self.sess.current_activity = newer
+                return {"ok": False, "reason": "blocked_by_dialog", "attempts": 0}
+
+            with patch.object(server, "hub", self.hub), patch.object(server, "ensure_profiles_loaded", AsyncMock()), \
+                 patch.object(self.hub, "_submit_text_to_tui", side_effect=fail):
+                reply = await server.send_to_subagent(self.sess.session_id, "steer", wait_seconds=0)
+                self.assertEqual(reply["delivery"]["state"], "queued")
+                woke = await self.hub.wait_inbox.wait(self.handle, 2)
+            self.assertEqual(woke["state"], "undelivered")
+            self.assertEqual(self.sess.current_activity, newer or "Previous progress")
 
     async def test_unchecked_writes_and_startup_text_never_wake(self):
         await self.hub._record_tui_injection(self.sess, dict(self.hub._unchecked_live_result(), submit_id="inj-u"))

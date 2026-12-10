@@ -1008,12 +1008,10 @@ async def send_to_subagent(
         if result.get("already_live"):
             if not session.last_task:
                 session.last_task = text
-            session.current_activity = f"Steering message from parent: {text[:80]}"
     else:
         # B9: last_task is the initial task only; a steering message is activity, not history.
         if not session.last_task:
             session.last_task = text
-        session.current_activity = f"Steering message from parent: {text[:80]}"
         delivery = await hub.deliver_parent_message(
             session_id=session_id,
             text=text,
@@ -2510,7 +2508,6 @@ async def api_send_message(session_id: str, req: Request):
         if session is not None and _session_can_receive(session):
             if not session.last_task:
                 session.last_task = text
-            session.current_activity = f"Message from the console: {text[:80]}"
             delivery = await hub.deliver_parent_message(session_id=session_id, text=text, also_write_pty=True,
                                                         press_enter=True, source="console")
             resumed = False

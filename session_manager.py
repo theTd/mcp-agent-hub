@@ -91,6 +91,7 @@ from wait_inbox import WaitInbox, WAKE_EVENT_TYPES, UNDELIVERED_EVENT_TYPE, engi
 from engine_errors import classify_engine_error, engine_error_summary
 from doubao_session_record import (
     DOUBAO_COMPOSER_PLACEHOLDER,
+    DoubaoLogOffsets,
     classify_doubao_option,
     detect_doubao_error,
     detect_doubao_service_link_loss,
@@ -100,6 +101,7 @@ from doubao_session_record import (
     doubao_stop_row_index,
     export_doubao_session,
     extract_doubao_screen_reply,
+    find_doubao_conversation_dir,
     find_doubao_session_by_marker,
     parse_doubao_exit_resume_id,
     parse_doubao_prompt,
@@ -802,6 +804,12 @@ AGY_ERROR_TURN_END_SEC = 60.0
 AGY_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 AGY_MESSAGE_SENDER_RE = re.compile(r"sender=(\S+)")
 AGY_BG_TASK_DONE_RE = re.compile(r"\bfinished with result\b")
+AGY_USER_REQUEST_RE = re.compile(
+    r"\A(?:\s*<(?P<leading>(?!USER_REQUEST>)[A-Z0-9_]+)>.*?</(?P=leading)>)*"
+    r"\s*<USER_REQUEST>\r?\n(?P<request>.*)</USER_REQUEST>"
+    r"(?:\s*<(?P<trailing>[A-Z0-9_]+)>.*?</(?P=trailing)>)*\s*\Z",
+    re.DOTALL,
+)
 # The omp session file is the durable answer to "did the turn end"; the tail watcher only makes
 # it immediate. A finished turn whose last record the watcher never applied is completed from
 # the file's own tail this often, so one unreadable/lost record cannot strand the session.
@@ -870,6 +878,7 @@ TUI_RULE_ROW_RE = re.compile(r"^\s*[─━═]{8,}")
 # K7 (fix 9d): a row under a glyph composer's closing row that starts an answer or a tool line
 # means the "composer" above it is submitted history, not the input row.
 TUI_GLYPH_HISTORY_BELOW_RE = re.compile(r"^\s*[•●✗⏺]")
+TUI_AGY_TASK_ROW_RE = re.compile(r"^\s*(?:●\s+\[\d{2}:\d{2}:\d{2}\]\s+|↓\s+\d+\s+more\s*$)")
 # K7 (fix 9d): codex shows a long typed burst as "[Pasted Content N chars]" instead of the text, so
 # the text's end never appears. That row with N (summed over all such rows) within a few chars of
 # the typed length counts as the typed text being on the composer (live check: 1,027 for the
@@ -1152,8 +1161,7 @@ DOUBAO_SCREEN_POLL_SEC = 0.5
 # A live turn whose `--export` row count may have moved without a busy frame: probe the cloud view
 # at this cadence while the composer is idle, so a fast text turn still has native evidence.
 DOUBAO_EXPORT_PROBE_SEC = 3.0
-# The marker scan only has to catch the first turn's `assignment.md`; after this window the screen
-# banner/`/status` (and the resume ref) are the remaining sources.
+# Keep looking for a delayed conversation or trajectory at the slow cadence for older sessions.
 DOUBAO_DISCOVERY_WINDOW_SEC = 300.0
 # Ink drops key input for 400 ms after it paints a card (`Date.now() + 400` in module 5501); the
 # hub waits this long before the first key so an arrow or Enter is never lost.
@@ -1219,6 +1227,25 @@ def _doubao_bottom_is_busy(screen_text: str) -> bool:
     """
     rows = str(screen_text or "").splitlines()[-12:]
     return any(DOUBAO_TURN_BUSY_RE.search(row) for row in rows)
+
+
+def _doubao_composer_is_idle(input_line: Optional[str]) -> bool:
+    """True when the composer holds nothing a user typed (an empty placeholder).
+
+    Doubao 2.38.4 sometimes writes `(null)` over the placeholder: all of it (`(null)`) and then the
+    placeholder again, or over its first columns (`(null)oubao to do anything`, `(null)bao to do
+    anything`, …). Only a `(null)` remainder that is the placeholder's own tail counts -- any other
+    `(null)…` text is a real draft.
+    """
+    if input_line is None:
+        return False
+    stripped = input_line.strip()
+    if stripped in ("", DOUBAO_COMPOSER_PLACEHOLDER, f"{DOUBAO_COMPOSER_PLACEHOLDER}(null)"):
+        return True
+    if not stripped.startswith("(null)"):
+        return False
+    remainder = stripped[len("(null)"):]
+    return len(remainder) >= 10 and DOUBAO_COMPOSER_PLACEHOLDER.endswith(remainder)
 
 
 _DOUBAO_SHELL_ARG_KEYS = ("command", "cmd", "CommandLine", "script")
@@ -2241,7 +2268,7 @@ def classify_approval_label(label: str) -> str:
     # (`No, and always deny tool '…' (Persist to settings.json)`); those are never sent either.
     if "persist" in low or "settings.json" in low or low.endswith("(p)"):
         return "persist"
-    if low.startswith("no") or low.startswith("reject") or low.startswith("deny") or "cancel" == low:
+    if low.startswith(("no", "reject", "deny")) or re.match(r"cancel(?!\w)", low):
         # agy's `No, and always deny … in this conversation` is a conversation-wide deny rule, not
         # the plain deny the parent asks for: it is kept apart and not offered.
         if "always deny" in low:
@@ -3234,6 +3261,13 @@ def _agy_unheadered_prompt(lines: List[str]) -> Optional[Tuple[int, str]]:
     return start, question
 
 
+def agy_user_request(content: Any) -> str:
+    """Extract the user message from a native AGY USER_INPUT record."""
+    text = str(content or "").strip()
+    wrapped = AGY_USER_REQUEST_RE.fullmatch(text)
+    return wrapped["request"].strip() if wrapped else text
+
+
 def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     """agy's permission prompt (`Run this command?` + numbered Yes/No options, digits act at once).
 
@@ -3379,7 +3413,43 @@ _CODEX_NEEDS_APPROVAL_RE = re.compile(r"^(.+?)\s+needs your approval\.$", re.IGN
 # and its presence is the structural proof that a "<server> needs your approval." line is this
 # modal rather than ordinary assistant prose.
 _CODEX_APPROVAL_FOOTER_RE = re.compile(r"to confirm.*to cancel|to cancel.*to confirm", re.IGNORECASE)
+_CODEX_SELECTOR_FIELD_RE = re.compile(r"^[ \t]*Field \d+/\d+[ \t]*$", re.MULTILINE | re.IGNORECASE)
+# Allow wrapping inside a title, stopping at the next header, selector row, or terminal region.
+_CODEX_SELECTOR_TITLE_PART = (
+    r'[^\r\n"?]+?(?:\n(?![ \t]*(?:$|[>❯›»─━═]|\d+\.|Field\b|Allow\b|enter to submit\b))'
+    r'[^\r\n"?]+?)*?'
+)
+_CODEX_SELECTOR_TITLE_RE = re.compile(
+    rf'^[ \t]*(?:Allow\s+the\s+(?P<server>{_CODEX_SELECTOR_TITLE_PART})'
+    rf'\s+MCP\s+server\s+to\s+run\s+tool\s+"(?P<tool>{_CODEX_SELECTOR_TITLE_PART})"'
+    rf'|Allow\s+Codex\s+to\s+use\s+{_CODEX_SELECTOR_TITLE_PART})\?[ \t]*$',
+    re.MULTILINE | re.IGNORECASE,
+)
+_CODEX_SELECTOR_FOOTER_RE = re.compile(
+    r"^[ \t]*enter to submit(?:[ \t]*\|[^\r\n]*)?[ \t]*$", re.MULTILINE | re.IGNORECASE
+)
+_NUMBERED_SELECTOR_FOOTER_RE = re.compile(
+    r"(?:enter to submit(?:\s*\|.*)?|esc to cancel|press enter to confirm or esc to cancel)",
+    re.IGNORECASE,
+)
+_CODEX_SELECTOR_SERVER_RE = re.compile(
+    r"^[ \t]*Server:[ \t]*(.+?)(?:[ \t]+\(environment [^)]*\))?[ \t]*$", re.IGNORECASE,
+)
 _CODEX_OVERLAY_KINDS = frozenset({"write_stdin", "permissions", "network", "elicitation"})
+
+
+def _numbered_selector_start(lines: List[str], end: int) -> Optional[int]:
+    """The start of a contiguous 1..N block with a selection cursor, ending before `end`."""
+    start = end
+    while start > 0 and _OPTION_LINE_RE.fullmatch(lines[start - 1]):
+        start -= 1
+    if end - start < 2:
+        return None
+    rows = lines[start:end]
+    if (any(_OPTION_LINE_RE.fullmatch(row)[1] != str(n) for n, row in enumerate(rows, 1))
+            or not any(row.lstrip().startswith(("›", "❯", ">", "▶")) for row in rows)):
+        return None
+    return start
 
 
 def _codex_options_after(lines: List[str]) -> List[Dict[str, Any]]:
@@ -3408,24 +3478,44 @@ def parse_codex_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     counts as a complete modal -- numbered approve/deny options plus the overlay's confirm/cancel
     footer -- so an assistant sentence like "This change needs your approval." never registers.
     """
-    text = str(screen or "")
+    text = str(screen or "").replace("\r\n", "\n")
     # MCP approvals use the native selector rather than the command/edit y/n shortcuts.
-    mcp_header = re.search(r'Allow the\s+(.+?)\s+MCP server to run tool\s+"([^"]+)"\?', text, re.DOTALL)
-    if mcp_header:
-        body = text[mcp_header.end():]
-        opts = _numbered_options(body.splitlines())
+    titles = list(_CODEX_SELECTOR_TITLE_RE.finditer(text))
+    if titles:
+        mcp_header = titles[-1]
+        after_title = text[mcp_header.end():]
+        footer = _CODEX_SELECTOR_FOOTER_RE.search(after_title)
+        if (footer is None or after_title[footer.end():].strip()
+                or _CODEX_SELECTOR_FIELD_RE.search(after_title)):
+            return None
+        body = after_title[:footer.start()].splitlines()
+        first_option = _numbered_selector_start(body, len(body))
+        if first_option is None:
+            return None
+        if any(_OPTION_LINE_RE.fullmatch(row) or TUI_INPUT_GLYPH_RE.match(row)
+               for row in body[:first_option]):
+            return None
+        opts = _numbered_options(body[first_option:])
         for option in opts:
-            label = option["label"].strip().lower()
-            option["action"] = "deny" if label.startswith("cancel") else (
-                "approve_once" if label.startswith("allow") else "unknown"
-            )
+            option["action"] = _codex_option_action(option["label"], "")
         # Require a complete modal, not an echoed task or a partially drawn title.
-        if {o["action"] for o in opts} >= {"approve_once", "deny"} and "enter to submit" in body.lower():
-            arguments = re.split(r"(?m)^\s*[›>]?\s*\d+\.\s", body, maxsplit=1)[0].strip()
-            return {"prompt_kind": "mcp", "header": " ".join(mcp_header.group(0).split()),
-                    "server": " ".join(mcp_header.group(1).split()), "tool": mcp_header.group(2),
-                    "arguments": arguments, "options": opts, "session_key": ""}
-        return None
+        if not {"approve_once", "deny"} <= {o["action"] for o in opts}:
+            return None
+        before_title = _CODEX_SELECTOR_FOOTER_RE.split(text[:mcp_header.start()])[-1]
+        fields_before = _CODEX_SELECTOR_FIELD_RE.split(before_title)
+        preamble = fields_before[-1].splitlines() if len(fields_before) > 1 else []
+        server = "".join(row.strip() for row in (mcp_header["server"] or "").splitlines())
+        arguments = []
+        for row in preamble + body[:first_option]:
+            match = _CODEX_SELECTOR_SERVER_RE.fullmatch(row)
+            if match:
+                server = match.group(1)
+            else:
+                arguments.append(row)
+        tool = "".join(row.strip() for row in (mcp_header["tool"] or "").splitlines())
+        return {"prompt_kind": "mcp", "header": " ".join(mcp_header.group(0).split()),
+                "server": " ".join(server.split()), "tool": tool or None,
+                "arguments": "\n".join(arguments).strip(), "options": opts, "session_key": ""}
     lines = text.splitlines()
     kind = ""
     head = -1
@@ -4199,6 +4289,7 @@ class AgentSession:
         # listed in the turn's done result; begin_new_turn clears it. Kept in memory only: the
         # undelivered wake itself is durable in the wait inbox.
         self.undelivered_messages: List[Dict[str, Any]] = []
+        self._agy_late_submit_proofs: Dict[str, Tuple[Optional[Tuple[Path, int]], str]] = {}
         # codex: a continuous "Reconnecting..." status line while the turn is running (see
         # _watch_codex_network_stall): {"detail"}. Shown as progress; never interrupted.
         self._codex_reconnect: Optional[Dict[str, Any]] = None
@@ -7227,6 +7318,14 @@ class HubSessionManager:
         with self._transcript_lock:
             for key, owner in list(self._claimed_transcripts.items()):
                 if owner == session_id:
+                    del self._claimed_transcripts[key]
+
+    def _release_transcript_paths(self, session: AgentSession, paths: List[Path]) -> None:
+        """Release this session's claim on exactly `paths`, leaving its other claims alone."""
+        with self._transcript_lock:
+            for path in paths:
+                key = self._transcript_key(path)
+                if self._claimed_transcripts.get(key) == session.session_id:
                     del self._claimed_transcripts[key]
 
     async def _claim_conversation(self, session: AgentSession, candidates: List[Path], levels_up: int = 0) -> Optional[Path]:
@@ -15056,16 +15155,21 @@ class HubSessionManager:
                     delivered = True
                 elif meta.get("codex_prompt") == "mcp":
                     parsed = parse_codex_approval_prompt(sess.read_screen(max_lines=max(38, sess.rows)).text)
-                    if not parsed or self._codex_mcp_identity(parsed) != tuple(meta.get("prompt_identity") or ()):
+                    choices = list(meta.get("option_actions") or [])
+                    if (not parsed or parsed["prompt_kind"] != "mcp"
+                            or self._codex_mcp_identity(parsed) != tuple(meta.get("prompt_identity") or ())
+                            or [o["action"] for o in parsed["options"]] != choices):
                         raise ValueError("Codex MCP 审批弹窗已变化或关闭；未发送按键")
                     wanted = "deny" if approval_action in ("deny", "deny_feedback") else "approve_once"
-                    choices = list(meta.get("option_actions") or [])
+                    if approval_action == "approve_session":
+                        if "approve_session" in choices:
+                            wanted = "approve_session"
+                        else:
+                            notes.append("当前 MCP 弹窗没有会话放行选项，本次仅批准一次")
                     if wanted not in choices:
                         raise ValueError("当前 Codex MCP 弹窗没有对应选项；未发送按键")
                     idx = choices.index(wanted)
                     chosen_idx_1based, chosen_label = idx + 1, options[idx]
-                    if approval_action == "approve_session":
-                        notes.append("当前 MCP 弹窗没有会话放行选项，本次仅批准一次")
                     approval_action = wanted
                     meta["response_state"] = "sent"
                     inter["metadata"] = meta
@@ -15358,6 +15462,7 @@ class HubSessionManager:
         session.last_turn_outcome = None
         session.last_turn_error = None
         session.undelivered_messages = []
+        session._agy_late_submit_proofs.clear()
         session._pending_engine_error = None
         session._omp_error_busy_at = None
         session._codex_reconnect = None
@@ -15403,6 +15508,7 @@ class HubSessionManager:
         session.last_turn_outcome = ""
         session.last_turn_error = None
         session.undelivered_messages = []
+        session._agy_late_submit_proofs.clear()
         session._pending_engine_error = None
         session._omp_error_busy_at = None
         session._codex_reconnect = None
@@ -15452,6 +15558,7 @@ class HubSessionManager:
         text: str,
         turn_before: Optional[Dict[str, Any]],
         pending_note: Optional[str] = None,
+        steering_activity: str = "",
     ) -> Dict[str, Any]:
         """K6 (fix 9c): a live message with Enter to a TUI session; {pty_written, injection, queued}.
 
@@ -15484,6 +15591,8 @@ class HubSessionManager:
                 claim.release()
                 return {"pty_written": False, "injection": "none", "queued": False}
             sess.last_injection = self._unchecked_live_result()
+            if steering_activity:
+                sess.current_activity = steering_activity
             loop.call_later(TUI_UNCHECKED_ENTER_DELAY_SEC, self._press_unchecked_enter, sess, claim)
             return {"pty_written": True, "injection": "live_write", "queued": False}
         submit_key = str((getattr(sess, "profile_snapshot", None) or {}).get("submit_key") or "\r")
@@ -15493,7 +15602,7 @@ class HubSessionManager:
         sess.last_injection = self._live_submitting_record(submit_id)
         self._schedule(
             self._submit_queued_live_text(
-                sess, text, submit_key, claim, turn_before, submit_id, pending_note
+                sess, text, submit_key, claim, turn_before, submit_id, pending_note, steering_activity
             )
         )
         return {"pty_written": False, "injection": "pending", "queued": True,
@@ -15533,6 +15642,7 @@ class HubSessionManager:
         turn_before: Optional[Dict[str, Any]],
         submit_id: str = "",
         pending_note: Optional[str] = None,
+        steering_activity: str = "",
     ) -> None:
         """K6 (fix 9c): type one live message once its turn in the writer queue comes, and record it.
 
@@ -15543,8 +15653,14 @@ class HubSessionManager:
         left "running" with no turn behind it.
         """
         result: Dict[str, Any]
+        activity_before = None
         try:
             await claim.wait_turn()
+            if steering_activity:
+                # Capture at the start of this writer's turn, after any previous writer has
+                # settled and after any progress made while this message was queued.
+                activity_before = sess.current_activity
+                sess.current_activity = steering_activity
             # The writer ahead (the startup text, an earlier message) recorded its own outcome
             # meanwhile; this message is the one being submitted now.
             submit_id = submit_id or f"inj-{uuid.uuid4().hex[:8]}"
@@ -15557,7 +15673,7 @@ class HubSessionManager:
                     pass
             if not sess.is_process_alive():
                 result = {"ok": False, "reason": "process_gone", "attempts": 0, "label": "失败"}
-            elif sess.engine == "codex" or self._live_submit_checked(sess):
+            elif sess.engine in ("codex", "agy") or self._live_submit_checked(sess):
                 result = await self._submit_text_to_tui(sess, text, submit_key)
                 retypes = 0
                 while result.pop("retype", False) and sess.is_process_alive():
@@ -15572,7 +15688,7 @@ class HubSessionManager:
                     )
             elif sess.write_input(
                 f"\x1b[200~{str(text).replace(chr(13), ' ').replace(chr(10), ' ').strip()}\x1b[201~"
-                if str(getattr(sess, "engine", "") or "").strip().lower() in ("claude", "agy")
+                if str(getattr(sess, "engine", "") or "").strip().lower() == "claude"
                 else text
             ):
                 clean = str(text).replace("\r", " ").replace("\n", " ").strip()
@@ -15628,6 +15744,9 @@ class HubSessionManager:
             result["at"] = round(time.time(), 3)
             if submit_id:
                 result["submit_id"] = submit_id
+            if (result.get("ok") is False and steering_activity
+                    and sess.current_activity == steering_activity):
+                sess.current_activity = activity_before
             if result.get("ok") is not True and result.get("recovery_required") and turn_before is not None:
                 self._restore_turn_after_failed_message(sess, turn_before)
             elif result.get("ok") is False and turn_before is not None:
@@ -15864,6 +15983,10 @@ class HubSessionManager:
 
         pty_written = False
         # K6 (fix 9c): a live message handed to the background submit (typed and proved there).
+        steering_activity = (
+            f"Message from the console: {text[:80]}" if source == "console" else
+            f"Steering message from parent: {text[:80]}"
+        )
         live_queued = False
         live_injection: Optional[str] = None
         live_submit_id: Optional[str] = None
@@ -15875,7 +15998,8 @@ class HubSessionManager:
                     # K6 (fix 9c): a live message with Enter goes through the same checked submit as
                     # the startup text when the composer can be located, one writer at a time.
                     live = await self._deliver_live_text_to_tui(
-                        sess, pty_text.rstrip("\r\n"), turn_before, pending_note=pending_note
+                        sess, pty_text.rstrip("\r\n"), turn_before, pending_note=pending_note,
+                        steering_activity=steering_activity,
                     )
                     pty_written = live["pty_written"]
                     live_injection = live["injection"]
@@ -15900,6 +16024,7 @@ class HubSessionManager:
                     else:
                         pty_written = sess.write_input(clean_txt)
                     if pty_written and clean_txt:
+                        sess.current_activity = steering_activity
                         live_submit_id = f"inj-{uuid.uuid4().hex[:8]}"
                         # W11: a live steering write is the last injection too, so the tool result no
                         # longer shows last_injection:null after a send_to_subagent. K6 (fix 9c): a
@@ -17721,7 +17846,7 @@ class HubSessionManager:
                                 bg_tasks.discard(task_id)
                         continue
                     if obj.get("type") == "USER_INPUT":
-                        user_txt = str(obj.get("content") or "").strip()
+                        user_txt = agy_user_request(obj.get("content"))
                         if user_txt:
                             await self.note_native_user_prompt(session, user_txt)
                         session._inflight_transcript_tool = None
@@ -18626,37 +18751,30 @@ class HubSessionManager:
         return fresh
 
     async def _watch_doubao_session(self, session: AgentSession, root: Optional[Path] = None):
-        """Follows one Doubao CLI conversation: `assignment.md` marker, trajectory, screen turn ends.
+        """Follow one Doubao CLI conversation and detect turn completion.
 
         `root` points the watcher at a synthetic `doubao_cli` layout for tests; production uses
         `%LOCALAPPDATA%\\doubao_cli`. The conversation id is learnt from the marker the hub's task
-        carries, so two sessions starting together never bind each other's conversation. A turn's
+        carries or from a native log event for the CLI's process. A turn's
         answer comes from `trajectory.jsonl` when that file was appended, else from `--export`
         (a pure-text turn may leave no local row), else from the screen's `◆` block.
         """
         data_root = Path(root) if root is not None else doubao_data_root()
         conversation_id = ""
+        screen_bound = False
         transcript_paths: List[Path] = []
         offsets: Dict[str, int] = {}
+        native_log_offsets: DoubaoLogOffsets = {}
 
         if session.resume_attach and session.conversation_ref:
             conversation_id = str(session.conversation_ref.get("session_id") or "").strip()
             ref_path = str(session.conversation_ref.get("transcript_path") or "")
             if ref_path and os.path.isfile(ref_path):
                 path = Path(ref_path)
-                transcript_paths = [path]
-                offsets[self._transcript_key(path)] = int(session.attach_offset or 0)
-                await self._claim_transcript(session, path)
-                session.conversation_ref = {
-                    **dict(session.conversation_ref),
-                    "session_id": conversation_id or path.parents[3].name,
-                    "cwd": session.cwd,
-                    "transcript_path": str(path),
-                }
-                await self.persist_session(session)
-                conversation_id = str(
-                    session.conversation_ref.get("session_id") or conversation_id
-                ).strip()
+                if await self._claim_transcript(session, path):
+                    transcript_paths = [path]
+                    offsets[self._transcript_key(path)] = int(session.attach_offset or 0)
+                    conversation_id = str(session.conversation_ref.get("session_id") or conversation_id).strip()
 
         if (
             session.resume_attach
@@ -18702,55 +18820,92 @@ class HubSessionManager:
                 seen_turn_id = session.turn_id
                 turn_text = None
                 turn_evidence = False
-            if (now - scan_start < DOUBAO_DISCOVERY_WINDOW_SEC) and (
-                now - last_discovery >= self._transcript_scan_interval(now - scan_start)
-            ):
+            elapsed = now - scan_start
+            interval = (self._transcript_scan_interval(elapsed) if elapsed < DOUBAO_DISCOVERY_WINDOW_SEC
+                        else TRANSCRIPT_SCAN_SLOW_INTERVAL_SEC)
+            if now - last_discovery >= interval:
                 last_discovery = now
-                if not conversation_id or not transcript_paths:
+                candidates: List[Path] = []
+                newly_bound = False
+                if not conversation_id or screen_bound:
+                    # A screen-derived id is only a guess, so the marker and the native-log PID entry
+                    # keep being consulted. Either names the conversation itself and corrects the
+                    # guess (Minor 2), even after the guess has attached its own trajectory.
                     found = await asyncio.to_thread(
                         find_doubao_session_by_marker,
                         session.session_id,
                         created_at=self._session_spawn_anchor(session),
                         data_root=data_root,
+                        pid=session.pid,
+                        native_log_offsets=native_log_offsets,
+                        trajectory_claimed=lambda path: self._transcript_claimed_by_other(path, session),
                     )
-                    if not found:
+                    if found:
+                        screen_bound = False
+                    elif not conversation_id:
                         scr_id = session.read_screen(max_lines=40).text
                         screen_id = parse_doubao_exit_resume_id(scr_id) or parse_doubao_status_session_id(scr_id)
                         if screen_id:
+                            screen_bound = True
                             found = (screen_id, [])
                     if found:
-                        conversation_id, found_paths = found
-                        transcript_paths = [Path(p) for p in found_paths]
+                        found_id = str(found[0])
+                        found_paths = [Path(p) for p in (found[1] or [])]
+                        if conversation_id and found_id != conversation_id:
+                            # Another conversation: the guess's claims, read offsets and trajectory
+                            # list all describe it, so they are released before adopting this one.
+                            self._release_transcript_paths(session, transcript_paths)
+                            transcript_paths = []
+                            offsets = {}
+                            session.transcript_path = None
+                            # The guess's turn evidence and call bookkeeping all describe the stale
+                            # conversation too; carrying them over would publish its assistant text
+                            # as this conversation's answer, or complete this turn from its calls.
+                            turn_text = None
+                            turn_evidence = False
+                            session._inflight_transcript_tool = None
+                            session._doubao_completed_calls = set()
+                            session._doubao_open_calls.clear()
+                            if isinstance(session.conversation_ref, dict):
+                                session.conversation_ref.pop("trajectory_paths", None)
+                                session.conversation_ref.pop("transcript_path", None)
+                            candidates = found_paths
+                        else:
+                            # The same conversation: the files already followed keep their offsets,
+                            # so only a path this lookup found untracked is added (never read again
+                            # from 0, never appended twice).
+                            candidates = [
+                                path for path in found_paths
+                                if self._transcript_key(path) not in offsets
+                            ]
+                        conversation_id = found_id
+                        newly_bound = True
                         # Merge, never replace: `export_rows`/`cwd` recorded earlier must survive.
                         ref = dict(session.conversation_ref) if isinstance(session.conversation_ref, dict) else {}
                         ref["session_id"] = conversation_id
                         ref.setdefault("cwd", session.cwd)
                         session.conversation_ref = ref
-                        for path in transcript_paths:
-                            offsets.setdefault(self._transcript_key(path), 0)
-                        if transcript_paths:
-                            await self._claim_transcript(session, transcript_paths[0])
-                            session.conversation_ref["transcript_path"] = str(transcript_paths[0])
-                            session.transcript_path = transcript_paths[0]
-                        await self.persist_session(session)
                 # A sub-agent may open its own `agents/<id>/system/trajectory.jsonl` mid-turn. The
                 # conversation directory is known by then, so a file that appeared since the last
                 # scan is added and read from its own start; the files already followed keep their
                 # offsets and are never read again from 0.
-                directory = self._doubao_conversation_dir(transcript_paths)
-                if directory is not None:
-                    for path in await asyncio.to_thread(
-                        self._doubao_untracked_trajectories, directory, set(offsets)
-                    ):
+                if conversation_id and not candidates:
+                    directory = self._doubao_conversation_dir(transcript_paths) or await asyncio.to_thread(
+                        find_doubao_conversation_dir, conversation_id, data_root=data_root,
+                    )
+                    if directory is not None:
+                        candidates = await asyncio.to_thread(self._doubao_untracked_trajectories, directory, set(offsets))
+                for path in candidates:
+                    if await self._claim_transcript(session, path):
                         transcript_paths.append(path)
                         offsets[self._transcript_key(path)] = 0
-                        await self._claim_transcript(session, path)
-                        if isinstance(session.conversation_ref, dict):
-                            known = list(session.conversation_ref.get("trajectory_paths") or [])
-                            if str(path) not in known:
-                                known.append(str(path))
+                        known = list(session.conversation_ref.get("trajectory_paths") or [])
+                        if str(path) not in known:
+                            known.append(str(path))
                             session.conversation_ref["trajectory_paths"] = known
-                        await self.persist_session(session)
+                            await self.persist_session(session)
+                if newly_bound and not transcript_paths:
+                    await self.persist_session(session)
 
             try:
                 for path in list(transcript_paths):
@@ -18872,9 +19027,7 @@ class HubSessionManager:
                 # not hold the turn open.
                 busy = _doubao_bottom_is_busy(screen_text)
                 input_line = self._tui_input_line(screen_text, "doubao")
-                composer_idle = input_line is not None and input_line.strip() in (
-                    "", DOUBAO_COMPOSER_PLACEHOLDER
-                )
+                composer_idle = _doubao_composer_is_idle(input_line)
                 clean_rows = sanitize_tui_screen_text(screen_text, max_lines=20, engine="doubao")
                 screen_reply = extract_doubao_screen_reply(clean_rows)
                 if getattr(session, "_startup_inject_pending", False):
@@ -19094,7 +19247,7 @@ class HubSessionManager:
             return None
         frame = TUI_GLYPH_COMPOSER_FRAMES.get(eng)
         if frame is not None:
-            return cls._tui_wrapped_glyph_composer(lines, window, frame)
+            return cls._tui_wrapped_glyph_composer(lines, window, frame, eng)
         for i in range(len(lines) - 1, window - 1, -1):
             match = TUI_INPUT_GLYPH_RE.match(lines[i])
             if match:
@@ -19103,7 +19256,7 @@ class HubSessionManager:
 
     @classmethod
     def _tui_wrapped_glyph_composer(
-        cls, lines: List[str], window: int, frame: Dict[str, str]
+        cls, lines: List[str], window: int, frame: Dict[str, str], engine: str
     ) -> Optional[tuple]:
         """K7 (fix 9d): a glyph composer (omp/agy/codex) with the rows its text wrapped onto.
 
@@ -19117,7 +19270,21 @@ class HubSessionManager:
         no closed frame is found); one above them only with its whole frame ("top" row right above
         it as well) and the closing row inside the bottom rows, the K2 rule for kimi's box.
         """
+        def task_row(row: str) -> bool:
+            return engine == "agy" and bool(TUI_AGY_TASK_ROW_RE.match(row))
+
+        def history_row(row: str) -> bool:
+            return bool(TUI_GLYPH_HISTORY_BELOW_RE.match(row)) and not task_row(row)
+
+        end = len(lines)
+        while end and not lines[end - 1].strip():
+            end -= 1
+        has_footer = end > 0 and bool(_NUMBERED_SELECTOR_FOOTER_RE.fullmatch(lines[end - 1].strip()))
+        option_end = end - int(has_footer)
+        selector_start = _numbered_selector_start(lines, option_end)
         for i in range(len(lines) - 1, -1, -1):
+            if selector_start is not None and i < selector_start:
+                return None
             match = TUI_INPUT_GLYPH_RE.match(lines[i])
             if match is None or len(lines[i]) - len(lines[i].lstrip()) >= 2:
                 continue
@@ -19130,7 +19297,7 @@ class HubSessionManager:
                     and (j - i) <= 40
                     and bool(lines[j].strip())
                     and not TUI_RULE_ROW_RE.match(lines[j])
-                    and not TUI_GLYPH_HISTORY_BELOW_RE.match(lines[j])
+                    and not history_row(lines[j])
                 ):
                     j += 1
             else:
@@ -19139,11 +19306,20 @@ class HubSessionManager:
             closed = (
                 j < len(lines)
                 and cls._tui_frame_row_is(lines[j], frame.get("bottom") or "")
-                and not any(TUI_GLYPH_HISTORY_BELOW_RE.match(ln) for ln in lines[j + 1:])
+                and not any(history_row(ln) for ln in lines[j + 1:])
             )
+            if _OPTION_LINE_RE.fullmatch(lines[i]) and not (
+                opened and closed and frame.get("top") == "rule"
+            ) and (
+                (selector_start is not None and selector_start <= i < option_end)
+                or (has_footer and i == option_end - 1)
+            ):
+                return None  # The selection cursor owns this row. Earlier glyphs are history.
+            # AGY can draw its task list on either side of the lower rule.
+            text_end = next((k for k in range(i + 1, j) if task_row(lines[k])), j)
             if closed and (not frame.get("require_frame") or opened) and (i >= window or (opened and j >= window)):
-                parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:j]]
-                return " ".join(p for p in parts if p), i, j - 1, j - 1 - i
+                parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:text_end]]
+                return " ".join(p for p in parts if p), i, text_end - 1, text_end - 1 - i
             # C3: when a tall wrapped message (e.g. agy 29-row paste with `> ↑ 58 more lines`) has a
             # valid top rule (`opened`) and fills all remaining rows to the bottom of the screen
             # (`j == len(lines)`), its closing bottom rule has scrolled below the last visible row.
@@ -19152,12 +19328,22 @@ class HubSessionManager:
                 and opened
                 and frame.get("bottom") == "rule"
                 and j == len(lines)
-                and (j - 1 - i) >= 3
+                and (text_end - 1 - i) >= 3
                 and j >= window
             ):
-                parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:j]]
-                return " ".join(p for p in parts if p), i, j - 1, j - 1 - i
-            if i >= window and not frame.get("require_frame"):
+                parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:text_end]]
+                return " ".join(p for p in parts if p), i, text_end - 1, text_end - 1 - i
+            if i >= window and not frame.get("require_frame") and (
+                engine != "agy" or not (
+                    # A drawn closing rule puts real history below it, whatever the indent; an
+                    # unclosed frame's 2-space rows are the composer's wrapped text, not history.
+                    (j < len(lines) and cls._tui_frame_row_is(lines[j], frame.get("bottom") or ""))
+                    or any(
+                        history_row(row) and (len(row) - len(row.lstrip())) < 2
+                        for row in lines[i + 1:]
+                    )
+                )
+            ):
                 return match.group(1).rstrip(), i, i, 0
             break
 
@@ -19168,17 +19354,19 @@ class HubSessionManager:
             for j in range(len(lines) - 1, max(window - 1, 9), -1):
                 if not cls._tui_frame_row_is(lines[j], "rule"):
                     continue
-                if any(TUI_GLYPH_HISTORY_BELOW_RE.match(ln) for ln in lines[j + 1:]):
+                if any(history_row(ln) for ln in lines[j + 1:]):
                     break
                 all_wrapped = all(
                     bool(lines[k].strip())
                     and not TUI_RULE_ROW_RE.match(lines[k])
-                    and not TUI_GLYPH_HISTORY_BELOW_RE.match(lines[k])
+                    and not history_row(lines[k])
                     for k in range(j)
                 )
                 if all_wrapped:
-                    parts = [ln.strip() for ln in lines[:j] if ln.strip()]
-                    return " ".join(parts), 0, j - 1, j - 1
+                    text_end = next((k for k in range(j) if task_row(lines[k])), j)
+                    if text_end:
+                        parts = [ln.strip() for ln in lines[:text_end]]
+                        return " ".join(parts), 0, text_end - 1, text_end - 1
                 break
         return None
 
@@ -19357,7 +19545,7 @@ class HubSessionManager:
     @staticmethod
     def _tui_agent_active(screen_text: str) -> bool:
         """W3/K2: the screen shows the agent working or answering, which confirms a submit."""
-        return bool(TUI_AGENT_ACTIVE_RE.search(str(screen_text or "")))
+        return bool(TUI_AGENT_ACTIVE_RE.search(_CODEX_SELECTOR_FOOTER_RE.sub("", str(screen_text or ""))))
 
     @classmethod
     def _tui_status_row_shows_work(cls, screen_text: str, engine: str = "") -> bool:
@@ -19397,7 +19585,7 @@ class HubSessionManager:
 
     @classmethod
     def _tui_blocking_dialog(cls, screen_text: str, session: Any = None) -> str:
-        """D3: the known trust/update dialog on screen ("" when there is none).
+        """D3: the dialog that owns the screen ("" when there is none).
 
         A dialog the hub already registered as a structured interaction counts as known too: an
         Enter there would answer that dialog for the agent instead of submitting the task.
@@ -19411,6 +19599,23 @@ class HubSessionManager:
         if TUI_TRUST_FOLDER_RE.search(text):
             # The question wrapped; no literal phrase above can match it.
             return "Trust this folder?"
+        engine = getattr(session, "engine", "")
+        if engine == "agy" and parse_agy_approval_prompt(text):
+            return "agy_approval_modal"
+        if engine == "codex":
+            lines = text.rstrip().splitlines()
+            if not lines or not _NUMBERED_SELECTOR_FOOTER_RE.fullmatch(lines[-1].strip()):
+                return ""
+            if _numbered_selector_start(lines, len(lines) - 1) is not None:
+                return "codex_approval_modal"
+            if _CODEX_SELECTOR_FOOTER_RE.fullmatch(lines[-1]):
+                for row in reversed(lines[:-1]):
+                    if _CODEX_SELECTOR_FIELD_RE.fullmatch(row):
+                        return "codex_approval_modal"
+                    if (_NUMBERED_SELECTOR_FOOTER_RE.fullmatch(row.strip())
+                            or TUI_RULE_ROW_RE.match(row)
+                            or (TUI_INPUT_GLYPH_RE.match(row) and not _OPTION_LINE_RE.fullmatch(row))):
+                        break
         return ""
 
     @staticmethod
@@ -19569,7 +19774,7 @@ class HubSessionManager:
                 candidates.append(str(obj.get("content")).strip())
             # 2) AGY: type == "USER_INPUT"
             elif otype == "USER_INPUT" and obj.get("content"):
-                candidates.append(str(obj.get("content")).strip())
+                candidates.append(agy_user_request(obj["content"]))
             # 3) OMP: type == "message" and message.role == "user"
             elif otype == "message":
                 msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
@@ -19607,8 +19812,15 @@ class HubSessionManager:
                     candidates.append(" ".join(txts).strip())
 
             for txt in candidates:
-                matches = (txt.replace("\r\n", "\n").strip() == expected_text.replace("\r\n", "\n").strip()
-                           if expected_text is not None else self._composer_holds(txt, probe, tail))
+                if expected_text is None:
+                    matches = self._composer_holds(txt, probe, tail)
+                else:
+                    matches = txt.replace("\r\n", "\n").strip() == expected_text.replace("\r\n", "\n").strip()
+                    if not matches and otype == "USER_INPUT":
+                        # AGY can drop ambiguous-width punctuation on paste. Compare the whole
+                        # message after the same normalization used for the screen echo.
+                        key = screen_echo_key(txt)
+                        matches = bool(key) and key == screen_echo_key(expected_text)
                 if txt and matches:
                     if hasattr(session, "note_transcript_user_message"):
                         session.note_transcript_user_message(txt)
@@ -19777,6 +19989,16 @@ class HubSessionManager:
                 "attempts": draft["attempts"], "label": "未确认", "recovery_required": True,
                 "diagnostic_path": self._capture_submit_diagnostic(session, reason), **extra}
 
+    @staticmethod
+    def _agy_transcript_floor(session: AgentSession) -> Optional[Tuple[Path, int]]:
+        if session.transcript_path:
+            path = Path(session.transcript_path)
+            try:
+                return path, path.stat().st_size
+            except OSError:
+                pass
+        return None
+
     def _tui_transcript_proof(
         self,
         session: Any,
@@ -19788,6 +20010,15 @@ class HubSessionManager:
     ) -> str:
         """K3 (fix 9): the transcript's proof of this submit ("" when it shows none yet)."""
         if rules.get("transcript") == "exact_user_message":
+            if "agy_transcript_floor" in marks:
+                floor = marks["agy_transcript_floor"]
+                if floor is None:
+                    # The file was unknown at paste time. Only trust appends after it is observed.
+                    marks["agy_transcript_floor"] = self._agy_transcript_floor(session)
+                    return ""
+                path, size_before = floor
+                if path != session.transcript_path:
+                    return ""
             expected = marks.get("expected_text")
             return "transcript_user_message" if expected is not None and self._probe_transcript_for_user_submit(
                 session, size_before, probe, tail, expected_text=expected) else ""
@@ -19908,6 +20139,34 @@ class HubSessionManager:
             return "unsubmitted", "still_in_input_line"
         return "unknown", "unconfirmed"
 
+    @staticmethod
+    def _agy_echo_tail_stop(row: str) -> bool:
+        """True when an AGY row below the composer's span ends the rows its echo may be read from.
+
+        A closed frame puts its closing rule right below `span[2]`, so the first row is a stop and
+        the task list below it stays out, exactly as before. An unclosed frame's span is only its
+        prompt row, so the rows below are the wrapped continuation rows of the typed text and are
+        read until the composer's own drawing ends: a rule, a task-list row (which can repeat the
+        message in a command description), a history row, a blank row or the status chrome.
+        """
+        raw = str(row or "")
+        stripped = raw.strip()
+        lowered = stripped.lower()
+        # A glyph row stops the echo only when it is NOT a wrapped composer continuation: AGY wraps
+        # the typed text onto 2-space-indented rows (`  • final checklist item`) in an unclosed frame,
+        # while its real history/tool bullets (`● Ran ...`, `● Edited ...`, `• ...`) sit at column 0.
+        continuation_row = (len(raw) - len(raw.lstrip())) >= 2
+        return (
+            not stripped
+            or bool(TUI_RULE_ROW_RE.match(stripped))
+            # AGY task rows are themselves indented two spaces (`  ● [03:00:14] ...`), so they stop
+            # at any indent -- they are chrome below the composer, never part of the typed text.
+            or bool(TUI_AGY_TASK_ROW_RE.match(stripped))
+            or (bool(TUI_GLYPH_HISTORY_BELOW_RE.match(stripped)) and not continuation_row)
+            or lowered.startswith("? for shortcuts")
+            or lowered.startswith("esc to cancel")
+        )
+
     @classmethod
     def _tui_typed_tail_shown(cls, lines: List[str], span: Optional[tuple], tail: str) -> bool:
         """K5 (fix 9b): the END of the typed text is drawn on the composer or the rows it wrapped onto.
@@ -19956,7 +20215,14 @@ class HubSessionManager:
             lines = [ln.rstrip() for ln in str(screen or "").splitlines()]
             span = self._tui_composer_span(lines, engine)
             line = span[0] if span is not None else None
-            shown = self._tui_typed_tail_shown(lines, span, tail) or self._tui_paste_placeholder_holds(
+            # AGY's task list can repeat the message in a command description outside the composer.
+            echo_lines = lines
+            if engine == "agy" and span is not None:
+                cut = span[2] + 1
+                while cut < len(lines) and not self._agy_echo_tail_stop(lines[cut]):
+                    cut += 1
+                echo_lines = lines[:cut]
+            shown = self._tui_typed_tail_shown(echo_lines, span, tail) or self._tui_paste_placeholder_holds(
                 engine, line, typed_len
             )
             if engine == "codex" and expected_text is not None:
@@ -20012,7 +20278,8 @@ class HubSessionManager:
         still taking in a long typed burst becomes a newline in its box. The result carries
         echo_settled / echo_wait_sec, and `echoed` is that settled look.
         """
-        if str(session.engine or "").lower() == "codex":
+        engine = str(session.engine or "").strip().lower()
+        if engine == "codex":
             return await self._submit_codex_text(session, text, submit_key)
         clean = str(text).replace("\r", " ").replace("\n", " ").strip()
         if not clean:
@@ -20021,19 +20288,35 @@ class HubSessionManager:
         # this id while the caller waited must never receive this dead object's keystrokes.
         if not self._tui_startup_session_current(session):
             return self._tui_submit_superseded_result()
+        if engine == "agy":
+            if session.pending_interaction:
+                return {"ok": False, "reason": "waiting_for_interaction", "recovery_required": False,
+                        "attempts": 0, "label": "失败"}
+            screen = session.read_screen(max_lines=40).text
+            if dialog := self._tui_blocking_dialog(screen, session):
+                return {"ok": False, "reason": "blocked_by_dialog", "dialog": dialog,
+                        "attempts": 0, "recovery_required": False, "label": "失败"}
+            line = self._tui_input_line(screen, engine)
+            if line is None:
+                return {"ok": False, "reason": "composer_unavailable", "recovery_required": False,
+                        "attempts": 0, "label": "失败"}
+            if line.strip() and not line.lstrip().startswith("Auto mode:"):
+                return {"ok": False, "reason": "input_recovery_required", "recovery_required": True,
+                        "attempts": 0, "label": "失败"}
         size_before = 0
-        if session.transcript_path:
+        agy_floor = self._agy_transcript_floor(session) if engine == "agy" else None
+        if engine != "agy" and session.transcript_path:
             try:
                 size_before = Path(session.transcript_path).stat().st_size
             except OSError:
                 size_before = 0
-        engine = session.engine
         payload_to_write = (
             f"\x1b[200~{clean}\x1b[201~"
-            if str(engine or "").strip().lower() in ("claude", "agy")
+            if engine in ("claude", "agy")
             else clean
         )
-        session.write_input(payload_to_write)
+        if not session.write_input(payload_to_write) and engine == "agy":
+            return {"ok": False, "reason": "write_failed", "attempts": 0, "label": "失败"}
         probe = clean[:30].strip()
         tail = clean[-30:].strip()
         # K5 (fix 9b): the first Enter waits for the typed text to settle on the composer.
@@ -20048,6 +20331,13 @@ class HubSessionManager:
         # K5: how long the first Enter waited, and whether the echo settled or the cap ran out.
         extra["echo_settled"] = settled
         extra["echo_wait_sec"] = round(waited, 2)
+        if engine == "agy":
+            if dialog := self._tui_blocking_dialog(screen, session):
+                return {"ok": False, "reason": "blocked_by_dialog", "dialog": dialog,
+                        "attempts": 0, "echoed": echoed, "recovery_required": True, "label": "失败", **extra}
+            if not settled:
+                return {"ok": False, "reason": "typed_text_not_settled", "attempts": 0,
+                        "echoed": echoed, "recovery_required": True, "label": "失败", **extra}
         # K2/K5: echoed is the settled look right before the first Enter, and it is what the result
         # reports. The later presses may additionally be judged by (a) once the text has really been
         # seen sitting on the composer -- that is what turns "the box looked empty while kimi was
@@ -20057,6 +20347,8 @@ class HubSessionManager:
         evidence_deadline = time.time() + TUI_SUBMIT_EVIDENCE_SEC
         # K3 (fix 9): the screen last read before each Enter is that Enter's starting point.
         marks: Dict[str, Any] = {"screen": screen, "expected_text": clean}
+        if engine == "agy":
+            marks["agy_transcript_floor"] = agy_floor
         while attempts < TUI_SUBMIT_MAX_TRIES:
             attempts += 1
             # P1-4: the await above (settle / evidence) may have straddled a recovery; the Enter
@@ -20064,7 +20356,9 @@ class HubSessionManager:
             if not self._tui_startup_session_current(session):
                 return self._tui_submit_superseded_result()
             marks.update(self._tui_submit_marks(session, marks.get("screen") or "", engine, probe))
-            session.write_input(submit_key)
+            if not session.write_input(submit_key) and engine == "agy":
+                return {"ok": False, "reason": "submit_write_failed", "attempts": attempts,
+                        "echoed": echoed, "recovery_required": True, "label": "失败", **extra}
             state, reason = await self._confirm_tui_submit(
                 session, probe, tail, size_before, engine, echoed=seen,
                 deadline=evidence_deadline, marks=marks, typed_len=len(clean),
@@ -20088,6 +20382,8 @@ class HubSessionManager:
                 return result
             if state == "unknown":
                 if self._tui_submit_proof_rules(engine).get("transcript") == "exact_user_message":
+                    if engine == "agy":
+                        extra["_agy_submit_proof"] = (marks["agy_transcript_floor"], clean)
                     return {"ok": None, "reason": "unconfirmed", "attempts": attempts,
                             "echoed": echoed, "extra_press": False, "label": "未确认", **extra}
                 # D3: nothing proved either way. Press Enter once more and watch a short window --
@@ -20143,6 +20439,7 @@ class HubSessionManager:
         K6 (fix 9c): a live message (mode "parent_message") is recorded here too, under its own name;
         an unchecked one (an unknown composer) gets no grey line, as nothing was checked.
         """
+        agy_proof = result.pop("_agy_submit_proof", None)
         session.last_injection = result
         if result.get("ok") is True:
             # P0-1: a submit this turn's own text is proved -- a startup task, a checked parent
@@ -20169,8 +20466,8 @@ class HubSessionManager:
                 "type": "input_delivery", "status": "warning", "content": result.get("reason", "unconfirmed"),
                 "request_id": result.get("submit_id"),
             })
-        elif result.get("ok") is False:
-            # W3: the red line is for a CONFIRMED failure only.
+        elif result.get("ok") is False and not (session.engine == "agy" and result.get("recovery_required")):
+            # W3: only confirm failures here. For AGY recovery, preserve the screen for inspection.
             session.emit_virtual_ansi(
                 f"\r\n\x1b[1;31m✖ {what}失败（{result.get('reason')}，尝试 {result.get('attempts')} 次）\x1b[0m\r\n"
             )
@@ -20183,6 +20480,8 @@ class HubSessionManager:
         feedback_hold = time.monotonic() < getattr(session, "_codex_abort_hold_until", 0.0)
         if (result.get("mode") == "parent_message" and not feedback_hold
                 and self._live_message_undelivered(result)):
+            if agy_proof and result.get("submit_id"):
+                session._agy_late_submit_proofs[result["submit_id"]] = agy_proof
             await self._publish_undelivered(session, result)
         if (getattr(session, "_recovery_abandoned", False) or session.superseded
                 or (session.session_id in self.sessions
@@ -20223,15 +20522,22 @@ class HubSessionManager:
                     "respond_to_subagent with the request_id from get_subagent_status_and_trace (or "
                     "deliver_parent_message '1' to approve / '2' to go back on a Codex trust page), then send "
                     "this message again.")
-        if result.get("reason") == "blocked_by_dialog":
-            return ("A trust/update dialog owns the worker's screen and the hub never types behind it. Answer "
-                    "or clear it first (respond_to_subagent / deliver_parent_message), then send this message "
-                    "again.")
+        if result.get("reason") == "blocked_by_dialog" and not result.get("recovery_required"):
+            return ("A dialog owns the worker's screen. Use read_subagent_screen to inspect it, resolve the "
+                    "dialog, then send this message again.")
         if result.get("ok") is None:
-            return ("The hub pressed Enter, but the worker's transcript does not show the message yet; Codex "
-                    "holds a message sent mid-turn until its next tool call. Do not resend it: GET wait_url "
+            queued = {
+                "codex": "Codex holds mid-turn messages until its next tool call. ",
+                "agy": "AGY queues mid-turn messages until the current step or turn completes. ",
+            }.get(session.engine, "")
+            return ("The hub pressed Enter, but the worker's transcript does not show the message yet. "
+                    + queued + "Do not resend it: GET wait_url "
                     "again, and the turn's done result lists it under undelivered_messages only if it never arrived.")
         if result.get("recovery_required"):
+            if session.engine != "codex":
+                return ("Do not resend into the occupied composer. Use read_subagent_screen and clear the "
+                        "unsent draft in the terminal before resending, or call terminate_subagent, then resume_subagent "
+                        "with this message.")
             return ("The text is still in the worker's composer, never submitted. " + (
                 "clear_input works only between turns: wait for this turn to end (GET wait_url again), "
                 "clear the draft with empty text and clear_input=true, then send again; to stop the worker "
@@ -20267,9 +20573,7 @@ class HubSessionManager:
         })
 
     def _undelivered_view(self, session: AgentSession, reconcile: bool = True) -> List[Dict[str, Any]]:
-        """The turn's undelivered messages for a done result. With `reconcile`, a Codex message left
-        unconfirmed that the transcript now shows (Codex submitted it after a tool call) is dropped;
-        that reads the transcript, so only a settled result asks for it."""
+        """The turn's undelivered messages. A settled result can check for late transcript proof."""
         items = list(getattr(session, "undelivered_messages", None) or [])
         if reconcile and items and session.engine == "codex" and getattr(session, "_tui_draft_pending", None):
             if self._reconcile_codex_submit(session):
@@ -20277,6 +20581,24 @@ class HubSessionManager:
                 items = [item for item in items if item.get("confirmed_failure")]
                 session.undelivered_messages = items
                 logger.info("[%s] %d unconfirmed message(s) reached the transcript later", session.session_id, len(pending))
+        if reconcile and items and session.engine == "agy":
+            remaining = []
+            for item in items:
+                message_id = item.get("message_id")
+                proof = session._agy_late_submit_proofs.get(message_id)
+                if proof and not item.get("confirmed_failure"):
+                    floor, expected = proof
+                    if floor is None:
+                        floor = self._agy_transcript_floor(session)
+                        if floor is not None:
+                            session._agy_late_submit_proofs[message_id] = (floor, expected)
+                    elif floor[0] == session.transcript_path and self._probe_transcript_for_user_submit(
+                        session, floor[1], "", "", expected_text=expected
+                    ):
+                        del session._agy_late_submit_proofs[message_id]
+                        continue
+                remaining.append(item)
+            session.undelivered_messages = items = remaining
         return [dict(item) for item in items]
 
     def _tui_startup_session_current(self, session: AgentSession) -> bool:
@@ -21189,7 +21511,10 @@ class HubSessionManager:
             try:
                 finder = await asyncio.to_thread(
                     find_doubao_session_by_marker, session_id,
-                    created_at=getattr(old, "created_at", None),
+                    created_at=self._session_spawn_anchor(old) if old is not None else record.get("created_at"),
+                    pid=old.pid if old is not None else None,
+                    native_log_offsets={},
+                    trajectory_claimed=(lambda path: self._transcript_claimed_by_other(path, old)) if old else None,
                 )
             except Exception as error:  # a scan failure must not lose an otherwise valid recovery
                 logger.warning("[%s] Doubao recovery could not scan the CLI store: %s", session_id, error)
@@ -22276,12 +22601,21 @@ class HubSessionManager:
         if not screen.strip():
             return
         parsed = parse_codex_approval_prompt(screen)
-        if not parsed and "MCP server to run tool" in screen:
-            return  # An incomplete redraw is not an acknowledgement.
-        if not parsed or self._codex_mcp_identity(parsed) != tuple(meta.get("prompt_identity") or ()):
+        now = time.monotonic()
+        if not parsed:
+            active = "\n".join(screen.rstrip().splitlines()[-TUI_PROMPT_SCAN_ROWS:])
+            if title := _CODEX_SELECTOR_TITLE_RE.search(active):
+                # Give a partial redraw time to finish. A title echoed in the transcript can
+                # survive indefinitely, and the return of the composer ends this grace at once.
+                if (self._tui_input_line(active[title.end():], "codex") is None
+                        and now - meta.setdefault("redraw_since", now) < 1.0):
+                    return
+        if (not parsed or parsed["prompt_kind"] != "mcp"
+                or self._codex_mcp_identity(parsed) != tuple(meta.get("prompt_identity") or ())
+                or [o["action"] for o in parsed["options"]] != meta.get("option_actions")):
             if meta.get("response_state") in ("sent", "unconfirmed"):
-                absent_since = meta.setdefault("absent_since", time.monotonic())
-                if time.monotonic() - absent_since < 0.1:
+                absent_since = meta.setdefault("absent_since", now)
+                if now - absent_since < 0.1:
                     return
                 meta["response_state"] = "confirmed"
             await self.clear_pending_interaction(session, inter["request_id"])
@@ -22289,6 +22623,7 @@ class HubSessionManager:
             session._prompt_quiet_until = 0
         else:
             meta.pop("absent_since", None)
+            meta.pop("redraw_since", None)
 
     @staticmethod
     def _forget_doubao_card_state(session: AgentSession, request_id: str) -> None:

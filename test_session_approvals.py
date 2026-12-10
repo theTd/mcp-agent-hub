@@ -4,13 +4,15 @@ import importlib
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 import httpx
 from fastmcp import Client
+from approval_subject import subject_from_interaction
 from session_manager import (AgentSession, HubSessionManager, APPROVAL_ENGINES, ScreenRead,
-                             parse_codex_approval_prompt, resolve_session_approval,
+                             classify_approval_label, parse_codex_approval_prompt, resolve_session_approval,
                              bypass_launch_flags, normalize_auto_approval_rules,
                              apply_approval_flags, resolve_session_approval_fields,
                              AUTO_ON_NOTE, AUTO_UNSUPPORTED_NOTE, CLAUDE_AUTO_SETTINGS_NAME,
@@ -27,6 +29,18 @@ token: codex-mcp-approval-phase-one
 › 1. Allow   Run the tool and continue
   2. Cancel  Cancel this tool call
 enter to submit | esc to cancel'''
+
+APP_MODAL = '''  Field 1/1
+  Server: cua_repl (environment local)
+
+  Allow Codex to use java?
+
+  App: java
+  › 1. Allow                   Run the tool and continue
+    2. Allow for this session  Run the tool and remember this choice for this session
+    3. Always allow            Run the tool and remember this choice for future tool calls
+    4. Cancel                  Cancel this tool call
+  enter to submit | esc to cancel'''
 
 # Codex 0.172.0's approval_overlay.rs draws these three besides the command/edit pair. The option
 # rows carry the shortcut each key means (y approve, a for this session, r strict auto review,
@@ -125,6 +139,53 @@ class ApprovalParserTests(unittest.TestCase):
 
     def test_incomplete_mcp_modal_is_not_an_approval(self):
         self.assertIsNone(parse_codex_approval_prompt(MODAL.split("›")[0]))
+
+    def test_wrapped_mcp_title_keeps_the_tool_identity(self):
+        wrapped = MODAL.replace('approval_probe MCP server to run tool "emit_marker"',
+                                'approval_\n   probe MCP server to run\n   tool "emit_\n   marker"')
+        parsed = parse_codex_approval_prompt(wrapped)
+        self.assertEqual((parsed["server"], parsed["tool"]), ("approval_probe", "emit_marker"))
+
+    def test_cancel_labels_with_descriptions_are_denials(self):
+        for label in ("Cancel", "Cancel   Cancel this tool call", "Cancel: stop the operation"):
+            self.assertEqual(classify_approval_label(label), "deny")
+
+    def test_app_permission_keeps_all_four_physical_rows(self):
+        parsed = parse_codex_approval_prompt(APP_MODAL)
+        self.assertEqual(parsed["prompt_kind"], "mcp")
+        self.assertEqual(parsed["server"], "cua_repl")
+        self.assertIsNone(parsed["tool"])
+        self.assertEqual(parsed["arguments"], "App: java")
+        self.assertEqual([o["action"] for o in parsed["options"]],
+                         ["approve_once", "approve_session", "persist", "deny"])
+
+    def test_selector_parses_only_the_current_field(self):
+        previous = APP_MODAL.replace("Field 1/1", "Field 1/2").replace("cua_repl", "old_server")
+        current = MODAL.replace('Field 1/1', '  Field 2/2\n  Server: current (environment container)')
+        block = previous + "\n" + current
+        parsed = parse_codex_approval_prompt(block.replace("\n", "\r\n"))
+        self.assertEqual(parsed["tool"], "emit_marker")
+        self.assertEqual(parsed["server"], "current")
+        self.assertEqual(parsed["arguments"], "token: codex-mcp-approval-phase-one")
+        # A redrawing field must not lend the previous field its options or server.
+        self.assertIsNone(parse_codex_approval_prompt(previous + "\n  Field 2/2\n  Allow Codex to use editor?"))
+
+    def test_selector_requires_an_anchored_title_options_and_footer(self):
+        for screen in ("  Allow Codex to use java?",
+                       APP_MODAL.split("›")[0] + "\n  enter to submit | esc to cancel",
+                       APP_MODAL.rsplit("\n", 1)[0],
+                       APP_MODAL + "\n› Ask Codex to do anything",
+                       APP_MODAL.replace("  enter to submit", "\n  enter to submit"),
+                       APP_MODAL.replace("  Allow Codex", "Echo: Allow Codex"),
+                       APP_MODAL.replace("3. Always", "5. Always")):
+            with self.subTest(screen=screen):
+                self.assertIsNone(parse_codex_approval_prompt(screen))
+
+    def test_app_selector_rejects_truncated_options_with_or_without_a_footer(self):
+        prefix = APP_MODAL.split("\n    3. Always", 1)[0]
+        self.assertIsNone(parse_codex_approval_prompt(prefix))
+        self.assertIsNone(parse_codex_approval_prompt(prefix + "\n  enter to submit | esc to cancel"))
+        self.assertIsNone(parse_codex_approval_prompt(APP_MODAL.replace("    3. Always", "\n    3. Always")))
 
     def test_command_and_edit_shortcuts_survive(self):
         for kind, header, key in (("command", "run the following command", "p"),
@@ -497,6 +558,52 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["approval_action"], "approve_once")
         self.assertTrue(result["notes"])
 
+    async def test_app_session_approval_uses_second_row(self):
+        result = await self.answer_screen(APP_MODAL, "approve_session")
+        self.assertEqual(result["approval_action"], "approve_session")
+        self.assertEqual(result["chosen_option_index"], 2)
+        self.assertEqual(self.pty_inputs, ["\x1b[A" * 4 + "\x1b[B\r"])
+        self.assertFalse(any("仅批准一次" in note for note in result["notes"]))
+
+    async def test_app_cancel_skips_persistent_row(self):
+        result = await self.answer_screen(APP_MODAL, "deny")
+        self.assertEqual(result["chosen_option_index"], 4)
+        self.assertEqual(self.pty_inputs, ["\x1b[A" * 4 + "\x1b[B" * 3 + "\r"])
+
+    async def test_app_persistence_row_is_never_selected(self):
+        self.screen = APP_MODAL
+        pending = await self.pending()
+        result = await self.hub.respond_to_interaction(
+            self.sess.session_id, option_index=3, request_id=pending["request_id"])
+        self.assertEqual(result["approval_action"], "approve_once")
+        self.assertEqual(result["chosen_option_index"], 1)
+        self.assertEqual(self.pty_inputs, ["\x1b[A" * 4 + "\r"])
+
+    async def test_app_approval_subject_has_server_and_app_without_a_tool(self):
+        self.screen = APP_MODAL
+        pending = await self.pending()
+        self.assertEqual(pending["metadata"]["option_actions"],
+                         ["approve_once", "approve_session", "persist", "deny"])
+        subject = subject_from_interaction("codex", pending, str(self.root))
+        self.assertEqual(subject.kind, "mcp_call")
+        self.assertEqual(subject.content["mcp_server"], "cua_repl")
+        self.assertEqual(subject.content["mcp_tool"], "")
+        self.assertEqual(subject.content["arguments_preview"], "App: java")
+
+    async def test_app_redraw_preserves_pending_until_the_selector_disappears(self):
+        self.screen = APP_MODAL
+        pending = await self.pending()
+        await self.hub.respond_to_interaction(self.sess.session_id, decision="deny", request_id=pending["request_id"])
+        self.screen = APP_MODAL.split("›")[0]
+        await self.hub.get_pending_interactions(self.sess.session_id)
+        self.assertIs(self.sess.pending_interaction, pending)
+        self.assertNotIn("absent_since", pending["metadata"])
+        self.screen = "Working..."
+        await self.hub.get_pending_interactions(self.sess.session_id)
+        await asyncio.sleep(.12)
+        self.assertEqual(await self.hub.get_pending_interactions(self.sess.session_id), [])
+        self.assertEqual(pending["metadata"]["response_state"], "confirmed")
+
     async def test_missing_stale_and_empty_requests_never_write(self):
         self.screen = "Idle"
         with self.assertRaises(ValueError):
@@ -514,6 +621,40 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.hub.respond_to_interaction(self.sess.session_id, decision="approve", request_id=pending["request_id"])
         self.assertEqual(self.pty_inputs, [])
+
+    async def test_changed_mcp_option_actions_never_send_keys(self):
+        self.screen = APP_MODAL
+        pending = await self.pending()
+        self.screen = APP_MODAL.replace("Allow for this session", "Allow for this turn").replace(
+            "remember this choice for this session", "remember this choice for this turn")
+        parsed = parse_codex_approval_prompt(self.screen)
+        self.assertEqual(self.hub._codex_mcp_identity(parsed), tuple(pending["metadata"]["prompt_identity"]))
+        self.assertNotEqual([option["action"] for option in parsed["options"]],
+                            pending["metadata"]["option_actions"])
+        with self.assertRaises(ValueError):
+            await self.hub.respond_to_interaction(
+                self.sess.session_id, decision="deny", request_id=pending["request_id"])
+        self.assertEqual(self.pty_inputs, [])
+
+    async def test_echoed_selector_title_does_not_wedge_response(self):
+        for suffix in ("\n› Ask Codex to do anything", ""):
+            with self.subTest(suffix=suffix):
+                self.screen = APP_MODAL
+                pending = await self.pending()
+                await self.hub.respond_to_interaction(
+                    self.sess.session_id, decision="deny", request_id=pending["request_id"])
+                self.screen = "  Allow Codex to use java?" + suffix
+                with patch("session_manager.time", wraps=time) as clock:
+                    clock.monotonic.return_value = 100.0
+                    await self.hub._refresh_codex_mcp_response(self.sess)
+                    self.assertEqual("absent_since" in pending["metadata"], bool(suffix))
+                    clock.monotonic.return_value = 101.1
+                    await self.hub._refresh_codex_mcp_response(self.sess)
+                    clock.monotonic.return_value = 101.3
+                    await self.hub._refresh_codex_mcp_response(self.sess)
+                self.assertIsNone(self.sess.pending_interaction)
+                self.assertEqual(pending["metadata"]["response_state"], "confirmed")
+                self.sess._seen_tui_prompt_signatures.clear()
 
     async def test_unconfirmed_keeps_pending_and_refuses_duplicate(self):
         pending = await self.pending()

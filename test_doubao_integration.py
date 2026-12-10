@@ -4,6 +4,7 @@ No engine process and no account: subprocess calls and the PTY are scripted, and
 against a synthetic `doubao_cli` layout plus the fake terminal core.
 """
 import asyncio
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,10 @@ from doubao_session_record import (
     doubao_screen_reply_after_user_prompt,
     export_doubao_session,
     extract_doubao_screen_reply,
+    find_doubao_conversation_dir,
+    find_doubao_conversation_from_native_log,
     find_doubao_session_by_marker,
+    find_doubao_trajectories,
     parse_doubao_exit_resume_id,
     classify_doubao_option,
     parse_doubao_prompt,
@@ -40,6 +44,7 @@ from session_manager import (
     AgentSession,
     HubSessionManager,
     _console_python_executable,
+    _doubao_composer_is_idle,
 )
 
 DISCOVERY = {
@@ -305,6 +310,26 @@ def folder_card(path: str) -> str:
     )
 
 
+def native_log_row(pid, stamp, *, cid, root_cid=None, event="im_request_started", scope="session",
+                   rpc=None):
+    meta = {"scope": scope, "conversation_id": cid}
+    if root_cid is not None:
+        meta["root_conversation_id"] = root_cid
+    payload = {"eventName": event, "meta": meta, "conversation_id": cid}
+    if rpc is not None:
+        payload["rpc"] = rpc
+    body = json.dumps(payload)
+    timestamp = stamp.strftime("%m%d/%H%M%S.%f")[:-3]
+    return (f"[{pid}:116924:{timestamp}:INFO:aha\\doubao_cli\\runtime_console_delegate.cc:83]"
+            f" [JS worker=...] [info] [cli-chat] {body}\n").encode()
+
+
+def native_log_path(root, stamp):
+    path = root / "logs" / "native" / f"doubao-{stamp:%Y%m%d}.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 class TempCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="hub-doubao-")
@@ -351,6 +376,143 @@ class DoubaoSessionRecordTests(TempCase):
         self.assertIsNone(
             find_doubao_session_by_marker("hub-a", created_at=0, data_root=self.root / "nope")
         )
+
+    def test_native_log_reads_only_recent_tail_and_appends_for_exact_pid_and_event(self):
+        stamp = datetime(2026, 12, 11, 4, 47, 59)
+        path = native_log_path(self.root, stamp)
+        path.write_bytes(native_log_row(86244, stamp, cid="outside-tail") + b"noise\n" * 90_000
+                         + native_log_row(8624, stamp, cid="other-pid")
+                         + native_log_row(86244, stamp, cid="wrong-scope", scope="tool")
+                         + native_log_row(86244, stamp, cid="wrong-event", event="unrelated"))
+        offsets = {}
+
+        def poll():
+            return find_doubao_conversation_from_native_log(
+                86244, created_at=stamp.timestamp(), now=stamp.timestamp(), data_root=self.root, offsets=offsets,
+            )
+
+        self.assertIsNone(poll())
+        checkpoint = path.stat().st_size
+        self.assertEqual(offsets[path][1], checkpoint)
+        row = native_log_row(86244, stamp, cid="child", root_cid="root",
+                             event="SSE_STREAM_MSG_NOTIFY", scope="agent")
+        with path.open("ab") as stream:
+            stream.write(row[:-1])
+        self.assertIsNone(poll())
+        self.assertEqual(offsets[path][1], checkpoint)
+        with path.open("ab") as stream:
+            stream.write(row[-1:])
+        self.assertEqual(poll(), "root")
+        self.assertEqual(offsets[path][1], path.stat().st_size)
+        self.assertIsNone(poll())
+
+    def test_native_log_crosses_midnight_and_rejects_pid_reuse_and_mismatched_file_date(self):
+        created = datetime(2026, 12, 31, 23, 59, 55)
+        midnight = datetime(2027, 1, 1, 0, 0, 1)
+        old = native_log_path(self.root, created)
+        current = native_log_path(self.root, midnight)
+        old.write_bytes(native_log_row(86244, datetime(2026, 12, 31, 23, 59, 44), cid="reused"))
+        # These bytes belong to Jan 1 but appeared in the December file.
+        with old.open("ab") as stream:
+            stream.write(native_log_row(86244, midnight, cid="wrong-date"))
+        current.write_bytes(native_log_row(86244, midnight, cid="new-year", event="im_request_finished"))
+        offsets = {}
+        self.assertEqual(find_doubao_conversation_from_native_log(
+            86244, created_at=created.timestamp(), now=midnight.timestamp(),
+            data_root=self.root, offsets=offsets), "new-year")
+        self.assertEqual(set(offsets), {old, current})
+
+    def test_sse_notifications_win_over_the_plumbing_rpcs_of_one_batch(self):
+        # Nit 1 (R2): a batch holds `mark_conv_read_uplink_body`'s request RPCs before the answer
+        # stream's own SSE row. The SSE event names the conversation being answered, so it binds;
+        # the plumbing RPC alone still binds instantly while no SSE row has landed yet.
+        stamp = datetime(2026, 12, 11, 4, 47, 59)
+        path = native_log_path(self.root, stamp)
+
+        def poll(offsets):
+            return find_doubao_conversation_from_native_log(
+                86244, created_at=stamp.timestamp(), now=stamp.timestamp(),
+                data_root=self.root, offsets=offsets,
+            )
+
+        path.write_bytes(
+            native_log_row(86244, stamp, cid="plumbing", rpc="mark_conv_read_uplink_body")
+            + native_log_row(86244, stamp, cid="plumbing", event="im_request_finished",
+                             rpc="mark_conv_read_uplink_body")
+            + native_log_row(86244, stamp, cid="streamed", event="SSE_FULL_MSG_NOTIFY", scope="agent")
+        )
+        self.assertEqual(poll({}), "streamed")
+        path.write_bytes(native_log_row(86244, stamp, cid="plumbing", rpc="mark_conv_read_uplink_body"))
+        self.assertEqual(poll({}), "plumbing")
+
+    def test_native_log_resets_on_truncation_regrowth_and_file_replacement(self):
+        stamp = datetime(2026, 12, 11, 4, 47, 59)
+        path = native_log_path(self.root, stamp)
+        offsets = {}
+
+        def poll():
+            return find_doubao_conversation_from_native_log(
+                86244, created_at=stamp.timestamp(), now=stamp.timestamp(), data_root=self.root, offsets=offsets,
+            )
+
+        path.write_bytes(b"noise\n" * 80)
+        self.assertIsNone(poll())
+        path.write_bytes(native_log_row(86244, stamp, cid="truncated"))
+        self.assertEqual(poll(), "truncated")
+        path.write_bytes(native_log_row(86244, stamp, cid="regrown") + b"different\n" * 80)
+        self.assertEqual(poll(), "regrown")
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(native_log_row(86244, stamp, cid="rotated") + b"new\n" * 400)
+        replacement.replace(path)
+        self.assertEqual(poll(), "rotated")
+
+    def test_empty_assignment_fallback_requires_fresh_unclaimed_trajectory_with_exact_reference(self):
+        assignment = self.assignment("empty", "ignored")
+        assignment.write_bytes(b"")
+        trajectory = assignment.with_name("trajectory.jsonl")
+        created = time.time() - 30
+
+        def find(**kwargs):
+            return find_doubao_session_by_marker("hub-a", created_at=created, data_root=self.root, **kwargs)
+
+        for reference in ("briefs/hub-a.md", r"briefs\hub-a.md", "[Hub Session: session_id=hub-a]"):
+            with self.subTest(reference=reference):
+                trajectory.write_text(json.dumps({"role": "user", "content": reference}) + "\n", encoding="utf-8")
+                self.assertEqual(find(), ("empty", [trajectory]))
+        self.assertIsNone(find(trajectory_claimed=lambda path: path == trajectory))
+        os.utime(trajectory, (created - 120, created - 120))
+        self.assertIsNone(find())
+        trajectory.write_text("not-briefs/hub-a.md briefs/hub-ab.md briefs/hub-a.md.bak\n", encoding="utf-8")
+        self.assertIsNone(find())
+        trajectory.write_text("ordinary row\n" * 8 + "briefs/hub-a.md\n", encoding="utf-8")
+        self.assertIsNone(find())
+
+    def test_binding_priority_and_direct_lookup_before_any_trajectory_exists(self):
+        stamp = datetime.now()
+        native = native_log_path(self.root, stamp)
+        native.write_bytes(native_log_row(86244, stamp, cid="native"))
+        assignment = self.assignment("assignment", "hub-a")
+        fallback = self.assignment("fallback", "irrelevant")
+        fallback.write_bytes(b"")
+        fallback.with_name("trajectory.jsonl").write_text("briefs/hub-a.md\n", encoding="utf-8")
+        native_dir = assignment.parents[4] / "native"
+        native_dir.mkdir()
+        offsets = {}
+
+        def find():
+            return find_doubao_session_by_marker("hub-a", created_at=stamp.timestamp(), data_root=self.root,
+                                                 pid=86244, native_log_offsets=offsets)
+
+        self.assertEqual(find(), ("assignment", [assignment.with_name("trajectory.jsonl")]))
+        self.assertEqual(offsets, {})
+        assignment.write_bytes(b"")
+        self.assertEqual(find(), ("native", []))
+        self.assertEqual(find_doubao_conversation_dir("native", data_root=self.root), native_dir)
+        self.assertEqual(find_doubao_trajectories("native", data_root=self.root), [])
+        path = native_dir / "agents" / "a1" / "system" / "trajectory.jsonl"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        self.assertEqual(find_doubao_trajectories("native", data_root=self.root), [path])
 
     def test_trajectory_rows_become_normalized_events(self):
         events = parse_doubao_trajectory_record(
@@ -1637,6 +1799,82 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
         )
         self.fake.set_screen(sess.session_id, idle_screen("完成：见 a.txt"))
 
+    async def test_native_id_attaches_delayed_main_and_subagent_trajectories_after_five_minutes(self):
+        sess = self.session("-delayed-files")
+        trajectory = self.conversation(sess, "native")
+        trajectory.with_name("assignment.md").write_bytes(b"")
+        trajectory.unlink()
+        stamp = datetime.now()
+        native_log_path(self.data_root, stamp).write_bytes(native_log_row(sess.pid, stamp, cid="native"))
+        self.fake.set_screen(sess.session_id, BUSY_SCREEN + "\nSession: stale-screen-id")
+        elapsed = 0.0
+        with patch("session_manager.time", wraps=time) as clock:
+            clock.time.side_effect = lambda: time.time() + elapsed
+            self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+            await self.until(lambda: sess.conversation_ref.get("session_id") == "native")
+            self.assertIsNone(sess.transcript_path)
+            self.assertFalse(sess.conversation_ref.get("transcript_path"))
+            self.append(trajectory, {"role": "assistant", "tool_calls": [
+                {"id": "main", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+            ]})
+            elapsed = 301.0
+            await self.until(lambda: sess.step_count == 1)
+            self.assertEqual(sess.transcript_path, trajectory)
+            self.assertEqual(sess.conversation_ref.get("transcript_path"), str(trajectory))
+            self.assertEqual(self.hub._claimed_transcripts[self.hub._transcript_key(trajectory)], sess.session_id)
+            sub = self.sub_trajectory(trajectory)
+            self.append(sub, {"role": "assistant", "tool_calls": [
+                {"id": "sub", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+            ]})
+            elapsed += 6
+            await self.until(lambda: sess.step_count == 2)
+            self.assertEqual(set(sess.conversation_ref["trajectory_paths"]), {str(trajectory), str(sub)})
+
+    async def test_conversation_discovery_continues_after_five_minutes(self):
+        sess = self.session("-delayed-id")
+        self.fake.set_screen(sess.session_id, BUSY_SCREEN)
+        elapsed = 0.0
+        with patch("session_manager.time", wraps=time) as clock, \
+             patch("session_manager.find_doubao_session_by_marker", wraps=find_doubao_session_by_marker) as find:
+            clock.time.side_effect = lambda: time.time() + elapsed
+            self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+            await self.until(lambda: find.call_count == 1)
+            self.assertFalse(sess.conversation_ref.get("session_id"))
+            stamp = datetime.now()
+            native_log_path(self.data_root, stamp).write_bytes(native_log_row(sess.pid, stamp, cid="late"))
+            elapsed = 301.0
+            await self.until(lambda: sess.conversation_ref.get("session_id") == "late")
+
+    async def test_null_overwritten_placeholder_allows_turn_completion(self):
+        sess = self.session("-null-placeholder")
+        trajectory = self.conversation(sess, "null-placeholder")
+        self.fake.set_screen(sess.session_id, BUSY_SCREEN)
+        self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+        await self.until(lambda: sess.transcript_path == trajectory)
+        self.append(trajectory, {"role": "assistant", "content": "A completed answer"})
+        self.fake.set_screen(sess.session_id, idle_screen("A completed answer").replace(
+            "Ask Doubao to do anything", "(null)oubao to do anything"))
+        await self.until(lambda: sess.status == "completed")
+        self.assertEqual(sess.final_response, "A completed answer")
+        self.assertEqual(sess.final_response_source, "doubao_native")
+        self.assertEqual(len(self.completed_events(sess)), 1)
+        for line in ("", "Ask Doubao to do anything", "  (null)oubao to do anything  "):
+            self.assertTrue(_doubao_composer_is_idle(line))
+        for line in (None, "A draft", "(null)oubao to do anything else"):
+            self.assertFalse(_doubao_composer_is_idle(line))
+
+    def test_null_overwritten_placeholder_variants_all_count_as_idle(self):
+        # Nit 2 (R2): `(null)` can overwrite the whole placeholder or any leading part of it; only a
+        # `(null)` remainder that is the placeholder's own tail is idle, never a real draft.
+        for line in ("", "Ask Doubao to do anything", "(null)oubao to do anything",
+                     "(null)bao to do anything", "Ask Doubao to do anything(null)",
+                     "  (null)Doubao to do anything  "):
+            with self.subTest(line=line):
+                self.assertTrue(_doubao_composer_is_idle(line))
+        for line in ("(null)hello", "real draft", "(null)", "(null)oubao to do anything else", None):
+            with self.subTest(line=line):
+                self.assertFalse(_doubao_composer_is_idle(line))
+
     async def test_tool_turn_completes_from_the_trajectory(self):
         sess = self.session("-tool")
         trajectory = self.conversation(sess)
@@ -2163,6 +2401,62 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sess.conversation_ref.get("export_rows"), 7)
         self.assertEqual(sess.conversation_ref.get("cwd"), str(self.root))
         self.assertEqual(sess.conversation_ref.get("transcript_path"), str(sess.transcript_path))
+
+    async def test_a_screen_guess_is_corrected_by_the_marker_and_its_claim_released(self):
+        # Minor 2 (R2): a screen-derived id is a guess. Once its trajectory is attached, a fresh
+        # assignment marker for the real conversation must still switch to it -- releasing the old
+        # claim and reading the real conversation's trajectory from there on.
+        sess = self.session("-screen-corrected")
+        stale_dir = (self.data_root / "agent_mode" / "u1" / "workspace" / ".sessions"
+                     / "screen-guess" / "agents" / "a1" / "system")
+        stale_dir.mkdir(parents=True)
+        stale = stale_dir / "trajectory.jsonl"
+        stale.touch()
+        self.fake.set_screen(
+            sess.session_id,
+            "DOUBAO CLI\nSession: screen-guess\n❯  Ask Doubao to do anything\nAuto · high · E:\\work",
+        )
+        self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+        await self.until(lambda: sess.transcript_path == stale)
+        self.assertEqual(sess.conversation_ref.get("session_id"), "screen-guess")
+        self.assertEqual(self.hub._claimed_transcripts[self.hub._transcript_key(stale)], sess.session_id)
+        real = self.conversation(sess, "real-conversation")
+        await self.until(lambda: sess.transcript_path == real)
+        self.assertEqual(sess.conversation_ref.get("session_id"), "real-conversation")
+        self.assertEqual(set(sess.conversation_ref["trajectory_paths"]), {str(real)})
+        self.assertNotIn(self.hub._transcript_key(stale), self.hub._claimed_transcripts)
+        self.append(real, {"role": "assistant", "content": "答案来自真正的对话"})
+        await self.until(lambda: sess.status == "completed")
+        self.assertEqual(sess.final_response, "答案来自真正的对话")
+        self.assertEqual(sess.final_response_source, "doubao_native")
+
+    async def test_a_stale_screen_guessed_answer_never_stands_in_for_the_real_one(self):
+        # Major (R3): rebinding away from a screen-guessed conversation also drops that conversation's
+        # turn text, so its assistant row can never be published as the real conversation's answer.
+        sess = self.session("-screen-stale-text")
+        stale_dir = (self.data_root / "agent_mode" / "u1" / "workspace" / ".sessions"
+                     / "screen-guess" / "agents" / "a1" / "system")
+        stale_dir.mkdir(parents=True)
+        stale = stale_dir / "trajectory.jsonl"
+        stale.touch()
+        self.fake.set_screen(
+            sess.session_id,
+            "DOUBAO CLI\nSession: screen-guess\n❯  Ask Doubao to do anything\nAuto · high · E:\\work",
+        )
+        with patch("session_manager.export_doubao_session", return_value=None):
+            self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+            await self.until(lambda: sess.transcript_path == stale)
+            # The guessed conversation answers while the turn is still busy: its text is held.
+            self.fake.set_screen(sess.session_id, BUSY_SCREEN)
+            self.append(stale, {"role": "assistant", "content": "屏幕猜测对话自己的答案"})
+            await asyncio.sleep(0.6)
+            real = self.conversation(sess, "real-conversation")
+            await self.until(lambda: sess.transcript_path == real)
+            # The real conversation answers on screen only: the stale text must not stand in for it.
+            self.fake.set_screen(sess.session_id, idle_screen("真正的对话的答案"))
+            await self.until(lambda: sess.status == "completed")
+        self.assertEqual(sess.final_response, "真正的对话的答案")
+        self.assertEqual(sess.final_response_source, "doubao_screen")
 
 
     # ── Second review: conflicting parameters, card identity, races, timeouts ───────────────
