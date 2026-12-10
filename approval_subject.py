@@ -61,6 +61,49 @@ _LANGUAGE_BY_SUFFIX = {".py": "python", ".pyw": "python", ".js": "javascript", "
                        ".cjs": "javascript", ".ts": "typescript", ".sh": "bash", ".ps1": "powershell",
                        ".bat": "batch", ".cmd": "batch", ".rb": "ruby", ".pl": "perl", ".lua": "lua"}
 
+# An `eval` tool's `language` argument arrives in several spellings: omp's own `eval` takes `py` /
+# `js`, a prompt or payload may say `python3`, `Python` or `JavaScript`. The subject's identity is
+# written in one spelling so a parent's permit or forbid reaches the same language however the
+# engine spelled it (audit P2-5).
+EVAL_LANGUAGE_ALIASES = {"py": "python", "python": "python", "python3": "python",
+                         "js": "javascript", "javascript": "javascript",
+                         "ts": "typescript", "typescript": "typescript"}
+PYTHON_EVAL_LANGUAGE = "python"
+
+
+def canonical_eval_language(value, default: str = PYTHON_EVAL_LANGUAGE) -> str:
+    """The canonical spelling of an eval block's language (`py` / `python3` -> `python`)."""
+    text = str(value or "").strip().casefold()
+    return EVAL_LANGUAGE_ALIASES.get(text, text or default)
+
+
+def canonical_family(family) -> str:
+    """A subject family - from a subject or a stored principle row - with its language canonical.
+
+    Rows written before the aliases were normalised hold `eval|py` while a new subject says
+    `eval|python`; both name the same family, so both sides go through this before they compare.
+    """
+    text = str(family or "").strip()
+    kind, sep, rest = text.partition("|")
+    return f"eval|{canonical_eval_language(rest)}" if sep and kind == "eval" else text
+
+
+def family_spellings(family) -> tuple:
+    """Every spelling a stored row for this family may hold (`eval|py` beside `eval|python`).
+
+    A parent's answer replaces the older one for the same family, and rows written before the
+    spellings were canonicalised are still in the database. Revoking only the canonical one would
+    leave a legacy forbid standing after the parent approved the family again.
+    """
+    family = canonical_family(family)
+    kind, sep, language = family.partition("|")
+    if not sep or kind != "eval":
+        return (family,)
+    spellings = tuple(f"eval|{spelling}" for spelling, target in EVAL_LANGUAGE_ALIASES.items()
+                      if target == language)
+    return spellings or (family,)
+
+
 _PROGRAM_ALIASES = {"py": "python", "python3": "python", "pythonw": "python", "nodejs": "node",
                     "pwsh": "powershell", "sh": "bash", "zsh": "bash"}
 
@@ -610,7 +653,7 @@ def family_key(subject: Subject) -> str:
     kind = subject.kind
     content = subject.content or {}
     if kind == "eval":
-        return f"eval|{content.get('language') or 'python'}"
+        return f"eval|{canonical_eval_language(content.get('language'))}"
     if kind == "mcp_call":
         server = str(content.get("mcp_server") or "").strip().casefold()
         tool = str(content.get("mcp_tool") or "").strip().casefold()
@@ -636,7 +679,7 @@ def class_key(subject: Subject) -> str:
     kind = subject.kind
     content = subject.content or {}
     if kind == "eval":
-        return f"eval|{content.get('language') or 'python'}"
+        return f"eval|{canonical_eval_language(content.get('language'))}"
     if kind == "mcp_call":
         server = str(content.get("mcp_server") or "").strip().casefold()
         tool = str(content.get("mcp_tool") or "").strip().casefold()
@@ -838,7 +881,12 @@ def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_
     is_eval = tool_key == "eval" or (tool_key in ("execute_python", "code_interpreter")
                                      and code is not None)
     if is_eval:
-        language = str(_arg(args, "language", "lang") or "python")
+        if engine_name == "omp" and tool_key == "eval":
+            # omp's `eval` is JavaScript unless its arguments say otherwise; the default is spelled
+            # out so the subject (and every principle written for it) names the language it ran.
+            language = canonical_eval_language(args.get("language"), "javascript")
+        else:
+            language = canonical_eval_language(_arg(args, "language", "lang"), "python")
         scan = scan_eval_code(_as_text(code), language)
         targets = (Target("code", scan["code_hash"], "unknown"),)
         complete = scan["char_count"] > 0 and not oversized(scan["preview"])

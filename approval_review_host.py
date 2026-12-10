@@ -12,7 +12,7 @@ from approval_review_policy import (AGY_WRITE_PROMPTS, approve_once_option, shel
                                     subject_hash)
 from approval_review_payload import POLICY_VERSION
 from approval_reviewer_secrets import FILENAME, TEMP_PREFIX
-from approval_subject import subject_from_interaction
+from approval_subject import family_spellings, subject_from_interaction
 from hub_persistence import PersistenceUnavailable
 from windows_paths import display_path_matches, resolve_approval_path, windows_path_key
 
@@ -47,6 +47,7 @@ ANSWERED = frozenset({"sending", "sent", "unconfirmed", "confirmed"})
 # measured. The lane is capped at a few dozen per session, so this window is the whole history in
 # every case that matters, and the count can never be inflated by an old review.
 LOW_RISK_WINDOW = 400
+_OMP_EVAL_TOOLS = frozenset({"eval", "execute_python", "code_interpreter"})
 
 
 class HubApprovalReviewHost:
@@ -301,16 +302,18 @@ class HubApprovalReviewHost:
         try:
             if denied:
                 # P1-11: a denial also stops the permits its group shared, not only this session's.
-                await asyncio.to_thread(database.revoke_conflicting_permits,
-                                        session.session_id, family, "parent_denied",
-                                        group_name=record["group_name"])
+                for spelled in family_spellings(family):
+                    await asyncio.to_thread(database.revoke_conflicting_permits,
+                                            session.session_id, spelled, "parent_denied",
+                                            group_name=record["group_name"])
             elif not one_off and not opaque and said:
                 # A later approval that comes with its own reasoning replaces the old "no" for the
                 # same family instead of leaving the session deadlocked behind it (P1-10).
-                await asyncio.to_thread(database.revoke_conflicting_forbids,
-                                        session.session_id, family,
-                                        group_name=record["group_name"],
-                                        reason="parent_approved")
+                for spelled in family_spellings(family):
+                    await asyncio.to_thread(database.revoke_conflicting_forbids,
+                                            session.session_id, spelled,
+                                            group_name=record["group_name"],
+                                            reason="parent_approved")
             stored = await asyncio.to_thread(database.save_approval_principle, record)
         except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
             return None
@@ -436,6 +439,9 @@ class HubApprovalReviewHost:
             pass
 
     def _screen(self, session):
+        if session.engine == "omp":
+            screen = session.read_screen(max_lines=max(38, session.rows))
+            return self.parsers["omp"](screen.text, cols=screen.cols)
         screen = session.read_screen(max_lines=session.rows).text
         return self.parsers[session.engine](screen) if screen.strip() else None
 
@@ -568,32 +574,39 @@ class HubApprovalReviewHost:
         return (parsed, key) if command and command == meta.get("command") else None
 
     def _omp_eval_prompt(self, session, inter, parsed):
-        """`(parsed, key)` for omp's eval box, bound by call id and tool rather than by code text.
-
-        The box shows the code block, but its copy is what the terminal chose to draw; the record
-        is what would run. So the binding is: one open call, the same tool, the same arguments as
-        recorded, and the same option rows - plus the block's first and last lines still on screen,
-        which is enough to know the box did not become a different box.
-        """
+        """Bind OMP's visible eval preview and approve-once option to one open transcript call."""
         meta = inter["metadata"]
-        tool = str(meta.get("tool") or "").casefold()
+        detected_by = str(meta.get("detected_by") or "")
+        # With omp's approval events live, a box seen through the screen is not the request: the
+        # event owns that call, and the screen detector only registered this one because the event
+        # was missing (the box uncovered for the grace window). Its preview proves nothing about
+        # which of two sequential evals the box belongs to (audit P2-2).
+        if getattr(session, "_omp_approval_events_live", False) and detected_by != "omp_event":
+            return None
+        # A compact preview is one rendered line of the code (`Language: … · Code: …`). Two
+        # sequential evals can share that line, and the transcript watcher lags ~0.25s behind a
+        # human answering box B in the terminal, so only the event path - its open call, its unread
+        # resolution and the transcript at the end of its log - makes the preview fresh enough to
+        # press on. A legacy box that draws the whole block keeps working from the screen.
+        if parsed.get("compact_eval") and detected_by != "omp_event":
+            return None
+        tool = str(meta.get("tool") or "")
+        call_id = meta.get("call_id")
         calls = session._open_transcript_tools
-        call = calls.get(meta.get("call_id"))
-        if (not call or str(call.get("tool_name") or "").casefold() != tool
-                or call.get("args") != meta.get("tool_input_json")):
+        call = calls.get(call_id)
+        if (not call_id or not call or call.get("call_id") != call_id or call.get("tool_name") != tool
+                or call.get("args") != meta.get("tool_input_json")
+                or not self.hub._omp_box_shows_call(parsed, tool, call)):
+            return None
+        if detected_by == "omp_event" and (
+                call_id not in session._omp_open_approvals
+                or not self._at_native_log_end(self.hub._omp_approval_log_path(session),
+                                               session._omp_approval_offset)):
             return None
         options = list(parsed.get("options") or [])
         if (options.count("Approve") != 1 or options != meta.get("omp_options")
-                or any(key != meta.get("call_id")
-                       and str(item.get("tool_name") or "").casefold() == tool
+                or any(key != call_id and str(item.get("tool_name") or "").casefold() == tool.casefold()
                        for key, item in calls.items())):
-            return None
-        code = str((meta.get("tool_input_json") or {}).get("code") or "")
-        lines = [line.strip() for line in code.splitlines() if line.strip()]
-        screen = str(parsed.get("command") or "")
-        if not lines or not screen.strip():
-            return None
-        if lines[0] not in screen or (len(lines) > 1 and lines[-1] not in screen):
             return None
         return parsed, "\x11"
 
@@ -614,8 +627,7 @@ class HubApprovalReviewHost:
             if kind == "mcp_tool":
                 return self._agy_mcp_prompt(session, inter, parsed)
             return self._agy_exec_prompt(session, inter, parsed)
-        if session.engine == "omp" and str(meta.get("tool") or "").casefold() in (
-                "eval", "execute_python", "code_interpreter"):
+        if session.engine == "omp" and str(meta.get("tool") or "").casefold() in _OMP_EVAL_TOOLS:
             return self._omp_eval_prompt(session, inter, parsed)
         command = str(parsed.get("command") or "").strip()
         full_command = meta["command"].strip()
@@ -674,6 +686,9 @@ class HubApprovalReviewHost:
                 match = self._matching_prompt(*target)
         if not match:
             return False
+        if engine == "omp" and match[0]["tool"].casefold() in _OMP_EVAL_TOOLS:
+            target[1]["metadata"]["review_live_prompt"] = match
+            return True
         if engine in ("omp", "agy"):
             return True
         await asyncio.sleep(0.05)
@@ -702,7 +717,10 @@ class HubApprovalReviewHost:
         match = self._matching_prompt(session, inter)
         if not match:
             return "blocked:" + (self._prompt_mismatch(inter) or "no_match")
-        if session.engine in ("claude", "codex", "kimi") and match != inter["metadata"].get("review_live_prompt"):
+        compare_live_prompt = session.engine in ("claude", "codex", "kimi") or (
+            session.engine == "omp" and match[0]["tool"].casefold() in _OMP_EVAL_TOOLS
+        )
+        if compare_live_prompt and match != inter["metadata"].get("review_live_prompt"):
             return "blocked:no_match:live_prompt"
         parsed, key = match
         if session.engine == "doubao":

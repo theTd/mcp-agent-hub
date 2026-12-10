@@ -20,8 +20,9 @@ import unicodedata
 
 from approval_assets import L0_CLASSES, PROTECTED_CLASSES, classify, descendant_refusal, direction_of, matrix
 from approval_reviewer_config import ENGINES
-from approval_subject import (FILE_KINDS, SCRIPT_SUFFIXES, _arg, _mapping, file_change_preview, scan_script_file,
-                              shell_words, subject_from_interaction)
+from approval_subject import (FILE_KINDS, PYTHON_EVAL_LANGUAGE, SCRIPT_SUFFIXES, _arg, _mapping,
+                              canonical_eval_language, canonical_family, file_change_preview,
+                              scan_script_file, shell_words, subject_from_interaction)
 from spawn_extra_roots import root_refusal
 from windows_paths import (display_path_matches, is_display_truncated, normalize_windows_tool_path,
                            lexical_under, resolve_approval_path, same_path, under, windows_path_key)
@@ -718,9 +719,16 @@ def model_untrusted(meta, subject):
     }
 
 
+_MODEL_TEXT_LIMIT = 4000
+
+
+def _model_text(value):
+    return value if isinstance(value, str) else json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def bound_model_text(value):
-    return (value if isinstance(value, str) else
-            json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))[:4000]
+    return _model_text(value)[:_MODEL_TEXT_LIMIT]
 
 
 def _scan_texts(meta, subject):
@@ -904,7 +912,7 @@ def _matching_forbid(principles, subject):
     for item in _principle_items(principles):
         if str(item.get("decision") or "").casefold() != "forbid":
             continue
-        family = str(item.get("subject_family") or "").strip()
+        family = canonical_family(item.get("subject_family"))
         kind = str(item.get("subject_kind") or "").strip()
         if family and family != "unknown":
             if family == subject.family:
@@ -984,10 +992,10 @@ def _permit_for(principles, subject, *, flags=(), mutation_paths=()):
             continue
         allowed_classes = ({f"{kind}|{subject.asset_class}" for kind in kinds}
                            if subject.kind in FILE_KINDS else {subject.class_key})
-        class_key = str(scope.get("class_key") or "").strip()
+        class_key = canonical_family(scope.get("class_key"))
         if class_key and class_key not in allowed_classes:
             continue
-        if not class_key and item.get("subject_family") != subject.family:
+        if not class_key and canonical_family(item.get("subject_family")) != subject.family:
             continue
         dirs = _scope_dirs(item)
         if subject.kind in FILE_KINDS:
@@ -1013,6 +1021,8 @@ def _permit_for(principles, subject, *, flags=(), mutation_paths=()):
             str(scope.get(key) or "").strip() and scope.get(key) == subject.content.get(key)
             for key in ("mcp_server", "mcp_tool")
         ):
+            return item
+        elif subject.kind == "eval" and canonical_family(item.get("subject_family")) == subject.family:
             return item
     return None
 
@@ -1300,7 +1310,20 @@ def _mcp_lane(subject, kwargs, evidence):
                  risk_tags=("mcp_call", f"mcp_{risk}"), evidence=evidence, **kwargs)
 
 
-def _eval_lane(subject, kwargs, evidence):
+def _eval_lane(subject, meta, kwargs, evidence, permit):
+    language = canonical_eval_language(subject.content.get("language"))
+    if language != PYTHON_EVAL_LANGUAGE:
+        # `_EVAL_CHECKS` and the credential patterns are Python's shapes only: a JavaScript eval's
+        # `process.env.GITHUB_TOKEN` + `fetch(...)`, `require('child_process').execSync(...)`,
+        # `fs.rmSync(...)` or `Bun.spawn(...)` come back with no calls worth a look and no
+        # credentials touched. Nothing the scan says about such a block is trustworthy, so no model
+        # and no permit may answer it: the parent does (audit P1-1). This sits above the permit and
+        # the model lane on purpose - a permit is a standing exception, never a way past a scan
+        # that never looked at the language.
+        return _gate("unsupported_command", "L2", "parent",
+                     detail=f"static eval scanning covers Python only; a {language} eval has no "
+                            "scanned facts a lane could rely on",
+                     risk_tags=("eval_code", "non_python_eval"), evidence=evidence, **kwargs)
     scan = subject.content.get("eval_scan")
     scan = scan if isinstance(scan, dict) else {}
     if not str(subject.content.get("code_hash") or "").strip() or not int(
@@ -1312,11 +1335,16 @@ def _eval_lane(subject, kwargs, evidence):
         return _gate("evidence_screen_only", "L1", "parent",
                      detail="the eval block has no record to read it from", evidence=evidence,
                      **kwargs)
+    if len(_model_text(meta.get("tool_input_json"))) > _MODEL_TEXT_LIMIT:
+        return _gate("incomplete_command", "L1", "parent",
+                     detail="the complete eval arguments exceed the model payload limit",
+                     evidence=evidence, **kwargs)
     dangerous = tuple(scan.get("dangerous_calls") or ())
     return _gate(None, "L2", "model",
                  detail=f"eval of {subject.content.get('line_count')} lines, "
                         f"{len(dangerous)} calls worth a look",
-                 risk_tags=("eval_code",) + dangerous, evidence=evidence, **kwargs)
+                 risk_tags=("eval_code",) + dangerous, evidence=evidence,
+                 principle_id=permit["principle_id"] if permit else "", **kwargs)
 
 
 def _exec_lane(engine, inter, meta, subject, kwargs, permit, cwd, extra_roots, forbidden,
@@ -1630,7 +1658,7 @@ def _layered_check(engine, inter, cwd, extra_roots, forbidden, clipped, principl
     elif subject.kind == "mcp_call":
         gate = _mcp_lane(subject, kwargs, evidence)
     elif subject.kind == "eval":
-        gate = _eval_lane(subject, kwargs, evidence)
+        gate = _eval_lane(subject, meta, kwargs, evidence, permit)
     elif subject.kind == "exec":
         gate = _exec_lane(engine, inter, meta, subject, kwargs, permit if flags else None,
                           cwd, extra_roots, forbidden, clipped, evidence,

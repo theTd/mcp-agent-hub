@@ -2296,7 +2296,12 @@ def _numbered_options(lines: List[str]) -> List[Dict[str, Any]]:
     return blocks[-1] if blocks else []
 
 
-def parse_omp_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
+_OMP_EVAL_TOOLS = frozenset({"eval", "execute_python", "code_interpreter"})
+_OMP_APPROVAL_HEADER = re.compile(r"^(?:[╭┌┏][─━ ]*)?Allow tool: (.+?)\s*[─━│╮╭┐┓ ]*$")
+_OMP_COMPACT_EVAL = re.compile(r"Language: (.+?) · Code:(?: (.*))?")
+
+
+def parse_omp_approval_prompt(screen: str, *, cols: int = 0) -> Optional[Dict[str, Any]]:
     """omp's tool approval box: `Allow tool: <name>` header, `Approve…` and `Deny` rows (D7).
 
     Returns {tool, reason, command, options, session_label, deny_label} or None. The optional
@@ -2304,13 +2309,13 @@ def parse_omp_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     pattern / critical-pattern prompts.
     """
     lines = str(screen or "").splitlines()
-    head = None
-    for idx, line in enumerate(lines):
-        if "Allow tool:" in line:
-            head = idx
-    if head is None:
+    for head in range(len(lines) - 1, -1, -1):
+        header = _OMP_APPROVAL_HEADER.fullmatch(lines[head].strip())
+        if header:
+            break
+    else:
         return None
-    tool = lines[head].split("Allow tool:", 1)[1].strip(" ─━│╮╭").strip()
+    tool = header[1]
     rows: List[str] = []
     for line in lines[head + 1:]:
         s = line.strip()
@@ -2354,7 +2359,83 @@ def parse_omp_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         "selected_index": selected_index,
         "session_label": session_label,
         "deny_label": deny[0],
+        **({"cols": cols,
+            # A compact preview (`Language: … · Code: …`) is one rendered line, not the block; the
+            # reviewer may only press on it when the event log proves which call it belongs to.
+            "compact_eval": any(_OMP_COMPACT_EVAL.fullmatch(row) for row in details)}
+           if tool.casefold() in _OMP_EVAL_TOOLS else {}),
     }
+
+
+def _omp_eval_language_matches(display: str, language: Any, tool: str) -> bool:
+    aliases = {"py": "python", "js": "javascript"}
+    shown = display.casefold()
+    if not isinstance(language, str):
+        return shown == ("javascript (default)" if tool == "eval" else "python")
+    requested = language.strip().casefold()
+    return (bool(requested) and shown != "javascript (default)"
+            and aliases.get(shown, shown) == aliases.get(requested, requested))
+
+
+def _omp_eval_matches(parsed: Dict[str, Any], call: Dict[str, Any]) -> bool:
+    """Compare the displayed eval code with the projection of the complete transcript arguments."""
+    args = call.get("args")
+    code = args.get("code") if isinstance(args, dict) else None
+    if call.get("args_complete") is False or not isinstance(code, str):
+        return False
+    lines = [line.strip() for line in code.split("\n")]
+    if not lines[0]:
+        # OMP previews the first physical line, so a blank line proves nothing about the code.
+        return False
+    details = list(parsed.get("details") or [])
+    if details and details[0].startswith("Reason:"):
+        details.pop(0)
+    if not details:
+        return False
+
+    compact = _OMP_COMPACT_EVAL.fullmatch(details[0])
+    language = args.get("language")
+    tool = parsed["tool"].casefold()
+    if compact:
+        display_lang, preview = compact.groups()
+        if (len(details) != 1 or not preview or preview.strip() == "…"
+                or not _omp_eval_language_matches(display_lang, language, tool)):
+            return False
+        first = lines[0]
+        if first in ("{", "["):
+            # JavaScript's 160-character limit counts UTF-16 code units.
+            joined = " ".join(lines).encode("utf-16-le", errors="surrogatepass")
+            expected = joined[:320].decode("utf-16-le", errors="replace")
+            if len(joined) > 320:
+                expected += " …"
+        else:
+            expected = first + (" …" if len(lines) > 1 else "")
+        if preview == expected.rstrip():
+            return True
+        # A width ellipsis must be where the renderer runs out of space. Treating any
+        # ellipsis as a prefix match would confuse a shorter call's multiline preview
+        # with a longer first line from another call.
+        if not preview.endswith("…") or not preview[:-1].strip():
+            return False
+        prefix = details[0][:compact.start(2)]
+        row = prefix + expected
+        widths = [0 if unicodedata.category(char) in ("Mn", "Me", "Cf") else
+                  2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in row]
+        limit = parsed.get("cols", 0) - 4
+        cut = len(details[0]) - 1
+        return (details[0] == row[:cut] + "…" and sum(widths) > limit
+                and sum(widths[:cut]) < limit <= sum(widths[:cut + 1]))
+
+    # Legacy boxes put the entire code on separate rows. Require the complete block in order.
+    if details[0].startswith("Language:"):
+        display_lang = details.pop(0).removeprefix("Language:").strip()
+        if not _omp_eval_language_matches(display_lang, language, tool):
+            return False
+    if details and details[0].startswith(("Code:", "Command:")):
+        first = details.pop(0).split(":", 1)[1].strip()
+        if first:
+            details.insert(0, first)
+    return details == [line for line in lines if line]
 
 
 # How long an omp approval box waits for its tool call to reach the transcript watcher before it is
@@ -2397,32 +2478,31 @@ def screen_command_clipped(command: str) -> bool:
 
 
 def tool_call_for_approval_box(
-    tool: str, screen_command: str, calls: List[Dict[str, Any]]
+    tool: str, screen_command: str, calls: List[Dict[str, Any]], *, parsed: Optional[Dict[str, Any]] = None
 ) -> Optional[Dict[str, Any]]:
     """The open transcript tool call an approval box asks about, or None.
 
     A clipped preview can recover the call for display. Match its rendered line breaks while
     preserving spaces inside each line. An unclipped command has to match exactly. A box without
     a command (edit / write boxes show `File:` rows) fits every call of its tool.
+    An eval box must show the code preview of the sole open call for that tool.
     When the box fits calls with different commands, it is unclear which one asks: None.
     """
-    screen = str(screen_command or "").strip()
-    clipped = screen_command_clipped(screen)
-    prefix = screen.split("…", 1)[0].removesuffix("[").rstrip()
     same_tool = [
         call for call in calls
         if not (tool and call.get("tool_name") and str(call.get("tool_name")) != tool)
     ]
-    blanks = [call for call in same_tool if not str(call.get("command") or "").strip()]
-    if prefix and len(blanks) == len(same_tool) == 1:
-        # An `eval` box draws a code block where a command box draws its command line, and the
-        # record's command is empty because the code is the subject: the one open call of this
-        # tool that carries no command is that box's call.
-        return blanks[0]
+    if tool.casefold() in _OMP_EVAL_TOOLS:
+        if (parsed and parsed.get("tool") == tool and len(same_tool) == 1
+                and same_tool[0].get("tool_name") == tool and _omp_eval_matches(parsed, same_tool[0])):
+            return same_tool[0]
+        return None
+    screen = str(screen_command or "").strip()
+    clipped = screen_command_clipped(screen)
+    prefix = screen.split("…", 1)[0].removesuffix("[").rstrip()
     fits = [
-        call for call in calls
-        if not (tool and call.get("tool_name") and str(call.get("tool_name")) != tool)
-        and (not prefix or (" ".join(str(call.get("command") or "").strip().splitlines()).startswith(prefix) if clipped
+        call for call in same_tool
+        if (not prefix or (" ".join(str(call.get("command") or "").strip().splitlines()).startswith(prefix) if clipped
                             else str(call.get("command") or "").strip() == screen))
     ]
     if not fits or len({str(call.get("command") or "") for call in fits}) > 1:
@@ -16676,7 +16756,13 @@ class HubSessionManager:
                         tname = data.get("toolName") or (cached_tc or {}).get("name") or "tool"
                         raw_args = data.get("args")
                         cached_args = (cached_tc or {}).get("arguments")
-                        if isinstance(cached_args, dict) and cached_args:
+                        is_eval = str(tname).casefold() in _OMP_EVAL_TOOLS
+                        eval_args_complete = (isinstance(cached_args, dict)
+                                              and (cached_tc or {}).get("name") == tname
+                                              and isinstance(cached_args.get("code"), str))
+                        if is_eval and eval_args_complete:
+                            targs = cached_args
+                        elif isinstance(cached_args, dict) and cached_args and not is_eval:
                             # The start record is a display copy: omp cuts every string argument
                             # longer than 200 characters to 200 + "…" and leaves some keys out. The
                             # assistant message's tool call has the arguments in full, so it wins.
@@ -16707,6 +16793,8 @@ class HubSessionManager:
                             "args": targs,
                             "call_id": call_id,
                         }
+                        if is_eval:
+                            session._inflight_transcript_tool["args_complete"] = eval_args_complete
                         if call_id:
                             session._open_transcript_tools[call_id] = session._inflight_transcript_tool
                         await self.record_telemetry(
@@ -21730,20 +21818,23 @@ class HubSessionManager:
             },
         )
 
-    async def _omp_tool_call_for_box(self, session: AgentSession, tool: str, screen_cmd: str) -> Optional[Dict[str, Any]]:
+    async def _omp_tool_call_for_box(self, session: AgentSession, parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """The transcript tool call behind an omp approval box (see tool_call_for_approval_box).
 
         omp writes the call to its transcript before it draws the box, but the box can be read
         first; a box that shows no full command waits up to OMP_BOX_CALL_WAIT_SEC for the call.
         """
+        tool = parsed["tool"]
+        screen_cmd = parsed["command"]
+        is_eval = tool.casefold() in _OMP_EVAL_TOOLS
         deadline = time.monotonic() + OMP_BOX_CALL_WAIT_SEC
         while True:
             calls = list(getattr(session, "_open_transcript_tools", {}).values())
             inflight = getattr(session, "_inflight_transcript_tool", None)
-            if not calls and inflight:
+            if not calls and inflight and not is_eval:
                 calls = [inflight]
-            call = tool_call_for_approval_box(tool, screen_cmd, calls)
-            if call is not None or (screen_cmd and not screen_command_clipped(screen_cmd)):
+            call = tool_call_for_approval_box(tool, screen_cmd, calls, parsed=parsed)
+            if call is not None or (not is_eval and screen_cmd and not screen_command_clipped(screen_cmd)):
                 return call
             if time.monotonic() >= deadline:
                 return None
@@ -21772,17 +21863,19 @@ class HubSessionManager:
         tool_label = tool or str((call or {}).get("tool_name") or "")
         tool_key = str(tool_label or "").strip().casefold()
         call_args = (call or {}).get("args")
-        # omp's `eval` box draws a code block instead of a command line: its subject is the code
-        # in the call's own arguments, so the record (not the drawn copy) is what the reviewer
-        # gets, and `command` stays the box text only so the screen can still be compared.
-        is_eval = (tool_key in ("eval", "execute_python", "code_interpreter")
-                   and isinstance(call_args, dict) and bool(str(call_args.get("code") or "").strip()))
+        is_eval = tool_key in _OMP_EVAL_TOOLS
+        eval_code = call_args.get("code") if is_eval and isinstance(call_args, dict) else None
         full_cmd = str((call or {}).get("command") or "").strip()
-        if is_eval:
-            # The record's `code` is the subject; the box's drawn rows are only its display copy
-            # (and a box that cut the block keeps the whole code here).
-            command = str(call_args.get("code") or "").strip() or str(box.get("command") or "").strip()
-            source = "transcript"
+        if isinstance(eval_code, str) and eval_code.strip():
+            command, source = eval_code.strip(), "transcript"
+            details = details[:1] if details and details[0].startswith("Reason:") else []
+            language = call_args.get("language")
+            if isinstance(language, str):
+                details.append(f"Language: {language}")
+            elif tool_key == "eval":
+                details.append("Language: javascript (default)")
+        elif is_eval:
+            command, source = "", ("screen" if parsed else "none")
         elif full_cmd:
             command, source = full_cmd, "transcript"
             # The box's own `Command:` rows (the last details) are the cut copy of the same text.
@@ -21791,11 +21884,17 @@ class HubSessionManager:
         else:
             command, source = str(box.get("command") or "").strip(), ("screen" if parsed else "none")
         # A cut command is never complete, whatever the source says: omp's own start row is cut.
-        # An eval block has no command line to cut: its subject is the complete `code` argument.
-        truncated = False if is_eval else screen_command_clipped(command)
+        truncated = ((call or {}).get("args_complete") is False if is_eval
+                     else screen_command_clipped(command))
+        if is_eval and not isinstance(eval_code, str):
+            # No record proves the block is whole. A compact preview (`Language: … · Code: …`) or
+            # a row ending in an ellipsis shows only the head of the code, so the parent is told it
+            # is cut and must inspect the session instead of reading the preview as the block.
+            truncated = truncated or any(
+                _OMP_COMPACT_EVAL.fullmatch(row) or "…" in row for row in details)
         lines = [f"Allow tool: {tool_label or '?'}"] + details
-        if command and command not in "\n".join(lines):
-            lines.append(f"Command: {command}")
+        if command and (is_eval or command not in "\n".join(lines)):
+            lines.append(f"{'Code' if is_eval else 'Command'}: {command}")
         if truncated:
             lines.append(CLIPPED_COMMAND_NOTE)
         elif source == "none":
@@ -21810,7 +21909,8 @@ class HubSessionManager:
                 "omp_prompt": "tool",
                 "omp_options": box_options,
                 "option_actions": [classify_approval_label(option) for option in offered],
-                "screen_matched": parsed is not None and call is not None,
+                "screen_matched": parsed is not None and call is not None and (
+                    not is_eval or HubSessionManager._omp_box_shows_call(parsed, tool_label, call)),
                 "review_screen_command": str(box.get("command") or "").strip(),
                 "selected_index": int(box.get("selected_index") or 0),
                 "session_label": box.get("session_label"),
@@ -21819,10 +21919,8 @@ class HubSessionManager:
                 "command_truncated": truncated,
                 "command_has_controls": contains_invisible_characters(str((call or {}).get("command") or "")),
                 "transcript_tool": (call or {}).get("tool_name"),
-                # The tool's own name: the reviewer binds an `eval` box by this and its call id,
-                # never by the code text the box chose to draw.
                 "tool": tool_label or None,
-                "tool_input_json": (call or {}).get("args"),
+                "tool_input_json": copy.deepcopy(call_args),
                 "call_id": (call or {}).get("call_id") or None,
             },
         }
@@ -21831,7 +21929,7 @@ class HubSessionManager:
         """D7: omp's tool approval box, read off the screen: the path without omp's approval events
         (an omp started before they were wired in, or one that stopped sending them)."""
         tool = str(parsed.get("tool") or "").strip()
-        call = await self._omp_tool_call_for_box(session, tool, str(parsed.get("command") or "").strip())
+        call = await self._omp_tool_call_for_box(session, parsed)
         return await self.register_pending_interaction(
             session=session,
             kind="approval_request",
@@ -21917,14 +22015,14 @@ class HubSessionManager:
 
     @staticmethod
     def _omp_box_shows_call(parsed: Dict[str, Any], tool: str, call: Optional[Dict[str, Any]]) -> bool:
-        """Whether a box on screen is the one asking about `tool` / `call` and not an earlier box
-        still drawn: the same tool, and (call known) a command the call's command starts with."""
+        """Whether the visible box agrees with the tool and the known call."""
         box_tool = str(parsed.get("tool") or "").strip()
-        if tool and box_tool and box_tool != tool:
+        if tool and box_tool != tool:
             return False
         if call is None:
-            return True
-        return tool_call_for_approval_box(box_tool, str(parsed.get("command") or ""), [call]) is not None
+            return box_tool.casefold() not in _OMP_EVAL_TOOLS
+        return tool_call_for_approval_box(box_tool, str(parsed.get("command") or ""), [call],
+                                          parsed=parsed) is not None
 
     async def _register_omp_event_approval(self, session: AgentSession, ev: Dict[str, Any]):
         """Registers omp's approval request for one tool call (an event, not the box's text).
@@ -21938,7 +22036,8 @@ class HubSessionManager:
         deadline = time.monotonic() + OMP_EVENT_BOX_WAIT_SEC
         while True:
             call = session._open_transcript_tools.get(call_id)
-            parsed = parse_omp_approval_prompt(session.read_screen(max_lines=max_rows).text)
+            screen = session.read_screen(max_lines=max_rows)
+            parsed = parse_omp_approval_prompt(screen.text, cols=screen.cols)
             if parsed is not None and not self._omp_box_shows_call(parsed, tool, call):
                 parsed = None
             if (parsed is not None and call is not None) or time.monotonic() >= deadline:
@@ -22392,7 +22491,8 @@ class HubSessionManager:
         if time.time() < float(getattr(session, "_prompt_quiet_until", 0.0) or 0.0):
             return None
         max_rows = max(38, int(getattr(session, "rows", 38) or 38))
-        scr = session.read_screen(max_lines=max_rows).text
+        screen = session.read_screen(max_lines=max_rows)
+        scr = screen.text
         if not scr.strip():
             return None
 
@@ -22499,7 +22599,7 @@ class HubSessionManager:
         # 4) OMP tool approval box ("Allow tool: <name>" + "Approve…" rows + "Deny").
         # With omp's approval events live, the box is registered from its event (see
         # _omp_box_left_to_events); the screen only stands in when the events stop.
-        omp_prompt = parse_omp_approval_prompt(scr) if eng == "omp" else None
+        omp_prompt = parse_omp_approval_prompt(scr, cols=screen.cols) if eng == "omp" else None
         if eng == "omp" and omp_prompt is None:
             session._omp_uncovered_box_since = 0.0
         if omp_prompt is not None:
