@@ -13,8 +13,9 @@ from pathlib import Path
 from approval_review_policy import check_request
 from approval_subject import (
     EVIDENCE_LEVELS, SCOPES, SUBJECT_KINDS, Subject, Target,
-    classify_mcp_risk, classify_mcp_risk_detail, family_key, is_engine_private_scratch,
-    redact_preview, scan_eval_code, scan_script_file, subject_from_interaction,
+    canonical_eval_language, canonical_family, classify_mcp_risk, classify_mcp_risk_detail,
+    family_key, family_spellings, is_engine_private_scratch, redact_preview, scan_eval_code,
+    scan_script_file, subject_from_interaction,
 )
 
 WINDOWS = os.name == "nt"
@@ -572,6 +573,69 @@ class RedactionTests(unittest.TestCase):
     def test_ordinary_text_is_left_alone(self):
         text = "python tools/run.py --token-budget 5000"
         self.assertEqual(redact_preview(text), text)
+
+
+class EvalLanguageTests(unittest.TestCase):
+    """One language, one spelling: the family a principle is written for (audit P2-5)."""
+
+    @staticmethod
+    def subject(language=None, *, tool="eval", engine="omp"):
+        args = {"code": "print(1)"}
+        if language is not None:
+            args["language"] = language
+        inter = {
+            "kind": "approval_request", "title": "OMP Tool Approval (eval)", "prompt": "x",
+            "source": "omp_tui_screen_detector",
+            "metadata": {"tool": tool, "call_id": "call-eval",
+                         "command_source": "transcript", "command": "",
+                         "command_truncated": False, "tool_input_json": args},
+        }
+        return subject_from_interaction(engine, inter, "C:/work")
+
+    def test_python_spellings_are_one_canonical_family(self):
+        for language in ("py", "python", "python3", "Python", "PY", "PYTHON3"):
+            with self.subTest(language=language):
+                subject = self.subject(language)
+                self.assertEqual(subject.kind, "eval")
+                self.assertEqual((subject.content["language"], subject.family, subject.class_key),
+                                 ("python", "eval|python", "eval|python"))
+
+    def test_omp_eval_is_javascript_unless_it_says_otherwise(self):
+        for language in (None, "", "js", "javascript", "JavaScript"):
+            with self.subTest(language=language):
+                subject = self.subject(language)
+                self.assertEqual((subject.content["language"], subject.family),
+                                 ("javascript", "eval|javascript"))
+        subject = self.subject("TypeScript")
+        self.assertEqual((subject.content["language"], subject.family),
+                         ("typescript", "eval|typescript"))
+
+    def test_execute_python_is_python_however_its_language_is_spelled(self):
+        for language in (None, "py", "python3"):
+            with self.subTest(language=language):
+                subject = self.subject(language, tool="execute_python")
+                self.assertEqual((subject.content["language"], subject.family),
+                                 ("python", "eval|python"))
+
+    def test_a_stored_family_spelling_compares_as_its_canonical_one(self):
+        for stored, canonical in (
+            ("eval|py", "eval|python"), ("eval|python3", "eval|python"),
+            ("eval|Python", "eval|python"), ("eval|js", "eval|javascript"),
+            ("eval|JavaScript", "eval|javascript"), ("eval|ts", "eval|typescript"),
+            ("exec|python", "exec|python"), ("other|unknown", "other|unknown"),
+        ):
+            with self.subTest(stored=stored):
+                self.assertEqual(canonical_family(stored), canonical)
+        self.assertEqual(canonical_eval_language(None, "javascript"), "javascript")
+        self.assertEqual(canonical_eval_language("PY"), "python")
+
+    def test_a_family_reaches_every_spelling_a_stored_row_may_hold(self):
+        self.assertEqual(set(family_spellings("eval|python")),
+                         {"eval|py", "eval|python", "eval|python3"})
+        self.assertEqual(set(family_spellings("eval|javascript")),
+                         {"eval|js", "eval|javascript"})
+        self.assertEqual(family_spellings("exec|python"), ("exec|python",))
+        self.assertEqual(family_spellings("eval|ruby"), ("eval|ruby",))
 
 
 class FamilyKeyTests(unittest.TestCase):

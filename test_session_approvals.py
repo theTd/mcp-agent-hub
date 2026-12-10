@@ -16,7 +16,7 @@ from session_manager import (AgentSession, HubSessionManager, APPROVAL_ENGINES, 
                              AUTO_ON_NOTE, AUTO_UNSUPPORTED_NOTE, CLAUDE_AUTO_SETTINGS_NAME,
                              CLIPPED_COMMAND_NOTE, screen_command_clipped, tool_call_for_approval_box,
                              OMP_APPROVAL_EXTENSION_NAME, OMP_APPROVAL_LOG_ENV, UNREAD_OMP_BOX_NOTE,
-                             omp_approval_request_id, approval_escalation_view)
+                             omp_approval_request_id, parse_omp_approval_prompt, approval_escalation_view)
 from fake_terminal_core import FakeTerminal
 
 MODAL = '''Field 1/1
@@ -714,6 +714,12 @@ def omp_box(*command_rows, reason="Prompt required by bash pattern: * rm -r*"):
     return "\n".join(["Working...", "╭─ Allow tool: bash ─────────────╮", *rows, "╰─────────────────────────────────╯"])
 
 
+def omp_eval_box(*details, tool="eval", options=("Approve", "Approve eval for this session", "Deny")):
+    return "\n".join([f"╭─ Allow tool: {tool} ─────────────╮", *(f"│ {row}" for row in details),
+                      *(f"│ {'❯ ' if i == 0 else '  '}{row}" for i, row in enumerate(options)),
+                      "╰─────────────────────────────────╯"])
+
+
 class _OmpSessionCase(unittest.IsolatedAsyncioTestCase):
     """A live omp session whose screen is self.screen and whose open tool calls are set by hand."""
 
@@ -841,6 +847,7 @@ class OmpEvalBoxTests(_OmpSessionCase):
         self.assertFalse(meta["command_truncated"])
         self.assertEqual(meta["call_id"], "e1")
         self.assertEqual(meta["tool_input_json"], {"code": self.CODE})
+        self.assertEqual(pending["prompt"].count(self.CODE), 1)
 
     async def test_an_eval_without_a_record_still_asks_the_parent(self):
         self.screen = self.eval_box()
@@ -852,7 +859,44 @@ class OmpEvalBoxTests(_OmpSessionCase):
         self.assertFalse(meta["screen_matched"])
         self.assertIsNone(meta["tool_input_json"])
         self.assertEqual(meta["command"], "")
+        self.assertFalse(meta["command_truncated"])
         self.assertIn("shutil.rmtree('build')", pending["prompt"])
+
+    async def test_a_compact_eval_preview_without_a_record_is_flagged_as_clipped(self):
+        # The compact row shows one line of the code; with no record to prove the rest, the parent
+        # must be told it is cut instead of reading the preview as the whole block (P2-4).
+        self.screen = omp_eval_box("Reason: Prompt required by eval pattern",
+                                   "Language: python · Code: import shutil …")
+        pending = await self.hub.poll_tui_screen_interactions_once(self.sess)
+        meta = pending["metadata"]
+        self.assertFalse(meta["screen_matched"])
+        self.assertEqual((meta["command"], meta["command_source"]), ("", "screen"))
+        self.assertTrue(meta["command_truncated"])
+        self.assertIn(CLIPPED_COMMAND_NOTE, pending["prompt"])
+        self.assertNotIn(UNREAD_OMP_BOX_NOTE, pending["prompt"])
+
+    async def test_compact_screen_registration_keeps_only_the_full_code_and_reason(self):
+        record = self.open_eval()
+        record["args"]["language"] = "py"
+        self.screen = omp_eval_box("Reason: Prompt required by eval pattern",
+                                   "Language: python · Code: import shutil …")
+        pending = await self.hub.poll_tui_screen_interactions_once(self.sess)
+        self.assertTrue(pending["metadata"]["screen_matched"])
+        self.assertEqual(pending["metadata"]["review_screen_command"], "")
+        self.assertEqual(pending["metadata"]["tool_input_json"], record["args"])
+        self.assertEqual(pending["prompt"],
+                         f"Allow tool: eval\nReason: Prompt required by eval pattern\nLanguage: py\nCode: {self.CODE}")
+
+    async def test_event_does_not_borrow_an_earlier_eval_box(self):
+        self.open_eval()
+        self.screen = omp_eval_box("Language: javascript (default) · Code: import something_else …")
+        with patch("session_manager.OMP_EVENT_BOX_WAIT_SEC", 0):
+            pending = await self.hub._register_omp_event_approval(
+                self.sess, {"call_id": "e1", "tool_name": "eval"})
+        self.assertEqual(pending["metadata"]["command"], self.CODE)
+        self.assertFalse(pending["metadata"]["screen_matched"])
+        self.assertEqual(pending["metadata"]["omp_options"], [])
+        self.assertNotIn("something_else", pending["prompt"])
 
 
 class OmpApprovalEventTests(_OmpSessionCase):
@@ -1014,6 +1058,61 @@ class ApprovalBoxMatchingTests(unittest.TestCase):
         self.assertTrue(screen_command_clipped("rm -rf scratch/bi…"))
         self.assertTrue(screen_command_clipped("cat x […120ch elided…]"))
         self.assertFalse(screen_command_clipped("rm -rf scratch/bitetest"))
+
+    def test_compact_eval_previews(self):
+        long_first_line = "# tiny test: min -x1 - x2 s.t. x1 + x2 <= 1, x1 <= 1, x2 <= 1"
+        long_array_item = '"' + "a" * 170 + '"'
+        joined = f"[ {long_array_item} ]"
+        cases = [
+            ({"code": "import sys, time\nprint(1)", "language": "py"},
+             "Language: python · Code: import sys, time …", 80),
+            ({"code": long_first_line + "\nprint(1)", "language": "python"},
+             "Language: python · Code: # tiny test: min -x1 - x2 s.t. x1 + x2 <= 1, x1 <=…", 80),
+            ({"code": "print(1)", "language": "Python"}, "Language: py · Code: print(1)", 80),
+            ({"code": 'print("Allow tool: bash")', "language": "py"},
+             'Language: python · Code: print("Allow tool: bash")', 80),
+            ({"code": "{\n  value: 1\n}", "language": "js"},
+             "Language: javascript · Code: { value: 1 }", 80),
+            ({"code": "[\n  1,\n  2\n]\n", "language": "javascript"},
+             "Language: js · Code: [ 1, 2 ]", 80),
+            ({"code": f"[\n  {long_array_item}\n]"},
+             f"Language: javascript (default) · Code: {joined[:160]} …", 240),
+            ({"code": "1 + 2"}, "Language: javascript (default) · Code: 1 + 2", 80),
+        ]
+        for args, row, cols in cases:
+            with self.subTest(row=row):
+                call = {**self.call("", tool="eval"), "args": args}
+                parsed = parse_omp_approval_prompt(omp_eval_box("Reason: approval policy", row), cols=cols)
+                self.assertEqual(parsed["command"], "")
+                self.assertTrue(HubSessionManager._omp_box_shows_call(parsed, "eval", call))
+                self.assertFalse(HubSessionManager._omp_box_shows_call(parsed, "eval", {**call, "args_complete": False}))
+                self.assertIs(tool_call_for_approval_box("eval", "", [call], parsed=parsed), call)
+                self.assertIsNone(tool_call_for_approval_box(
+                    "eval", "", [call, {**call, "call_id": "competing"}], parsed=parsed))
+
+    def test_eval_rejects_a_stale_or_unprovable_display(self):
+        args = {"code": "import sys, time\nprint(1)", "language": "py"}
+        cases = [
+            (args, ("Language: python · Code: import os …",), "eval"),
+            (args, ("Language: python · Code: import sys…",), "eval"),
+            (args, ("Language: python · Code: import sys …",), "eval"),
+            (args, ("Language: python · Code: import sys, time",), "eval"),
+            (args, ("Language: javascript · Code: import sys, time …",), "eval"),
+            (args, ("Language: python · Code: import sys, time …",), "bash"),
+            (args, ("Language: python · Code:",), "eval"),
+            (args, ("Language: python",), "eval"),
+            (args, (), "eval"),
+            ({**args, "code": "\nprint(1)"}, ("Language: python · Code:  …",), "eval"),
+            ({"code": "1 + 2"}, ("Language: javascript · Code: 1 + 2",), "eval"),
+            ({"code": "1 + 2", "language": "js"},
+             ("Language: javascript (default) · Code: 1 + 2",), "eval"),
+            ({"code": "a = 1\na = 2\na"}, ("a = 1", "a = 3", "a"), "eval"),
+        ]
+        for call_args, details, box_tool in cases:
+            with self.subTest(details=details, box_tool=box_tool):
+                call = {**self.call("", tool="eval"), "args": call_args}
+                parsed = parse_omp_approval_prompt(omp_eval_box(*details, tool=box_tool), cols=80)
+                self.assertFalse(HubSessionManager._omp_box_shows_call(parsed, "eval", call))
 
 
 class EscalationViewTests(unittest.TestCase):
