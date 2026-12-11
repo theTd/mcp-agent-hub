@@ -89,7 +89,7 @@ TUI_NOISE_PATTERNS = [
     re.compile(r"^\s*Resume this session with:"),
     # `<model> · <effort> · <cwd>` under the composer.
     re.compile(r"^\s*\S[^·]{0,80}\s·\s\S[^·]{0,40}\s·\s"),
-    re.compile(r"^\s*[>❯›»]\s"),
+    re.compile(r"^\s*[>❯›»]\s(?!\d+\.\s)"),
 ]
 
 

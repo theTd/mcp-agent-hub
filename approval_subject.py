@@ -717,6 +717,8 @@ def _source_of(inter: dict, meta: dict) -> str:
 
 
 def _mcp_identity(engine: str, tool: str, meta: dict, args: dict):
+    if engine == "codex" and meta.get("codex_prompt") == "mcp":
+        return str(meta.get("server") or "").strip(), str(meta.get("tool") or "").strip()
     server = str(meta.get("mcp_server") or "").strip()
     tool_name = str(meta.get("mcp_tool") or "").strip()
     if not server:
@@ -849,12 +851,13 @@ def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_
 
     # ---- MCP calls (agy `call_mcp_tool`, claude `mcp__srv__tool`, generic MCP events) --------
     server, mcp_tool = _mcp_identity(engine_name, tool, meta, args)
-    if server or mcp_tool or tool_key == "call_mcp_tool" or tool_key.startswith(("mcp_", "mcp__")):
+    codex_selector = engine_name == "codex" and meta.get("codex_prompt") == "mcp"
+    if codex_selector or server or mcp_tool or tool_key == "call_mcp_tool" or tool_key.startswith(("mcp_", "mcp__")):
         annotations = mcp_annotations
         if annotations is None:
             annotations = meta.get("mcp_annotations")
         detail = classify_mcp_risk_detail(server, mcp_tool, annotations)
-        arguments = _arg(args, "Arguments", "arguments", "args", "input")
+        arguments = meta.get("arguments") if codex_selector else _arg(args, "Arguments", "arguments", "args", "input")
         if isinstance(arguments, (dict, list)):
             arguments_text = json.dumps(arguments, ensure_ascii=False)
         elif arguments is not None:
@@ -862,8 +865,8 @@ def subject_from_interaction(engine, inter, cwd, extra_roots=(), engine_private_
         else:
             arguments_text = json.dumps(args, ensure_ascii=False) if args else ""
         arguments_preview = redact_preview(arguments_text, 600)
-        targets = (Target("mcp_tool", f"{server}/{mcp_tool}" if server or mcp_tool else tool,
-                          "unknown"),)
+        name = "/".join(part for part in (server, mcp_tool) if part) or tool
+        targets = (Target("mcp_tool", name, "unknown"),)
         effect = {"read_only": "read", "destructive": "delete"}.get(detail["risk"], "network")
         reversible = "destructive" if detail["risk"] == "destructive" else "remote"
         return make("mcp_call", targets=targets, effect=effect, reversible=reversible,
@@ -1055,8 +1058,8 @@ def _subject_summary(kind: str, tool, targets, scope: str, content: dict) -> str
         detail = content.get("raw") or ""
         return _shorten(f"exec {program} in {scope}: {detail}", 240)
     if kind == "mcp_call":
-        return _shorten(f"MCP {content.get('mcp_server') or '?'}/"
-                        f"{content.get('mcp_tool') or '?'} ({content.get('mcp_risk')})", 240)
+        name = primary or "?"
+        return _shorten(f"MCP {name} ({content.get('mcp_risk')})", 240)
     if kind == "eval":
         return _shorten(f"eval {content.get('language')}: {content.get('line_count')} lines, "
                         f"{len(content.get('eval_scan', {}).get('dangerous_calls') or [])} risky calls",

@@ -20,8 +20,9 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from engine_errors import classify_engine_error
 
@@ -37,8 +38,19 @@ DOUBAO_SERVICE_LINK_LOSS_CODE = "auth_unavailable"
 # `assignment.md` is written when a turn starts; its mtime is the only cheap ordering signal.
 ASSIGNMENT_FRESH_SLACK_SEC = 5.0
 MAX_ASSIGNMENT_BYTES = 1024 * 1024
+MAX_TRAJECTORY_MARKER_BYTES = 64_000
+NATIVE_LOG_READ_BYTES = 512_000
+NATIVE_LOG_SPAWN_SLACK_SEC = 10.0
+DoubaoLogOffsets = Dict[Path, Tuple[Tuple[int, int], int, bytes]]
 
 HUB_SESSION_MARKER_RE = re.compile(r"\[Hub Session:\s*session_id=([^\]\s]+)\s*\]")
+_CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
+_NATIVE_CHAT_LOG_RE = re.compile(
+    rb"^\[(\d+):\d+:(\d{4})/(\d{6}\.\d{3}):[^\]]*\].*?\[cli-chat\]\s+(\{.*)"
+)
+_NATIVE_SESSION_EVENTS = frozenset({
+    "SSE_FULL_MSG_NOTIFY", "SSE_STREAM_MSG_NOTIFY", "im_request_started", "im_request_finished",
+})
 EXIT_RESUME_RE = re.compile(r"--resume\s+['\"]?([A-Za-z0-9][A-Za-z0-9_.:-]*)")
 STATUS_SESSION_RE = re.compile(r"(?m)^\s*Session\s*:\s*['\"]?([A-Za-z0-9][A-Za-z0-9_.:-]*)\s*$")
 
@@ -236,10 +248,10 @@ def resolve_doubao_binary(configured: Optional[str] = None) -> str:
     return shutil.which("doubao") or "doubao"
 
 
-def _read_head(path: Path) -> str:
+def _read_head(path: Path, limit: int = MAX_ASSIGNMENT_BYTES) -> str:
     try:
         with path.open("rb") as stream:
-            return stream.read(MAX_ASSIGNMENT_BYTES).decode("utf-8", "replace")
+            return stream.read(limit).decode("utf-8", "replace")
     except OSError:
         return ""
 
@@ -252,53 +264,192 @@ def _trajectories_in(conversation_dir: Path) -> List[Path]:
     return [path for path in paths if path.is_file()]
 
 
+def find_doubao_conversation_dir(
+    conversation_id: str, *, data_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Find a known conversation even when its agents have yet to write trajectories."""
+    if not _CONVERSATION_ID_RE.fullmatch(conversation_id or ""):
+        return None
+    root = Path(data_root) if data_root is not None else doubao_data_root()
+    try:
+        for sessions in sorted((root / "agent_mode").glob("*/workspace/.sessions")):
+            directory = sessions / conversation_id
+            if directory.is_dir():
+                return directory
+    except OSError:
+        pass
+    return None
+
+
+def find_doubao_trajectories(conversation_id: str, *, data_root: Optional[Path] = None) -> List[Path]:
+    directory = find_doubao_conversation_dir(conversation_id, data_root=data_root)
+    return _trajectories_in(directory) if directory is not None else []
+
+
+def _read_native_chat_rows(path: Path, offsets: DoubaoLogOffsets) -> List[bytes]:
+    try:
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            identity = (stat.st_dev, stat.st_ino)
+            previous = offsets.get(path)
+            if previous is None:
+                start = max(0, stat.st_size - NATIVE_LOG_READ_BYTES)
+            else:
+                old_identity, start, anchor = previous
+                if identity != old_identity or stat.st_size < start:
+                    start = 0
+                elif anchor:
+                    # Detect a copy-truncate that has already regrown past the saved offset.
+                    stream.seek(start - len(anchor))
+                    if stream.read(len(anchor)) != anchor:
+                        start = 0
+            stream.seek(max(0, start - 1))
+            at_line_start = not start or stream.read(1) == b"\n"
+            chunk = stream.read(NATIVE_LOG_READ_BYTES)
+            end = chunk.rfind(b"\n") + 1
+            if not end and len(chunk) == NATIVE_LOG_READ_BYTES:
+                # Skip an overlong row without blocking the rest of the log.
+                offsets[path] = (identity, start + len(chunk), chunk[-64:])
+                return []
+            if end:
+                offsets[path] = (identity, start + end, chunk[max(0, end - 64):end])
+            elif previous is None or identity != previous[0] or start != previous[1]:
+                stream.seek(max(0, start - 64))
+                offsets[path] = (identity, start, stream.read(min(start, 64)))
+            rows = chunk[:end].splitlines()
+            return rows if at_line_start else rows[1:]
+    except OSError:
+        return []
+
+
+def find_doubao_conversation_from_native_log(
+    pid: int, *, created_at: float, offsets: DoubaoLogOffsets,
+    data_root: Optional[Path] = None, now: Optional[float] = None,
+) -> Optional[str]:
+    """Read appended native chat events for the exact client PID and its launch time.
+
+    A batch can hold both the plumbing RPCs of a request (`im_request_started` /
+    `im_request_finished`, e.g. the `mark_conv_read_uplink_body` call) and the answer stream's own
+    SSE notifications. The SSE events name the conversation being answered, so they win; the
+    plumbing RPC still binds instantly when it is the only thing that has landed yet (Nit 1).
+    """
+    if not pid or not created_at:
+        return None
+    root = Path(data_root) if data_root is not None else doubao_data_root()
+    floor = created_at - NATIVE_LOG_SPAWN_SLACK_SEC
+    dates = {
+        datetime.fromtimestamp(floor).date(),
+        datetime.fromtimestamp(created_at).date(),
+        (datetime.now() if now is None else datetime.fromtimestamp(now)).date(),
+    }
+    pid_bytes = str(pid).encode("ascii")
+    sse_conversation: Optional[str] = None
+    request_conversation: Optional[str] = None
+    for date in sorted(dates):
+        path = root / "logs" / "native" / f"doubao-{date:%Y%m%d}.log"
+        for row in _read_native_chat_rows(path, offsets):
+            match = _NATIVE_CHAT_LOG_RE.match(row)
+            if not match or match[1] != pid_bytes:
+                continue
+            try:
+                stamp = datetime.strptime(f"{date.year}{match[2].decode()}{match[3].decode()}",
+                                          "%Y%m%d%H%M%S.%f")
+                if stamp.date() != date or stamp.timestamp() < floor:
+                    continue
+                event = json.loads(match[4])
+            except (ValueError, OverflowError, OSError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            name = event.get("eventName")
+            if not isinstance(name, str) or name not in _NATIVE_SESSION_EVENTS:
+                continue
+            meta = event.get("meta")
+            if not isinstance(meta, dict) or meta.get("scope") not in ("session", "agent"):
+                continue
+            conversation = next((
+                value for value in (meta.get("root_conversation_id"), meta.get("conversation_id"),
+                                    event.get("conversation_id"))
+                if isinstance(value, str) and _CONVERSATION_ID_RE.fullmatch(value)
+            ), None)
+            if conversation is None:
+                continue
+            if name.startswith("SSE_"):
+                sse_conversation = sse_conversation or conversation
+            else:
+                request_conversation = request_conversation or conversation
+    return sse_conversation or request_conversation
+
+
 def find_doubao_session_by_marker(
     hub_session_id: str,
     *,
     created_at: Optional[float],
     data_root: Optional[Path] = None,
+    pid: Optional[int] = None,
+    native_log_offsets: Optional[DoubaoLogOffsets] = None,
+    trajectory_claimed: Optional[Callable[[Path], bool]] = None,
 ) -> Optional[Tuple[str, List[Path]]]:
     """`(conversation_id, trajectory_paths)` for the conversation whose prompt carries this marker.
 
-    Only an exact `[Hub Session: session_id=<id>]` match counts, so two hub sessions that start
-    together can never claim each other's conversation. `assignment.md` is written when a turn
-    starts; a copy older than the spawn (minus a small filesystem slack) is not this session's.
+    A fresh assignment marker takes priority. Doubao 2.38.4 may leave the assignment empty,
+    so try the client's native PID event next and the exact marker or brief path in its
+    initial trajectory rows last.
     """
     marker = str(hub_session_id or "").strip()
     if not marker:
         return None
     root = Path(data_root) if data_root is not None else doubao_data_root()
     agents_root = root / "agent_mode"
-    if not agents_root.is_dir():
-        return None
     floor = float(created_at or 0.0) - ASSIGNMENT_FRESH_SLACK_SEC
     try:
         assignments = list(agents_root.glob("*/workspace/.sessions/*/agents/*/system/assignment.md"))
     except OSError:
-        return None
+        assignments = []
 
     best_mtime = float("-inf")
     best_conversation: Optional[Path] = None
+    empty_assignments = []
     for path in assignments:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_size == 0:
+            empty_assignments.append(path)
+            continue
+        if stat.st_mtime < floor:
+            continue
+        text = _read_head(path)
+        if not any(match.group(1).strip() == marker for match in HUB_SESSION_MARKER_RE.finditer(text)):
+            continue
+        conversation = path.parents[3]
+        if stat.st_mtime > best_mtime:
+            best_mtime, best_conversation = stat.st_mtime, conversation
+    if best_conversation is not None:
+        return best_conversation.name, _trajectories_in(best_conversation)
+    if pid and created_at and native_log_offsets is not None:
+        conversation_id = find_doubao_conversation_from_native_log(
+            pid, created_at=created_at, offsets=native_log_offsets, data_root=root,
+        )
+        if conversation_id:
+            return conversation_id, find_doubao_trajectories(conversation_id, data_root=root)
+
+    brief_path = re.compile(rf"(?<![\w.-])briefs(?:/|\\+){re.escape(marker)}\.md(?![\w./-])")
+    for assignment in empty_assignments:
+        path = assignment.with_name("trajectory.jsonl")
         try:
             mtime = path.stat().st_mtime
         except OSError:
             continue
-        if floor > 0.0 and mtime < floor:
+        if mtime < floor or mtime <= best_mtime or (trajectory_claimed and trajectory_claimed(path)):
             continue
-        text = _read_head(path)
-        if not text or marker not in text:
-            continue
-        if not any(match.group(1).strip() == marker for match in HUB_SESSION_MARKER_RE.finditer(text)):
-            continue
-        conversation = path.parents[3]
-        if conversation.parent.name != ".sessions":
-            continue
-        if mtime > best_mtime:
-            best_mtime, best_conversation = mtime, conversation
-    if best_conversation is None:
-        return None
-    return best_conversation.name, _trajectories_in(best_conversation)
+        head = "\n".join(_read_head(path, MAX_TRAJECTORY_MARKER_BYTES).splitlines()[:8])
+        if brief_path.search(head) or any(match[1] == marker for match in HUB_SESSION_MARKER_RE.finditer(head)):
+            best_mtime, best_conversation = mtime, path.parents[3]
+    if best_conversation is not None:
+        return best_conversation.name, _trajectories_in(best_conversation)
+    return None
 
 
 def parse_doubao_exit_resume_id(text: str) -> Optional[str]:
