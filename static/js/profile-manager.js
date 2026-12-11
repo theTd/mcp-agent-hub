@@ -5,7 +5,7 @@ import {
   defaultModelSource, defaultThinkingSource,
 } from './console-state.js';
 import {
-  $, $$, escapeHtml, icon, toast, confirmDialog, setBusy, openModal, registerModal, isModalOpen,
+  $, $$, escapeHtml, icon, banner, morph, snackbar, confirmDialog, setBusy, openModal, registerModal, isModalOpen,
 } from './ui-kit.js';
 import { renderEngineCatalog } from './engine-catalog.js';
 import { initRoutingGuide, refreshRoutingGuide, saveRoutingGuide, isRoutingDirty, discardRoutingChanges } from './routing-guide.js';
@@ -773,7 +773,7 @@ async function saveProfile() {
     selectedId = d.id;
     setDirty(false);
     await reloadProfiles(false);
-    toast(`已保存 ${payload.name}`, 'success');
+    morph(btn, { state: 'success', text: '已保存 ✓', timeoutMs: 1_600 });
   } catch (err) {
     // FastAPI 400 detail lands here (B8); show it in the same inline error bar.
     showEditorError(err.message);
@@ -798,7 +798,7 @@ async function deleteProfile() {
   setBusy(btn, true);
   try {
     await hubApi.deleteProfile(selectedId);
-    toast(`已删除 ${p.name || selectedId}`, 'success');
+    snackbar({ message: `已删除 ${p.name || selectedId}`, tone: 'success' });
     setDirty(false);
     selectedId = null;
     await reloadProfiles(false);
@@ -806,7 +806,7 @@ async function deleteProfile() {
     if (next) selectProfile(next);
     else startNewProfile();
   } catch (err) {
-    toast(`删除失败：${err.message}`, 'error');
+    banner({ id: 'profile-delete', tone: 'danger', message: `删除失败：${err.message}` });
   } finally {
     setBusy(btn, false);
   }
@@ -817,9 +817,9 @@ async function rescanModels(ev) {
   setBusy(btn, true);
   try {
     await reloadProfiles(true);
-    toast('已重新扫描本机 CLI 与模型', 'success');
+    morph(btn, { state: 'success', text: '已重新扫描', timeoutMs: 1_600 });
   } catch (err) {
-    toast(`扫描失败：${err.message}`, 'error');
+    banner({ id: 'profile-rescan', tone: 'danger', message: `扫描失败：${err.message}` });
   } finally {
     setBusy(btn, false);
   }

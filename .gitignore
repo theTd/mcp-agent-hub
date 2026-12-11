@@ -13,6 +13,15 @@ hub_state.db-wal
 desktop/node_modules/
 desktop/src-tauri/target/
 desktop/dist/
+# Wave 0 console build inputs. The compiled output stays tracked because it ships inside the
+# portable payload: static/dist/wave0.mjs and static/dist/wave0.css are committed artifacts.
+console-ui/node_modules/
+console-ui/.vite/
+console-ui/dist/
+console-ui/coverage/
+console-ui/*.tsbuildinfo
+!static/dist/wave0.mjs
+!static/dist/wave0.css
 .worktrees/
 terminal-core/target/
 /hub_terminal_core.pyd

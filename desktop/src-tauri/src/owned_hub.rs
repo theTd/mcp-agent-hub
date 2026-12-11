@@ -163,6 +163,7 @@ impl OwnedHub {
             .current_dir(&cfg.repo_dir)
             .env("HUB_PORT", cfg.port.to_string())
             .env("HUB_SHUTDOWN_TOKEN", &token)
+            .env("HUB_DESKTOP_THEME_FILE", crate::hub_config::ui_theme_path())
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);

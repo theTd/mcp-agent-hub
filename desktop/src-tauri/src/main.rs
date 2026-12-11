@@ -25,15 +25,51 @@ mod windows_process;
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 
 use crate::desktop_toast::ToastClick;
 use crate::hub_supervisor::{is_splash_url, HubShell, SplashView};
 
+#[derive(serde::Serialize)]
+struct SplashState {
+    #[serde(flatten)]
+    view: SplashView,
+    theme_preference: String,
+}
+
 /// The splash page's state (starting / error with the hub.log tail). Local splash page only.
 #[tauri::command]
-fn splash_state(shell: State<'_, Arc<HubShell>>) -> SplashView {
-    shell.splash_view()
+fn splash_state(shell: State<'_, Arc<HubShell>>) -> SplashState {
+    SplashState {
+        view: shell.splash_view(),
+        theme_preference: hub_config::ui_theme_preference(),
+    }
+}
+
+fn splash_theme_script() -> String {
+    let preference = match hub_config::ui_theme_preference().as_str() {
+        "dark" => "dark",
+        "light" => "light",
+        _ => "system",
+    };
+    format!(
+        r#"if (window === window.top && (location.protocol === "tauri:" ||
+            location.hostname === "tauri.localhost")) {{
+            window.__HUB_INITIAL_THEME_PREF__ = "{preference}";
+            // Apply explicit preferences before paint on Splash pages that initialize via the setter.
+            if (window.__HUB_INITIAL_THEME_PREF__ !== "system") {{
+                Object.defineProperty(window, "__hubSetSplashThemePref", {{
+                    configurable: true,
+                    set(applyTheme) {{
+                        Object.defineProperty(window, "__hubSetSplashThemePref", {{
+                            configurable: true, enumerable: true, writable: true, value: applyTheme
+                        }});
+                        queueMicrotask(() => applyTheme(window.__HUB_INITIAL_THEME_PREF__));
+                    }}
+                }});
+            }}
+        }}"#
+    )
 }
 
 /// The error view's 重试 button. Local splash page only.
@@ -115,15 +151,24 @@ fn main() {
     let window_shell = shell.clone();
     let instance_shell = shell.clone();
     let page_shell = shell.clone();
+    let mut context = tauri::generate_context!();
+    // Keep the config for recovery, but build the startup window with a document-start script.
+    if let Some(window) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|w| w.label == "main")
+    {
+        window.create = false;
+    }
     let app = tauri::Builder::default()
         .on_page_load(move |webview, payload| {
             if webview.label() == "main" {
                 page_shell.log(&format!("page {:?}: {}", payload.event(), payload.url()));
                 page_shell.set_splash_url(payload.url().clone());
                 // A back-navigation (or a reload) can land on the splash while the hub answers.
-                // `tauri::Builder` has no global navigation hook for a window declared in
-                // tauri.conf.json, so the splash page's own redirect is the guard; this puts the
-                // window on the console as soon as the splash finishes loading.
+                // Put the window on the console as soon as the splash finishes loading.
                 if payload.event() == tauri::webview::PageLoadEvent::Finished
                     && is_splash_url(payload.url())
                 {
@@ -187,7 +232,10 @@ fn main() {
                 updater
             };
             desktop_toast::init(&handle);
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") {
+                let window = WebviewWindowBuilder::from_config(app, config)?
+                    .initialization_script(splash_theme_script())
+                    .build()?;
                 if let Ok(url) = window.url() {
                     setup_shell.set_splash_url(url);
                 }
@@ -243,7 +291,7 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build the MCP Agent Hub app");
 
     app.run(move |_app, event| match event {

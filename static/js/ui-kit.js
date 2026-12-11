@@ -1,4 +1,10 @@
-// Shared UI primitives: DOM helpers, icons, formatting, toasts, modals and the confirm dialog.
+// Shared UI primitives: DOM helpers, icons, formatting, the feedback layer, modals and confirm.
+
+import { announce, banner, fieldError, morph, snackbar } from '../dist/wave0.mjs';
+
+// The four feedback tiers live in the Wave 0 bundle; the legacy modules import them from here so the
+// whole page speaks one feedback vocabulary.
+export { announce, banner, fieldError, morph, snackbar };
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -76,49 +82,61 @@ export function setBusy(button, busy) {
   }
 }
 
-// -------------------------------------------------------------------- toasts
-const TOAST_ICONS = { success: 'check-circle', error: 'alert', info: 'info' };
-
-export function toast(message, kind = 'info', timeout) {
-  const host = document.getElementById('toastHost');
-  if (!host) return;
-  const el = document.createElement('div');
-  el.className = `toast ${kind}`;
-  el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
-  el.innerHTML = `${icon(TOAST_ICONS[kind] || 'info')}<div class="toast-msg"></div>`;
-  el.querySelector('.toast-msg').textContent = message;
-  host.appendChild(el);
-  while (host.children.length > 4) host.firstElementChild.remove();
-  let gone = false;
-  const dismiss = () => {
-    if (gone) return;
-    gone = true;
-    el.classList.add('leaving');
-    setTimeout(() => el.remove(), 180);
-  };
-  el.addEventListener('click', dismiss);
-  setTimeout(dismiss, timeout ?? (kind === 'error' ? 6000 : 3000));
-}
-
-export async function copyText(text, doneMessage = '已复制到剪贴板') {
+// --------------------------------------------------------------------- copy
+/**
+ * Copy helper for toolbar and inline copy buttons: an L1 flash on the trigger that was clicked
+ * (`i-copy` → `i-check` for icon buttons, `已复制 ✓` for labelled ones) and a polite announcement.
+ * With no trigger the result goes to a snackbar; a failure is an inline field error, never a toast.
+ */
+export async function copyText(text, triggerEl = null, doneMessage = '已复制') {
+  const value = String(text ?? '');
+  if (!value) return false;
+  let ok = false;
   try {
-    await navigator.clipboard.writeText(text);
-    toast(doneMessage, 'success', 1800);
+    await navigator.clipboard.writeText(value);
+    ok = true;
   } catch {
     const ta = document.createElement('textarea');
-    ta.value = text;
+    ta.value = value;
     ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
     document.body.appendChild(ta);
     ta.select();
     try {
-      document.execCommand('copy');
-      toast(doneMessage, 'success', 1800);
+      // `execCommand` answers a boolean: a `false` return (or a throw) is a failed copy, not a success.
+      ok = document.execCommand('copy') === true;
     } catch {
-      toast('复制失败，请手动选择复制', 'error');
+      ok = false;
     } finally {
       ta.remove();
     }
   }
+  if (!ok) {
+    if (triggerEl) fieldError(triggerEl, '复制失败，请手动选择');
+    else banner({ id: 'copy-failed', message: '复制失败，请手动选择', tone: 'danger', autoClearMs: 6000 });
+    return false;
+  }
+  flashCopied(triggerEl, doneMessage);
+  return true;
+}
+
+/** The success face of a copy button: icon swap for icon-only controls, morph for labelled ones. */
+function flashCopied(triggerEl, message) {
+  announce(message);
+  if (!triggerEl) {
+    snackbar({ message, tone: 'success', durationMs: 1800 });
+    return;
+  }
+  const use = triggerEl.querySelector?.('svg.icon use') ?? null;
+  const previousHref = use?.getAttribute('href') ?? null;
+  if (use) use.setAttribute('href', '#i-check');
+  triggerEl.classList.add('is-copied');
+  const hasLabel = !!triggerEl.querySelector?.('.btn-label, .btn-text')
+    || [...triggerEl.childNodes].some((node) => node.nodeType === 3 && node.textContent.trim());
+  if (hasLabel) morph(triggerEl, { state: 'success', text: message, timeoutMs: 1400 });
+  setTimeout(() => {
+    triggerEl.classList.remove('is-copied');
+    if (use && previousHref) use.setAttribute('href', previousHref);
+  }, 1400);
 }
 
 // -------------------------------------------------------------------- modals

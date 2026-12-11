@@ -14,7 +14,18 @@
 
   const errorText = (e) => (e && e.message ? e.message : String(e));
 
+  // The theme boot script resolves the OS setting before the first paint; the shell's reply carries
+  // the user's explicit preference (`system` | `dark` | `light`), which wins as soon as it arrives.
+  let appliedThemePref = null;
+  function applyThemePreference(view) {
+    const pref = view && typeof view.theme_preference === 'string' ? view.theme_preference : 'system';
+    if (pref === appliedThemePref) return;
+    appliedThemePref = pref;
+    if (typeof window.__hubSetSplashThemePref === 'function') window.__hubSetSplashThemePref(pref);
+  }
+
   function render(view) {
+    applyThemePreference(view);
     const isError = view.phase === 'error';
     $('starting').hidden = isError;
     $('error').hidden = !isError;

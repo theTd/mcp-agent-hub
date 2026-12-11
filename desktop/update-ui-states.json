@@ -1,0 +1,678 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "schema_version": 1,
+    "bridge_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "supported": true,
+    "current_version": "1.0.3",
+    "activity": "idle",
+    "available_version": null,
+    "staged_version": null,
+    "stage_id": null,
+    "received_bytes": 0,
+    "total_bytes": 0,
+    "auto_apply_eligible": false,
+    "busy": false,
+    "enabled_actions": [
+      "check",
+      "clear_skipped_versions"
+    ],
+    "checked_at": null,
+    "last_check_result": null,
+    "skipped_versions": [],
+    "error_code": null,
+    "last_result": null,
+    "resume_failed_count": null,
+    "console_results": []
+  },
+  "cases": [
+    {
+      "id": "source_unsupported",
+      "now_ms": 1767323045000,
+      "mode": "source",
+      "status": {
+        "supported": false,
+        "bridge_id": null,
+        "activity": "unsupported",
+        "enabled_actions": []
+      },
+      "expected": {
+        "tray": null,
+        "console": {
+          "state": "unsupported",
+          "label": null,
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "idle",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {},
+      "expected": {
+        "tray": {
+          "label": "检查更新",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "idle",
+          "label": "检查更新",
+          "primary": {
+            "label": "检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "checking",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "checking",
+        "busy": true,
+        "enabled_actions": []
+      },
+      "expected": {
+        "tray": {
+          "label": "正在检查…",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "checking",
+          "label": "正在检查…",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "up_to_date_fresh",
+      "now_ms": 1767323046000,
+      "mode": "portable",
+      "status": {
+        "checked_at": "2026-01-02T03:04:05Z",
+        "last_check_result": "up_to_date"
+      },
+      "expected": {
+        "tray": {
+          "label": "已是最新（v1.0.3）",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "up_to_date",
+          "label": "已是最新",
+          "primary": {
+            "label": "检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "up_to_date_tray_only",
+      "now_ms": 1767323055000,
+      "mode": "portable",
+      "status": {
+        "checked_at": "2026-01-02T03:04:05Z",
+        "last_check_result": "up_to_date"
+      },
+      "expected": {
+        "tray": {
+          "label": "已是最新（v1.0.3）",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "idle",
+          "label": "检查更新",
+          "primary": {
+            "label": "检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "up_to_date_expired",
+      "now_ms": 1767323080000,
+      "mode": "portable",
+      "status": {
+        "checked_at": "2026-01-02T03:04:05Z",
+        "last_check_result": "up_to_date"
+      },
+      "expected": {
+        "tray": {
+          "label": "检查更新",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "idle",
+          "label": "检查更新",
+          "primary": {
+            "label": "检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "available",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "available",
+        "available_version": "2.1.0+feed.8",
+        "enabled_actions": [
+          "check",
+          "download",
+          "skip_version",
+          "clear_skipped_versions"
+        ]
+      },
+      "expected": {
+        "tray": {
+          "label": "下载 v2.1.0+feed.8",
+          "enabled": true,
+          "action": "download-update=2.1.0+feed.8"
+        },
+        "console": {
+          "state": "available",
+          "label": "下载 v2.1.0+feed.8",
+          "primary": {
+            "label": "下载 v2.1.0+feed.8",
+            "enabled": true,
+            "action": "download",
+            "version": "2.1.0+feed.8"
+          },
+          "skip": {
+            "label": "跳过此版本",
+            "enabled": true,
+            "action": "skip_version",
+            "version": "2.1.0"
+          }
+        }
+      }
+    },
+    {
+      "id": "downloading_59",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "downloading",
+        "busy": true,
+        "enabled_actions": [],
+        "received_bytes": 59,
+        "total_bytes": 100
+      },
+      "expected": {
+        "tray": {
+          "label": "下载中 50%",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "downloading",
+          "label": "下载中 59%",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "downloading_60",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "downloading",
+        "busy": true,
+        "enabled_actions": [],
+        "received_bytes": 60,
+        "total_bytes": 100
+      },
+      "expected": {
+        "tray": {
+          "label": "下载中 60%",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "downloading",
+          "label": "下载中 60%",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "downloading_69",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "downloading",
+        "busy": true,
+        "enabled_actions": [],
+        "received_bytes": 69,
+        "total_bytes": 100
+      },
+      "expected": {
+        "tray": {
+          "label": "下载中 60%",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "downloading",
+          "label": "下载中 69%",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "downloading_unknown_total",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "downloading",
+        "busy": true,
+        "enabled_actions": []
+      },
+      "expected": {
+        "tray": {
+          "label": "下载中…",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "downloading",
+          "label": "下载中…",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "verifying",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "verifying",
+        "busy": true,
+        "enabled_actions": []
+      },
+      "expected": {
+        "tray": {
+          "label": "正在校验…",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "verifying",
+          "label": "正在校验…",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "ready_auto_apply_on",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "staged",
+        "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "staged_version": "2.0.0+portable.1",
+        "enabled_actions": [
+          "check",
+          "apply",
+          "skip_version",
+          "clear_skipped_versions"
+        ],
+        "auto_apply_eligible": true
+      },
+      "expected": {
+        "tray": {
+          "label": "重启并升级到 v2.0.0+portable.1…",
+          "enabled": true,
+          "action": "restart-update=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2.0.0+portable.1"
+        },
+        "console": {
+          "state": "ready",
+          "label": "重启并升级到 v2.0.0+portable.1…",
+          "primary": {
+            "label": "重启并升级到 v2.0.0+portable.1…",
+            "enabled": true,
+            "action": "apply",
+            "version": "2.0.0+portable.1",
+            "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "skip": {
+            "label": "跳过此版本",
+            "enabled": true,
+            "action": "skip_version",
+            "version": "2.0.0",
+            "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      }
+    },
+    {
+      "id": "ready_auto_apply_off",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "staged",
+        "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "staged_version": "2.0.0+portable.1",
+        "enabled_actions": [
+          "check",
+          "apply",
+          "skip_version",
+          "clear_skipped_versions"
+        ]
+      },
+      "expected": {
+        "tray": {
+          "label": "重启并升级到 v2.0.0+portable.1…",
+          "enabled": true,
+          "action": "restart-update=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2.0.0+portable.1"
+        },
+        "console": {
+          "state": "ready",
+          "label": "重启并升级到 v2.0.0+portable.1…",
+          "primary": {
+            "label": "重启并升级到 v2.0.0+portable.1…",
+            "enabled": true,
+            "action": "apply",
+            "version": "2.0.0+portable.1",
+            "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "skip": {
+            "label": "跳过此版本",
+            "enabled": true,
+            "action": "skip_version",
+            "version": "2.0.0",
+            "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      }
+    },
+    {
+      "id": "half_stage",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "staged",
+        "staged_version": "2.0.0+portable.1"
+      },
+      "expected": {
+        "tray": {
+          "label": "检查更新",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "idle",
+          "label": "检查更新",
+          "primary": {
+            "label": "检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "applying",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "applying",
+        "busy": true,
+        "enabled_actions": []
+      },
+      "expected": {
+        "tray": {
+          "label": "正在重启并升级…",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "applying",
+          "label": "正在重启并升级…",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "backoff_blocked",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "backoff",
+        "backoff_blocked": true,
+        "enabled_actions": [
+          "clear_skipped_versions"
+        ]
+      },
+      "expected": {
+        "tray": {
+          "label": "稍后重试检查更新",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "backoff",
+          "label": "稍后重试检查更新",
+          "primary": {
+            "label": "稍后重试检查更新",
+            "enabled": false,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "backoff_elapsed",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "backoff"
+      },
+      "expected": {
+        "tray": {
+          "label": "重试检查更新",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "backoff",
+          "label": "重试检查更新",
+          "primary": {
+            "label": "重试检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "failed",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "failed",
+        "error_code": "invalid_manifest",
+        "checked_at": "2026-01-02T03:04:05Z",
+        "last_check_result": "failed"
+      },
+      "expected": {
+        "tray": {
+          "label": "重试检查更新",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "failed",
+          "label": "重试检查更新",
+          "primary": {
+            "label": "重试检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "rolled_back",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "rolled_back",
+        "last_result": {
+          "outcome": "rolled_back",
+          "from_version": "1.0.3",
+          "to_version": "2.0.0+portable.1",
+          "at": "2026-01-02T03:04:05Z"
+        }
+      },
+      "expected": {
+        "tray": {
+          "label": "重试检查更新",
+          "enabled": true,
+          "action": "check-update"
+        },
+        "console": {
+          "state": "rolled_back",
+          "label": "重试检查更新",
+          "primary": {
+            "label": "重试检查更新",
+            "enabled": true,
+            "action": "check"
+          },
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "recovery_required",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "recovery_required",
+        "enabled_actions": []
+      },
+      "expected": {
+        "tray": {
+          "label": "更新需要恢复",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "recovery_required",
+          "label": "更新需要恢复",
+          "primary": null,
+          "skip": null
+        }
+      }
+    },
+    {
+      "id": "ready_plus_newer_available",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "staged",
+        "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "staged_version": "2.0.0+portable.1",
+        "enabled_actions": [
+          "check",
+          "download",
+          "apply",
+          "skip_version",
+          "clear_skipped_versions"
+        ],
+        "available_version": "2.1.0+feed.8"
+      },
+      "expected": {
+        "tray": {
+          "label": "重启并升级到 v2.0.0+portable.1…",
+          "enabled": true,
+          "action": "restart-update=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:2.0.0+portable.1"
+        },
+        "console": {
+          "state": "ready",
+          "label": "重启并升级到 v2.0.0+portable.1…",
+          "primary": {
+            "label": "重启并升级到 v2.0.0+portable.1…",
+            "enabled": true,
+            "action": "apply",
+            "version": "2.0.0+portable.1",
+            "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "skip": {
+            "label": "跳过此版本",
+            "enabled": true,
+            "action": "skip_version",
+            "version": "2.0.0",
+            "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      }
+    },
+    {
+      "id": "busy_native_dialog",
+      "now_ms": 1767323045000,
+      "mode": "portable",
+      "status": {
+        "activity": "staged",
+        "stage_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "staged_version": "2.0.0+portable.1",
+        "enabled_actions": [],
+        "busy": true,
+        "native_confirmation": true,
+        "console_results": [
+          {
+            "request_id": "cccccccccccccccccccccccccccccccc",
+            "action": "apply",
+            "phase": "started",
+            "error_code": null,
+            "at": "2026-01-02T03:04:05Z"
+          }
+        ]
+      },
+      "expected": {
+        "tray": {
+          "label": "等待升级确认…",
+          "enabled": false,
+          "action": null
+        },
+        "console": {
+          "state": "busy",
+          "label": "等待升级确认…",
+          "primary": null,
+          "skip": null
+        }
+      }
+    }
+  ]
+}

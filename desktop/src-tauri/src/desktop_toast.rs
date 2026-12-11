@@ -391,52 +391,81 @@ pub fn show(app: &AppHandle, title: &str, line1: &str, line2: Option<&str>, clic
     });
 }
 
+pub fn notify_if_away(app: &AppHandle, send: impl FnOnce()) -> bool {
+    notify_if_away_with_probe(
+        || {
+            app.get_webview_window("main")
+                .map(|window| (window.is_visible().ok(), window.is_focused().ok()))
+        },
+        send,
+    )
+}
+
+fn notify_if_away_with_probe(
+    probe: impl FnOnce() -> Option<(Option<bool>, Option<bool>)>,
+    send: impl FnOnce(),
+) -> bool {
+    let away = probe() != Some((Some(true), Some(true)));
+    if away {
+        send();
+    }
+    away
+}
+
 #[cfg(feature = "portable")]
 pub fn update_staged(app: &AppHandle, stage_id: &str, version: &str) {
-    show(
-        app,
-        APP_DISPLAY_NAME,
-        &format!("更新 v{version} 已就绪"),
-        Some("点击以重启并升级"),
-        ToastAction::PromptUpdate {
-            stage_id: stage_id.into(),
-            version: version.into(),
-        },
-    );
+    notify_if_away(app, || {
+        show(
+            app,
+            APP_DISPLAY_NAME,
+            &format!("更新 v{version} 已就绪"),
+            Some("点击以重启并升级"),
+            ToastAction::PromptUpdate {
+                stage_id: stage_id.into(),
+                version: version.into(),
+            },
+        )
+    });
 }
 
 #[cfg(feature = "portable")]
 pub fn update_committed(app: &AppHandle, from: &str, to: &str) {
-    show(
-        app,
-        APP_DISPLAY_NAME,
-        &format!("已从 v{from} 升级到 v{to}"),
-        None,
-        ToastAction::ShowWindow,
-    );
+    notify_if_away(app, || {
+        show(
+            app,
+            APP_DISPLAY_NAME,
+            &format!("已从 v{from} 升级到 v{to}"),
+            None,
+            ToastAction::ShowWindow,
+        )
+    });
 }
 
 #[cfg(feature = "portable")]
 pub fn update_started(app: &AppHandle, version: &str) {
-    show(
-        app,
-        APP_DISPLAY_NAME,
-        &format!("已启动更新后的 v{version}"),
-        None,
-        ToastAction::ShowWindow,
-    );
+    notify_if_away(app, || {
+        show(
+            app,
+            APP_DISPLAY_NAME,
+            &format!("已启动更新后的 v{version}"),
+            None,
+            ToastAction::ShowWindow,
+        )
+    });
 }
 
 #[cfg(feature = "portable")]
 pub fn update_rolled_back(app: &AppHandle, version: Option<&str>) {
     let message = version.map_or_else(|| "已恢复之前的版本".into(), |v| format!("已恢复 v{v}"));
-    show(
-        app,
-        APP_DISPLAY_NAME,
-        "升级失败，已回滚",
-        Some(&message),
-        ToastAction::ShowWindow,
-    );
+    notify_if_away(app, || {
+        show(
+            app,
+            APP_DISPLAY_NAME,
+            "升级失败，已回滚",
+            Some(&message),
+            ToastAction::ShowWindow,
+        )
+    });
 }
 
 #[cfg(feature = "portable")]
@@ -446,24 +475,28 @@ pub fn update_failed(app: &AppHandle, recovery_required: bool) {
     } else {
         ("升级未完成", "可在桌面日志中查看原因")
     };
-    show(
-        app,
-        APP_DISPLAY_NAME,
-        title,
-        Some(detail),
-        ToastAction::ShowWindow,
-    );
+    notify_if_away(app, || {
+        show(
+            app,
+            APP_DISPLAY_NAME,
+            title,
+            Some(detail),
+            ToastAction::ShowWindow,
+        )
+    });
 }
 
 #[cfg(feature = "portable")]
 pub fn resume_failed(app: &AppHandle, count: u32) {
-    show(
-        app,
-        APP_DISPLAY_NAME,
-        &format!("{count} 个会话未能恢复"),
-        Some("可在「归档」里手动恢复"),
-        ToastAction::ShowWindow,
-    );
+    notify_if_away(app, || {
+        show(
+            app,
+            APP_DISPLAY_NAME,
+            &format!("{count} 个会话未能恢复"),
+            Some("可在「归档」里手动恢复"),
+            ToastAction::ShowWindow,
+        )
+    });
 }
 
 pub fn dispatch_click(app: &AppHandle, click: ToastClick, source: &'static str) {
@@ -514,6 +547,33 @@ fn on_toast_clicked(app: &AppHandle, click: ToastClick, source: &'static str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notify_only_suppresses_a_visible_and_focused_window() {
+        let assert_sends = |window, sends| {
+            let mut probes = 0;
+            let mut sent = 0;
+            let away = super::notify_if_away_with_probe(
+                || {
+                    probes += 1;
+                    window
+                },
+                || sent += 1,
+            );
+            assert_eq!(away, sends);
+            assert_eq!(probes, 1);
+            assert_eq!(sent, if sends { 1 } else { 0 });
+        };
+        assert_sends(None, true);
+        for visible in [Some(false), Some(true), None] {
+            for focused in [Some(false), Some(true), None] {
+                assert_sends(
+                    Some((visible, focused)),
+                    (visible, focused) != (Some(true), Some(true)),
+                );
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

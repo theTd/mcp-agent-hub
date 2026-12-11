@@ -4,7 +4,7 @@ import { hubApi, errorText, capacityFactsText } from './hub-api.js';
 import {
   state, prefs, savePrefs, on, emit, engineModels, engineDefaultModel, setActiveSession, upsertSession,
 } from './console-state.js';
-import { $, $$, escapeHtml, icon, setBusy, toast } from './ui-kit.js';
+import { $, $$, escapeHtml, icon, announce, banner, fieldError, setBusy } from './ui-kit.js';
 
 const MAX_RECENT_CWDS = 8;
 const PREVIEW_DEBOUNCE_MS = 250;
@@ -611,9 +611,12 @@ async function launchSession() {
   if (btn.disabled) return;
   const profileId = $('#profileSelect').value;
   if (!profileId) {
-    toast('请先在「Profile 与模型」中启用至少一个 Profile', 'error');
+    const select = $('#profileSelect');
+    fieldError(select, '请先在「Profile 与模型」中启用至少一个 Profile');
+    select.focus();
     return;
   }
+  fieldError($('#profileSelect'), null);
   const p = state.profiles[profileId] || {};
   const task = $('#taskInput').value.trim();
   const cwd = $('#cwdInput').value.trim();
@@ -652,20 +655,26 @@ async function launchSession() {
     const model = session.effective_model || preview.data?.model || '';
     const level = session.effective_thinking_level || preview.data?.thinking_level || '';
     const parts = [p.name || profileId, model, level].filter(Boolean);
-    toast(`已启动 ${parts.join(' · ')}`, 'success');
+    // The new row in the sidebar and the collapsing form are the confirmation; no floating message.
+    announce(`已启动 ${parts.join(' · ')}`);
     // Collapse for this visit only: the saved collapsed/expanded preference is untouched (decision 10).
     applyCollapsed(true);
   } catch (err) {
     // A 409 is the capacity refusal: keep the prepared command visible and say exactly which limit
-    // was full, instead of a toast that disappears.
+    // was full, instead of a message that disappears.
     if (err?.status === 409) {
       const text = errorText(err);
       preview = { ...preview, notice: text };
       renderPreview();
-      toast(`启动被拒绝：${text}`, 'error', 8000);
+      announce(`启动被拒绝：${text}`);
       return;
     }
-    toast(`启动失败：${errorText(err)}`, 'error');
+    banner({
+      id: 'session-launch',
+      tone: 'danger',
+      message: `启动失败：${errorText(err)}`,
+      action: { label: '重试', run: () => { void launchSession(); } },
+    });
   } finally {
     setBusy(btn, false);
     syncLaunchButton();

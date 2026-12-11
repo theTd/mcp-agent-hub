@@ -152,14 +152,6 @@ export const hubApi = {
   // pane's reconnect path instead of stalling the pane forever.
   terminalTicket: (id) => request('GET', `/api/sessions/${enc(id)}/terminal-ticket`, undefined, { timeoutMs: 5000 }),
   mcpEndpointUrl: () => `${location.origin}/mcp`,
-
-  // Desktop update bridge (desktop_update_bridge.py): read the cached status, then queue one
-  // console request. The console never restarts anything itself — `prompt` only asks the desktop
-  // shell to show its own native confirmation dialog for that exact staged (stage_id, version).
-  fetchDesktopUpdateStatus: () => request('GET', '/api/hub/desktop-update', undefined, { timeoutMs: 5000 }),
-  requestDesktopUpdateCheck: () =>
-    request('POST', '/api/hub/desktop-update/request', { action: 'check' }, { timeoutMs: 5000 }),
-  requestDesktopUpdatePrompt: (stageId, version) =>
-    request('POST', '/api/hub/desktop-update/request',
-      { action: 'prompt', stage_id: stageId, version }, { timeoutMs: 5000 }),
+  // Desktop update and UI-theme calls live in the Wave 0 bundle (static/dist/wave0.mjs): the islands
+  // own their transport so they can be tested without this module.
 };

@@ -1,13 +1,15 @@
 // Console entry point: top bar, layout, session polling and wiring of all panels.
 import { hubApi } from './hub-api.js';
-import { state, prefs, savePrefs, on, emit, setHubConnected, reloadProfiles, setConcurrency } from './console-state.js';
-import { $, $$, toast, copyText, openModal, initModalSystem, icon } from './ui-kit.js';
+import {
+  state, prefs, savePrefs, on, emit, setHubConnected, reloadProfiles, setConcurrency, getActiveSessionCount,
+} from './console-state.js';
+import { $, $$, banner, copyText, openModal, initModalSystem } from './ui-kit.js';
+import { mountWave0 } from '../dist/wave0.mjs';
 import { initSessionLauncher, expandLauncher } from './session-launcher.js';
 import { initSessionWorkspace } from './session-workspace.js';
 import { initSessionBoard, setBoardOpen, isBoardOpen } from './session-board.js';
 import { initEventFeed } from './event-feed.js';
 import { initProfileManager, openProfileManager } from './profile-manager.js';
-import { createUpdateController, createDomView } from './desktop-update.js';
 
 const POLL_MS = 2500;
 const POLL_HIDDEN_MS = 10000;
@@ -73,6 +75,18 @@ function setConnected(ok) {
   setHubConnected(ok);
 }
 
+/** One sprite icon as a real SVG node, so no markup string is ever assigned to the banner. */
+function spriteIcon(name) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(NS, 'use');
+  use.setAttribute('href', `#i-${name}`);
+  svg.appendChild(use);
+  return svg;
+}
+
 /** F6: one persistent banner in the workspace instead of toasts for every failed poll. */
 function updateConnBanner(ok) {
   const banner = $('#connBanner');
@@ -84,9 +98,10 @@ function updateConnBanner(ok) {
   }
   banner.hidden = false;
   banner.dataset.tone = ok === false ? 'danger' : 'pending';
-  banner.innerHTML = ok === false
-    ? `${icon('alert')}<span>与 Hub 的连接已断开，正在重试…</span>`
-    : `${icon('info')}<span>正在连接 Hub…</span>`;
+  const text = document.createElement('span');
+  text.textContent = ok === false ? '与 Hub 的连接已断开，正在重试…' : '正在连接 Hub…';
+  banner.textContent = '';
+  banner.append(spriteIcon(ok === false ? 'alert' : 'info'), text);
 }
 
 /** F3: ?session=<id> and window.openHubSession(id) activate that session and keep the URL in sync. */
@@ -242,8 +257,8 @@ const COMMANDS = {
   'refresh-sessions': () => requestRefresh(),
   'toggle-session-board': () => setBoardOpen(!isBoardOpen()),
   'close-session-board': () => setBoardOpen(false),
-  'copy-endpoint': () => copyText(hubApi.mcpEndpointUrl(), '已复制 MCP 接入地址'),
-  'copy-target': (el) => copyText($(el.dataset.target)?.textContent || ''),
+  'copy-endpoint': (el) => copyText(hubApi.mcpEndpointUrl(), el, '已复制 MCP 接入地址'),
+  'copy-target': (el) => copyText($(el.dataset.target)?.textContent || '', el, '已复制'),
 };
 
 function initTopbar() {
@@ -262,51 +277,17 @@ function initTopbar() {
   $$('[data-layout]').forEach((b) => b.addEventListener('click', () => setLayout(b.dataset.layout)));
 }
 
-// ------------------------------------------------------------ desktop update
+// ------------------------------------------------------------ desktop update + theme
 /**
- * Top-bar desktop update surface. The controller owns polling, click de-duplication and the
- * 409/429 recovery; this function only hands it the elements and the console's toast helper.
+ * The update and appearance islands. The bundle owns polling, click de-duplication, the 409/429
+ * recovery and both themes; the page only provides the mount points and the live session count the
+ * ready-to-restart callout quotes.
  */
-function initDesktopUpdate() {
-  const view = createDomView({
-    cluster: $('#updateCluster'),
-    versionPill: $('#updateVersionPill'),
-    checkButton: $('#updateCheckBtn'),
-    progress: $('#updateProgress'),
-    stagePill: $('#updateStagePill'),
-    stageText: $('#updateStageText'),
-    banner: $('#updateBanner'),
-    bannerText: $('#updateBannerText'),
-    upgradeButton: $('#updateUpgradeBtn'),
-    dismissButton: $('#updateDismissBtn'),
-    hint: $('#updateHint'),
-    hintText: $('#updateHintText'),
+function initIslands() {
+  return mountWave0({
+    client: { kind: 'desktop' },
+    getActiveSessionCount,
   });
-
-  const controller = createUpdateController({
-    api: hubApi,
-    view,
-    toast,
-    timers: {
-      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
-      clearTimeout: (id) => window.clearTimeout(id),
-    },
-    visibility: {
-      get: () => document.visibilityState,
-      subscribe: (handler) => {
-        document.addEventListener('visibilitychange', handler);
-        return () => document.removeEventListener('visibilitychange', handler);
-      },
-    },
-  });
-
-  $('#updateCheckBtn')?.addEventListener('click', () => { void controller.check(); });
-  $('#updateUpgradeBtn')?.addEventListener('click', () => { void controller.prompt(); });
-  $('#updateDismissBtn')?.addEventListener('click', () => { controller.dismiss(); });
-  // The bar keeps a compact "v1.2.3 可升级" indicator after 稍后; clicking it brings the banner back.
-  $('#updateStagePill')?.addEventListener('click', () => { controller.showBanner(); });
-  void controller.start();
-  return controller;
 }
 
 // ---------------------------------------------------------------------- init
@@ -325,7 +306,7 @@ async function init() {
   initSessionBoard();
   initEventFeed();
   initProfileManager();
-  initDesktopUpdate();
+  initIslands();
 
   on('sessions:refresh-request', requestRefresh);
   on('layout:set', setLayout);
@@ -338,7 +319,12 @@ async function init() {
 
   updateConnBanner(null); // 正在连接 Hub…
   await Promise.all([
-    reloadProfiles(false).catch((err) => toast(`加载 Profile 失败：${err.message}`, 'error')),
+    reloadProfiles(false).catch((err) => banner({
+      id: 'profiles-load',
+      tone: 'danger',
+      message: `加载 Profile 失败：${err.message}`,
+      action: { label: '重试', run: () => { void reloadProfiles(false); } },
+    })),
     refreshSessions(),
   ]);
 }

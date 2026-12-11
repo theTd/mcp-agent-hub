@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::desktop_toast::{self, ToastClick};
 use crate::hub_supervisor::HubShell;
@@ -137,13 +137,6 @@ pub fn toasts_for_events(events: &[Value], dedup: &mut ToastDeduper) -> Vec<Wait
         .collect()
 }
 
-fn main_window_in_front(app: &AppHandle) -> bool {
-    match app.get_webview_window("main") {
-        Some(w) => w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false),
-        None => false,
-    }
-}
-
 async fn pause(gen_rx: &mut tokio::sync::watch::Receiver<u64>, d: Duration) {
     tokio::select! {
         _ = tokio::time::sleep(d) => {}
@@ -207,30 +200,30 @@ pub async fn run(app: AppHandle, shell: Arc<HubShell>) {
             .map(|s| (s.session_id.clone(), s.display_title()))
             .collect();
         for toast in toasts {
-            if main_window_in_front(&app) {
+            if !desktop_toast::notify_if_away(&app, || {
+                let session_title = titles.get(&toast.session_id).cloned().unwrap_or_else(|| {
+                    format!(
+                        "会话 {}",
+                        toast.session_id.chars().take(8).collect::<String>()
+                    )
+                });
+                shell.log(&format!(
+                    "notifier: toast {} for session {}",
+                    toast.key, toast.session_id
+                ));
+                desktop_toast::show(
+                    &app,
+                    toast.kind.toast_title(),
+                    &session_title,
+                    Some(&toast.prompt_line),
+                    ToastClick::OpenSession(toast.session_id.clone()),
+                );
+            }) {
                 shell.log(&format!(
                     "notifier: {} for {} skipped (window in front)",
                     toast.key, toast.session_id
                 ));
-                continue;
             }
-            let session_title = titles.get(&toast.session_id).cloned().unwrap_or_else(|| {
-                format!(
-                    "会话 {}",
-                    toast.session_id.chars().take(8).collect::<String>()
-                )
-            });
-            shell.log(&format!(
-                "notifier: toast {} for session {}",
-                toast.key, toast.session_id
-            ));
-            desktop_toast::show(
-                &app,
-                toast.kind.toast_title(),
-                &session_title,
-                Some(&toast.prompt_line),
-                ToastClick::OpenSession(toast.session_id.clone()),
-            );
         }
         pause(&mut gen_rx, Duration::from_secs(TELEMETRY_INTERVAL_SECS)).await;
     }

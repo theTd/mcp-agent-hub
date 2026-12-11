@@ -1,6 +1,39 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scanContent, scanPeContent, checkPe, assertPayloadMemberAllowed } from './check-portable-privacy.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  scanContent,
+  scanPeContent,
+  checkPe,
+  assertPayloadMemberAllowed,
+  assertDistAssetsClean,
+  assertSplashTokensMirror,
+  assertWave0BundleListed,
+  readPayloadNames,
+} from './check-portable-privacy.mjs';
+
+function repoFixture(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-wave0-'));
+  for (const [name, content] of Object.entries(files)) {
+    const target = path.join(dir, name);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content);
+  }
+  return dir;
+}
+
+function withFixture(files, run) {
+  const dir = repoFixture(files);
+  try {
+    run(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const WAVE0_BUNDLE = { 'static/dist/wave0.mjs': 'export const banner = () => {};\n', 'static/dist/wave0.css': '.wave0-root{color:CanvasText}\n' };
 
 test('rejects reviewer secret files and atomic temp files even with fake ciphertext', () => {
   const fake = Buffer.from(JSON.stringify({ version: 1, bound_base_url: 'https://x.invalid', ciphertext: 'ZmFrZQ==' }));
@@ -134,4 +167,82 @@ test('scans data despite zero-size or out-of-range executable sections', () => {
   const beyond = peFixture([{ ...textSection, offset: 0x9000 }]);
   beyond.write('cui', 0x200, 'latin1');
   assert.throws(() => scanPeContent(beyond, cui), /build username/);
+});
+
+test('refuses source maps in the payload manifest', () => {
+  for (const name of ['static/dist/wave0.mjs.map', 'static/dist/wave0.css.map', 'static/js/app.js.map']) {
+    assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);
+  }
+  assert.doesNotThrow(() => assertPayloadMemberAllowed('static/dist/wave0.mjs'));
+  assert.doesNotThrow(() => assertPayloadMemberAllowed('static/dist/wave0.css'));
+});
+
+test('keeps static/dist to exactly the wave0 bundle', () => {
+  withFixture(WAVE0_BUNDLE, dir => {
+    assert.deepEqual(assertDistAssetsClean(dir), ['static/dist/wave0.mjs', 'static/dist/wave0.css']);
+  });
+  for (const extra of ['static/dist/unexpected-vendor.mjs', 'static/dist/wave0.mjs.map', 'static/dist/assets/wave0.css']) {
+    withFixture({ ...WAVE0_BUNDLE, [extra]: 'x' }, dir => {
+      assert.throws(() => assertDistAssetsClean(dir), /static\/dist may only hold/, extra);
+    });
+  }
+  withFixture({ 'static/dist/wave0.mjs': 'export {};\n' }, dir => {
+    assert.throws(() => assertDistAssetsClean(dir), /static\/dist is missing wave0\.css/);
+  });
+  withFixture({}, dir => {
+    assert.throws(() => assertDistAssetsClean(dir), /static\/dist is missing/);
+  });
+});
+
+test('requires the wave0 bundle to be listed in the payload manifest unconditionally', () => {
+  withFixture(WAVE0_BUNDLE, dir => {
+    assert.deepEqual(
+      assertWave0BundleListed(['server.py', 'static/dist/wave0.mjs', 'static/dist/wave0.css'], dir),
+      ['static/dist/wave0.mjs', 'static/dist/wave0.css'],
+    );
+  });
+  withFixture(WAVE0_BUNDLE, dir => {
+    assert.throws(
+      () => assertWave0BundleListed(['server.py', 'static/dist/wave0.css'], dir),
+      /payload\.txt must list static\/dist\/wave0\.mjs/,
+    );
+  });
+  withFixture(WAVE0_BUNDLE, dir => {
+    assert.throws(
+      () => assertWave0BundleListed(['server.py'], dir),
+      /payload\.txt must list static\/dist\/wave0\.mjs, static\/dist\/wave0\.css/,
+    );
+  });
+  // No build at all is a hard release error, not a silent skip.
+  withFixture({ 'server.py': '' }, dir => {
+    assert.throws(() => assertWave0BundleListed(['server.py'], dir), /static\/dist is missing; run the console-ui build first/);
+  });
+});
+
+test('requires desktop/splash/tokens.css to mirror static/css/tokens.css byte for byte', () => {
+  const tokens = ':root{--wave0-surface:Canvas}\n';
+  withFixture({ 'static/css/tokens.css': tokens, 'desktop/splash/tokens.css': tokens }, dir => {
+    assert.equal(assertSplashTokensMirror(dir), 'desktop/splash/tokens.css');
+  });
+  withFixture({}, dir => assert.equal(assertSplashTokensMirror(dir), null));
+  withFixture({ 'static/css/tokens.css': tokens }, dir => {
+    assert.throws(() => assertSplashTokensMirror(dir), /requires a byte-identical desktop\/splash\/tokens\.css/);
+  });
+  withFixture({ 'desktop/splash/tokens.css': tokens }, dir => {
+    assert.throws(() => assertSplashTokensMirror(dir), /tracked without static\/css\/tokens\.css/);
+  });
+  withFixture({ 'static/css/tokens.css': tokens, 'desktop/splash/tokens.css': ':root{--wave0-surface:CanvasText}\n' }, dir => {
+    assert.throws(() => assertSplashTokensMirror(dir), /must be byte-identical/);
+  });
+});
+
+test('scans the mirrored splash tokens like any other payload resource', () => {
+  assert.throws(() => scanContent(Buffer.from(':root{--wave0-surface:"C:\\Users\\release-test"}\n'), [['home', 'C:\\Users\\release-test']]), /home/);
+  assert.doesNotThrow(() => scanContent(Buffer.from(':root{--wave0-surface:Canvas}\n'), [['home', 'C:\\Users\\release-test']]));
+});
+
+test('reads the payload manifest without blank lines', () => {
+  withFixture({ 'desktop/portable/payload.txt': 'server.py\r\n\r\nstatic/dist/wave0.mjs\n  static/dist/wave0.css  \n' }, dir => {
+    assert.deepEqual(readPayloadNames(dir), ['server.py', 'static/dist/wave0.mjs', 'static/dist/wave0.css']);
+  });
 });

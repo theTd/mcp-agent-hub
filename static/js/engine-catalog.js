@@ -10,7 +10,7 @@ import {
   engineConcurrencyLimit, engineConcurrencyUsage,
   modelGroupConcurrencyLimit, modelGroupConcurrencyUsage,
 } from './console-state.js';
-import { $, escapeHtml, icon, toast, confirmDialog, isModalOpen } from './ui-kit.js';
+import { $, escapeHtml, icon, announce, banner, confirmDialog, fieldError, isModalOpen, morph } from './ui-kit.js';
 
 const PROFILE_MODAL = 'profileModal';
 /** The cap range the console accepts; the hub rejects anything else anyway. */
@@ -263,6 +263,12 @@ function restoreConcurrencyInputs(inputs) {
   }
 }
 
+/** Inline confirmation on the card's usage badge; nothing to flash when no badge is visible. */
+function flashUsage(card, text) {
+  const badge = card?.querySelector('.concurrency-usage:not([hidden])');
+  if (badge) morph(badge, { state: 'success', text, timeoutMs: 1_400 });
+}
+
 /**
  * One request per edit: the box the user touched is only the trigger, so every non-empty cap of
  * this engine travels with it and a half-typed group cannot silently disagree with its engine.
@@ -279,7 +285,10 @@ async function saveEngineConcurrency(input) {
   }));
   if (!parsedEngine.ok || parsedGroups.some((entry) => !entry.parsed.ok)) {
     restoreConcurrencyInputs(boxes);
-    toast(`并发上限只能是 1–${CONCURRENCY_MAX} 的整数，留空表示不限`, 'error');
+    const bad = [boxes.engine, ...boxes.groups.map((entry) => entry.el)]
+      .find((el) => el && !parseLimit(el.value).ok) ?? input;
+    fieldError(bad, `并发上限只能是 1–${CONCURRENCY_MAX} 的整数，留空表示不限`);
+    bad.focus?.();
     return;
   }
 
@@ -313,13 +322,26 @@ async function saveEngineConcurrency(input) {
       setConcurrency(res.concurrency);
       applyConfirmedConcurrency(card, res.concurrency);
     }
-    toast(parsedEngine.value === null
-      ? `${info.name || engine} 的并发不再受限`
-      : `${info.name || engine} 的并发上限已设为 ${parsedEngine.value}`, 'success');
-    try { await reloadProfiles(false); } catch (err) { toast(`并发设置已保存，但刷新失败：${err.message}`, 'error'); }
+    // The saved number and the live usage badge are the confirmation; flash it inline, no floating bar.
+    fieldError(input, null);
+    flashUsage(card, parsedEngine.value === null
+      ? `${info.name || engine} 并发不限`
+      : `✓ 上限 ${parsedEngine.value}`);
+    try { await reloadProfiles(false); } catch (err) {
+      banner({
+        id: `concurrency-refresh-${engine}`,
+        tone: 'warning',
+        message: `并发设置已保存，但刷新失败：${err.message}`,
+        autoClearMs: 8_000,
+      });
+    }
   } catch (err) {
     restoreConcurrencyInputs(boxes);
-    toast(`保存并发设置失败：${err.message}`, 'error');
+    banner({
+      id: `concurrency-save-${engine}`,
+      tone: 'danger',
+      message: `保存并发设置失败：${err.message}`,
+    });
   } finally {
     card.removeAttribute('aria-busy');
   }
@@ -744,7 +766,7 @@ async function onCatalogChange(ev) {
     await reloadProfiles(false);
   } catch (err) {
     input.checked = !enable;
-    toast(`切换失败：${err.message}`, 'error');
+    banner({ id: `toggle-model-${engine}`, tone: 'danger', message: `切换失败：${err.message}` });
   } finally {
     row.classList.remove('is-busy');
   }
@@ -793,17 +815,24 @@ async function toggleModelGroup(input) {
       await hubApi.toggleEngineModelGroup(engine, group, targetEnable);
     } catch (err) {
       restoreGroupSwitch(input, previous.checked, previous.indeterminate);
-      toast(`${targetEnable ? '启用' : '停用'}分组失败：${err.message}`, 'error');
+      banner({
+        id: `toggle-group-${engine}-${group}`,
+        tone: 'danger',
+        message: `${targetEnable ? '启用' : '停用'}分组失败：${err.message}`,
+      });
       return;
     }
     try {
       await reloadProfiles(false);
     } catch (err) {
-      toast(`分组状态已切换，但刷新失败：${err.message}`, 'error');
+      banner({
+        id: `toggle-group-refresh-${engine}-${group}`,
+        tone: 'warning',
+        message: `分组状态已切换，但刷新失败：${err.message}`,
+        autoClearMs: 8_000,
+      });
     }
-    toast(targetEnable
-      ? `已启用分组 ${group}（${total} 个模型）`
-      : `已停用分组 ${group}（${total} 个模型）`, 'success');
+    flashUsage(card, targetEnable ? `✓ 已启用 ${total} 个` : `✓ 已停用 ${total} 个`);
   } finally {
     card.removeAttribute('aria-busy');
   }
@@ -827,16 +856,25 @@ async function toggleEngine(input) {
       await hubApi.toggleEngine(engine, enable);
     } catch (err) {
       input.checked = !enable;
-      toast(`${enable ? '启用' : '停用'}引擎失败：${err.message}`, 'error');
+      banner({
+        id: `toggle-engine-${engine}`,
+        tone: 'danger',
+        message: `${enable ? '启用' : '停用'}引擎失败：${err.message}`,
+      });
       return;
     }
     try {
       await reloadProfiles(false);
     } catch (err) {
-      toast(`引擎状态已切换，但刷新失败：${err.message}`, 'error');
+      banner({
+        id: `toggle-engine-refresh-${engine}`,
+        tone: 'warning',
+        message: `引擎状态已切换，但刷新失败：${err.message}`,
+        autoClearMs: 8_000,
+      });
     }
-    if (enable) toast(`已启用引擎 ${engine}`, 'success');
-    else toast(`已停用引擎 ${engine}；正在运行的会话不受影响`, 'success');
+    // The switch itself is the confirmation; 停用 also says running sessions are unaffected.
+    flashUsage(card, enable ? '✓ 已启用' : '✓ 已停用');
   } finally {
     if (card) card.removeAttribute('aria-busy');
   }
@@ -860,7 +898,7 @@ async function onCatalogClick(ev) {
     return;
   }
   if (action === 'enable-all' || action === 'only-default') {
-    await runBulk(engine, action, card);
+    await runBulk(engine, action, card, button);
     return;
   }
   if (action === 'toggle-group-collapse') {
@@ -892,13 +930,13 @@ async function toggleLegacyModel(engine, button) {
     await hubApi.toggleEngineModel(engine, button.dataset.model, enable);
     await reloadProfiles(false);
   } catch (err) {
-    toast(`切换失败：${err.message}`, 'error');
+    banner({ id: `toggle-model-${engine}`, tone: 'danger', message: `切换失败：${err.message}` });
     button.classList.remove('is-busy');
   }
 }
 
 // 全部启用 / 只保留默认: one or two batch requests instead of one request per model.
-async function runBulk(engine, action, card) {
+async function runBulk(engine, action, card, trigger) {
   const info = state.enginesCatalog[engine] || {};
   const models = modelsFor(engine);
   if (!models.length) return;
@@ -908,7 +946,7 @@ async function runBulk(engine, action, card) {
   if (action === 'enable-all') {
     enableIds = models.filter((m) => m.enabled === false).map((m) => m.id);
     if (!enableIds.length && !staleGroups.length) {
-      toast('已经是目标状态，无需调整', 'info', 1800);
+      announce('已经是目标状态，无需调整');
       return;
     }
     // Everything already looks enabled but a group policy still holds new models off: send the
@@ -919,7 +957,7 @@ async function runBulk(engine, action, card) {
     enableIds = models.filter((m) => m.enabled === false && keep.has(m.id)).map((m) => m.id);
     disableIds = models.filter((m) => m.enabled !== false && !keep.has(m.id)).map((m) => m.id);
     if (!enableIds.length && !disableIds.length) {
-      toast('已经是目标状态，无需调整', 'info', 1800);
+      announce('已经是目标状态，无需调整');
       return;
     }
   }
@@ -939,11 +977,14 @@ async function runBulk(engine, action, card) {
     // Disable first, enable second: a group fully enabled by this batch then clears its policy.
     if (disableIds.length) await hubApi.toggleEngineModelsBatch(engine, disableIds, false);
     if (enableIds.length) await hubApi.toggleEngineModelsBatch(engine, enableIds, true);
-    toast(action === 'enable-all'
-      ? `已启用 ${info.name || engine} 的全部模型`
-      : `${info.name || engine} 已只保留各 Profile 的默认模型`, 'success');
+    // The trigger button carries the confirmation for this batch; nothing else needs to move.
+    morph(trigger, {
+      state: 'success',
+      text: action === 'enable-all' ? '已全部启用' : '已只保留默认',
+      timeoutMs: 1_600,
+    });
   } catch (err) {
-    toast(`批量切换失败：${err.message}`, 'error');
+    banner({ id: `bulk-${engine}`, tone: 'danger', message: `批量切换失败：${err.message}` });
   } finally {
     try { await reloadProfiles(false); } catch { /* surfaced by the next action */ }
     card.removeAttribute('aria-busy');
@@ -981,7 +1022,12 @@ function startNoteEdit(row, engine) {
       await hubApi.setModelNote(engine, model, enabled, note);
       await reloadProfiles(false);
     } catch (err) {
-      toast(`保存备注失败：${err.message}`, 'error');
+      banner({
+        id: `model-note-${engine}-${model}`,
+        tone: 'danger',
+        message: `保存备注失败：${err.message}`,
+        autoClearMs: 8_000,
+      });
       restore();
     }
   };

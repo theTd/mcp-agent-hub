@@ -1,0 +1,219 @@
+/* tokens.css: the only stylesheet that may contain raw colour values.
+   desktop/splash/tokens.css is a byte-identical copy (test_splash_tokens_sync.py). */
+
+/* ---------------------------------------------------------- theme-independent */
+:root {
+  --font-ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+
+  --fs-meta: 11px;    --lh-meta: 16px;     /* Latin/digit meta only: times, ids, counts */
+  --fs-dense: 12px;   --lh-dense: 16px;    /* dense rows, badges, Chinese meta, buttons-sm */
+  --fs-body: 13px;    --lh-body: 20px;
+  --fs-heading: 15px; --lh-heading: 20px;
+  --fs-mono: 12px;    --lh-mono: 18px;
+  --lh-prose: 1.6;                          /* multi-line help/markdown only */
+  --fw-regular: 400;  --fw-strong: 600;
+
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
+  --r-1: 4px;  --r-2: 6px;  --r-3: 10px;  --r-round: 999px;
+  --ctl-sm: 24px; --ctl-md: 28px; --ctl-lg: 32px;
+  --topbar-h: 48px; --sidebar-w: 320px;
+  --icon-sm: 14px; --icon-md: 16px; --icon-stroke: 1.75;
+
+  --dur-fast: 120ms;
+  --dur-morph: 180ms;
+  --dur-panel: 240ms;
+  --dur-spin: 800ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+
+  --z-banner: 9; --z-topbar: 10; --z-popover: 200; --z-modal: 300; --z-snackbar: 400;
+
+  --brand-from: #4d8dff; --brand-to: #8b6cff;
+  --text-on-accent: #ffffff;
+  --switch-knob: #ffffff;
+  --kbd-on-accent: rgba(255, 255, 255, 0.22);
+}
+
+/* ----------------------------------------------------------------------- dark */
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-0: #0e1117;  --bg-1: #13171f;  --bg-2: #191e28;  --bg-3: #20262f;
+  --bg-elevated: #1b202a;  --bg-term: #0e1117;  --pre-bg: #0a0d12;
+  --line-1: #232a36;  --line-2: #2e3644;  --line-3: #3d4757;
+  --text-1: #e6e9ef;  --text-2: #aab2c0;  --text-3: #8790a0;
+
+  --accent: #3d6fd8;  --accent-hover: #3463c9;  --accent-text: #8fb3ff;
+  --accent-soft: #18243d;  --accent-line: #2c4a86;
+  --focus-ring: #8fb3ff;  --focus-halo: rgba(61, 111, 216, 0.28);
+  --selection: rgba(61, 111, 216, 0.40);
+
+  --run: #7f9cc9;      --run-text: #9fb6dc;      --run-soft: #1a2232;      --run-line: #2e3d57;
+  --warning: #f0a020;  --warning-text: #ffc35c;  --warning-soft: #2c2213;  --warning-line: #5a4214;
+  --danger: #f0524f;   --danger-text: #ff8f8a;   --danger-soft: #311a1c;   --danger-line: #5c2a2c;
+  --danger-strong: #c93734;  --danger-hover: #b8302d;  --danger-halo: rgba(240, 82, 79, 0.22);
+  --success: #3cc785;  --success-text: #6fdca6;  --success-soft: #13281f;  --success-line: #1f5a3d;
+  --done: #687181;     --done-text: #8790a0;     --done-soft: #1e232c;     --done-line: #2e3644;
+
+  --badge-bg: #1e232c;  --badge-line: #2a313d;  --badge-text: #aab2c0;
+  --code-text: #c9d5f0;  --kbd-bg: rgba(255, 255, 255, 0.10);
+  --track: #232a36;  --track-hatch: rgba(255, 255, 255, 0.09);
+
+  --shadow-1: 0 8px 24px -6px rgba(0, 0, 0, 0.60), 0 2px 6px rgba(0, 0, 0, 0.30);
+  --shadow-2: 0 24px 64px -12px rgba(0, 0, 0, 0.70), 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-knob: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --backdrop: rgba(5, 7, 10, 0.62);
+
+  /* xterm.js dark palette */
+  --term-bg: #0e1117;
+  --term-fg: #d5dae3;
+  --term-cursor: #8fb3ff;
+  --term-cursor-accent: #0e1117;
+  --term-selection-bg: rgba(61, 111, 216, 0.40);
+  --term-selection-inactive-bg: rgba(61, 111, 216, 0.20);
+  --term-black: #1c212b;
+  --term-red: #f0605c;
+  --term-green: #4cc38a;
+  --term-yellow: #e5b04a;
+  --term-blue: #6e9cf0;
+  --term-magenta: #b98ef0;
+  --term-cyan: #4ec3cf;
+  --term-white: #c9cfd9;
+  --term-bright-black: #788193;
+  --term-bright-red: #ff8a85;
+  --term-bright-green: #74dca8;
+  --term-bright-yellow: #ffcf70;
+  --term-bright-blue: #94b6ff;
+  --term-bright-magenta: #d0b0ff;
+  --term-bright-cyan: #7fdbe6;
+  --term-bright-white: #f3f5f8;
+}
+
+/* ---------------------------------------------------------------------- light */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-0: #f4f4f1;  --bg-1: #fbfbfa;  --bg-2: #ededea;  --bg-3: #e4e4df;
+  --bg-elevated: #ffffff;  --bg-term: #fbfbfa;  --pre-bg: #f0f0ec;
+  --line-1: #e2e2dc;  --line-2: #d3d4cd;  --line-3: #b8bab2;
+  --text-1: #16191f;  --text-2: #454b56;  --text-3: #5f6571;
+
+  --accent: #2a5bc4;  --accent-hover: #234fae;  --accent-text: #2550ad;
+  --accent-soft: #e6edfa;  --accent-line: #a9bfe8;
+  --focus-ring: #2a5bc4;  --focus-halo: rgba(42, 91, 196, 0.20);
+  --selection: rgba(42, 91, 196, 0.22);
+
+  --run: #5a7cb0;      --run-text: #365a91;      --run-soft: #e8eef7;      --run-line: #b8c8e2;
+  --warning: #b86c00;  --warning-text: #8a4b00;  --warning-soft: #fbefd9;  --warning-line: #ecc98a;
+  --danger: #d0302d;   --danger-text: #a8211f;   --danger-soft: #fbe7e5;   --danger-line: #efb5b1;
+  --danger-strong: #c42b28;  --danger-hover: #b02421;  --danger-halo: rgba(208, 48, 45, 0.16);
+  --success: #1e9a5c;  --success-text: #16693f;  --success-soft: #e2f3e9;  --success-line: #a6d8bb;
+  --done: #7d838e;     --done-text: #5f6571;     --done-soft: #eaeae6;     --done-line: #d3d4cd;
+
+  --badge-bg: #eaeae6;  --badge-line: #d9d9d3;  --badge-text: #454b56;
+  --code-text: #2a3550;  --kbd-bg: rgba(22, 25, 31, 0.07);
+  --track: #e4e4df;  --track-hatch: rgba(22, 25, 31, 0.10);
+
+  --shadow-1: 0 8px 24px -6px rgba(24, 28, 36, 0.18), 0 2px 6px rgba(24, 28, 36, 0.06);
+  --shadow-2: 0 24px 64px -12px rgba(24, 28, 36, 0.28), 0 4px 12px rgba(24, 28, 36, 0.08);
+  --shadow-knob: 0 1px 2px rgba(24, 28, 36, 0.25), 0 0 0 1px rgba(24, 28, 36, 0.08);
+  --backdrop: rgba(32, 36, 44, 0.32);
+
+  /* xterm.js light palette */
+  --term-bg: #fbfbfa;
+  --term-fg: #1d2027;
+  --term-cursor: #2a5bc4;
+  --term-cursor-accent: #fbfbfa;
+  --term-selection-bg: rgba(42, 91, 196, 0.22);
+  --term-selection-inactive-bg: rgba(42, 91, 196, 0.12);
+  --term-black: #1d2027;
+  --term-red: #c0302b;
+  --term-green: #17713e;
+  --term-yellow: #8a5800;
+  --term-blue: #2258c4;
+  --term-magenta: #8d3db6;
+  --term-cyan: #0a6b78;
+  --term-white: #555b66;
+  --term-bright-black: #5f6672;
+  --term-bright-red: #d13a35;
+  --term-bright-green: #1c7f47;
+  --term-bright-yellow: #9a6300;
+  --term-bright-blue: #2f66d6;
+  --term-bright-magenta: #9d47c7;
+  --term-bright-cyan: #0b7686;
+  --term-bright-white: #6b717c;
+}
+
+/* No-JS fallback: until the theme boot script stamps data-theme on <html>, follow the OS.
+   The body below is a copy of :root[data-theme="light"] and must stay identical to it. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg-0: #f4f4f1;  --bg-1: #fbfbfa;  --bg-2: #ededea;  --bg-3: #e4e4df;
+    --bg-elevated: #ffffff;  --bg-term: #fbfbfa;  --pre-bg: #f0f0ec;
+    --line-1: #e2e2dc;  --line-2: #d3d4cd;  --line-3: #b8bab2;
+    --text-1: #16191f;  --text-2: #454b56;  --text-3: #5f6571;
+
+    --accent: #2a5bc4;  --accent-hover: #234fae;  --accent-text: #2550ad;
+    --accent-soft: #e6edfa;  --accent-line: #a9bfe8;
+    --focus-ring: #2a5bc4;  --focus-halo: rgba(42, 91, 196, 0.20);
+    --selection: rgba(42, 91, 196, 0.22);
+
+    --run: #5a7cb0;      --run-text: #365a91;      --run-soft: #e8eef7;      --run-line: #b8c8e2;
+    --warning: #b86c00;  --warning-text: #8a4b00;  --warning-soft: #fbefd9;  --warning-line: #ecc98a;
+    --danger: #d0302d;   --danger-text: #a8211f;   --danger-soft: #fbe7e5;   --danger-line: #efb5b1;
+    --danger-strong: #c42b28;  --danger-hover: #b02421;  --danger-halo: rgba(208, 48, 45, 0.16);
+    --success: #1e9a5c;  --success-text: #16693f;  --success-soft: #e2f3e9;  --success-line: #a6d8bb;
+    --done: #7d838e;     --done-text: #5f6571;     --done-soft: #eaeae6;     --done-line: #d3d4cd;
+
+    --badge-bg: #eaeae6;  --badge-line: #d9d9d3;  --badge-text: #454b56;
+    --code-text: #2a3550;  --kbd-bg: rgba(22, 25, 31, 0.07);
+    --track: #e4e4df;  --track-hatch: rgba(22, 25, 31, 0.10);
+
+    --shadow-1: 0 8px 24px -6px rgba(24, 28, 36, 0.18), 0 2px 6px rgba(24, 28, 36, 0.06);
+    --shadow-2: 0 24px 64px -12px rgba(24, 28, 36, 0.28), 0 4px 12px rgba(24, 28, 36, 0.08);
+    --shadow-knob: 0 1px 2px rgba(24, 28, 36, 0.25), 0 0 0 1px rgba(24, 28, 36, 0.08);
+    --backdrop: rgba(32, 36, 44, 0.32);
+
+    /* xterm.js light palette */
+    --term-bg: #fbfbfa;
+    --term-fg: #1d2027;
+    --term-cursor: #2a5bc4;
+    --term-cursor-accent: #fbfbfa;
+    --term-selection-bg: rgba(42, 91, 196, 0.22);
+    --term-selection-inactive-bg: rgba(42, 91, 196, 0.12);
+    --term-black: #1d2027;
+    --term-red: #c0302b;
+    --term-green: #17713e;
+    --term-yellow: #8a5800;
+    --term-blue: #2258c4;
+    --term-magenta: #8d3db6;
+    --term-cyan: #0a6b78;
+    --term-white: #555b66;
+    --term-bright-black: #5f6672;
+    --term-bright-red: #d13a35;
+    --term-bright-green: #1c7f47;
+    --term-bright-yellow: #9a6300;
+    --term-bright-blue: #2f66d6;
+    --term-bright-magenta: #9d47c7;
+    --term-bright-cyan: #0b7686;
+    --term-bright-white: #6b717c;
+  }
+}
+
+/* Wave 0 migration aliases: the console markup and the console-ui bundle still speak these names. */
+:root {
+  --line: var(--line-1);  --bg-4: var(--bg-3);  --accent-2: var(--accent-hover);
+  --violet: var(--done);  --violet-soft: var(--done-soft);
+  --r-sm: var(--r-2);  --r-md: var(--r-2);  --r-lg: var(--r-3);  --r-xl: var(--r-3);
+  --shadow-pop: var(--shadow-1);  --ease: var(--ease-out);
+}
+
+/* Reduced motion: transitions and morphs stop, but the spinner keeps turning slowly instead of
+   freezing, so a busy control still reads as busy. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-morph: 0ms;
+    --dur-panel: 0ms;
+    --dur-spin: 1600ms;
+  }
+}

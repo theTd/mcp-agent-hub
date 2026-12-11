@@ -197,41 +197,184 @@ fn shell(app: &AppHandle) -> Option<Arc<HubShell>> {
     app.try_state::<Arc<HubShell>>().map(|s| s.inner().clone())
 }
 
-fn restart_label(staged_version: Option<&str>) -> String {
-    staged_version.map_or_else(
-        || "优雅重启 Hub（保留会话）".into(),
-        |version| format!("优雅重启并升级到 v{version}…"),
-    )
+use crate::update_store::{CheckResult, UpdateActivity};
+
+#[derive(serde::Deserialize)]
+pub(crate) struct UpdateMenuState {
+    pub activity: UpdateActivity,
+    pub current_version: String,
+    pub staged_version: Option<String>,
+    pub stage_id: Option<String>,
+    pub available_version: Option<String>,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub auto_apply_eligible: bool,
+    pub busy: bool,
+    #[serde(default)]
+    pub native_confirmation: bool,
+    #[serde(default)]
+    pub backoff_blocked: bool,
+    pub enabled_actions: Vec<String>,
+    pub checked_at: Option<String>,
+    pub last_check_result: Option<CheckResult>,
 }
 
-fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
-    let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
-    let external = mode == HubMode::External;
-    // A restart (in-place or an EXE swap) is in flight: offer neither, so a second click cannot
-    // re-enter the same stop/start path.
-    let can_restart = mode == HubMode::Owned;
-    #[cfg(feature = "portable")]
-    let updater = crate::update_controller::controller(app).map(|updater| updater.menu_state());
-    #[cfg(feature = "portable")]
-    let can_restart = can_restart && updater.as_ref().is_none_or(|update| !update.busy);
-    #[cfg(feature = "portable")]
-    let stage = updater
-        .as_ref()
-        .and_then(|update| update.restart_stage.as_ref());
-    #[cfg(feature = "portable")]
-    let (restart_id, label) = stage.map_or_else(
-        || ("restart".to_string(), restart_label(None)),
-        |stage| {
-            (
-                format!("restart-update={}:{}", stage.stage_id, stage.version),
-                restart_label(Some(&stage.version)),
-            )
-        },
-    );
-    #[cfg(not(feature = "portable"))]
-    let (restart_id, label) = ("restart", restart_label(None));
+impl UpdateMenuState {
+    pub(crate) fn up_to_date_expiry(&self, now_ms: i64) -> Option<i64> {
+        if self.last_check_result != Some(CheckResult::UpToDate) {
+            return None;
+        }
+        let checked_at = crate::update_store::timestamp_millis(self.checked_at.as_deref()?)?;
+        let expires_at = checked_at.checked_add(30_000)?;
+        (checked_at..expires_at)
+            .contains(&now_ms)
+            .then_some(expires_at)
+    }
+}
+
+pub(crate) fn now_millis() -> i64 {
+    (crate::update_helper::now_secs() * 1000.0) as i64
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+struct MenuRow {
+    label: String,
+    enabled: bool,
+    action: Option<String>,
+}
+
+impl MenuRow {
+    fn new(label: impl Into<String>, enabled: bool, action: Option<String>) -> Self {
+        Self {
+            label: label.into(),
+            enabled,
+            action,
+        }
+    }
+
+    fn disabled(label: impl Into<String>) -> Self {
+        Self::new(label, false, None)
+    }
+}
+
+fn derive_update_row(status: Option<&UpdateMenuState>, now_ms: i64) -> Option<MenuRow> {
+    let status = status?;
+    let enabled = |name: &str| status.enabled_actions.iter().any(|action| action == name);
+    let check = |label: String| {
+        let can_check = enabled("check");
+        MenuRow::new(label, can_check, can_check.then(|| "check-update".into()))
+    };
+    let row = match status.activity {
+        UpdateActivity::Applying => MenuRow::disabled("正在重启并升级…"),
+        UpdateActivity::RecoveryRequired => MenuRow::disabled("更新需要恢复"),
+        UpdateActivity::Verifying => MenuRow::disabled("正在校验…"),
+        UpdateActivity::Downloading => {
+            if status.total_bytes == 0 {
+                MenuRow::disabled("下载中…")
+            } else {
+                let received = u128::from(status.received_bytes.min(status.total_bytes));
+                let bucket = 10 * (received * 10 / u128::from(status.total_bytes));
+                MenuRow::disabled(format!("下载中 {bucket}%"))
+            }
+        }
+        UpdateActivity::Checking => MenuRow::disabled("正在检查…"),
+        _ if status.busy => MenuRow::disabled(if status.native_confirmation {
+            "等待升级确认…"
+        } else {
+            "更新操作进行中…"
+        }),
+        _ => {
+            if let (Some(id), Some(version)) = (&status.stage_id, &status.staged_version) {
+                let can_apply = enabled("apply");
+                return Some(MenuRow::new(
+                    format!("重启并升级到 v{version}…"),
+                    can_apply,
+                    can_apply.then(|| format!("restart-update={id}:{version}")),
+                ));
+            }
+            if let Some(version) = &status.available_version {
+                let can_download = enabled("download");
+                return Some(MenuRow::new(
+                    format!("下载 v{version}"),
+                    can_download,
+                    can_download.then(|| format!("download-update={version}")),
+                ));
+            }
+            if status.up_to_date_expiry(now_ms).is_some() {
+                return Some(check(format!("已是最新（v{}）", status.current_version)));
+            }
+            match status.activity {
+                UpdateActivity::Backoff if status.backoff_blocked => {
+                    MenuRow::disabled("稍后重试检查更新")
+                }
+                UpdateActivity::Backoff | UpdateActivity::Failed | UpdateActivity::RolledBack => {
+                    check("重试检查更新".into())
+                }
+                _ => check("检查更新".into()),
+            }
+        }
+    };
+    Some(row)
+}
+
+#[derive(PartialEq, Eq)]
+struct MenuPresentation {
+    external: bool,
+    autostart_on: bool,
+    restart: MenuRow,
+    update: Option<MenuRow>,
+    upgrade_enabled: Option<bool>,
+}
+
+fn menu_presentation(
+    mode: HubMode,
+    autostart_on: bool,
+    status: Option<&UpdateMenuState>,
+) -> MenuPresentation {
+    let mut presentation = MenuPresentation {
+        external: mode == HubMode::External,
+        autostart_on,
+        restart: MenuRow::new(
+            "优雅重启 Hub（保留会话）",
+            mode == HubMode::Owned,
+            Some("restart".into()),
+        ),
+        update: None,
+        upgrade_enabled: None,
+    };
+    if matches!(mode, HubMode::Owned | HubMode::Restarting) {
+        if let Some(status) = status {
+            if mode == HubMode::Owned || status.activity == UpdateActivity::Applying {
+                let row = derive_update_row(Some(status), now_millis());
+                presentation.restart.enabled &= !status.busy;
+                presentation.upgrade_enabled = Some(
+                    presentation.restart.enabled
+                        && status.activity != UpdateActivity::RecoveryRequired,
+                );
+                if status.auto_apply_eligible
+                    && row
+                        .as_ref()
+                        .and_then(|row| row.action.as_deref())
+                        .is_some_and(|action| action.starts_with("restart-update="))
+                {
+                    presentation.restart = row.expect("ready restart row");
+                } else {
+                    presentation.update = row;
+                }
+            }
+        }
+    }
+    presentation
+}
+
+fn menu_cache() -> &'static Mutex<Option<MenuPresentation>> {
+    static CACHE: OnceLock<Mutex<Option<MenuPresentation>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn build_menu(app: &AppHandle, presentation: &MenuPresentation) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
-    if external {
+    if presentation.external {
         menu.append(&MenuItem::with_id(
             app,
             "external",
@@ -258,36 +401,24 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
         true,
         None::<&str>,
     )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        restart_id,
-        label,
-        can_restart,
-        None::<&str>,
-    )?)?;
-    #[cfg(feature = "portable")]
-    if let Some(updater) = updater {
+    for (id, row) in [("restart", &presentation.restart)]
+        .into_iter()
+        .chain(presentation.update.iter().map(|row| ("update-status", row)))
+    {
         menu.append(&MenuItem::with_id(
             app,
-            "check-update",
-            "检查更新",
-            can_restart && updater.can_check,
+            row.action.as_deref().unwrap_or(id),
+            &row.label,
+            row.enabled,
             None::<&str>,
         )?)?;
-        if let Some(version) = updater.available {
-            menu.append(&MenuItem::with_id(
-                app,
-                "download-update",
-                format!("下载 v{version}"),
-                can_restart && updater.can_check,
-                None::<&str>,
-            )?)?;
-        }
+    }
+    if let Some(enabled) = presentation.upgrade_enabled {
         menu.append(&MenuItem::with_id(
             app,
             "upgrade",
             "手动选择 EXE 升级…",
-            can_restart,
+            enabled,
             None::<&str>,
         )?)?;
     }
@@ -296,7 +427,7 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
         "autostart",
         "开机启动",
         true,
-        autostart_on,
+        presentation.autostart_on,
         None::<&str>,
     )?)?;
     menu.append(&MenuItem::with_id(
@@ -306,7 +437,7 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
         true,
         None::<&str>,
     )?)?;
-    if external {
+    if presentation.external {
         menu.append(&MenuItem::with_id(
             app,
             "takeover",
@@ -327,7 +458,12 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let menu = build_menu(app, HubMode::Starting)?;
+    let presentation = menu_presentation(
+        HubMode::Starting,
+        app.autolaunch().is_enabled().unwrap_or(false),
+        None,
+    );
+    let menu = build_menu(app, &presentation)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(tooltip_text(HubMode::Starting, &SessionCounts::default()))
         .menu(&menu)
@@ -353,20 +489,57 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
+    *menu_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(presentation);
     Ok(())
 }
 
-/// Rebuild the menu for the current mode and refresh the tooltip + icon badge.
-pub fn refresh(app: &AppHandle) {
-    let Some(shell) = shell(app) else {
-        return;
-    };
-    let mode = shell.mode();
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(menu) = build_menu(app, mode) {
-            let _ = tray.set_menu(Some(menu));
+pub fn refresh_menu(app: &AppHandle) {
+    #[cfg(feature = "portable")]
+    let status = crate::update_controller::controller(app).map(|updater| updater.menu_state());
+    #[cfg(not(feature = "portable"))]
+    let status = None;
+    queue_menu_refresh(app, status, true);
+}
+
+#[cfg(feature = "portable")]
+pub(crate) fn refresh_update_menu(app: &AppHandle, status: UpdateMenuState, poll_autostart: bool) {
+    queue_menu_refresh(app, Some(status), poll_autostart);
+}
+
+/// Compare the visible menu, including action bindings, before rebuilding it.
+fn queue_menu_refresh(app: &AppHandle, status: Option<UpdateMenuState>, poll_autostart: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let (Some(shell), Some(tray)) = (shell(&handle), handle.tray_by_id(TRAY_ID)) else {
+            return;
+        };
+        let cached_autostart = menu_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|menu| menu.autostart_on);
+        let autostart_on = cached_autostart
+            .filter(|_| !poll_autostart)
+            .unwrap_or_else(|| handle.autolaunch().is_enabled().unwrap_or(false));
+        let presentation = menu_presentation(shell.mode(), autostart_on, status.as_ref());
+        if menu_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            == Some(&presentation)
+        {
+            return;
         }
-    }
+        if let Ok(menu) = build_menu(&handle, &presentation) {
+            if tray.set_menu(Some(menu)).is_ok() {
+                *menu_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(presentation);
+            }
+        }
+    });
+}
+
+pub fn refresh(app: &AppHandle) {
+    refresh_menu(app);
     refresh_tooltip(app);
 }
 
@@ -405,25 +578,20 @@ fn on_menu(app: &AppHandle, id: &str) {
         use crate::update_controller::StageRef;
         use crate::update_helper::UpdateSource;
         match id {
-            "check-update" | "download-update" => {
-                updater.check(app, &shell, id == "download-update");
+            "check-update" => {
+                updater.check(app, &shell);
                 return;
             }
             "upgrade" => {
                 pick_new_exe(app, &shell);
                 return;
             }
-            "restart" => {
-                let menu = updater.menu_state();
-                if menu.busy {
-                    return;
-                }
-                if let Some(stage) = menu.restart_stage {
-                    updater.prompt_stage(app, &shell, stage, UpdateSource::Tray);
-                    return;
-                }
-            }
+            "restart" if updater.menu_state().busy => return,
             _ => {
+                if let Some(version) = id.strip_prefix("download-update=") {
+                    updater.download(app, &shell, version.into());
+                    return;
+                }
                 if let Some(stage) = id.strip_prefix("restart-update=").and_then(StageRef::parse) {
                     updater.prompt_stage(app, &shell, stage, UpdateSource::Tray);
                     return;
@@ -498,9 +666,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restart_label_names_the_exact_stage_version() {
-        assert_eq!(restart_label(None), "优雅重启 Hub（保留会话）");
-        assert_eq!(restart_label(Some("2.1.0")), "优雅重启并升级到 v2.1.0…");
+    fn shared_update_ui_states_match_tray_rows() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../update-ui-states.json")).unwrap();
+        assert_eq!(fixture["schema_version"], 1);
+        let defaults = fixture["defaults"].as_object().unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 23);
+        for case in cases {
+            let mut status = defaults.clone();
+            status.extend(case["status"].as_object().unwrap().clone());
+            let supported = status["supported"].as_bool().unwrap();
+            assert_eq!(supported, case["mode"] == "portable", "{}", case["id"]);
+            let status: Option<UpdateMenuState> = supported
+                .then(|| serde_json::from_value(serde_json::Value::Object(status)).unwrap());
+            let expected: Option<MenuRow> =
+                serde_json::from_value(case["expected"]["tray"].clone()).unwrap();
+            assert_eq!(
+                derive_update_row(status.as_ref(), case["now_ms"].as_i64().unwrap()),
+                expected,
+                "{}",
+                case["id"]
+            );
+        }
     }
 
     #[test]

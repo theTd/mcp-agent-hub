@@ -227,9 +227,12 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
 
     def test_payload_includes_desktop_update_modules(self):
         payload = payload_entries()
-        for name in ("desktop_update_bridge.py", "static/js/desktop-update.js"):
+        for name in ("desktop_update_bridge.py", "desktop_theme_bridge.py"):
             self.assertIn(name, payload)
             self.assertTrue((ROOT / name).is_file(), f"{name} is listed but missing from the repository")
+        # Wave 0 moved the console half of the updater into the bundle: the old page-side module is
+        # retired and must not reappear in the manifest.
+        self.assertNotIn("static/js/desktop-update.js", payload)
 
     def test_payload_includes_console_modules_and_styles(self):
         """Every `/static/` asset index.html names — in single or double quotes — must ship."""
@@ -241,12 +244,15 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
     def test_payload_includes_recursive_console_module_graph(self):
         needed = console_asset_graph()
         self.assertIn("static/js/hub-console.js", needed)
-        self.assertIn("static/js/desktop-update.js", needed)
+        self.assertIn("static/js/ui-kit.js", needed)
         self.assertIn("static/js/hub-api.js", needed)
         for entry in sorted(needed):
             self.assertTrue((ROOT / entry).is_file(), f"the console references missing file {entry}")
         self.assertEqual(sorted(needed - payload_entries()), [],
                          "the console module graph reaches files the portable build leaves out")
+        # The islands live in the bundles the modules import; both must ship with the page.
+        for asset in ("static/dist/wave0.mjs", "static/dist/wave0.css"):
+            self.assertIn(asset, payload_entries())
 
     def test_claude_hook_uses_same_data_root(self):
         path = Path(__file__).parent / "engine_policies" / "claude_pre_tool_hook.py"

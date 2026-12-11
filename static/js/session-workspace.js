@@ -2,9 +2,10 @@
 import { hubApi, errorText } from './hub-api.js';
 import { state, on, emit, setActiveSession, removeSession, upsertSession } from './console-state.js';
 import {
-  $, $$, escapeHtml, icon, formatDuration, shortPath, toast, confirmDialog, setBusy,
-  openModal, closeModal, registerModal, copyText, formatWhen,
+  $, $$, escapeHtml, icon, formatDuration, shortPath, banner, snackbar, confirmDialog, setBusy,
+  openModal, closeModal, registerModal, copyText, formatWhen, morph,
 } from './ui-kit.js';
+import { readTerminalTheme } from '../dist/wave0.mjs';
 import { statusLabel, statusTone, endReasonLabel } from './session-status-text.js';
 import {
   isLive, isQueued, engineKey, profileLabel, sessionTitle, formatRuntimeHms, cwdBase, modelLine,
@@ -81,29 +82,9 @@ function finishReplay(t) {
   });
 }
 
-const TERMINAL_THEME = {
-  background: '#0b0e14',
-  foreground: '#d7dce5',
-  cursor: '#7aa7ff',
-  cursorAccent: '#0b0e14',
-  selectionBackground: 'rgba(77, 141, 255, 0.35)',
-  black: '#1b2029',
-  red: '#f26b6b',
-  green: '#3fcf8e',
-  yellow: '#f2b347',
-  blue: '#5b9bff',
-  magenta: '#b48cfa',
-  cyan: '#4fc6d6',
-  white: '#d7dce5',
-  brightBlack: '#5c6577',
-  brightRed: '#ff8a8a',
-  brightGreen: '#5fe0a8',
-  brightYellow: '#ffcb6b',
-  brightBlue: '#82b1ff',
-  brightMagenta: '#c9a8ff',
-  brightCyan: '#7fdbe6',
-  brightWhite: '#f5f7fa',
-};
+// xterm paints into a canvas, so its palette must be opaque: `readTerminalTheme()` reads the live
+// `--term-*` values from tokens.css (and falls back to the same constants when the sheet is absent).
+// It runs per terminal, so a theme flip only has to repaint the ones already open.
 
 const cards = new Map(); // session_id -> { el, sig }
 const archiveRows = new Map(); // session_id -> { el, sig } for the 归档 list (R7 keeps scroll + focus)
@@ -146,6 +127,20 @@ export function initSessionWorkspace() {
   $('#gridContainer').addEventListener('dblclick', onWorkspaceDblClick);
   $$('[data-session-tab]').forEach((tab) => tab.addEventListener('click', () => setSessionsMode(tab.dataset.sessionTab)));
   $('#historyModal').addEventListener('click', onHistoryModalClick);
+  // A theme flip repaints every open terminal in place: xterm owns its colours on a canvas, so the
+  // palette has to be handed to it again rather than read from CSS at paint time.
+  document.documentElement.addEventListener('hub:themechange', () => {
+    const palette = readTerminalTheme();
+    for (const t of terminals.values()) {
+      if (!t?.term) continue;
+      t.term.options.theme = palette.theme;
+      t.term.options.minimumContrastRatio = palette.minimumContrastRatio;
+    }
+    if (historyTerm?.term) {
+      historyTerm.term.options.theme = palette.theme;
+      historyTerm.term.options.minimumContrastRatio = palette.minimumContrastRatio;
+    }
+  });
   $('#archiveSearch').addEventListener('input', (ev) => {
     clearTimeout(archiveSearchTimer);
     archiveSearchTimer = setTimeout(() => {
@@ -280,7 +275,14 @@ async function loadArchive(reset = true, { quiet = false } = {}) {
     renderSessionList();
   } catch (err) {
     if (seq !== archiveReqSeq) return;
-    if (!quiet) toast(`加载归档失败：${err.message}`, 'error');
+    if (!quiet) {
+      banner({
+        id: 'archive-load',
+        tone: 'danger',
+        message: `加载归档失败：${err.message}`,
+        action: { label: '重试', run: () => { void loadArchive(true); } },
+      });
+    }
   } finally {
     if (seq === archiveReqSeq) archiveLoading = false;
   }
@@ -897,7 +899,7 @@ async function sendMessage(id, text) {
 
 async function sendFromTranscript(id, text) {
   const result = await sendMessage(id, text);
-  if (result.res?.resumed) toast('会话已恢复，消息已发送', 'success', 2200);
+  if (result.res?.resumed) snackbar({ message: '会话已恢复，消息已发送', tone: 'success', durationMs: 2_200 });
   refreshTranscript(id, true);
   return result;
 }
@@ -906,12 +908,12 @@ async function respondFromTranscript(id, body, trigger) {
   setBusy(trigger, true);
   try {
     await hubApi.respondInteraction(id, body);
-    toast('已发送回复', 'success', 1800);
+    morph(trigger, { state: 'success', text: '已发送', timeoutMs: 1_400 });
     emit('sessions:refresh-request');
     await refreshTranscript(id, true);
     return true;
   } catch (err) {
-    toast(`发送失败：${err.message}`, 'error', 5000);
+    banner({ id: `respond-${id}`, tone: 'danger', message: `发送失败：${err.message}` });
     return false;
   } finally {
     setBusy(trigger, false);
@@ -1034,12 +1036,15 @@ function disposeGoneSessions() {
 function createTerminal(sessionId) {
   const host = document.createElement('div');
   host.className = 'term-host';
+  // Every new terminal starts in the theme that is on screen right now.
+  const palette = readTerminalTheme();
   const term = new window.Terminal({
-    cursorBlink: true,
+    cursorBlink: palette.cursorBlink,
     fontSize: 13,
     fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, monospace',
     scrollback: 5000,
-    theme: TERMINAL_THEME,
+    theme: palette.theme,
+    minimumContrastRatio: palette.minimumContrastRatio,
   });
   const fit = new window.FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -1326,7 +1331,7 @@ async function onWorkspaceClick(ev) {
       break;
     case 'copy-question': {
       const question = paneEl.querySelector('.pane-banner')?.dataset.question || '';
-      if (question) copyText(question, '已复制问题');
+      if (question) copyText(question, action, '已复制问题');
       break;
     }
     default:
@@ -1346,7 +1351,7 @@ async function toggleSessionReviewer(id, button) {
     if (current) upsertSession({ ...current, ...result });
     emit('sessions:refresh-request');
   } catch (err) {
-    toast(errorText(err), 'error');
+    banner({ id: `reviewer-toggle-${id}`, tone: 'danger', message: errorText(err) });
   } finally {
     reviewerUpdates.delete(id);
     setBusy(button, false);
@@ -1395,7 +1400,12 @@ function sendKey(id, key) {
   if (!k) return;
   const t = terminals.get(id);
   if (!t || t.ws?.readyState !== WebSocket.OPEN) {
-    toast('终端未连接，无法发送按键', 'error', 2500);
+    banner({
+      id: `terminal-offline-${id}`,
+      tone: 'warning',
+      message: '终端未连接，无法发送按键',
+      autoClearMs: 4_000,
+    });
     return;
   }
   t.ws.send(JSON.stringify({ type: 'input', data: k.text }));
@@ -1414,9 +1424,13 @@ async function closeSession(id) {
       const res = await hubApi.terminateSession(id);
       removeSession(id);
       emit('sessions:refresh-request');
-      toast(res?.cancelled === false ? `已移除 ${label}` : `已取消排队 ${label}`, 'success', 2200);
+      snackbar({
+        message: res?.cancelled === false ? `已移除 ${label}` : `已取消排队 ${label}`,
+        tone: 'success',
+        durationMs: 2_200,
+      });
     } catch (err) {
-      toast(`取消排队失败：${errorText(err)}`, 'error');
+      banner({ id: `cancel-queue-${id}`, tone: 'danger', message: `取消排队失败：${errorText(err)}` });
     }
     return;
   }
@@ -1435,9 +1449,9 @@ async function closeSession(id) {
     emit('sessions:refresh-request');
     // Removing an ended session archives it (spec §5); refresh the archive so it appears there.
     if (sessionsMode === 'history') setTimeout(() => loadArchive(true, { quiet: true }), 250);
-    toast(live ? `已终止 ${label}` : `已移除 ${label}`, 'success', 2000);
+    snackbar({ message: live ? `已终止 ${label}` : `已移除 ${label}`, tone: 'success', durationMs: 2_000 });
   } catch (err) {
-    toast(`关闭失败：${err.message}`, 'error');
+    banner({ id: `session-close-${id}`, tone: 'danger', message: `关闭失败：${err.message}` });
   }
 }
 
@@ -1570,7 +1584,11 @@ async function continueFromHistory(id, text) {
   if (!result.ok) return result;
   if (historyRecordId === id) closeModal(HISTORY_MODAL, { force: true });
   setActiveSession(id);
-  toast(result.res?.resumed ? '会话已恢复，消息已发送' : '消息已发送', 'success', 2200);
+  snackbar({
+    message: result.res?.resumed ? '会话已恢复，消息已发送' : '消息已发送',
+    tone: 'success',
+    durationMs: 2_200,
+  });
   if (sessionsMode === 'history') setTimeout(() => loadArchive(true, { quiet: true }), 400);
   return result;
 }
@@ -1649,13 +1667,15 @@ function ensureHistoryTerminal() {
   if (historyTerm) return historyTerm;
   const host = $('#historyTermHost');
   host.innerHTML = '';
+  const palette = readTerminalTheme();
   const term = new window.Terminal({
-    cursorBlink: false,
+    cursorBlink: palette.cursorBlink,
     disableStdin: true,
     fontSize: 12,
     fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, monospace',
     scrollback: 5000,
-    theme: TERMINAL_THEME,
+    theme: palette.theme,
+    minimumContrastRatio: palette.minimumContrastRatio,
   });
   const fit = window.FitAddon ? new window.FitAddon.FitAddon() : null;
   if (fit) term.loadAddon(fit);
@@ -1687,10 +1707,10 @@ async function resumeSession(id, button) {
     if (historyRecordId === id) closeModal(HISTORY_MODAL, { force: true });
     emit('sessions:refresh-request');
     setActiveSession(id);
-    toast(`会话已恢复（第 ${res.resume_count || 1} 次）`, 'success');
+    snackbar({ message: `会话已恢复（第 ${res.resume_count || 1} 次）`, tone: 'success' });
     if (sessionsMode === 'history') setTimeout(() => loadArchive(true, { quiet: true }), 400);
   } catch (err) {
-    toast(`恢复失败：${errorText(err)}`, 'error', 6000);
+    banner({ id: 'resume-record', tone: 'danger', message: `恢复失败：${errorText(err)}` });
   } finally {
     setBusy(button, false);
   }
@@ -1717,10 +1737,10 @@ async function deleteHistoryRecord(id, button) {
     state.archiveTotal = Math.max(0, (state.archiveTotal || 0) - 1);
     archiveSig = '';
     renderSessionList();
-    toast('已删除归档记录', 'success');
+    snackbar({ message: '已删除归档记录', tone: 'success' });
     if (sessionsMode === 'history') loadArchive(true, { quiet: true });
   } catch (err) {
-    toast(`删除失败：${err.message}`, 'error', 6000);
+    banner({ id: 'delete-record', tone: 'danger', message: `删除失败：${err.message}` });
   } finally {
     setBusy(button, false);
   }
@@ -1744,9 +1764,8 @@ function onHistoryModalClick(ev) {
   }
   const btn = ev.target.closest('[data-action="copy-final"]');
   if (!btn) return;
-  if (!historyFinalText) {
-    toast('没有可复制的最终回复', 'info', 2000);
-    return;
-  }
-  copyText(historyFinalText, '已复制最终回复');
+  // With no final reply the control stays inert: it is already rendered disabled, so there is
+  // nothing to say, only something to prevent.
+  if (!historyFinalText) return;
+  copyText(historyFinalText, btn, '已复制最终回复');
 }

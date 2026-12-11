@@ -52,6 +52,25 @@ try {
     & cargo build --release --manifest-path (Join-Path $repoDir 'terminal-core/Cargo.toml') --target-dir (Join-Path $repoDir 'terminal-core/target') --locked
     if ($LASTEXITCODE -ne 0) { throw 'Terminal core build failed.' }
     Copy-Item -LiteralPath (Join-Path $repoDir 'terminal-core/target/release/hub_terminal_core.dll') -Destination 'portable/hub_terminal_core.pyd' -Force
+    # Wave 0 console bundle: rebuild the deterministic static/dist pair that ships in the payload
+    # instead of trusting whatever a previous local build left behind.
+    $consoleUiDir = Join-Path $repoDir 'console-ui'
+    & pnpm.cmd --dir $consoleUiDir install --frozen-lockfile
+    if ($LASTEXITCODE -ne 0) { throw "console-ui dependency install failed (exit $LASTEXITCODE)." }
+    & pnpm.cmd --dir $consoleUiDir build
+    if ($LASTEXITCODE -ne 0) { throw "console-ui build failed (exit $LASTEXITCODE)." }
+    # The desktop splash renders from the same tokens as the console; a stale copy is theme drift.
+    $tokensSource = Join-Path $repoDir 'static/css/tokens.css'
+    if (-not (Test-Path -LiteralPath $tokensSource -PathType Leaf)) {
+        throw 'static/css/tokens.css is missing; the Wave 0 design tokens must exist before packaging.'
+    }
+    $splashTokens = Join-Path $repoDir 'desktop/splash/tokens.css'
+    Copy-Item -LiteralPath $tokensSource -Destination $splashTokens -Force
+    $tokensHash = (Get-FileHash -LiteralPath $tokensSource -Algorithm SHA256).Hash
+    $splashHash = (Get-FileHash -LiteralPath $splashTokens -Algorithm SHA256).Hash
+    if ($tokensHash -cne $splashHash) {
+        throw 'desktop/splash/tokens.css is not byte-identical to static/css/tokens.css.'
+    }
     & node.exe scripts/check-portable-privacy.mjs
     if ($LASTEXITCODE -ne 0) { throw 'Source privacy gate failed. No release was published.' }
     & pnpm.cmd exec tauri build --no-bundle --target $target --features portable --config src-tauri/tauri.portable.conf.json -- --locked

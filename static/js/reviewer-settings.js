@@ -2,7 +2,7 @@
 import { hubApi, errorText } from './hub-api.js';
 import { emit } from './console-state.js';
 import {
-  $, $$, escapeHtml, icon, toast, confirmDialog, setBusy,
+  $, $$, escapeHtml, icon, morph, confirmDialog, setBusy,
 } from './ui-kit.js';
 
 const ROOT = '#reviewerSettings';
@@ -302,7 +302,7 @@ export async function saveReviewerSettings() {
     testResult = null;
     loaded = true;
     render();
-    toast('审批代理配置已保存', 'success');
+    morph($(`${ROOT} [data-action="save"]`), { state: 'success', text: '已保存 ✓', timeoutMs: 1_600 });
     emit('reviewer:changed', data);
   } catch (err) {
     showError(errorText(err));
@@ -356,7 +356,7 @@ async function clearSavedKey() {
     } else {
       render();
     }
-    toast('已清除保存的密钥', 'success');
+    morph($(`${ROOT} [data-action="clear-key"]`), { state: 'success', text: '已清除', timeoutMs: 1_600 });
     emit('reviewer:changed', data);
   } catch (err) {
     showError(errorText(err));

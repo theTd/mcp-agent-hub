@@ -1,5 +1,6 @@
 server.py
 desktop_update_bridge.py
+desktop_theme_bridge.py
 cwd_git_status.py
 loopback_request_guard.py
 agent_guidance.py
@@ -52,10 +53,12 @@ engine_policies/omp-approval.yml
 engine_policies/approval-reviewer-system.md
 engine_policies/omp_approval_event_log.ts
 static/index.html
+static/css/tokens.css
 static/css/hub-console.css
 static/css/transcript-view.css
+static/dist/wave0.css
+static/dist/wave0.mjs
 static/js/console-state.js
-static/js/desktop-update.js
 static/js/engine-catalog.js
 static/js/event-feed.js
 static/js/hub-api.js

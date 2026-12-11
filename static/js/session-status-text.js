@@ -21,17 +21,22 @@ export function endReasonLabel(reason) {
   return STATUS_LABELS[reason] || (reason ? String(reason) : '');
 }
 
+// The console's four-word tone vocabulary: run (in flight), warning, danger, done, muted.
+// `.status-text[data-tone]` in hub-console.css paints exactly these; `info`/`violet` survive only
+// as aliases for older markup.
 const STATUS_TONES = {
-  starting: 'info',
-  running: 'success',
+  starting: 'run',
+  running: 'run',
   waiting_parent: 'warning',
   queued: 'info',
-  completed: 'violet',
+  completed: 'done',
   exited: 'muted',
-  terminated: 'danger',
+  // A terminated session is over, not broken: the dot is a hollow `--done` ring and the word that
+  // sits next to it must read in `--done-text` (§ live audit: it was still danger red).
+  terminated: 'done',
   crashed: 'danger',
   interrupted: 'warning',
-  resumed: 'success',
+  resumed: 'run',
 };
 
 export function statusLabel(status, pendingInteraction) {

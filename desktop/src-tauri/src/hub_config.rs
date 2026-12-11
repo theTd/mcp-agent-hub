@@ -650,6 +650,25 @@ pub fn config_file_path() -> PathBuf {
     env_dir("APPDATA").join(APP_DIR_NAME).join("config.json")
 }
 
+pub fn ui_theme_path() -> PathBuf {
+    config_file_path().with_file_name("ui-theme.json")
+}
+
+pub fn ui_theme_preference() -> String {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Theme {
+        preference: String,
+    }
+
+    crate::update_store::read_json::<Theme>(&ui_theme_path(), 128)
+        .ok()
+        .flatten()
+        .map(|theme| theme.preference)
+        .filter(|value| matches!(value.as_str(), "system" | "dark" | "light"))
+        .unwrap_or_else(|| "system".into())
+}
+
 /// `%LOCALAPPDATA%\mcp-agent-hub-desktop\logs`
 pub fn log_dir() -> PathBuf {
     env_dir("LOCALAPPDATA").join(APP_DIR_NAME).join("logs")

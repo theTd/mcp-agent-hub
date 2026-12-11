@@ -1,5 +1,6 @@
 // Shared console state, persisted user preferences and the event bus between console modules.
 import { hubApi } from './hub-api.js';
+import { isLive, isQueued } from './session-card-fields.js';
 
 export const state = {
   profiles: {},
@@ -237,4 +238,12 @@ export function setHubConnected(ok) {
   if (state.hubConnected === ok) return;
   state.hubConnected = ok;
   emit('hub:connection', ok);
+}
+
+/**
+ * How many sub-agents a restart would interrupt: live processes, never the queued ones that have no
+ * process yet. The ready-to-restart callout quotes this number.
+ */
+export function getActiveSessionCount() {
+  return state.sessions.filter((session) => isLive(session) && !isQueued(session)).length;
 }

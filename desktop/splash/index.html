@@ -2,8 +2,32 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta name="color-scheme" content="dark light" />
+  <!-- Resolve the theme before the first paint, so the splash never flashes the wrong ground.
+       The OS decides until the shell reports the user's explicit desktop preference. -->
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var media = window.matchMedia('(prefers-color-scheme: light)');
+      var pref = 'system';
+      function apply() {
+        var theme = pref === 'system' ? (media.matches ? 'light' : 'dark') : pref;
+        root.setAttribute('data-theme', theme);
+        root.setAttribute('data-theme-pref', pref);
+        root.style.colorScheme = theme;
+      }
+      window.__hubSetSplashThemePref = function (next) {
+        pref = next === 'light' || next === 'dark' ? next : 'system';
+        apply();
+      };
+      // The OS setting only matters while the preference is "system".
+      media.addEventListener('change', function () { if (pref === 'system') apply(); });
+      apply();
+    })();
+  </script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MCP Agent Hub</title>
+  <link rel="stylesheet" href="tokens.css" />
   <link rel="stylesheet" href="splash.css" />
 </head>
 <body>
@@ -14,9 +38,12 @@
     <div class="spinner" aria-hidden="true"></div>
   </main>
   <main id="error" hidden>
-    <img class="logo" src="hub-icon.svg" alt="" width="56" height="56" />
+    <img class="logo" src="hub-icon.svg" alt="" width="48" height="48" />
     <h1>Hub 未能启动</h1>
-    <p id="error-message" class="message"></p>
+    <div class="splash-alert" role="alert">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <p id="error-message"></p>
+    </div>
     <section id="log-section" hidden>
       <h2>hub.log 最后 40 行</h2>
       <pre id="error-log"></pre>
@@ -24,8 +51,8 @@
     <p class="detail">日志：<span id="log-path"></span></p>
     <p id="recovery-detail" class="detail" hidden></p>
     <div class="actions">
-      <button id="recover" type="button" hidden>结束残留 Hub 并重试</button>
-      <button id="retry" type="button">重试</button>
+      <button id="recover" class="btn" type="button" hidden>结束残留 Hub 并重试</button>
+      <button id="retry" class="btn btn-primary" type="button">重试</button>
     </div>
   </main>
   <script src="splash.js"></script>

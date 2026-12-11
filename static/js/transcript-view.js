@@ -976,7 +976,7 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
       }
       case 'copy': {
         const text = readField(target.dataset.id, target.dataset.field);
-        if (text) copyText(text);
+        if (text) copyText(text, target, '已复制');
         break;
       }
       case 'jump':

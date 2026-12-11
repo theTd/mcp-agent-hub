@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use semver::Version;
@@ -16,7 +16,7 @@ use crate::desktop_toast;
 use crate::hub_api::{HubApi, HubInfo, RestartError, RestartRequest};
 use crate::hub_config::{self, FileConfig};
 use crate::hub_supervisor::{confirm, show_restart_error, HubShell};
-use crate::tray_menu;
+use crate::tray_menu::{self, UpdateMenuState};
 use crate::update_feed::{self, BuildInfo, FeedPolicy, UpdateFeed};
 use crate::update_helper::{self, RestartPlanV2, UpdateSource};
 use crate::update_store::{
@@ -28,6 +28,7 @@ use crate::windows_process::{self, HubJob, ProcessIdentity};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,10 +79,10 @@ fn active_helper(store: &UpdateStore) -> bool {
     // ShellExecute can return before the helper reaches its lock acquisition.
     store.attempt_dir(&id).ok().is_some_and(|dir| {
         windows_process::find_process_by_image(&dir.join("helper.exe")).is_some()
-    })
-        || matches!(store.lock_apply(), Err(error) if error == "update_lock_busy")
+    }) || matches!(store.lock_apply(), Err(error) if error == "update_lock_busy")
 }
 
+#[derive(Clone)]
 pub struct UpdateHub {
     pub bridge_id: String,
     pub port: u16,
@@ -169,9 +170,8 @@ pub struct UpdateController {
     config: FileConfig,
     current: Version,
     feed: Option<UpdateFeed>,
-    flight: AtomicBool,
-    dialog: AtomicBool,
-    operation: AtomicBool,
+    admission: Mutex<Option<Admission>>,
+    projection: Mutex<Projection>,
     trial: Option<TrialBoot>,
 }
 
@@ -180,27 +180,140 @@ pub fn controller(app: &AppHandle) -> Option<Arc<UpdateController>> {
         .map(|s| s.inner().clone())
 }
 
-pub struct MenuState {
-    pub restart_stage: Option<StageRef>,
-    pub available: Option<String>,
-    pub can_check: bool,
-    pub busy: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Discovery,
+    Download,
+    NativeConfirmation,
+    Cli,
+    Skip,
+    Clear,
 }
 
-struct Flight<'a>(&'a AtomicBool);
+struct Flight(Arc<UpdateController>);
 
-impl<'a> Flight<'a> {
-    fn take(flag: &'a AtomicBool) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self(flag))
-    }
-}
-
-impl Drop for Flight<'_> {
+impl Drop for Flight {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        let mut admission = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
+        *admission = None;
     }
+}
+
+#[derive(Default)]
+struct Projection {
+    bridge_id: String,
+    last_written: Option<serde_json::Value>,
+    console_results: Vec<ConsoleResult>,
+}
+
+impl Projection {
+    fn owns_bridge(&self, shell: &HubShell, bridge: &str) -> bool {
+        shell
+            .update_hub()
+            .map_or(self.bridge_id == bridge, |hub| hub.bridge_id == bridge)
+    }
+
+    fn use_bridge(&mut self, bridge: &str) {
+        if self.bridge_id != bridge {
+            *self = Self {
+                bridge_id: bridge.into(),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn prune_results(&mut self, now: i64) {
+        self.console_results.retain(|result| {
+            store::timestamp_seconds(&result.at).is_some_and(|at| (0..120).contains(&(now - at)))
+        });
+    }
+}
+
+#[derive(Serialize)]
+struct ConsoleResult {
+    request_id: Option<String>,
+    action: &'static str,
+    phase: &'static str,
+    error_code: Option<&'static str>,
+    at: String,
+}
+
+enum Action {
+    Check {
+        manual: bool,
+    },
+    Download(String),
+    Apply(Selection, UpdateSource),
+    Skip {
+        version: String,
+        stage_id: Option<String>,
+    },
+    Clear,
+}
+
+impl Action {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Check { .. } => "check",
+            Self::Download(_) => "download",
+            Self::Apply(..) => "apply",
+            Self::Skip { .. } => "skip_version",
+            Self::Clear => "clear_skipped_versions",
+        }
+    }
+
+    fn admission(&self) -> Admission {
+        match self {
+            Self::Check { .. } => Admission::Discovery,
+            Self::Download(_) => Admission::Download,
+            Self::Apply(..) => Admission::NativeConfirmation,
+            Self::Skip { .. } => Admission::Skip,
+            Self::Clear => Admission::Clear,
+        }
+    }
+}
+
+enum OperationOutcome {
+    Completed,
+    Cancelled,
+    Handoff,
+}
+
+#[derive(Debug)]
+enum OperationError {
+    Rejected(&'static str),
+    Failed(&'static str, String),
+}
+
+impl From<&'static str> for OperationError {
+    fn from(code: &'static str) -> Self {
+        Self::Rejected(code)
+    }
+}
+
+impl OperationError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Rejected(code) | Self::Failed(code, _) => code,
+        }
+    }
+}
+
+fn require_idle(state: &UpdateState) -> Result<(), &'static str> {
+    if state.activity == UpdateActivity::RecoveryRequired {
+        return Err("update_recovery_required");
+    }
+    if state.active_attempt.is_some() {
+        return Err("update_busy");
+    }
+    Ok(())
+}
+
+fn require_bridge(shell: &HubShell, bridge: &str) -> Result<(), &'static str> {
+    if shell.update_hub().is_none_or(|hub| hub.bridge_id != bridge) {
+        return Err("stale_bridge");
+    }
+    Ok(())
 }
 
 impl UpdateController {
@@ -237,9 +350,8 @@ impl UpdateController {
             feed,
             trial,
             current: Version::parse(CURRENT).expect("Cargo package SemVer"),
-            flight: AtomicBool::new(false),
-            dialog: AtomicBool::new(false),
-            operation: AtomicBool::new(false),
+            admission: Mutex::new(None),
+            projection: Mutex::new(Projection::default()),
         }))
     }
 
@@ -309,18 +421,36 @@ impl UpdateController {
     }
 
     fn stage(&self, state: &UpdateState) -> Option<StagedUpdate> {
-        eligible_stage(&self.store, state, &self.current, &self.config)
+        self.checked_stage(state).ok().flatten().cloned()
     }
 
-    fn staged_candidate(&self, reference: &StageRef) -> Result<StagedUpdate, &'static str> {
-        let state = self
-            .store
-            .load_state()
-            .map_err(|_| "update_state_unavailable")?;
-        match_stage(self.stage(&state), reference)
+    fn checked_stage<'a>(
+        &self,
+        state: &'a UpdateState,
+    ) -> Result<Option<&'a StagedUpdate>, String> {
+        if self.config.updater_config_error.is_some() || require_idle(state).is_err() {
+            return Ok(None);
+        }
+        if stage_usable(
+            &self.store,
+            state,
+            &self.current,
+            self.config.updater.update_channel,
+        )? {
+            return Ok(state.staged.as_ref());
+        }
+        Ok(None)
     }
 
     fn available(&self, state: &UpdateState) -> Option<ManifestV1> {
+        self.available_with_stage(state, self.checked_stage(state).ok()?)
+    }
+
+    fn available_with_stage(
+        &self,
+        state: &UpdateState,
+        stage: Option<&StagedUpdate>,
+    ) -> Option<ManifestV1> {
         let manifest = state.discovered.as_ref()?;
         let version = manifest.validate().ok()?;
         if !store::is_eligible(
@@ -328,7 +458,8 @@ impl UpdateController {
             &self.current,
             self.config.updater.update_channel,
             &state.failed_versions,
-        ) || self.stage(state).is_some_and(|stage| {
+            &state.skipped_versions,
+        ) || stage.is_some_and(|stage| {
             stage
                 .manifest
                 .validate()
@@ -339,261 +470,689 @@ impl UpdateController {
         Some(manifest.clone())
     }
 
-    pub fn menu_state(&self) -> MenuState {
-        let state = self.store.load_state().unwrap_or_default();
-        let restart_stage = restart_stage(
-            self.config.updater.auto_apply_on_restart,
-            self.stage(&state),
-        );
-        let available =
-            if !self.config.updater.auto_download && state.activity == UpdateActivity::Available {
-                self.available(&state).map(|manifest| manifest.version)
-            } else {
-                None
-            };
-        MenuState {
-            restart_stage,
-            available,
-            can_check: self.config.updater_config_error.is_none()
-                && self.feed.is_some()
-                && !self.flight.load(Ordering::Acquire)
-                && state.active_attempt.is_none()
-                && state.activity != UpdateActivity::RecoveryRequired,
-            busy: self.flight.load(Ordering::Acquire)
-                || self.dialog.load(Ordering::Acquire)
-                || self.operation.load(Ordering::Acquire)
-                || state.active_attempt.is_some(),
+    fn reserve(self: &Arc<Self>, kind: Admission) -> Result<Flight, &'static str> {
+        let mut admission = self.admission.lock().unwrap();
+        if admission.is_some() {
+            return Err("update_busy");
+        }
+        *admission = Some(kind);
+        Ok(Flight(self.clone()))
+    }
+
+    fn view(
+        &self,
+        state: &UpdateState,
+        stage: Option<&StagedUpdate>,
+        available: Option<&str>,
+    ) -> UpdateMenuState {
+        let admission = *self.admission.lock().unwrap();
+        let busy =
+            admission.is_some() || state.active_attempt.is_some() || busy_activity(state.activity);
+        let can_mutate = !busy && require_idle(state).is_ok();
+        let backoff_blocked = backoff_pending(state);
+        let can_check = can_mutate
+            && self.config.updater_config_error.is_none()
+            && self.feed.is_some()
+            && !backoff_blocked;
+        let mut enabled_actions = Vec::new();
+        if can_check {
+            enabled_actions.push("check".into());
+            if available.is_some() {
+                enabled_actions.push("download".into());
+            }
+        }
+        if can_mutate {
+            if stage.is_some() {
+                enabled_actions.push("apply".into());
+            }
+            if stage.is_some_and(|s| store::version_key(&s.manifest.version).is_some())
+                || available.and_then(store::version_key).is_some()
+            {
+                enabled_actions.push("skip_version".into());
+            }
+            enabled_actions.push("clear_skipped_versions".into());
+        }
+        let activity = match (state.activity, admission) {
+            (UpdateActivity::RecoveryRequired, _) => UpdateActivity::RecoveryRequired,
+            (_, Some(Admission::Discovery)) if !busy_activity(state.activity) => {
+                UpdateActivity::Checking
+            }
+            (_, Some(Admission::Download)) if !busy_activity(state.activity) => {
+                UpdateActivity::Downloading
+            }
+            (UpdateActivity::Staged | UpdateActivity::Available, _) => {
+                if stage.is_some() {
+                    UpdateActivity::Staged
+                } else if available.is_some() {
+                    UpdateActivity::Available
+                } else {
+                    UpdateActivity::Idle
+                }
+            }
+            (activity, _) => activity,
+        };
+        UpdateMenuState {
+            activity,
+            current_version: CURRENT.into(),
+            staged_version: stage.map(|s| s.manifest.version.clone()),
+            stage_id: stage.map(|s| s.id.clone()),
+            available_version: available.map(str::to_owned),
+            received_bytes: state.progress.as_ref().map_or(0, |p| p.received_bytes),
+            total_bytes: state.progress.as_ref().map_or(0, |p| p.total_bytes),
+            auto_apply_eligible: self.config.updater.auto_apply_on_restart && stage.is_some(),
+            busy,
+            native_confirmation: admission == Some(Admission::NativeConfirmation),
+            backoff_blocked,
+            enabled_actions,
+            checked_at: state.last_check_at.clone(),
+            last_check_result: state.last_check_result,
         }
     }
 
-    fn project(&self, bridge: &str, state: &UpdateState) -> Result<(), String> {
-        let eligible = self.config.updater.auto_apply_on_restart && self.stage(state).is_some();
-        self.store.write_status(bridge, CURRENT, eligible)
+    pub fn menu_state(&self) -> UpdateMenuState {
+        let state = self.store.status_state();
+        let (stage, available) = self.menu_candidates(&state);
+        self.view(
+            &state,
+            stage,
+            available.as_ref().map(|m| m.version.as_str()),
+        )
+    }
+
+    fn menu_candidates<'a>(
+        &self,
+        state: &'a UpdateState,
+    ) -> (Option<&'a StagedUpdate>, Option<ManifestV1>) {
+        match self.checked_stage(state) {
+            Ok(stage) => (stage, self.available_with_stage(state, stage)),
+            Err(_) => (None, None),
+        }
+    }
+
+    fn project(
+        &self,
+        projection: &mut Projection,
+        shell: &HubShell,
+        bridge: &str,
+        state: &UpdateState,
+        stage: Option<&StagedUpdate>,
+        view: &UpdateMenuState,
+    ) -> Result<(), String> {
+        if !projection.owns_bridge(shell, bridge) {
+            return Ok(());
+        }
+        projection.use_bridge(bridge);
+        projection.prune_results(epoch_now());
+        let mut status = state.status_fields(
+            bridge,
+            CURRENT,
+            view.available_version.as_deref(),
+            stage,
+            view.auto_apply_eligible,
+        );
+        status["activity"] = serde_json::json!(view.activity);
+        status["busy"] = view.busy.into();
+        status["enabled_actions"] = serde_json::json!(view.enabled_actions);
+        status["console_results"] = serde_json::json!(projection.console_results);
+        status["resume_failed_count"] =
+            serde_json::json!(state.last_result.as_ref().and_then(|result| {
+                let seen = Notifications::load(&self.store);
+                (seen.resume.as_deref() == Some(result.restart_id.as_str()))
+                    .then_some(seen.resume_failed_count)
+                    .flatten()
+            }));
+        if projection.last_written.as_ref() != Some(&status) {
+            self.store.write_status(&status)?;
+            projection.last_written = Some(status);
+        }
+        Ok(())
+    }
+
+    fn record_console(
+        &self,
+        shell: &HubShell,
+        bridge: &str,
+        request_id: Option<&str>,
+        action: &'static str,
+        phase: &'static str,
+        error_code: Option<&'static str>,
+    ) {
+        let mut projection = self.projection.lock().unwrap();
+        if !projection.owns_bridge(shell, bridge) {
+            return;
+        }
+        projection.use_bridge(bridge);
+        projection.prune_results(epoch_now());
+        projection
+            .console_results
+            .retain(|result| result.request_id.as_deref() != request_id);
+        projection.console_results.push(ConsoleResult {
+            request_id: request_id.map(str::to_owned),
+            action,
+            phase,
+            error_code,
+            at: store::now_timestamp(),
+        });
+        if projection.console_results.len() > 32 {
+            projection.console_results.remove(0);
+        }
+    }
+
+    fn publish(&self, app: &AppHandle, shell: &HubShell, bridge: &str) {
+        let (_, _, result) = self.refresh_status(app, shell, Some(bridge), false);
+        if let Err(error) = result {
+            shell.log(&format!("update status: {error}"));
+        }
+        tray_menu::refresh_tooltip(app);
+    }
+
+    fn refresh_status(
+        &self,
+        app: &AppHandle,
+        shell: &HubShell,
+        bridge: Option<&str>,
+        poll_autostart: bool,
+    ) -> (UpdateState, Option<i64>, Result<(), String>) {
+        let mut projection = self.projection.lock().unwrap();
+        let state = self.store.status_state();
+        let (stage, available) = self.menu_candidates(&state);
+        let view = self.view(
+            &state,
+            stage,
+            available.as_ref().map(|m| m.version.as_str()),
+        );
+        let result = bridge.map_or(Ok(()), |bridge| {
+            self.project(&mut projection, shell, bridge, &state, stage, &view)
+        });
+        let label_expiry = view.up_to_date_expiry(tray_menu::now_millis());
+        tray_menu::refresh_update_menu(app, view, poll_autostart);
+        (state, label_expiry, result)
     }
 
     async fn watch(self: Arc<Self>, app: AppHandle, shell: Arc<HubShell>) {
         let mut first_due = None;
         let mut first_check = true;
-        let mut projected = None;
         let mut status_error = None;
-        let mut menu = None;
+        let mut next_poll = Instant::now();
+        let mut label_expiry = None;
+        let mut last_revision = self.store.revision();
         loop {
-            if let Some(hub) = shell.update_hub() {
-                let loaded = self.store.load_state();
-                let invalid = loaded.is_err();
-                let state = loaded.unwrap_or_default();
-                // The feed persists progress at most once per second. Project changed fields only.
-                let mut snapshot = serde_json::to_value(&state).unwrap_or_default();
-                snapshot["bridge_id"] = hub.bridge_id.clone().into();
-                snapshot["invalid_state"] = invalid.into();
-                if projected.as_ref() != Some(&snapshot) || status_error.is_some() {
-                    match self.project(&hub.bridge_id, &state) {
-                        Ok(()) => {
-                            projected = Some(snapshot);
-                            status_error = None;
-                        }
-                        Err(error) if status_error.as_ref() != Some(&error) => {
-                            shell.log(&format!("update status: {error}"));
-                            status_error = Some(error);
-                        }
-                        Err(_) => {}
-                    }
-                }
-                let next_menu = (
-                    state.activity,
-                    self.menu_state().restart_stage,
-                    self.available(&state).map(|m| m.version),
-                );
-                if menu.as_ref() != Some(&next_menu) {
-                    tray_menu::refresh(&app);
-                    menu = Some(next_menu);
-                }
+            let hub = shell.update_hub();
+            if let Some(hub) = &hub {
                 if let Ok(Some(request)) =
                     claim::<ConsoleRequest>(&self.store, "console-request.json")
                 {
-                    match request.action(&hub.bridge_id, epoch_now()) {
-                        Some(ConsoleAction::Check) => {
-                            self.check(&app, &shell, false);
-                        }
-                        Some(ConsoleAction::Prompt(stage))
-                            if self.staged_candidate(&stage).is_ok() =>
-                        {
-                            self.prompt_stage(&app, &shell, stage, UpdateSource::Console);
-                        }
-                        _ => {}
+                    self.handle_console(&app, &shell, hub, request);
+                }
+            } else if first_check {
+                first_due = None;
+            }
+            let now = Instant::now();
+            let periodic = now >= next_poll;
+            let revision = self.store.revision();
+            if periodic
+                || revision != last_revision
+                || label_expiry.is_some_and(|at| at <= tray_menu::now_millis())
+            {
+                if periodic {
+                    next_poll = now + STATUS_POLL_INTERVAL;
+                }
+                let (state, expiry, result) = self.refresh_status(
+                    &app,
+                    &shell,
+                    hub.as_ref().map(|hub| hub.bridge_id.as_str()),
+                    periodic,
+                );
+                label_expiry = expiry;
+                last_revision = revision;
+                match result {
+                    Ok(()) => status_error = None,
+                    Err(error) if status_error.as_ref() != Some(&error) => {
+                        shell.log(&format!("update status: {error}"));
+                        status_error = Some(error);
+                    }
+                    Err(_) => {}
+                }
+                if let Some(hub) = hub {
+                    let due = *first_due.get_or_insert_with(|| Instant::now() + FIRST_CHECK);
+                    let scheduled = if first_check {
+                        Instant::now() >= due && !backoff_pending(&state)
+                    } else {
+                        state
+                            .next_check_at
+                            .as_deref()
+                            .and_then(store::timestamp_seconds)
+                            .is_none_or(|at| at <= epoch_now())
+                    };
+                    if self.config.updater.auto_update
+                        && scheduled
+                        && self
+                            .start_action(&app, &shell, &hub, Action::Check { manual: false }, None)
+                            .is_ok()
+                    {
+                        first_check = false;
                     }
                 }
-                let due = *first_due.get_or_insert_with(|| Instant::now() + FIRST_CHECK);
-                let scheduled = if first_check {
-                    Instant::now() >= due && !backoff_pending(&state)
-                } else {
-                    state
-                        .next_check_at
-                        .as_deref()
-                        .and_then(store::timestamp_seconds)
-                        .is_some_and(|at| at <= epoch_now())
-                };
-                if self.config.updater.auto_update
-                    && scheduled
-                    && !invalid
-                    && state.active_attempt.is_none()
-                    && state.activity != UpdateActivity::RecoveryRequired
-                    && self.check(&app, &shell, false)
-                {
-                    first_check = false;
+            }
+            let until_expiry = label_expiry.map_or(WATCH_INTERVAL, |at| {
+                Duration::from_millis(at.saturating_sub(tray_menu::now_millis()).max(0) as u64)
+            });
+            tokio::time::sleep(WATCH_INTERVAL.min(until_expiry)).await;
+        }
+    }
+
+    fn handle_console(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        shell: &Arc<HubShell>,
+        hub: &UpdateHub,
+        request: ConsoleRequest,
+    ) {
+        let name = request.canonical_name().unwrap_or("unknown");
+        // Only correlate a receipt with IDs that are valid for this bridge.
+        let request_id = (request.envelope.bridge_id == hub.bridge_id
+            && request_id_valid(&request.envelope.request_id))
+        .then(|| request.envelope.request_id.clone());
+        let result = request
+            .validated_action(&hub.bridge_id, epoch_now())
+            .and_then(|action| self.start_action(app, shell, hub, action, request_id.as_deref()));
+        if let Err(code) = result {
+            self.record_console(
+                shell,
+                &hub.bridge_id,
+                request_id.as_deref(),
+                name,
+                "rejected",
+                Some(code),
+            );
+            self.publish(app, shell, &hub.bridge_id);
+        }
+    }
+
+    pub fn check(self: &Arc<Self>, app: &AppHandle, shell: &Arc<HubShell>) {
+        self.start_tray_action(app, shell, Action::Check { manual: true });
+    }
+
+    pub fn download(self: &Arc<Self>, app: &AppHandle, shell: &Arc<HubShell>, version: String) {
+        self.start_tray_action(app, shell, Action::Download(version));
+    }
+
+    fn start_tray_action(self: &Arc<Self>, app: &AppHandle, shell: &Arc<HubShell>, action: Action) {
+        if let Some(hub) = shell.update_hub() {
+            if let Err(error) = self.start_action(app, shell, &hub, action, None) {
+                shell.log(&format!("update action rejected: {error}"));
+            }
+        }
+    }
+
+    fn start_action(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        shell: &Arc<HubShell>,
+        hub: &UpdateHub,
+        action: Action,
+        request_id: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let flight = self.reserve(action.admission())?;
+        require_bridge(shell, &hub.bridge_id)?;
+        let state = self
+            .store
+            .load_state()
+            .map_err(|_| "update_state_unavailable")?;
+        require_idle(&state)?;
+        let candidate = match &action {
+            Action::Check { .. } | Action::Download(_) => {
+                if self.config.updater_config_error.is_some() || self.feed.is_none() {
+                    return Err("update_feed_unavailable");
                 }
-            } else {
-                projected = None;
-                if first_check {
-                    first_due = None;
+                if backoff_pending(&state) {
+                    return Err("update_backoff");
+                }
+                if let Action::Download(version) = &action {
+                    Some(
+                        self.available(&state)
+                            .filter(|m| m.version == *version)
+                            .ok_or("stale_candidate")?,
+                    )
+                } else {
+                    None
                 }
             }
-            tokio::time::sleep(WATCH_INTERVAL).await;
-        }
-    }
-
-    pub fn check(self: &Arc<Self>, app: &AppHandle, shell: &Arc<HubShell>, download: bool) -> bool {
-        if self.config.updater_config_error.is_some()
-            || self.feed.is_none()
-            || shell.update_hub().is_none()
-            || self.operation.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        let Ok(state) = self.store.load_state() else {
-            return false;
+            Action::Apply(Selection::Stage(stage), _) => {
+                match_stage(self.stage(&state), stage)?;
+                None
+            }
+            Action::Skip { version, stage_id } => {
+                self.skip_binding(&state, version, stage_id.as_deref())?;
+                None
+            }
+            _ => None,
         };
-        if state.active_attempt.is_some()
-            || state.activity == UpdateActivity::RecoveryRequired
-            || backoff_pending(&state)
-        {
-            return false;
+        let name = action.name();
+        if let Some(id) = request_id {
+            self.record_console(shell, &hub.bridge_id, Some(id), name, "started", None);
         }
-        let (updater, app, shell) = (self.clone(), app.clone(), shell.clone());
-        // Reserve synchronously so a scheduled tick and a menu click cannot enqueue two checks.
-        let Some(flight) = Flight::take(&self.flight) else {
-            return false;
-        };
-        std::mem::forget(flight);
+        self.publish(app, shell, &hub.bridge_id);
+        let (updater, app, shell, hub) = (self.clone(), app.clone(), shell.clone(), hub.clone());
+        let request_id = request_id.map(str::to_owned);
         tauri::async_runtime::spawn(async move {
-            let flight = Flight(&updater.flight);
-            tray_menu::refresh(&app);
-            updater.check_once(&app, &shell, state, download).await;
+            let operation = updater
+                .run_action(&app, &shell, &hub, action, candidate)
+                .await;
+            let (phase, code) = match &operation {
+                Ok(OperationOutcome::Cancelled) => ("cancelled", None),
+                Ok(_) => ("completed", None),
+                Err(OperationError::Rejected(code)) => ("rejected", Some(*code)),
+                Err(OperationError::Failed(code, detail)) => {
+                    shell.log(&format!("update {name}: {detail}"));
+                    ("failed", Some(*code))
+                }
+            };
+            let handoff = matches!(operation, Ok(OperationOutcome::Handoff));
+            let active = shell.update_hub();
+            let same_bridge = active
+                .as_ref()
+                .is_some_and(|active| active.bridge_id == hub.bridge_id);
+            if let Some(id) = request_id.filter(|_| handoff || same_bridge) {
+                updater.record_console(&shell, &hub.bridge_id, Some(&id), name, phase, code);
+            }
             drop(flight);
-            tray_menu::refresh(&app);
+            if handoff {
+                updater.publish(&app, &shell, &hub.bridge_id);
+            } else if let Some(active) = active {
+                updater.publish(&app, &shell, &active.bridge_id);
+            } else {
+                tray_menu::refresh(&app);
+            }
+            if handoff {
+                app.exit(0);
+            }
         });
-        true
+        Ok(())
     }
 
-    fn discard_ineligible_stage(&self) -> Result<(), String> {
-        let state = self.store.load_state()?;
-        if state.staged.is_some()
-            && state.active_attempt.is_none()
-            && state.activity != UpdateActivity::RecoveryRequired
-            && self.stage(&state).is_none()
-        {
-            let _download = self.store.lock_download()?;
-            self.store.modify_state(|state| {
-                if state.active_attempt.is_none()
-                    && state.activity != UpdateActivity::RecoveryRequired
-                    && self.stage(state).is_none()
-                {
-                    state.staged = None;
-                    state.activity = resting_activity(state);
+    async fn run_action(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        shell: &Arc<HubShell>,
+        hub: &UpdateHub,
+        action: Action,
+        candidate: Option<ManifestV1>,
+    ) -> Result<OperationOutcome, OperationError> {
+        require_bridge(shell, &hub.bridge_id)?;
+        match action {
+            Action::Check { manual } => self.check_once(app, shell, manual).await?,
+            Action::Download(_) => {
+                self.download_candidate(app, candidate.ok_or("stale_candidate")?)
+                    .await?;
+            }
+            Action::Apply(selection, source) => {
+                let result = self
+                    .confirm_and_apply(app, shell, hub, selection, source)
+                    .await;
+                if let Err(OperationError::Failed(_, detail)) = &result {
+                    show_restart_error(app, "升级已中止", detail);
                 }
-                Ok(())
-            })?;
+                return result;
+            }
+            change @ (Action::Skip { .. } | Action::Clear) => {
+                let _ops = shell.ops.lock().await;
+                let (updater, shell, bridge) = (self.clone(), shell.clone(), hub.bridge_id.clone());
+                tokio::task::spawn_blocking(move || {
+                    updater.change_skipped(
+                        change,
+                        || require_bridge(&shell, &bridge),
+                        |error| {
+                            shell.log(&format!("skipped stage cleanup deferred: {error}"));
+                        },
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    OperationError::Failed("update_state_write_failed", error.to_string())
+                })??;
+            }
+        }
+        Ok(OperationOutcome::Completed)
+    }
+
+    fn skip_binding(
+        &self,
+        state: &UpdateState,
+        version: &str,
+        stage_id: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if let Some(id) = stage_id {
+            if !self.stage(state).is_some_and(|stage| {
+                stage.id == id
+                    && store::version_key(&stage.manifest.version).as_deref() == Some(version)
+            }) {
+                return Err("stale_stage");
+            }
+        } else if !self.available(state).is_some_and(|manifest| {
+            store::version_key(&manifest.version).as_deref() == Some(version)
+        }) {
+            return Err("stale_candidate");
         }
         Ok(())
+    }
+
+    fn change_skipped(
+        &self,
+        action: Action,
+        check_bridge: impl FnOnce() -> Result<(), &'static str>,
+        log_cleanup_error: impl FnOnce(String),
+    ) -> Result<(), OperationError> {
+        let lock_error = |error: String| {
+            if error == "update_lock_busy" {
+                OperationError::Rejected("update_busy")
+            } else {
+                OperationError::Failed("update_state_write_failed", error)
+            }
+        };
+        let _apply = self.store.lock_apply().map_err(lock_error)?;
+        let _download = self.store.lock_download().map_err(lock_error)?;
+        // Keep the stage stable while hashing without blocking readers and writers of state.json.
+        let verified_stage = if let Action::Skip {
+            version,
+            stage_id: Some(id),
+        } = &action
+        {
+            let state = self.store.load_state().map_err(lock_error)?;
+            require_idle(&state)?;
+            let stage = self
+                .stage(&state)
+                .filter(|stage| {
+                    stage.id == *id
+                        && store::version_key(&stage.manifest.version).as_deref()
+                            == Some(version.as_str())
+                })
+                .ok_or("stale_stage")?;
+            let path = self.store.staged_exe_path(id).map_err(lock_error)?;
+            if !store::open_regular(&path, false)
+                .and_then(update_helper::sha256_regular)
+                .is_ok_and(|digest| digest == stage.manifest.exe.sha256)
+            {
+                return Err("stale_stage".into());
+            }
+            Some((stage.id, stage.manifest.exe.bytes))
+        } else {
+            None
+        };
+        self.store
+            .modify_state_then(
+                |state| {
+                    check_bridge()?;
+                    require_idle(state)?;
+                    let Action::Skip { version, stage_id } = action else {
+                        let changed = !state.skipped_versions.is_empty();
+                        if changed {
+                            state.skipped_versions.clear();
+                            state.last_check_result = None;
+                            state.next_check_at = None;
+                        }
+                        return Ok((None, changed));
+                    };
+                    if let Some((id, bytes)) = verified_stage {
+                        if !state.staged.as_ref().is_some_and(|stage| {
+                            stage.id == id
+                                && stage.manifest.exe.bytes == bytes
+                                && matches!(self.store.stage_matches_size(stage), Ok(true))
+                        }) {
+                            return Err("stale_stage".into());
+                        }
+                    } else {
+                        self.skip_binding(state, &version, stage_id.as_deref())?;
+                    }
+                    let matching = |manifest: &ManifestV1| {
+                        store::version_key(&manifest.version).as_deref() == Some(version.as_str())
+                    };
+                    let unlink = if state
+                        .staged
+                        .as_ref()
+                        .is_some_and(|stage| matching(&stage.manifest))
+                    {
+                        state.staged.take().map(|stage| stage.id)
+                    } else {
+                        None
+                    };
+                    if state.discovered.as_ref().is_some_and(matching) {
+                        state.discovered = None;
+                    }
+                    state.skipped_versions.push(version);
+                    state.progress = None;
+                    state.last_check_result = None;
+                    if !matches!(
+                        state.activity,
+                        UpdateActivity::Backoff
+                            | UpdateActivity::Failed
+                            | UpdateActivity::RolledBack
+                    ) {
+                        state.activity = if self.stage(state).is_some() {
+                            UpdateActivity::Staged
+                        } else if self.available(state).is_some() {
+                            UpdateActivity::Available
+                        } else {
+                            UpdateActivity::Idle
+                        };
+                    }
+                    Ok((unlink, true))
+                },
+                |unlink| {
+                    if let Some(id) = unlink {
+                        if let Err(error) = self.store.remove_staged_download(&id) {
+                            log_cleanup_error(error);
+                        }
+                    }
+                },
+            )
+            .map_err(|error| match error.as_str() {
+                "stale_bridge" => OperationError::Rejected("stale_bridge"),
+                "stale_stage" => OperationError::Rejected("stale_stage"),
+                "stale_candidate" => OperationError::Rejected("stale_candidate"),
+                "update_busy" => OperationError::Rejected("update_busy"),
+                "update_recovery_required" => OperationError::Rejected("update_recovery_required"),
+                _ => lock_error(error),
+            })
     }
 
     async fn check_once(
         &self,
         app: &AppHandle,
         shell: &HubShell,
-        prior: UpdateState,
-        download: bool,
-    ) {
-        let Some(feed) = self.feed.as_ref() else {
-            return;
-        };
+        manual: bool,
+    ) -> Result<(), OperationError> {
+        let feed = self.feed.as_ref().ok_or("update_feed_unavailable")?;
         let config = &self.config.updater;
-        let result = if download {
-            Ok(self.available(&prior))
-        } else {
-            if let Err(error) = self.discard_ineligible_stage() {
-                shell.log(&format!("update stage reconciliation: {error}"));
-                return;
-            }
-            feed.check_for_updates(&self.store, &self.current, config)
-                .await
-        };
-        if let Err(error) = &result {
-            shell.log(&format!("update check: {error}"));
-        }
-        if let Ok(Some(_)) = result {
-            if let Ok(state) = self.store.load_state() {
-                if let Some(manifest) = self.available(&state) {
-                    if download || config.auto_download {
-                        match feed
-                            .download_and_stage(
-                                &self.store,
-                                &manifest,
-                                &self.current,
-                                config.update_channel,
-                            )
-                            .await
-                        {
-                            Ok(stage) => desktop_toast::update_staged(
-                                app,
-                                &stage.id,
-                                &stage.manifest.version,
-                            ),
-                            Err(error) => {
-                                shell.log(&format!("update download: {error}"));
-                                if error.transient {
-                                    let _ = self.store.modify_state(|state| {
-                                        let failures = prior.consecutive_failures.saturating_add(1);
-                                        state.consecutive_failures = failures;
-                                        state.next_check_at = Some(store::timestamp_after(
-                                            update_feed::backoff_delay(failures)
-                                                .max(error.retry_after.unwrap_or_default()),
-                                        ));
-                                        Ok(())
-                                    });
-                                }
-                            }
-                        }
-                    } else {
-                        let _ = self.store.modify_state(|state| {
-                            if state.active_attempt.is_none()
-                                && state.activity != UpdateActivity::RecoveryRequired
-                            {
-                                state.activity = UpdateActivity::Available;
-                            }
-                            Ok(())
-                        });
-                    }
-                }
-            }
-        }
-        let _ = self.store.modify_state(|state| {
-            if !download
-                && state.activity != UpdateActivity::Backoff
-                && state.active_attempt.is_none()
-                && state.activity != UpdateActivity::RecoveryRequired
+        let result = match feed
+            .check_for_updates(
+                &self.store,
+                &self.current,
+                config,
+                manual,
+                |state| stage_usable(&self.store, state, &self.current, config.update_channel),
+                |error| shell.log(&format!("unusable stage cleanup deferred: {error}")),
+            )
+            .await
+        {
+            Ok(Some(candidate))
+                if config.auto_download
+                    && self
+                        .store
+                        .load_state()
+                        .ok()
+                        .and_then(|state| self.available(&state))
+                        .as_ref()
+                        == Some(&candidate) =>
             {
-                let interval = u64::from(config.update_check_interval_minutes) * 60;
-                let digest = update_helper::sha256_hex(
-                    self.store.updates_dir().to_string_lossy().as_bytes(),
-                );
-                let seed = u64::from_str_radix(&digest[..8], 16).unwrap_or_default();
-                state.next_check_at = Some(store::timestamp_after(Duration::from_secs(
-                    interval + seed % (interval / 10 + 1),
-                )));
+                self.download_candidate(app, candidate).await
             }
-            Ok(())
-        });
+            Ok(_) => Ok(()),
+            Err(error) => Err(match error.code {
+                "update_lock_busy" | "update_check_suspended" => "update_busy".into(),
+                code => OperationError::Failed(code, error.to_string()),
+            }),
+        };
+        if matches!(&result, Err(OperationError::Rejected("update_busy"))) {
+            return result;
+        }
+        let scheduled = self.schedule_check();
+        result.and(scheduled)
+    }
+
+    async fn download_candidate(
+        &self,
+        app: &AppHandle,
+        candidate: ManifestV1,
+    ) -> Result<(), OperationError> {
+        let feed = self.feed.as_ref().ok_or("update_feed_unavailable")?;
+        let state = self
+            .store
+            .load_state()
+            .map_err(|_| "update_state_unavailable")?;
+        require_idle(&state)?;
+        if backoff_pending(&state) {
+            return Err("update_backoff".into());
+        }
+        if self.available(&state).as_ref() != Some(&candidate) {
+            return Err("stale_candidate".into());
+        }
+        let stage = feed
+            .download_and_stage(
+                &self.store,
+                &candidate,
+                &self.current,
+                self.config.updater.update_channel,
+            )
+            .await
+            .map_err(|error| match error.code {
+                "download_no_longer_eligible" | "staging_no_longer_eligible" => {
+                    "stale_candidate".into()
+                }
+                "update_lock_busy" => "update_busy".into(),
+                code => OperationError::Failed(code, error.to_string()),
+            })?;
+        desktop_toast::update_staged(app, &stage.id, &stage.manifest.version);
+        Ok(())
+    }
+
+    fn schedule_check(&self) -> Result<(), OperationError> {
+        self.store
+            .modify_state(|state| {
+                if state.activity != UpdateActivity::Backoff && require_idle(state).is_ok() {
+                    let interval =
+                        u64::from(self.config.updater.update_check_interval_minutes) * 60;
+                    let digest = update_helper::sha256_hex(
+                        self.store.updates_dir().to_string_lossy().as_bytes(),
+                    );
+                    let seed = u64::from_str_radix(&digest[..8], 16).unwrap_or_default();
+                    state.next_check_at = Some(store::timestamp_after(Duration::from_secs(
+                        interval + seed % (interval / 10 + 1),
+                    )));
+                }
+                Ok(())
+            })
+            .map_err(|error| OperationError::Failed("update_state_write_failed", error))
     }
 
     pub fn apply_at_cold_launch(&self, shell: &HubShell, boot: &Boot) {
@@ -634,44 +1193,41 @@ impl UpdateController {
     }
 }
 
+fn busy_activity(activity: UpdateActivity) -> bool {
+    matches!(
+        activity,
+        UpdateActivity::Checking
+            | UpdateActivity::Downloading
+            | UpdateActivity::Verifying
+            | UpdateActivity::Applying
+    )
+}
+
 fn cold_enabled(boot: &Boot, config: &FileConfig) -> bool {
     *boot == Boot::Normal
         && config.updater_config_error.is_none()
         && config.updater.auto_apply_on_restart
 }
 
-fn eligible_stage(
+fn stage_usable(
     store: &UpdateStore,
     state: &UpdateState,
     current: &Version,
-    config: &FileConfig,
-) -> Option<StagedUpdate> {
-    let stage = state.staged.as_ref()?;
-    if config.updater_config_error.is_some()
-        || !state.can_auto_apply()
-        || !store::is_eligible(
-            &stage.manifest.validate().ok()?,
-            current,
-            config.updater.update_channel,
-            &state.failed_versions,
-        )
-    {
-        return None;
+    channel: store::UpdateChannel,
+) -> Result<bool, String> {
+    let Some(stage) = state.staged.as_ref() else {
+        return Ok(false);
+    };
+    if !store::is_eligible(
+        &stage.manifest.validate()?,
+        current,
+        channel,
+        &state.failed_versions,
+        &state.skipped_versions,
+    ) {
+        return Ok(false);
     }
-    let (_, path) = store.download_paths(&stage.id).ok()?;
-    store::safe_metadata(&path)
-        .ok()
-        .flatten()
-        .filter(|meta| meta.is_file() && meta.len() == stage.manifest.exe.bytes)?;
-    Some(stage.clone())
-}
-
-fn restart_stage(auto_apply: bool, stage: Option<StagedUpdate>) -> Option<StageRef> {
-    if auto_apply {
-        stage.as_ref().map(StageRef::from)
-    } else {
-        None
-    }
+    store.stage_matches_size(stage)
 }
 
 fn match_stage(
@@ -826,6 +1382,24 @@ struct VerifiedCandidate {
     stage_id: Option<String>,
 }
 
+/// An explicitly selected local EXE bypasses skipped versions and still honors failed versions.
+fn validate_candidate_version(
+    state: &UpdateState,
+    version: &Version,
+    staged: bool,
+) -> Result<(), &'static str> {
+    if state
+        .failed_versions
+        .contains_key(&store::strip_build_metadata(version))
+    {
+        return Err("failed_update_version");
+    }
+    if staged && store::is_excluded(version, &state.failed_versions, &state.skipped_versions) {
+        return Err("stale_stage");
+    }
+    Ok(())
+}
+
 impl UpdateController {
     fn verify_candidate(
         &self,
@@ -913,12 +1487,7 @@ impl UpdateController {
             probe_selected_exe(&path, &sha)?
         };
         let version = Version::parse(&build.version).map_err(|_| "invalid_update_version")?;
-        if state
-            .failed_versions
-            .contains_key(&store::strip_build_metadata(&version))
-        {
-            return Err("failed_update_version".into());
-        }
+        validate_candidate_version(&state, &version, stage_id.is_some())?;
         if build.payload_id.len() > 512 {
             return Err("build_info_mismatch".into());
         }
@@ -1068,12 +1637,7 @@ impl Prepared {
         }
         let version =
             Version::parse(&candidate.build.version).map_err(|_| "invalid_update_version")?;
-        if state
-            .failed_versions
-            .contains_key(&store::strip_build_metadata(&version))
-        {
-            return Err("failed_update_version".into());
-        }
+        validate_candidate_version(&state, &version, candidate.stage_id.is_some())?;
         if candidate.stage_id.as_ref().is_some_and(|id| {
             !state.staged.as_ref().is_some_and(|stage| {
                 stage.id == *id
@@ -1169,6 +1733,13 @@ impl Prepared {
             {
                 return Err("update_attempt_in_progress".into());
             }
+            if self.journal.plan.stage_id.is_some() {
+                let version = Version::parse(&self.journal.plan.to_version)
+                    .map_err(|_| "invalid_update_version")?;
+                if store::is_excluded(&version, &state.failed_versions, &state.skipped_versions) {
+                    return Err("stale_stage".into());
+                }
+            }
             state.active_attempt = Some(self.journal.restart_id.clone());
             state.activity = UpdateActivity::Applying;
             state.progress = None;
@@ -1261,16 +1832,17 @@ fn record_outcome(
             UpdateOutcome::RolledBack => UpdateActivity::RolledBack,
             UpdateOutcome::RecoveryRequired => UpdateActivity::RecoveryRequired,
         };
-        let candidate_failed = Version::parse(&journal.plan.to_version)
-            .is_ok_and(|version| {
-                state.failed_versions.contains_key(&store::strip_build_metadata(&version))
-            });
+        let candidate_failed = Version::parse(&journal.plan.to_version).is_ok_and(|version| {
+            state
+                .failed_versions
+                .contains_key(&store::strip_build_metadata(&version))
+        });
         if (outcome == UpdateOutcome::Committed || candidate_failed)
             && outcome != UpdateOutcome::RecoveryRequired
             && state
-            .staged
-            .as_ref()
-            .is_some_and(|s| Some(&s.id) == journal.plan.stage_id.as_ref())
+                .staged
+                .as_ref()
+                .is_some_and(|s| Some(&s.id) == journal.plan.stage_id.as_ref())
         {
             state.staged = None;
         }
@@ -1387,10 +1959,23 @@ struct Envelope {
 
 impl Envelope {
     fn valid_for(&self, bridge: &str, now: i64) -> bool {
-        self.schema_version == 1
-            && request_id_valid(&self.request_id)
-            && self.bridge_id == bridge
-            && store::timestamp_seconds(&self.expires_at).is_some_and(|expires| expires > now)
+        self.validate_for(bridge, now).is_ok()
+    }
+
+    fn validate_for(&self, bridge: &str, now: i64) -> Result<(), &'static str> {
+        if self.bridge_id != bridge {
+            return Err("stale_bridge");
+        }
+        if !request_id_valid(&self.request_id) {
+            return Err("invalid_update_request_id");
+        }
+        if self.schema_version != 1 {
+            return Err("invalid_update_request");
+        }
+        if store::timestamp_seconds(&self.expires_at).is_none_or(|expires| expires <= now) {
+            return Err("expired_update_request");
+        }
+        Ok(())
     }
 }
 
@@ -1410,23 +1995,47 @@ struct ConsoleRequest {
     version: Option<String>,
 }
 
-enum ConsoleAction {
-    Check,
-    Prompt(StageRef),
-}
-
 impl ConsoleRequest {
-    fn action(self, bridge: &str, now: i64) -> Option<ConsoleAction> {
-        if !self.envelope.valid_for(bridge, now) {
-            return None;
+    fn validated_action(self, bridge: &str, now: i64) -> Result<Action, &'static str> {
+        self.envelope.validate_for(bridge, now)?;
+        self.canonical_name().ok_or("unknown_update_action")?;
+        self.action().ok_or("invalid_update_request")
+    }
+
+    fn canonical_name(&self) -> Option<&'static str> {
+        match self.action.as_str() {
+            "check" => Some("check"),
+            "download" => Some("download"),
+            "apply" | "prompt" => Some("apply"),
+            "skip_version" => Some("skip_version"),
+            "clear_skipped_versions" => Some("clear_skipped_versions"),
+            _ => None,
         }
+    }
+
+    fn action(self) -> Option<Action> {
         match (self.action.as_str(), self.stage_id, self.version) {
-            ("check", None, None) => Some(ConsoleAction::Check),
-            ("prompt", Some(stage_id), Some(version))
+            ("check", None, None) => Some(Action::Check { manual: true }),
+            ("download", None, Some(version)) if Version::parse(&version).is_ok() => {
+                Some(Action::Download(version))
+            }
+            ("apply" | "prompt", Some(stage_id), Some(version))
                 if store::is_id(&stage_id) && Version::parse(&version).is_ok() =>
             {
-                Some(ConsoleAction::Prompt(StageRef { stage_id, version }))
+                Some(Action::Apply(
+                    Selection::Stage(StageRef { stage_id, version }),
+                    UpdateSource::Console,
+                ))
             }
+            ("skip_version", stage_id, Some(version))
+                if stage_id.as_deref().is_none_or(store::is_id) =>
+            {
+                Some(Action::Skip {
+                    version: store::version_key(&version)?,
+                    stage_id,
+                })
+            }
+            ("clear_skipped_versions", None, None) => Some(Action::Clear),
             _ => None,
         }
     }
@@ -1650,57 +2259,36 @@ impl UpdateController {
         stage: StageRef,
         source: UpdateSource,
     ) {
-        self.prompt(app, shell, Selection::Stage(stage), source);
+        self.start_tray_action(app, shell, Action::Apply(Selection::Stage(stage), source));
     }
 
     pub fn prompt_local(self: &Arc<Self>, app: &AppHandle, shell: &Arc<HubShell>, path: PathBuf) {
-        self.prompt(
+        self.start_tray_action(
             app,
             shell,
-            Selection::Local { path, sha256: None },
-            UpdateSource::Tray,
+            Action::Apply(Selection::Local { path, sha256: None }, UpdateSource::Tray),
         );
-    }
-
-    fn prompt(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        shell: &Arc<HubShell>,
-        selection: Selection,
-        source: UpdateSource,
-    ) {
-        let updater = self.clone();
-        let app = app.clone();
-        let shell = shell.clone();
-        tauri::async_runtime::spawn(async move {
-            let Some(dialog) = Flight::take(&updater.dialog) else {
-                return;
-            };
-            if updater.operation.load(Ordering::Acquire) {
-                return;
-            }
-            tray_menu::refresh(&app);
-            if let Err(error) = updater
-                .confirm_and_apply(&app, &shell, selection, source)
-                .await
-            {
-                shell.log(&format!("interactive update: {error}"));
-                show_restart_error(&app, "升级已中止", &error);
-            }
-            drop(dialog);
-            tray_menu::refresh(&app);
-        });
     }
 
     async fn confirm_and_apply(
         self: &Arc<Self>,
         app: &AppHandle,
         shell: &Arc<HubShell>,
+        hub: &UpdateHub,
         selection: Selection,
         source: UpdateSource,
-    ) -> Result<(), String> {
-        let hub = shell.update_hub().ok_or("当前没有应用托管的 Hub")?;
-        let candidate = self.verify(selection.clone(), None).await?;
+    ) -> Result<OperationOutcome, OperationError> {
+        let preflight = |detail: String| match detail.as_str() {
+            "stale_stage" => OperationError::Rejected("stale_stage"),
+            "update_lock_busy" | "update_attempt_in_progress" => {
+                OperationError::Rejected("update_busy")
+            }
+            _ => OperationError::Failed("update_prepare_failed", detail),
+        };
+        let candidate = self
+            .verify(selection.clone(), None)
+            .await
+            .map_err(preflight)?;
         let version = &candidate.build.version;
         let digest = &candidate.build.exe_sha256;
         let details = match &selection {
@@ -1710,20 +2298,20 @@ impl UpdateController {
         let preview = HubApi::new(hub.port)
             .restart_preview(&hub.token)
             .await
-            .map_err(|error| format!("无法获取活跃会话数量：{error}"))?;
+            .map_err(|error| {
+                OperationError::Failed(
+                    "restart_preview_failed",
+                    format!("无法获取活跃会话数量：{error}"),
+                )
+            })?;
         let count = preview.live_session_count;
         if !confirm(app, "优雅重启并升级", &format!(
             "将升级到 v{version}（{details}）。当前有 {count} 个活跃会话，Hub 将在重启后恢复会话。是否继续？"
         ), "重启并升级").await {
-            return Ok(());
+            return Ok(OperationOutcome::Cancelled);
         }
         let _ops = shell.ops.lock().await;
-        if shell
-            .update_hub()
-            .is_none_or(|active| active.bridge_id != hub.bridge_id)
-        {
-            return Err("Hub 已更换，请重新发起升级".into());
-        }
+        require_bridge(shell, &hub.bridge_id)?;
         let selection = match selection {
             Selection::Local { path, .. } => Selection::Local {
                 path,
@@ -1731,16 +2319,20 @@ impl UpdateController {
             },
             staged => staged,
         };
-        let verified = self.verify(selection, None).await?;
-        let mut attempt = self.prepare(verified, &hub, source).await?;
+        let verified = self.verify(selection, None).await.map_err(preflight)?;
+        let mut attempt = self
+            .prepare(verified, hub, source)
+            .await
+            .map_err(preflight)?;
         let id = attempt.journal.restart_id.clone();
         let request = RestartRequest {
             expected_live_session_count: Some(count),
             ..RestartRequest::new("replace-exe", Some(&id))
         };
-        self.apply_prepared(app, shell, &hub, &mut attempt, &request, |_, _| Ok(()))
+        self.apply_prepared(app, shell, hub, &mut attempt, &request, |_, _| Ok(()))
             .await
-            .map_err(|error| error.message())
+            .map_err(|error| OperationError::Failed(error.code(), error.message()))?;
+        Ok(OperationOutcome::Handoff)
     }
 
     async fn prepare(
@@ -1768,11 +2360,7 @@ impl UpdateController {
         accepted: impl FnOnce(&Prepared, usize) -> Result<(), String>,
     ) -> Result<(), ApplyError> {
         attempt.reserve().map_err(ApplyError::Prepare)?;
-        if let Ok(state) = self.store.load_state() {
-            if let Err(error) = self.project(&hub.bridge_id, &state) {
-                shell.log(&format!("update handoff status: {error}"));
-            }
-        }
+        self.publish(app, shell, &hub.bridge_id);
         shell.set_restarting(
             app,
             "正在重启并升级…",
@@ -1808,7 +2396,6 @@ impl UpdateController {
             return Err(ApplyError::Helper(error));
         }
         shell.log("update helper launched");
-        app.exit(0);
         Ok(())
     }
 
@@ -1836,27 +2423,24 @@ impl UpdateController {
     ) {
         let command = request.command;
         let mut receipt = CliReceipt::new(request.envelope.request_id, &command);
-        {
-            let operation = Flight::take(&self.operation);
-            if let Some(_operation) = operation.filter(|_| !self.dialog.load(Ordering::Acquire)) {
-                tray_menu::refresh(app);
-                let _ops = shell.ops.lock().await;
-                if shell
-                    .update_hub()
-                    .is_some_and(|active| active.bridge_id == hub.bridge_id)
-                {
-                    self.run_cli(app, shell, hub, &command, &mut receipt).await;
-                } else {
-                    receipt.status("rejected", Some("stale_bridge"));
-                }
+        if let Ok(operation) = self.reserve(Admission::Cli) {
+            self.publish(app, shell, &hub.bridge_id);
+            let _ops = shell.ops.lock().await;
+            if require_bridge(shell, &hub.bridge_id).is_ok() {
+                self.run_cli(app, shell, hub, &command, &mut receipt).await;
             } else {
-                receipt.status("rejected", Some("update_busy"));
+                receipt.status("rejected", Some("stale_bridge"));
             }
+            drop(operation);
+        } else {
+            receipt.status("rejected", Some("update_busy"));
         }
         if let Err(error) = receipt.write(&self.store) {
             shell.log(&format!("CLI update receipt: {error}"));
         }
-        tray_menu::refresh(app);
+        if let Some(active) = shell.update_hub() {
+            self.publish(app, shell, &active.bridge_id);
+        }
     }
 
     async fn run_cli(
@@ -1926,6 +2510,8 @@ impl UpdateController {
                         "rejected"
                     };
                     receipt.status(phase, Some(error.code()));
+                } else {
+                    app.exit(0);
                 }
             }
             Ok(None) => {
@@ -1982,6 +2568,8 @@ struct Notifications {
     update: Option<String>,
     legacy: Option<String>,
     resume: Option<String>,
+    #[serde(default)]
+    resume_failed_count: Option<u32>,
 }
 
 impl Notifications {
@@ -2152,10 +2740,14 @@ impl UpdateController {
         let Some(result) = state.last_result else {
             return;
         };
-        if seen.resume.as_deref() == Some(&result.restart_id) {
+        let already_notified = seen.resume.as_deref() == Some(&result.restart_id);
+        if already_notified && seen.resume_failed_count.is_some() {
             return;
         }
-        let disk_result = self.store.portable_root().join("data/resume_on_start.result.json");
+        let disk_result = self
+            .store
+            .portable_root()
+            .join("data/resume_on_start.result.json");
         let count = store::read_json::<ResumeResult>(&disk_result, 4 * 1024 * 1024)
             .ok()
             .flatten()
@@ -2180,13 +2772,15 @@ impl UpdateController {
                 {
                     return;
                 }
-                (status.failed_count + status.skipped_count) as usize
+                status.failed_count.saturating_add(status.skipped_count) as usize
             }
         };
-        if count > 0 {
-            desktop_toast::resume_failed(app, count as u32);
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        if count > 0 && !already_notified {
+            desktop_toast::resume_failed(app, count);
         }
         seen.resume = Some(result.restart_id);
+        seen.resume_failed_count = Some(count);
         self.save_notifications(shell, seen);
     }
 
@@ -2258,9 +2852,8 @@ mod tests {
             config: FileConfig::default(),
             current: Version::new(1, 0, 0),
             feed: None,
-            flight: AtomicBool::new(false),
-            dialog: AtomicBool::new(false),
-            operation: AtomicBool::new(false),
+            admission: Mutex::new(None),
+            projection: Mutex::new(Projection::default()),
             trial: None,
         }
     }
@@ -2293,7 +2886,7 @@ mod tests {
         let path = store.updates_dir().join("console-request.json");
         let now = store::timestamp_seconds("2026-01-01T00:00:00Z").unwrap();
         let mut body = serde_json::json!({
-            "schema_version": 1, "request_id": "console-test", "bridge_id": BRIDGE,
+            "schema_version": 1, "request_id": STAGE_ID, "bridge_id": BRIDGE,
             "created_at": "2026-01-01T00:00:00Z", "expires_at": "2026-01-01T00:00:30.250Z",
             "action": "check", "stage_id": null, "version": null
         });
@@ -2302,21 +2895,42 @@ mod tests {
             claim::<ConsoleRequest>(&store, "console-request.json")
                 .unwrap()
                 .unwrap()
-                .action(BRIDGE, now),
-            Some(ConsoleAction::Check)
+                .action(),
+            Some(Action::Check { manual: true })
         ));
         assert!(claim::<ConsoleRequest>(&store, "console-request.json")
             .unwrap()
             .is_none());
         for (bridge, time) in [(BRIDGE, now + 31), (STAGE_ID, now)] {
             let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
-            assert!(request.action(bridge, time).is_none());
+            assert!(!request.envelope.valid_for(bridge, time));
         }
+        body["request_id"] = "request-AB_123".into();
+        let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(matches!(
+            request.validated_action(BRIDGE, now),
+            Ok(Action::Check { manual: true })
+        ));
+        body["action"] = "unknown-action".into();
+        let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(matches!(
+            request.validated_action(BRIDGE, now),
+            Err("unknown_update_action")
+        ));
+        body["request_id"] = "invalid id".into();
+        let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(matches!(
+            request.validated_action(BRIDGE, now),
+            Err("invalid_update_request_id")
+        ));
+        body["request_id"] = STAGE_ID.into();
         body["action"] = "prompt".into();
         body["stage_id"] = STAGE_ID.into();
         body["version"] = "2.0.0".into();
         let request: ConsoleRequest = serde_json::from_value(body).unwrap();
-        let Some(ConsoleAction::Prompt(reference)) = request.action(BRIDGE, now) else {
+        let Some(Action::Apply(Selection::Stage(reference), UpdateSource::Console)) =
+            request.action()
+        else {
             panic!("valid console request must target the stage");
         };
         assert!(match_stage(Some(stage()), &reference).is_ok());
@@ -2324,12 +2938,21 @@ mod tests {
     }
 
     #[test]
-    fn only_one_native_update_dialog_can_hold_the_guard() {
-        let flag = AtomicBool::new(false);
-        let dialog = Flight::take(&flag).unwrap();
-        assert!(Flight::take(&flag).is_none());
-        drop(dialog);
-        assert!(Flight::take(&flag).is_some());
+    fn only_one_operation_can_hold_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let updater = Arc::new(controller_in(root.path()));
+        let discovery = updater.reserve(Admission::Discovery).unwrap();
+        for kind in [
+            Admission::NativeConfirmation,
+            Admission::Cli,
+            Admission::Download,
+            Admission::Skip,
+            Admission::Clear,
+        ] {
+            assert!(matches!(updater.reserve(kind), Err("update_busy")));
+        }
+        drop(discovery);
+        assert!(updater.reserve(Admission::NativeConfirmation).is_ok());
     }
 
     fn cli_command(operation: CliOperation) -> CliCommand {
@@ -2487,6 +3110,33 @@ mod tests {
     }
 
     #[test]
+    fn explicit_local_exe_bypasses_skipped_versions_but_honors_failed_versions() {
+        let version = Version::parse("2.0.0+build.7").unwrap();
+        let mut state = UpdateState {
+            skipped_versions: vec!["2.0.0".into()],
+            ..UpdateState::default()
+        };
+        assert_eq!(validate_candidate_version(&state, &version, false), Ok(()));
+        assert_eq!(
+            validate_candidate_version(&state, &version, true),
+            Err("stale_stage")
+        );
+        state.failed_versions.insert(
+            "2.0.0".into(),
+            store::FailedVersionRecord {
+                sha256: stage().manifest.exe.sha256,
+                code: "trial_failed".into(),
+                restart_id: None,
+                failed_at: store::now_timestamp(),
+            },
+        );
+        assert_eq!(
+            validate_candidate_version(&state, &version, false),
+            Err("failed_update_version")
+        );
+    }
+
+    #[test]
     fn normal_launch_yields_to_active_update_helper() {
         let root = tempfile::tempdir().unwrap();
         let updater = controller_in(root.path());
@@ -2525,6 +3175,70 @@ mod tests {
     }
 
     #[test]
+    fn skipping_ready_stage_preserves_other_discovery_and_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let updater = controller_in(root.path());
+        let staged = stage();
+        let (part, exe) = updater.store.download_paths(STAGE_ID).unwrap();
+        fs::write(part, b"NEW").unwrap();
+        updater
+            .store
+            .promote_download(STAGE_ID, staged.manifest.clone())
+            .unwrap();
+        let mut newer = staged.manifest.clone();
+        newer.version = "3.0.0".into();
+        newer.tag = "v3.0.0".into();
+        newer.exe.name = "mcp-agent-hub-3.0.0-windows-x64-portable.exe".into();
+        let checked = store::now_timestamp();
+        updater
+            .store
+            .modify_state(|state| {
+                state.activity = UpdateActivity::Backoff;
+                state.discovered = Some(newer.clone());
+                state.last_check_at = Some(checked.clone());
+                state.next_check_at = Some(checked.clone());
+                state.last_check_result = Some(store::CheckResult::Failed);
+                state.last_error = Some(UpdateErrorRecord {
+                    code: "timeout".into(),
+                    at: checked.clone(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let skip = || Action::Skip {
+            version: "2.0.0".into(),
+            stage_id: Some(STAGE_ID.into()),
+        };
+        fs::write(&exe, b"BAD").unwrap();
+        let rejected = updater.change_skipped(skip(), || Ok(()), |e| panic!("{e}"));
+        assert!(matches!(
+            rejected,
+            Err(OperationError::Rejected("stale_stage"))
+        ));
+        assert!(updater.store.load_state().unwrap().staged.is_some());
+        fs::write(&exe, b"NEW").unwrap();
+        updater
+            .change_skipped(skip(), || Ok(()), |e| panic!("{e}"))
+            .unwrap();
+        let state = updater.store.load_state().unwrap();
+        assert!(state.staged.is_none());
+        assert!(!exe.exists());
+        assert_eq!(state.activity, UpdateActivity::Backoff);
+        assert_eq!(state.skipped_versions, ["2.0.0"]);
+        assert_eq!(state.discovered, Some(newer));
+        assert_eq!(state.last_check_at, Some(checked.clone()));
+        assert_eq!(state.next_check_at, Some(checked));
+        assert!(state.last_check_result.is_none());
+        assert_eq!(state.last_error.unwrap().code, "timeout");
+        updater
+            .change_skipped(Action::Clear, || Ok(()), |e| panic!("{e}"))
+            .unwrap();
+        let state = updater.store.load_state().unwrap();
+        assert!(state.skipped_versions.is_empty());
+        assert!(state.next_check_at.is_none());
+    }
+
+    #[test]
     fn tray_update_actions_follow_auto_apply_and_availability() {
         let root = tempfile::tempdir().unwrap();
         let mut updater = controller_in(root.path());
@@ -2532,7 +3246,7 @@ mod tests {
         let stage = stage();
         let (part, _) = updater.store.download_paths(STAGE_ID).unwrap();
         fs::write(part, b"NEW").unwrap();
-        assert!(updater.menu_state().available.is_none());
+        assert!(updater.menu_state().available_version.is_none());
         updater
             .store
             .modify_state(|state| {
@@ -2542,16 +3256,17 @@ mod tests {
             })
             .unwrap();
         let menu = updater.menu_state();
-        assert_eq!(menu.available.as_deref(), Some("2.0.0"));
-        assert!(menu.restart_stage.is_none());
+        assert_eq!(menu.available_version.as_deref(), Some("2.0.0"));
+        assert!(!menu.auto_apply_eligible);
         updater
             .store
             .promote_download(STAGE_ID, stage.manifest.clone())
             .unwrap();
         let menu = updater.menu_state();
-        assert!(menu.available.is_none());
-        assert_eq!(menu.restart_stage, Some(StageRef::from(&stage)));
+        assert!(menu.available_version.is_none());
+        assert_eq!(menu.stage_id.as_deref(), Some(STAGE_ID));
+        assert!(menu.auto_apply_eligible);
         updater.config.updater.auto_apply_on_restart = false;
-        assert!(updater.menu_state().restart_stage.is_none());
+        assert!(!updater.menu_state().auto_apply_eligible);
     }
 }

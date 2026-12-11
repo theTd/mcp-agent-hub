@@ -26,8 +26,9 @@ from fastmcp.utilities.logging import configure_logging as configure_fastmcp_log
 import uvicorn
 
 from concurrency_policy import CapacityError, ConcurrencyValidationError
+from desktop_theme_bridge import DesktopThemeBridge
 from desktop_update_bridge import (
-    DESKTOP_UPDATE_PATH,
+    DESKTOP_UPDATE_STATUS_PATHS,
     DESKTOP_UPDATE_WRITE_PATHS,
     DesktopUpdateBridge,
 )
@@ -66,6 +67,8 @@ _DESKTOP_UPDATE_BRIDGE = DesktopUpdateBridge(
     os.environ.pop("HUB_UPDATE_BRIDGE_ID", ""),
     HUB_VERSION,
 )
+
+_DESKTOP_THEME_BRIDGE = DesktopThemeBridge(os.environ.pop("HUB_DESKTOP_THEME_FILE", ""))
 
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR") or BASE_DIR).resolve()
 hub = HubSessionManager(PROFILES_PATH, base_dir=BASE_DIR, data_dir=DATA_DIR)
@@ -1744,7 +1747,7 @@ async def persistence_unavailable_handler(request: Request, exc: PersistenceUnav
 def _is_hub_probe(request: Request) -> bool:
     return (request.url.path in {"/health", "/api/hub/info", "/api/hub/shutdown",
                                  "/api/hub/graceful-restart", "/api/hub/restart-status"}
-            or (request.method == "GET" and request.url.path == DESKTOP_UPDATE_PATH))
+            or (request.method == "GET" and request.url.path in DESKTOP_UPDATE_STATUS_PATHS))
 
 
 def _is_desktop_update_write(request: Request) -> bool:
@@ -2680,6 +2683,7 @@ app.include_router(_DESKTOP_UPDATE_BRIDGE.routes(
     live_session_count=lambda: hub.restart_live_session_count(),
     restart_in_progress=lambda: hub.restart_in_progress,
 ))
+app.include_router(_DESKTOP_THEME_BRIDGE.routes())
 
 
 async def _json_object_body(req: Request) -> Optional[Dict[str, Any]]:

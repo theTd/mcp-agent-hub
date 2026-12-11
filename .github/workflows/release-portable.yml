@@ -67,7 +67,9 @@ jobs:
         with:
           node-version: "24"
           cache: pnpm
-          cache-dependency-path: desktop/pnpm-lock.yaml
+          cache-dependency-path: |
+            desktop/pnpm-lock.yaml
+            console-ui/pnpm-lock.yaml
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -85,6 +87,32 @@ jobs:
       - name: Install desktop dependencies
         working-directory: desktop
         run: pnpm install --frozen-lockfile
+
+      - name: Install the console UI dependencies
+        run: pnpm --dir console-ui install --frozen-lockfile
+
+      - name: Typecheck the console UI
+        run: pnpm --dir console-ui typecheck
+
+      - name: Test the console UI
+        run: pnpm --dir console-ui test
+
+      - name: Build the console UI and verify the committed bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pnpm --dir console-ui build
+          if ($LASTEXITCODE -ne 0) { throw "The console UI build failed." }
+          git diff --exit-code -- static/dist
+          if ($LASTEXITCODE -ne 0) { throw "static/dist is stale; rebuild and commit the Wave 0 bundle." }
+          if (-not (Test-Path -LiteralPath static/css/tokens.css -PathType Leaf)) {
+            throw "static/css/tokens.css is missing from the release tree."
+          }
+          $tracked = git ls-files --error-unmatch desktop/splash/tokens.css 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            git diff --exit-code -- desktop/splash/tokens.css
+            if ($LASTEXITCODE -ne 0) { throw "desktop/splash/tokens.css no longer mirrors static/css/tokens.css." }
+          }
 
       - name: Build the portable Windows x64 EXE
         shell: pwsh
