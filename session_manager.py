@@ -862,12 +862,17 @@ TUI_LIVE_SUBMIT_CHECKED = frozenset({"kimi", "codex", "claude", "omp", "agy", "d
 # rows end at the engine's own closing row (real screens of the 22b0573 live check):
 #   omp    rule, "❯ …", wrapped rows indented two columns, rule, status line   (o1l2_screens.txt)
 #   agy    rule, "> …", wrapped rows indented two columns, rule, status line   (a1l_screens.txt)
-#   codex  "› …", wrapped rows indented two columns, a blank row, status lines (c1l_screens.txt)
+#   codex  rule, "› …", wrapped rows indented two columns, rule, status lines  (0.172+/0.175+:
+#          codex-a37e1676, codex-e397dd09, codex-f6f78d94); codex before 0.172 drew no rules:
+#          "› …", wrapped rows indented two columns, blank row, status lines (c1l_screens.txt)
 # "top" is the row that must sit right above the prompt row, "bottom" the row that must follow the
 # wrapped rows ("rule" = a run of ─, "blank" = an empty row, "" = not checked). The wrapped rows are
 # read only when that closing row follows them; a prompt row above the bottom TUI_PROMPT_SCAN_ROWS
 # rows is accepted only when its whole frame is there and the closing row lies in those rows, so a
 # history row higher up (agy draws its submitted messages as "> …" rows too) is never the composer.
+# codex lists "blank" because the unframed layout it had before 0.172 ends that way; a rule right
+# above the prompt row means the framed layout instead, which _tui_wrapped_glyph_composer reads
+# with _tui_codex_framed_rows (blank rows and 2-space bullets inside the draft are its text).
 TUI_GLYPH_COMPOSER_FRAMES = {
     "omp": {"top": "rule", "bottom": "rule"},
     "agy": {"top": "rule", "bottom": "rule"},
@@ -875,6 +880,32 @@ TUI_GLYPH_COMPOSER_FRAMES = {
     "claude": {"top": "rule", "bottom": "rule", "require_frame": True},
 }
 TUI_RULE_ROW_RE = re.compile(r"^\s*[─━═]{8,}")
+# K8/F1: the divider a selector may draw between its numbered options and its footer ("────" /
+# "esc to cancel"). It is shorter than TUI_RULE_ROW_RE's 8 glyphs and holds nothing but glyphs, so
+# the option block is read through it; otherwise the scan stops on the divider, finds no 1..N block
+# and hands the selector's own "› 1. Yes" row to _clear_tui_draft, which would send it Ctrl+C.
+TUI_SHORT_RULE_ROW_RE = re.compile(r"^\s*[─━═]{3,}\s*$")
+# K8: the rules that frame codex's composer are drawn at column 0 and hold nothing but rule glyphs.
+# TUI_RULE_ROW_RE alone also accepts "  ──────── divider label" -- a divider a paste carried into the
+# draft -- and that row closed the frame early, truncating the draft to the rows above it.
+TUI_CODEX_RULE_ROW_RE = re.compile(r"[─━═]{8,}")
+# K8: codex's own status rows under a framed composer. A draft never holds them, so a frame whose
+# "closing rule" never came and whose rows run into one of these has NOT filled the screen: those
+# rows are chrome, and reading them as typed text would submit the draft's text plus the status bar.
+TUI_CODEX_HINT_ROW_RE = re.compile(
+    r"^(?:\?\s*for shortcuts|←\s*for agents|tab to queue message|f2 to view\b|esc to interrupt)",
+    re.IGNORECASE,
+)
+# K8/F3: the model row names a real model AND its effort level ("GPT-6.2-Sol high",
+# "GPT-6.1 Terra high · E:\repo", "o3 high · …", "codex-mini low"); a bare product name is not one,
+# because ordinary draft prose ("  Codex should explain this", "Claude can help", "GPT is useful")
+# also starts with it and an unclosed overflow draft holding such a line was dropped whole.
+TUI_CODEX_MODEL_ROW_RE = re.compile(
+    r"^(?:GPT-\d[\w.-]*|o[1-9](?:[-.][\w.-]*)?|(?:codex|claude|gemini)-[\w.-]+)"
+    r"(?:(?:[ \t]+[A-Za-z0-9._-]+)?[ \t]+(?:minimal|low|medium|high|xhigh|max|ultra)(?:[ \t]+·|[ \t]*$)"
+    r"|(?:[ \t]+[A-Za-z0-9._-]+){0,2}[ \t]+·[ \t]+)",
+    re.IGNORECASE,
+)
 # K7 (fix 9d): a row under a glyph composer's closing row that starts an answer or a tool line
 # means the "composer" above it is submitted history, not the input row.
 TUI_GLYPH_HISTORY_BELOW_RE = re.compile(r"^\s*[•●✗⏺]")
@@ -19187,7 +19218,9 @@ class HubSessionManager:
           kimi   a framed box: "│ > …" on its first row, the wrapped rest of the text on the rows
                  below it, then "╰───╯" (height varies with the task text)
           omp    a bare ❯ row under a rule, with status lines below it
-          codex  a bare › row (placeholder "Ask Codex to do anything") above its status line
+          codex  a bare › row under a rule (placeholder "Ask Codex to do anything"), the wrapped
+                 text, a closing rule, then its status lines (0.172+/0.175+); before 0.172 the
+                 same rows ended on a blank row instead of that closing rule
         Looking only at the last non-empty line (the old code) always found a status line instead.
         K2 (fix 9): a box is located by its frame, so the whole text of a composer of any height is
         returned; the old bottom-rows search missed the "│ > " row of a tall box altogether.
@@ -19205,10 +19238,10 @@ class HubSessionManager:
         first_row/last_row index `lines` and cover the composer's whole drawing (a box's borders
         included); wrapped_rows counts the text rows below its first one, which is how much taller
         it is than a one-line composer. The composer is searched from the bottom: its lowest row
-        (a box's bottom border) must lie in the bottom TUI_PROMPT_SCAN_ROWS rows, as before, while
-        the composer itself may reach any height above that. K7 (fix 9d): for a glyph composer
-        (TUI_GLYPH_COMPOSER_FRAMES) the span is the prompt row and its wrapped rows; its closing
-        row is the one that must lie in the bottom rows.
+        (a box's bottom border, a glyph composer's closing row) must lie in the bottom
+        TUI_PROMPT_SCAN_ROWS rows, as before, while the composer itself may reach any height above
+        that. K7 (fix 9d): for a glyph composer (TUI_GLYPH_COMPOSER_FRAMES) the span is the prompt
+        row and its wrapped rows; its closing row is the one that must lie in the bottom rows.
         """
         eng = (engine or "").strip().lower()
         window = max(0, len(lines) - TUI_PROMPT_SCAN_ROWS)
@@ -19269,6 +19302,14 @@ class HubSessionManager:
         A prompt row in the bottom TUI_PROMPT_SCAN_ROWS rows is the composer as before (one row when
         no closed frame is found); one above them only with its whole frame ("top" row right above
         it as well) and the closing row inside the bottom rows, the K2 rule for kimi's box.
+        K8 (codex 0.172+/0.175+): a rule right above the prompt row is the framed layout, whose
+        wrapped rows may hold blank rows (a multi-paragraph paste) and 2-space bullets and whose
+        closing row is a rule (_tui_codex_framed_rows); a row that sits closer to column 0 than the
+        draft ends the frame instead, and such a frame never falls back to a single prompt row.
+        Without a closing rule the unframed pre-0.172 layout's blank-terminated scan below still
+        applies; a framed draft whose closing rule scrolled below the last row is read only while
+        every row down to it is draft text -- a status row in them means the frame never closed and
+        nothing is returned.
         """
         def task_row(row: str) -> bool:
             return engine == "agy" and bool(TUI_AGY_TASK_ROW_RE.match(row))
@@ -19281,6 +19322,18 @@ class HubSessionManager:
             end -= 1
         has_footer = end > 0 and bool(_NUMBERED_SELECTOR_FOOTER_RE.fullmatch(lines[end - 1].strip()))
         option_end = end - int(has_footer)
+        if has_footer:
+            # K8/F1: a codex selector draws a rule (and sometimes a blank row) between its options
+            # and its footer ("──── / › 1. Yes /   2. No / ──── / esc to cancel"). Without stepping
+            # past them the option block ends at the rule, _numbered_selector_start finds no block
+            # and the selector's "› 1. Yes" row would be read as the composer. The divider may also
+            # be the short one ("────", four glyphs, under TUI_RULE_ROW_RE's eight).
+            while option_end > 0 and (
+                not lines[option_end - 1].strip()
+                or TUI_RULE_ROW_RE.match(lines[option_end - 1])
+                or TUI_SHORT_RULE_ROW_RE.match(lines[option_end - 1])
+            ):
+                option_end -= 1
         selector_start = _numbered_selector_start(lines, option_end)
         for i in range(len(lines) - 1, -1, -1):
             if selector_start is not None and i < selector_start:
@@ -19290,8 +19343,38 @@ class HubSessionManager:
                 continue
             indent = max(2, match.start(1))
             opened = not frame.get("top") or (i > 0 and cls._tui_frame_row_is(lines[i - 1], frame["top"]))
+            # K8: codex 0.172+/0.175+ draws the composer between two rules. A prompt row at the very
+            # top counts too: its own top rule is the one row that may have scrolled out.
+            rule_above = engine == "codex" and i > 0 and cls._tui_codex_rule_row(lines[i - 1])
+            framed = (
+                cls._tui_codex_framed_rows(lines, i, indent, history_row)
+                if engine == "codex" and (rule_above or i == 0)
+                else None
+            )
+            if framed is not None and framed[2]:
+                # A column-0 answer row ends the frame: this "› …" is submitted history and the rows
+                # below it are that answer, never the composer's wrapped text.
+                return None
+            if framed is not None and framed[1] and any(history_row(ln) for ln in lines[framed[0] + 1:]):
+                # F1: the frame closed, but an answer row sits under that closing rule. Then the
+                # whole frame is history ("rule / › Previous question / rows / rule / • Answer"): the
+                # live composer is somewhere below, never here. Falling through to the single-row
+                # fallback would hand this row to _clear_tui_draft, which would send it Ctrl+C.
+                return None
+            rule_closed = framed is not None and framed[1]
+            rule_end = framed[0] if framed is not None else None
+            # F1: the frame scan stopped at a column-0 row that is neither a border nor indented like
+            # the draft, so no frame closed and this "› …" is not a readable draft. Under an opening
+            # rule ("rule / › … / unindented row") that row is the answer of a turn the rule framed,
+            # and at row 0 it is a layout this parser does not know: either way the single-row
+            # fallback below would hand a submitted prompt row to _clear_tui_draft, which sends Ctrl+C.
+            frame_broken = framed is not None and not framed[1] and framed[0] < len(lines)
+            if rule_above and frame_broken:
+                return None
             j = i + 1
-            if opened and frame.get("bottom") == "rule":
+            if rule_closed:
+                j = framed[0]
+            elif opened and frame.get("bottom") == "rule":
                 while (
                     j < len(lines)
                     and (j - i) <= 40
@@ -19303,8 +19386,12 @@ class HubSessionManager:
             else:
                 while j < len(lines) and cls._tui_glyph_wrapped_row(lines[j], indent):
                     j += 1
-            closed = (
-                j < len(lines)
+            # F3: `rule_above` means the framed layout, whose drafts hold blank rows on purpose. The
+            # pre-0.172 unframed layout's blank terminator would cut a two-paragraph paste at its
+            # first blank row, so it only applies when there is no opening rule (its exact prior use).
+            closed = rule_closed or (
+                not rule_above
+                and j < len(lines)
                 and cls._tui_frame_row_is(lines[j], frame.get("bottom") or "")
                 and not any(history_row(ln) for ln in lines[j + 1:])
             )
@@ -19317,7 +19404,13 @@ class HubSessionManager:
                 return None  # The selection cursor owns this row. Earlier glyphs are history.
             # AGY can draw its task list on either side of the lower rule.
             text_end = next((k for k in range(i + 1, j) if task_row(lines[k])), j)
-            if closed and (not frame.get("require_frame") or opened) and (i >= window or (opened and j >= window)):
+            # Above the bottom rows only a frame that is really there counts: a rule-closed codex
+            # frame needs its opening rule (or row 0, whose own rule may have scrolled out), while
+            # the legacy unframed shapes keep the `opened` test they always had.
+            frame_here = (rule_above or i == 0) if rule_closed else opened
+            if closed and (not frame.get("require_frame") or opened) and (
+                i >= window or (frame_here and j >= window)
+            ):
                 parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:text_end]]
                 return " ".join(p for p in parts if p), i, text_end - 1, text_end - 1 - i
             # C3: when a tall wrapped message (e.g. agy 29-row paste with `> ↑ 58 more lines`) has a
@@ -19333,14 +19426,46 @@ class HubSessionManager:
             ):
                 parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:text_end]]
                 return " ".join(p for p in parts if p), i, text_end - 1, text_end - 1 - i
-            if i >= window and not frame.get("require_frame") and (
-                engine != "agy" or not (
-                    # A drawn closing rule puts real history below it, whatever the indent; an
-                    # unclosed frame's 2-space rows are the composer's wrapped text, not history.
-                    (j < len(lines) and cls._tui_frame_row_is(lines[j], frame.get("bottom") or ""))
-                    or any(
-                        history_row(row) and (len(row) - len(row.lstrip())) < 2
-                        for row in lines[i + 1:]
+            # K8/C3 for the framed codex layout: the closing rule itself scrolled below the last row.
+            # Only a draft under an opening rule that reaches the bottom counts, and only when its
+            # rows really are the draft: no status row anywhere in them (that is the chrome under a
+            # frame that never closed, and absorbing it would type the status bar into the message)
+            # and positive evidence of overflow -- either the text fills down to the last visible row
+            # or codex marks the scrolled rows with its arrow. Its blank rows are paragraph breaks
+            # and stay inside the text; trailing ones are just padding and do not fill anything.
+            if not closed and rule_above and rule_end == len(lines):
+                body_end = rule_end
+                while body_end > i + 1 and not lines[body_end - 1].strip():
+                    body_end -= 1
+                body = lines[i + 1:body_end]
+                # F3: codex draws the arrow on the top visible row of the scrolled text, which can be
+                # the prompt row itself (the mark is flush when that row is full, so the row is padded
+                # with the space the span's join would supply); a mark left off the prompt row or
+                # behind trailing whitespace missed the overflow and dropped the draft.
+                has_scroll_mark = any(
+                    TUI_CODEX_SCROLL_MARK_RE.search(f"{ln} ") for ln in lines[i:body_end]
+                )
+                if (
+                    (body_end - 1 - i) >= (1 if has_scroll_mark else 3)
+                    and body_end >= window
+                    and not any(cls._tui_codex_status_row(ln) for ln in body)
+                    and (body_end == len(lines) or has_scroll_mark)
+                ):
+                    parts = [match.group(1).rstrip()] + [ln.strip() for ln in body]
+                    return " ".join(p for p in parts if p), i, body_end - 1, body_end - 1 - i
+            if (
+                i >= window
+                and not frame.get("require_frame")
+                and not frame_broken
+                and (
+                    engine != "agy" or not (
+                        # A drawn closing rule puts real history below it, whatever the indent; an
+                        # unclosed frame's 2-space rows are the composer's wrapped text, not history.
+                        (j < len(lines) and cls._tui_frame_row_is(lines[j], frame.get("bottom") or ""))
+                        or any(
+                            history_row(row) and (len(row) - len(row.lstrip())) < 2
+                            for row in lines[i + 1:]
+                        )
                     )
                 )
             ):
@@ -19369,6 +19494,52 @@ class HubSessionManager:
                         return " ".join(parts), 0, text_end - 1, text_end - 1
                 break
         return None
+
+    @staticmethod
+    def _tui_codex_rule_row(row: str) -> bool:
+        """K8/F2: a row the codex frame draws as its border: rule glyphs from column 0 to its end.
+
+        A paste can carry a divider of its own ("  ──────── divider label"), which TUI_RULE_ROW_RE
+        accepts at any indent and with text after the glyphs. Only a row that is nothing but the rule
+        from column 0 closes the frame.
+        """
+        return bool(TUI_CODEX_RULE_ROW_RE.fullmatch(str(row or "").rstrip()))
+
+    @staticmethod
+    def _tui_codex_status_row(row: str) -> bool:
+        """K8/F3: one of codex's own status rows under the composer (`? for shortcuts`, model line)."""
+        text = str(row or "").strip()
+        return bool(text) and bool(
+            TUI_CODEX_HINT_ROW_RE.match(text) or TUI_CODEX_MODEL_ROW_RE.match(text)
+        )
+
+    @classmethod
+    def _tui_codex_framed_rows(
+        cls, lines: List[str], start: int, indent: int, history_row: Callable[[str], bool]
+    ) -> Tuple[int, bool, bool]:
+        """K8 (codex 0.172+/0.175+): the rows of a rule-framed composer under prompt row `start`.
+
+        Returns (the first row after the draft, whether a rule closes the frame, whether a column-0
+        answer row ended the scan first). The frame reads "rule / › draft / wrapped rows / rule": the
+        draft's rows are blank or indented at least `indent` columns, and -- unlike the rows of the
+        pre-0.172 unframed layout -- may hold blank rows (a multi-paragraph paste; codex-e397dd09
+        drew two of them) and 2-space bullets ("  • item"), both of which are the typed text, not the
+        end of the composer. A row closer to column 0 than the draft's text ends the frame: a
+        column-0 answer row ("• …") means the "› …" above it is submitted history and its answer
+        follows, and any other unindented row means this is no codex draft frame at all, so the scan
+        stops there without a closing rule and the caller never reads those rows as typed text.
+        The scan runs to the end of the screen: it stops at the first border or unindented row, so it
+        never reads further than the viewport, and a draft of any height (41+ rows) reads whole.
+        """
+        j = start + 1
+        while j < len(lines):
+            row = lines[j]
+            if cls._tui_codex_rule_row(row):
+                return j, True, False
+            if row.strip() and (len(row) - len(row.lstrip())) < indent:
+                return (j, False, True) if history_row(row) else (j, False, False)
+            j += 1
+        return j, False, False
 
     @staticmethod
     def _tui_glyph_wrapped_row(row: str, indent: int) -> bool:
@@ -19836,20 +20007,32 @@ class HubSessionManager:
             return True
         return False
 
-    def _capture_submit_diagnostic(self, session: AgentSession, reason: str) -> Optional[str]:
-        """Keep bounded ANSI evidence locally; never return private screen contents in the tool reply."""
+    def _capture_submit_diagnostic(
+        self, session: AgentSession, reason: str, screen: Any = None
+    ) -> Optional[str]:
+        """Keep bounded ANSI evidence locally; never return private screen contents in the tool reply.
+
+        Evidence is worth more than the write, and this capture is best-effort: a session object that
+        cannot draw (`read_screen`), has no raw tail, or whose core already closed loses only the file.
+        Nothing it can hit may escape as an exception -- the caller records the reason it already
+        knows (`composer_unavailable`, `typed_text_not_settled`, `unconfirmed`), and an escaping
+        OSError or RuntimeError would replace that reason with a generic submit_error. The caller's own
+        `screen` read is reused when it passes one, so no screen is drawn twice for one record.
+        """
         try:
             target = self.data_dir / "diagnostics" / f"submit-{uuid.uuid4().hex}.json"
             target.parent.mkdir(parents=True, exist_ok=True)
-            screen = session.read_screen()
+            if screen is None:
+                screen = session.read_screen()
             evidence = {"session_id": session.session_id, "reason": reason, "at": time.time(),
                         "cols": session.cols, "rows": session.rows,
                         "screen_cols": screen.cols, "screen_rows": screen.rows,
                         "raw_ansi_tail": session.read_raw_tail(SUBMIT_DIAGNOSTIC_TAIL_CHARS)}
             target.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
             return str(target)
-        except OSError:
-            logger.warning("Could not save submit diagnostic for %s", session.session_id)
+        except Exception as exc:
+            logger.warning("Could not save submit diagnostic for %s: %s",
+                           getattr(session, "session_id", "?"), exc)
             return None
 
     @staticmethod
@@ -19894,7 +20077,10 @@ class HubSessionManager:
             await self.poll_tui_screen_interactions_once(session)
             if session.pending_interaction or session.status not in ("completed", "idle"):
                 raise ValueError("Cannot clear input during an approval or active turn")
-            screen = session.read_screen(max_lines=40).text
+            # K8/F3: the whole viewport, as in _submit_codex_text: a tall draft on a 50-60 row
+            # terminal keeps its frame in rows a fixed 40-row read never returns.
+            max_lines = max(40, int(getattr(session, "rows", 0) or 0))
+            screen = session.read_screen(max_lines=max_lines).text
             line = self._tui_input_line(screen, "codex")
             if line is None or self._tui_blocking_dialog(screen, session):
                 raise ValueError("Cannot locate a safe Codex composer to clear")
@@ -19910,7 +20096,7 @@ class HubSessionManager:
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
                 await asyncio.sleep(.1)
-                line = self._tui_input_line(session.read_screen(max_lines=40).text, "codex")
+                line = self._tui_input_line(session.read_screen(max_lines=max_lines).text, "codex")
                 if self._codex_composer_empty(session, line) and session.is_process_alive():
                     blank_since = blank_since or time.monotonic()
                     if time.monotonic() - blank_since >= .5:
@@ -19937,7 +20123,12 @@ class HubSessionManager:
         clean = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
         if not clean:
             return {"ok": False, "reason": "empty_text", "attempts": 0, "label": "失败"}
-        screen = session.read_screen(max_lines=40).text
+        # K8/F3: read the whole viewport. codex keeps its composed rows at the top of the frame, so a
+        # fixed 40 rows loses the prompt row of a 50-60 row terminal before the span is parsed; 40
+        # stays the floor (80x24 and the test fakes), never a ceiling.
+        max_lines = max(40, int(getattr(session, "rows", 0) or 0))
+        screen_obj = session.read_screen(max_lines=max_lines)
+        screen = screen_obj.text
         line = self._tui_input_line(screen, "codex")
         # Three different problems, three different recovery hints: the parent is waiting on a
         # prompt, a dialog owns the screen, or the composer simply is not there (yet).
@@ -19949,7 +20140,11 @@ class HubSessionManager:
             return {"ok": False, "reason": "blocked_by_dialog", "attempts": 0, "label": "失败",
                     "dialog": dialog}
         if line is None:
-            return {"ok": False, "reason": "composer_unavailable", "attempts": 0, "label": "失败"}
+            # The screen is the only evidence of WHY no composer was found (a redraw in flight, a
+            # dialog the parser does not know, a layout this parser misreads): keep it locally.
+            return {"ok": False, "reason": "composer_unavailable", "attempts": 0, "label": "失败",
+                    "diagnostic_path": self._capture_submit_diagnostic(
+                        session, "composer_unavailable", screen=screen_obj)}
         if not self._codex_composer_empty(session, line):
             session._tui_draft_pending = {"reason": "existing_draft"}
             return {"ok": False, "reason": "input_recovery_required", "attempts": 0, "label": "失败"}
@@ -20209,9 +20404,12 @@ class HubSessionManager:
                             min(30.0, typed_len * .01) if engine == "codex" else 0)
         quiet_key: Any = object()
         quiet_since = started
+        # K8/F3: codex's frame is read from the whole viewport (a fixed 40 rows drops its prompt row
+        # on a 50-60 row terminal); every other engine keeps the 40-row read it always had.
+        max_lines = max(40, int(getattr(session, "rows", 0) or 0)) if engine == "codex" else 40
         while True:
             await asyncio.sleep(TUI_TYPE_SETTLE_POLL_SEC)
-            screen = session.read_screen(max_lines=40).text
+            screen = session.read_screen(max_lines=max_lines).text
             lines = [ln.rstrip() for ln in str(screen or "").splitlines()]
             span = self._tui_composer_span(lines, engine)
             line = span[0] if span is not None else None
