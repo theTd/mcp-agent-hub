@@ -21,6 +21,8 @@ TOKEN_FREE_STYLESHEETS = (
     ROOT / "static/css/hub-console.css",
     ROOT / "static/css/transcript-view.css",
     ROOT / "desktop/splash/splash.css",
+    # Recursive: a future subfolder under console-ui/src is covered without editing this gate.
+    *sorted((ROOT / "console-ui/src").rglob("*.css")),
 )
 
 LIGHT_SELECTOR = re.compile(r':root\[data-theme="light"\]\s*\{')
@@ -30,6 +32,7 @@ FALLBACK_SELECTOR = re.compile(r":root:not\(\[data-theme\]\)\s*\{")
 
 RAW_HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 RAW_RGB = re.compile(r"\brgba?\(")
+ENCODED_HEX = re.compile(r"%23[0-9a-fA-F]{3,8}")
 PULSE_KEYFRAMES = re.compile(r"@keyframes\s+pulse\b")
 PULSE_ANIMATION = re.compile(r"animation(?:-name)?\s*:[^;{}]*\bpulse\b")
 FROZEN_MOTION = re.compile(r"animation-duration\s*:\s*0\.01ms\b")
@@ -164,10 +167,7 @@ class SplashTokensSyncTest(unittest.TestCase):
         offenders = []
         for path in TOKEN_FREE_STYLESHEETS:
             for number, line in enumerate(strip_css_comments(read_css(path)), 1):
-                # mask-image gradients say `black`, and inline SVG data URIs carry their own colours.
-                if "mask-image" in line or "data:image/svg+xml" in line:
-                    continue
-                if RAW_HEX.search(line) or RAW_RGB.search(line):
+                if RAW_HEX.search(line) or RAW_RGB.search(line) or ENCODED_HEX.search(line):
                     offenders.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
         self.assertEqual(
             offenders,
@@ -189,6 +189,15 @@ class SplashTokensSyncTest(unittest.TestCase):
             offenders,
             [],
             "pulse animations and the 0.01ms motion freeze are retired:\n" + "\n".join(offenders),
+        )
+
+    def test_console_sources_use_tokenized_palette_and_current_feedback(self):
+        for path in (ROOT / "console-ui/src").rglob("*"):
+            if path.suffix in {".ts", ".tsx"}:
+                with self.subTest(path=path.name):
+                    self.assertNotRegex(path.read_text(encoding="utf-8"), r"\btoast\s*\(")
+        self.assertNotRegex(
+            (ROOT / "console-ui/src/terminal-theme.ts").read_text(encoding="utf-8"), RAW_HEX,
         )
 
 

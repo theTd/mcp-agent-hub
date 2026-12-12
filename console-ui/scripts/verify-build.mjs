@@ -9,8 +9,9 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 const distDir = path.resolve(repoRoot, 'static/dist');
 
 const REQUIRED = ['wave0.mjs', 'wave0.css'];
-// A drive letter or a UNC prefix can only come from a developer machine leaking into the bundle.
-const ABSOLUTE_HOST_PATH = /(?:^|[^\w:/\\])(?:[A-Za-z]:[\\/]|\\\\[^\\/])/;
+// A closing quote after two backslashes belongs to a JS string for the backslash key.
+// UNC host names cannot start with a quote. Keep detecting raw and JS-escaped UNC paths.
+const ABSOLUTE_HOST_PATH = /(?:^|[^\w:/\\])(?:[A-Za-z]:[\\/]|\\{2,4}[^\\/"'])/;
 const SOURCE_MAP_REFERENCE = /sourceMappingURL/i;
 
 function fail(message) {

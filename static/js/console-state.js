@@ -21,14 +21,8 @@ export const state = {
   activeSessionId: null,
   recentEvents: [],
   globalSeq: 0,
-  // Bumped on every local change to the session list, so a poll that started earlier is discarded.
-  localMutationSeq: 0,
   // null = no poll answered yet, true = connected, false = the last poll failed.
   hubConnected: null,
-
-  layoutMode: 'single', // 'single' | 'matrix'
-  // 会话总览: the session list as tiles over the workspace. Independent of layoutMode.
-  sessionListView: 'list', // 'list' | 'board'
 
   // Engine / model-group concurrency, counted in active turns: `config` holds the saved caps,
   // `usage` the live `active` / `queued` counts. A hub that predates this sends neither, so both
@@ -54,12 +48,7 @@ export function emit(event, payload) {
 // ---------------------------------------------------------------- preferences
 const PREFS_KEY = 'subAgentHub.console.prefs.v1';
 const PREF_DEFAULTS = {
-  layoutMode: 'single',
-  sessionListView: 'list',
-  sidebarCollapsed: false,
-  sidebarWidth: 320,
-  launcherCollapsed: true,
-  eventsCollapsed: false,
+  fleetCollapsed: false,
   lastProfileId: '',
   recentCwds: [],
 };
@@ -208,30 +197,32 @@ export function defaultThinkingSource(profile) {
 }
 
 // ------------------------------------------------------------------- sessions
-export function markLocalMutation() {
-  state.localMutationSeq += 1;
+let sessionStore;
+
+export function bindSessionStore(store) {
+  sessionStore = store;
+}
+
+export function syncLegacySessions(snapshot) {
+  const persisted = new Set(snapshot.persistedSessions);
+  state.sessions = snapshot.sessions.filter((session) => !persisted.has(session));
+  state.persistedSessions = snapshot.persistedSessions;
+  state.archiveTotal = snapshot.archiveTotal;
+  state.globalSeq = snapshot.globalSeq;
+  state.recentEvents = snapshot.recentEvents;
+  state.sessionsLoaded ||= snapshot.fetchedAt !== null;
+  if (snapshot.defaultCwd) state.defaultCwd = snapshot.defaultCwd;
+  if (snapshot.hubPort !== null) state.hubPort = snapshot.hubPort;
+  if (snapshot.concurrency !== null) setConcurrency(snapshot.concurrency);
+  emit('sessions:changed');
 }
 
 export function setActiveSession(id) {
-  if (state.activeSessionId === id) return;
-  state.activeSessionId = id;
-  emit('session:activated', id);
+  sessionStore?.openSession(id);
 }
 
 export function upsertSession(session) {
-  markLocalMutation();
-  const i = state.sessions.findIndex((s) => s.session_id === session.session_id);
-  if (i >= 0) state.sessions[i] = session;
-  else state.sessions.push(session);
-  state.sessionsLoaded = true;
-  emit('sessions:changed');
-}
-
-export function removeSession(id) {
-  markLocalMutation();
-  state.sessions = state.sessions.filter((s) => s.session_id !== id);
-  if (state.activeSessionId === id) state.activeSessionId = state.sessions.at(-1)?.session_id ?? null;
-  emit('sessions:changed');
+  sessionStore?.upsertSession(session);
 }
 
 export function setHubConnected(ok) {

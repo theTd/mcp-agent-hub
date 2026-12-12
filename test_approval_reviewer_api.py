@@ -317,11 +317,58 @@ class PrincipleApiTests(fixtures.IntegrationCase):
 
     async def test_a_console_answer_is_never_blocked(self):
         sess, inter = await self.escalated("agy-api-console")
+        self.assertTrue(inter["metadata"]["review_view"]["principle_required"])
         response = await self.client.post(self.respond_url(sess), json={
             "decision": "approve", "request_id": inter["request_id"],
         })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.inputs(sess), ["1"])
+
+    async def test_unmarked_console_principle_is_recorded_and_revocable_by_its_group(self):
+        sess, inter = await self.escalated("agy-api-human-principle")
+        sess.profile_snapshot["spawn_group"] = " project-a "
+        sibling = self.make_session("agy", sid="agy-api-human-sibling")
+        sibling.profile_snapshot["group_name"] = "project-a"
+        outsider = self.make_session("agy", sid="agy-api-human-outsider")
+        response = await self.client.post(self.respond_url(sess), json={
+            "decision": "approve", "request_id": inter["request_id"],
+            "approval_principle": self.principle, "principle_group_scope": True,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        recorded = response.json()["response"]["principle_recorded"]
+        self.assertEqual((recorded["decision"], recorded["text"], recorded["group_name"]),
+                         ("permit", self.principle, "project-a"))
+        self.assertTrue(recorded["allow_sandbox_bypass"])
+        self.assertFalse(recorded["one_off"])
+        self.assertEqual(self.inputs(sess), ["1"])
+
+        def url(session, *, item=False):
+            base = f"/api/sessions/{session.session_id}/approval-principles"
+            return f"{base}/{recorded['principle_id']}" if item else base
+
+        for member in (sess, sibling):
+            listed = await self.client.get(url(member))
+            self.assertEqual([row["principle_id"] for row in listed.json()["principles"]],
+                             [recorded["principle_id"]])
+        self.assertEqual((await self.client.get(url(outsider))).json()["principles"], [])
+        self.assertEqual((await self.client.delete(url(outsider, item=True))).status_code, 404)
+        self.assertEqual((await self.client.delete(url(sibling, item=True))).status_code, 200)
+        self.assertEqual((await self.client.get(url(sess))).json()["principles"], [])
+
+    async def test_unmarked_console_one_off_principle_is_recorded_without_standing_permission(self):
+        sess, inter = await self.escalated("agy-api-human-one-off")
+        response = await self.client.post(self.respond_url(sess), json={
+            "decision": "approve", "request_id": inter["request_id"],
+            "approval_principle": self.principle, "principle_one_off": True,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        recorded = response.json()["response"]["principle_recorded"]
+        self.assertEqual((recorded["decision"], recorded["text"]), ("permit", self.principle))
+        self.assertTrue(recorded["one_off"])
+        self.assertFalse(recorded["allow_sandbox_bypass"])
+        url = f"/api/sessions/{sess.session_id}/approval-principles"
+        self.assertEqual((await self.client.get(url)).json()["principles"], [])
+        self.assertEqual((await self.client.delete(f"{url}/{recorded['principle_id']}")).status_code, 200)
 
     async def test_a_principle_from_http_is_recorded_then_listed_then_revoked(self):
         sess, inter = await self.escalated("agy-api-principle")

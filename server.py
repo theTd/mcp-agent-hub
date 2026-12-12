@@ -26,6 +26,7 @@ from fastmcp.utilities.logging import configure_logging as configure_fastmcp_log
 import uvicorn
 
 from concurrency_policy import CapacityError, ConcurrencyValidationError
+from cwd_git_status import GitIdentityCache
 from desktop_theme_bridge import DesktopThemeBridge
 from desktop_update_bridge import (
     DESKTOP_UPDATE_STATUS_PATHS,
@@ -38,6 +39,7 @@ from session_manager import (
     LiveSessionCountChanged,
     MCP_CALLER_TOKEN_HEADER,
     QueuedLaunch,
+    console_spawned_by,
     default_profiles_path,
     extract_model_group,
     hub_api_base_url,
@@ -72,6 +74,7 @@ _DESKTOP_THEME_BRIDGE = DesktopThemeBridge(os.environ.pop("HUB_DESKTOP_THEME_FIL
 
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR") or BASE_DIR).resolve()
 hub = HubSessionManager(PROFILES_PATH, base_dir=BASE_DIR, data_dir=DATA_DIR)
+git_identity_cache = GitIdentityCache(BASE_DIR)
 
 
 # B11: discovery shells out to six CLIs, so it never runs on
@@ -332,6 +335,12 @@ def _spawned_by_view(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if caller.get("hub_session_id"):
         return {"session_id": caller["hub_session_id"], "title": caller.get("hub_session_title")}
     return {"process": caller.get("process"), "pid": caller.get("pid")}
+
+
+def _console_persisted_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    if "spawned_by_caller" not in row:
+        return row
+    return {**row, "spawned_by_caller": console_spawned_by(row["spawned_by_caller"])}
 
 
 def _live_wait_handle(session) -> Optional[str]:
@@ -1727,9 +1736,11 @@ async def combined_lifespan(app_instance: FastAPI):
         await hub.start()
         stack.push_async_callback(hub.archive_all_sessions_on_shutdown)
         await stack.enter_async_context(mcp_parent_app.lifespan(app_instance))
+        git_identity_cache.start()
         try:
             yield
         finally:
+            await git_identity_cache.stop()
             await hub.archive_all_sessions_on_shutdown()
 
 
@@ -1887,7 +1898,7 @@ async def api_get_session_final(session_id: str):
 
 @app.get("/api/history/sessions")
 async def api_list_historical_sessions(limit: int = Query(30)):
-    return {"sessions": await hub.db.list_persisted_sessions(limit=limit)}
+    return {"sessions": [_console_persisted_row(row) for row in await hub.db.list_persisted_sessions(limit=limit)]}
 
 
 @app.get("/api/wait/{wait_handle}")
@@ -2216,18 +2227,24 @@ async def api_toggle_engine(engine: str, req: Request):
     return payload
 
 
+def _with_git_identity(view: Dict[str, Any]) -> Dict[str, Any]:
+    root, worktree, label = git_identity_cache.lookup(view.get("cwd"))
+    view.update(git_root=root, worktree_name=worktree, git_repo_label=label)
+    return view
+
+
 @app.get("/api/sessions")
 async def api_list_sessions():
     # B11: never block the first poll on discovery; answer from whatever is already loaded.
     persisted = await hub.db.list_persisted_sessions(limit=50, consistent=False)
     # Concurrency: a queued launch writes its own (queued) row so a parent's ticket survives a
     # restart; that row must never also appear as an ended session beside the live ticket.
-    persisted = [row for row in persisted if str(row.get("status") or "") != "queued"]
+    persisted = [_console_persisted_row(row) for row in persisted if str(row.get("status") or "") != "queued"]
     return {
         "global_seq": hub.global_seq,
         # Live sessions AND spawns the limits are holding in the queue, one shape for both: the
         # console renders a queued ticket with its `queue` block instead of a terminal.
-        "sessions": hub.live_session_views(),
+        "sessions": [_with_git_identity(view) for view in hub.live_session_views()],
         "persisted_sessions": persisted,
         "archive_total": await hub.db.count_archived(consistent=False),
         "recent_events": hub.worker_events[-30:],
@@ -2243,7 +2260,7 @@ async def api_get_session(session_id: str):
     # A queued launch has no session object yet; its ticket is a complete, readable view.
     view = hub.get_session_view(session_id)
     if view is not None:
-        return view
+        return _with_git_identity(view)
     rec = await hub.get_archive_record(session_id)
     if rec:
         return rec
@@ -2325,7 +2342,7 @@ async def api_resume_session(session_id: str, req: Request):
             bool((result.get("delivery") or {}).get("injection") == "pending"
                  and session.last_injection is None),
         ),
-        "session": session.to_dict(),
+        "session": _with_git_identity(hub.console_session_view(session)),
     }
 
 
@@ -2440,7 +2457,7 @@ async def api_create_session(req: Request):
         return JSONResponse(e.to_dict(), status_code=409)
     except ValueError as e:
         return bad_request(str(e))
-    return {"session": sess.to_dict()}
+    return {"session": _with_git_identity(hub.console_session_view(sess))}
 
 
 @app.post("/api/sessions/{session_id}/input")
@@ -2541,14 +2558,14 @@ async def api_send_message(session_id: str, req: Request):
     # "pending": typed once the TUI is ready (resume) or handed to the checked background submit.
     accepted = delivery.get("delivered") is True or delivery.get("injection") in ("pending", "argv")
     reply = {"ok": bool(accepted), "resumed": resumed, "delivery": delivery,
-             "session": session.to_dict() if session is not None else None}
+             "session": _with_git_identity(hub.console_session_view(session)) if session is not None else None}
     if not accepted:
         reply["error"] = str(delivery.get("reason") or "消息未送达")
     return reply
 
 
 @app.delete("/api/sessions/{session_id}")
-async def api_delete_session(session_id: str):
+async def api_delete_session(session_id: str, archive_only: bool = Query(False)):
     """B9: removal never rewrites the final status an ended process already earned.
 
     K5: this is the console’s own removal (the pane’s 终止 button), so the lifecycle event says the
@@ -2556,8 +2573,18 @@ async def api_delete_session(session_id: str):
     Concurrency: the same route is the queued card's 「取消启动」. A queued ticket has no process,
     so the close cancels it and answers was_alive=false, status="queued", cancelled=true -- what
     the console turns into 「已取消排队」.
+    F1: the console archives ended rows from the live list through this same DELETE. `archive_only`
+    says "archive, do not terminate": if the row went live again between the poll and this request
+    (a resume, a queued or still-starting spawn), the session is left alone and the answer is 409
+    `session_live`, so an archive click can never kill a process it does not own.
     """
-    result = await hub.close_session(session_id, source="console")
+    result = await hub.close_session(session_id, source="console", archive_only=archive_only)
+    if result.get("error") == "session_live":
+        return JSONResponse(
+            {"detail": "Session has an active process and cannot be archived without terminating.",
+             "error": "session_live"},
+            status_code=409,
+        )
     if not result.get("found"):
         return not_found(f"找不到会话 {session_id}")
     return {

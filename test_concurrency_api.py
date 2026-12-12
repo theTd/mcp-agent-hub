@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -23,6 +24,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastmcp import Client
 
+import session_manager
 from concurrency_policy import CapacityError
 from session_manager import AgentSession, HubSessionManager, QueuedLaunch
 
@@ -283,6 +285,102 @@ class SessionSurfacesTests(_ApiCase):
         self.assertEqual(body["queue"]["group_limit"], 1)
         self.assertEqual(body["queue"]["group_active"], 1)
         self.assertEqual(body["process_alive"], False)
+        self.assertEqual(set(body["queue"]), {
+            "position", "ahead", "engine", "group", "engine_limit", "engine_active", "engine_queued",
+            "group_limit", "group_active", "group_queued", "queued_at",
+        })
+        self.assertFalse(body["launch_pending"])
+        self.assertEqual((body["undelivered_count"], body["undelivered_since"], body["last_turn_error_at"]),
+                         (0, None, None))
+
+    async def test_list_projects_live_and_queued_attribution_and_the_undelivered_ledger(self):
+        self.set_limits(engines={"codex": 1})
+        parent = {"hub_session_id": "parent-1", "hub_session_title": "Parent title", "process": "parent.exe",
+                  "exe": "C:/private/parent.exe", "token": "secret"}
+        process = {"process": r"C:\private\runner.exe", "pid": 42, "env": {"SECRET": "secret"}}
+        live = await self.hub.create_session("codex-a", cwd=str(self.root), task="live", launch_source="agent",
+                                             spawned_by=parent)
+        queued = await self.hub.create_session("codex-a", cwd=str(self.root), task="queued", launch_source="agent",
+                                               spawned_by=process)
+        live.profile_snapshot.update(spawn_group="  project-a  ", group_name="fallback")
+        queued.profile_snapshot.update(spawn_group=" ", group_name="  project-b  ")
+        live._tui_draft_pending = {"text": "submitted"}
+        live.undelivered_messages = [{"at": at} for at in (7.25, 3, float("nan"), float("inf"), None)]
+        self.hub.parent_messages[live.session_id] = [{"at": 1, "content": "mailbox noise"}]
+        await self.hub.db.flush()
+        with patch.object(self.hub, "_reconcile_codex_submit", side_effect=AssertionError("poll reconciled submit")):
+            async with self.client() as client:
+                result = (await client.get("/api/sessions")).json()
+                detail = (await client.get(f"/api/sessions/{live.session_id}")).json()
+                history = (await client.get("/api/history/sessions")).json()
+        views = {view["session_id"]: view for view in result["sessions"]}
+        self.assertEqual(set(result), {"global_seq", "sessions", "persisted_sessions", "archive_total", "recent_events",
+                                       "default_cwd", "hub_port", "concurrency"})
+        self.assertEqual(detail["spawned_by"], {"session_id": "parent-1", "title": "Parent title"})
+        for rows in (result["persisted_sessions"], history["sessions"]):
+            persisted = next(row for row in rows if row["session_id"] == live.session_id)
+            self.assertEqual(persisted["spawned_by_caller"], detail["spawned_by"])
+        self.assertEqual(views[queued.session_id]["spawned_by"], {"process": "runner.exe", "pid": 42})
+        self.assertEqual(result["concurrency"]["queued"][0]["spawned_by"], views[queued.session_id]["spawned_by"])
+        self.assertEqual((detail["undelivered_count"], detail["undelivered_since"]), (5, 3.0))
+        self.assertEqual(detail["approval_principle_group"], "project-a")
+        self.assertEqual(views[queued.session_id]["approval_principle_group"], "project-b")
+        self.assertEqual(live.profile_snapshot["spawned_by"], parent)
+        self.assertEqual(queued.profile_snapshot["spawned_by"], process)
+        self.assertIsNone(detail["queue"])
+        self.assertFalse(detail["launch_pending"])
+
+    async def test_create_message_and_resume_return_the_console_session_view(self):
+        identity = (str(self.root), "checkout", "repository")
+        with patch.object(self.server.git_identity_cache, "lookup", return_value=identity):
+            async with self.client() as client:
+                created = await client.post("/api/sessions", json={"profile_id": "codex-a", "cwd": str(self.root)})
+                self.assertEqual(created.status_code, 200, created.text)
+                session = self.hub.sessions[created.json()["session"]["session_id"]]
+                delivery = {"delivered": True, "injection": "live_write"}
+                with patch.object(session, "is_process_alive", return_value=True), \
+                     patch.object(self.hub, "deliver_parent_message", new=AsyncMock(return_value=delivery)):
+                    messaged = await client.post(f"/api/sessions/{session.session_id}/message", json={"text": "hello"})
+                with patch.object(self.hub, "resume_subagent", new=AsyncMock(return_value={"session": session})):
+                    resumed = await client.post(f"/api/sessions/{session.session_id}/resume", json={})
+        for result in (created, messaged, resumed):
+            self.assertEqual(result.status_code, 200, result.text)
+            view = result.json()["session"]
+            self.assertEqual(tuple(view[key] for key in ("git_root", "worktree_name", "git_repo_label")), identity)
+            self.assertFalse(view["launch_pending"])
+            self.assertEqual(view["undelivered_count"], 0)
+            for key in ("queue", "spawned_by", "approval_principle_group", "undelivered_since", "last_turn_error_at"):
+                self.assertIsNone(view[key], key)
+
+    async def test_error_time_is_set_by_either_outcome_path_and_restored_on_rollback(self):
+        session = await self.spawn()
+        sid = session.session_id
+        before_error = time.time()
+        await self.hub.record_worker_event(sid, {"type": "turn_completed", "data": {
+            "outcome": "error", "error": "request failed", "error_kind": "other",
+        }})
+        first = self.hub.get_session_view(sid)
+        self.assertEqual(first["last_turn_error"]["message"], "request failed")
+        self.assertEqual(first["last_turn_outcome"], "error")
+        stamp = first["last_turn_error_at"]
+        self.assertLessEqual(before_error, stamp)
+        self.assertLessEqual(stamp, time.time())
+        await self.hub.record_worker_event(sid, {"type": "turn_completed", "data": {"outcome": "error"}})
+        self.assertEqual(session.last_turn_error_at, stamp)
+        before_turn = {key: first[key] for key in ("status", "completion_reported", "last_turn_outcome",
+                       "last_turn_error", "last_turn_error_at", "from_previous_turn", "turn_open")}
+        before_turn["turn_completion_emitted"] = session._turn_completion_emitted
+        self.hub.begin_new_turn(session, status="running")
+        self.assertIsNone(session.last_turn_error_at)
+        self.hub._restore_turn_after_failed_message(session, before_turn)
+        self.assertEqual(session.last_turn_error_at, stamp)
+        self.hub._begin_recovered_turn(session)
+        self.assertIsNone(session.last_turn_error_at)
+        session.status = "running"
+        session._turn_completion_emitted = True  # Exercise the helper even when its event is a duplicate.
+        self.assertTrue(await self.hub._end_engine_error_turn(session, "Codex", {"message": "engine failed"}))
+        self.assertEqual(self.hub.get_session_view(sid)["last_turn_error"]["message"], "engine failed")
+        self.assertGreaterEqual(session.last_turn_error_at, stamp)
 
     async def test_delete_cancels_a_queued_ticket_without_touching_a_process(self):
         self.set_limits(engines={"codex": 1})
@@ -299,6 +397,117 @@ class SessionSurfacesTests(_ApiCase):
         self.assertNotIn(queued.session_id, self.hub.queued_launches)
         # The session that held the slot is untouched.
         self.assertIn(first.session_id, self.hub.sessions)
+
+    async def test_archive_only_refuses_a_session_that_went_live_and_leaves_it_untouched(self):
+        """F1: the archive's race -- ended at the last poll, resumed before the DELETE lands."""
+        resumed = await self.spawn("codex-a")
+        resumed.status = "completed"  # Exactly what the console's list showed.
+        with patch.object(resumed, "is_process_alive", return_value=True):
+            async with self.client() as client:
+                res = await client.delete(f"/api/sessions/{resumed.session_id}?archive_only=true")
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json(), {
+            "detail": "Session has an active process and cannot be archived without terminating.",
+            "error": "session_live",
+        })
+        # The process came back mid-archive and must still be there, with its status untouched.
+        self.assertIs(self.hub.sessions.get(resumed.session_id), resumed)
+        self.assertEqual(resumed.status, "completed")
+        self.assertIsNone(resumed.end_reason)
+        await self.hub.db.flush()
+        self.assertIsNone((await self.hub.db.get_session_record(resumed.session_id)).get("archived_at"))
+
+    async def test_archive_only_refuses_a_session_whose_turn_is_still_open(self):
+        """A live status alone blocks the archive, even before the process answers."""
+        starting = await self.spawn("codex-a")
+        self.assertIn(starting.status, ("starting", "running"))
+        async with self.client() as client:
+            res = await client.delete(f"/api/sessions/{starting.session_id}?archive_only=true")
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json()["error"], "session_live")
+        self.assertIs(self.hub.sessions.get(starting.session_id), starting)
+        self.assertEqual(starting.status, "starting")
+
+    async def test_archive_only_refuses_a_queued_ticket(self):
+        self.set_limits(engines={"codex": 1})
+        holder = await self.spawn("codex-a")
+        queued = await self.spawn("codex-a")
+        async with self.client() as client:
+            res = await client.delete(f"/api/sessions/{queued.session_id}?archive_only=true")
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json()["error"], "session_live")
+        # Admitted work: not cancelled, still holding its place behind the running session.
+        self.assertIs(self.hub.queued_launches.get(queued.session_id), queued)
+        self.assertIn(holder.session_id, self.hub.sessions)
+
+    async def test_archive_only_archives_an_ended_session_cleanly(self):
+        ended = await self.spawn("codex-a")
+        ended.status, ended.end_reason = "completed", "exited"
+        with patch.object(ended, "is_process_alive", return_value=False):
+            async with self.client() as client:
+                res = await client.delete(f"/api/sessions/{ended.session_id}?archive_only=true")
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["session_id"], ended.session_id)
+        self.assertFalse(body["was_alive"])
+        self.assertFalse(body["cancelled"])
+        # V5: the archived row's end state is the truth, never the live `completed`.
+        self.assertEqual(body["status"], "exited")
+        self.assertNotIn(ended.session_id, self.hub.sessions)
+        await self.hub.db.flush()
+        row = await self.hub.db.get_session_record(ended.session_id)
+        self.assertIsNotNone(row.get("archived_at"))
+        self.assertEqual((row["status"], row["end_reason"]), ("exited", "exited"))
+
+    async def test_archive_only_refuses_while_the_lifecycle_lock_is_held(self):
+        """P1: a slow resume still owns the id, so an archive must refuse instead of cleaning up.
+
+        The row is ended and its process is gone, so the liveness pre-check passes; the only thing
+        standing between the archive and the row is the lifecycle (resume) lock. A lock that cannot
+        be taken in time has to answer the same 409 `session_live` a live row does -- falling
+        through would let archive cleanup overlap the resume that is bringing the row back.
+        """
+        ended = await self.spawn("codex-a")
+        ended.status, ended.end_reason = "completed", "exited"
+        lock = self.hub._resume_lock(ended.session_id)
+        await lock.acquire()
+        try:
+            with patch.object(ended, "is_process_alive", return_value=False), \
+                 patch.object(session_manager, "CLOSE_RESUME_LOCK_WAIT_SEC", 0.05):
+                started = time.monotonic()
+                async with self.client() as client:
+                    res = await client.delete(f"/api/sessions/{ended.session_id}?archive_only=true")
+                elapsed = time.monotonic() - started
+        finally:
+            lock.release()
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json()["error"], "session_live")
+        # It refused instead of waiting out the full 5 s backstop.
+        self.assertLess(elapsed, 2.0)
+        # Nothing was retired: the object is still the hub's, with its own end state.
+        self.assertIs(self.hub.sessions.get(ended.session_id), ended)
+        self.assertEqual(ended.status, "completed")
+        self.assertEqual(ended.end_reason, "exited")
+        await self.hub.db.flush()
+        self.assertIsNone((await self.hub.db.get_session_record(ended.session_id)).get("archived_at"))
+        # And once the lock is free the same archive goes through.
+        with patch.object(ended, "is_process_alive", return_value=False):
+            async with self.client() as client:
+                again = await client.delete(f"/api/sessions/{ended.session_id}?archive_only=true")
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertNotIn(ended.session_id, self.hub.sessions)
+
+    async def test_a_plain_delete_still_terminates_a_live_session(self):
+        live = await self.spawn("codex-a")
+        live.status = "completed"
+        with patch.object(live, "is_process_alive", return_value=True):
+            async with self.client() as client:
+                res = await client.delete(f"/api/sessions/{live.session_id}")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(res.json()["was_alive"])
+        self.assertEqual(res.json()["status"], "terminated")
+        self.assertNotIn(live.session_id, self.hub.sessions)
 
     async def test_a_console_spawn_is_refused_with_a_409_and_the_snapshot(self):
         self.set_limits(engines={"codex": 1, "claude": 2})
@@ -744,6 +953,7 @@ class LaunchInFlightApiTests(_ApiCase):
 
     async def test_the_console_sees_it_starting_and_never_404s(self):
         queued, gate = await self.start_launching()
+        queued.profile_snapshot["spawned_by"] = {"process": "/opt/local/runner", "pid": 42, "token": "secret"}
         async with self.client() as client:
             sessions = await client.get("/api/sessions")
             one = await client.get(f"/api/sessions/{queued.session_id}")
@@ -753,6 +963,10 @@ class LaunchInFlightApiTests(_ApiCase):
                       if s["session_id"] == queued.session_id)
         self.assertEqual(ticket["status"], "starting")
         self.assertIsNone(ticket["queue"])
+        self.assertTrue(ticket["launch_pending"])
+        self.assertEqual(ticket["spawned_by"], {"process": "runner", "pid": 42})
+        self.assertEqual((ticket["undelivered_count"], ticket["undelivered_since"], ticket["last_turn_error_at"]),
+                         (0, None, None))
         self.assertEqual(one.status_code, 200)
         self.assertEqual(one.json()["status"], "starting")
         self.assertEqual(msg.status_code, 409)
@@ -782,6 +996,19 @@ class LaunchInFlightApiTests(_ApiCase):
         self.assertIn(queued.session_id, ids)
         gate.set()
         await self.settle()
+
+    async def test_archive_only_refuses_a_launch_in_flight(self):
+        """F1: the ticket owns a slot even though its spawn has not registered a session yet."""
+        queued, gate = await self.start_launching()
+        async with self.client() as client:
+            res = await client.delete(f"/api/sessions/{queued.session_id}?archive_only=true")
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json()["error"], "session_live")
+        self.assertIn(queued.session_id, self.hub._launching_queued)
+        self.assertFalse(queued.cancelled_while_launching)
+        gate.set()
+        await self.settle()
+        self.assertIn(queued.session_id, self.hub.sessions)
 
     async def test_terminate_cancels_a_launch_in_flight(self):
         queued, gate = await self.start_launching()

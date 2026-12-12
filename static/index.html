@@ -71,202 +71,164 @@
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
     <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/></symbol>
     <symbol id="i-alert-triangle" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
+
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></symbol>
+    <symbol id="i-shield-alert" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4M12 16h.01"/></symbol>
+    <symbol id="i-help-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/></symbol>
+    <symbol id="i-rotate-ccw" viewBox="0 0 24 24"><path d="M3 2v6h6"/><path d="M3.5 13a9 9 0 1 0 2.1-9.4L3 8"/></symbol>
+    <symbol id="i-columns" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/></symbol>
   </svg>
 
   <header class="topbar">
-    <button class="icon-btn" data-cmd="toggle-sidebar" title="显示/隐藏侧边栏" aria-label="显示或隐藏侧边栏">
+    <button type="button" class="icon-btn tb-fleet-toggle" data-cmd="toggle-fleet"
+      aria-controls="fleetRail" aria-expanded="true" title="显示或隐藏会话栏" aria-label="显示或隐藏会话栏">
       <svg class="icon" aria-hidden="true"><use href="#i-panel-left"></use></svg>
     </button>
     <div class="brand">
       <div class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-hub"></use></svg></div>
-      <div>
-        <div class="brand-title">Sub-Agent Hub</div>
-        <div class="brand-sub">MCP 聚合网关 · 非无头终端总控台</div>
-      </div>
+      <div class="brand-title">Sub-Agent Hub</div>
     </div>
-    <button class="endpoint-chip" data-cmd="copy-endpoint" id="endpointChip" title="点击复制 MCP 接入地址">
+    <button type="button" class="endpoint-chip" data-cmd="open-mcp-guide" id="endpointChip" title="MCP 接入指南">
       <span class="conn-dot" id="connDot" data-state="pending"></span>
       <span class="chip-tag">MCP</span>
       <code id="endpointUrl"></code>
-      <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"></use></svg>
     </button>
-
     <div class="topbar-spacer"></div>
-
-    <!-- Two islands own their whole subtree: the update control (button + popover) and the theme switch. -->
-    <div id="updateIsland" class="island island-update"></div>
-    <div id="themeIsland" class="island island-theme"></div>
-
-    <div class="segmented" role="group" aria-label="工作区布局">
-      <button type="button" data-layout="single" aria-pressed="true" title="单窗口：只显示当前选中的会话">
-        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-window"></use></svg><span class="btn-label">单窗口</span>
+    <div id="attnPillMount" class="topbar-attn"></div>
+    <div class="segmented tb-view" role="group" aria-label="控制台视图">
+      <button type="button" data-view="workspace" aria-pressed="true" title="工作区">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-window"></use></svg><span>工作区</span>
       </button>
-      <button type="button" data-layout="matrix" aria-pressed="false" title="平铺：同时监控所有会话">
-        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-grid"></use></svg><span class="btn-label">平铺</span>
+      <button type="button" data-view="wall" aria-pressed="false" title="缩略墙">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-grid"></use></svg><span>缩略墙</span>
       </button>
     </div>
     <div class="topbar-divider"></div>
-    <button class="btn btn-ghost" data-cmd="open-mcp-guide" title="MCP 客户端接入配置">
-      <svg class="icon" aria-hidden="true"><use href="#i-plug"></use></svg><span class="btn-label">接入指南</span>
-    </button>
-    <button class="btn" data-cmd="open-profiles" title="管理 Profile、模型开关与路由总则">
-      <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg><span class="btn-label keep-label">Profile 与模型</span>
+    <div id="updateIsland" class="island island-update"></div>
+    <div id="themeIsland" class="island island-theme"></div>
+    <button type="button" class="btn btn-ghost tb-settings" data-cmd="open-settings" title="设置 (Ctrl+,)" aria-label="设置">
+      <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg><span class="btn-label">设置</span>
     </button>
   </header>
-
-  <!-- L2 feedback: blocking/global notices live directly under the top bar, above the panes. -->
   <div class="banner-slot" id="bannerSlot" aria-label="通知"></div>
 
   <div class="app-body">
-    <aside class="sidebar" id="sidebar">
-      <section class="sb-section launcher collapsed" id="launcherSection" aria-labelledby="launcherTitle">
-        <div class="section-head">
-          <h2 class="section-title" id="launcherTitle">
-            <button type="button" class="section-toggle" id="launcherToggle" aria-expanded="false" aria-controls="launcherBody" title="展开 / 收起">
-              <svg class="icon icon-sm chev" aria-hidden="true"><use href="#i-chevron-down"></use></svg>启动 Sub-Agent
-            </button>
-          </h2>
-          <button class="btn btn-ghost btn-sm" data-cmd="open-profiles" title="编辑 Profile 与调用说明">
-            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-sliders"></use></svg>配置
-          </button>
-        </div>
-        <div class="launcher-body" id="launcherBody">
-        <label class="field">
-          <span class="field-label">Profile</span>
-          <select id="profileSelect"></select>
-        </label>
-        <div class="hint-box" id="whenToUseHint" title="点击展开 / 收起"></div>
-        <label class="field" id="modelField">
-          <span class="field-label">模型</span>
-          <select id="modelSelect"></select>
-        </label>
-        <div class="field" id="thinkingField">
-          <span class="field-label">思考等级</span>
-          <div class="level-pills" id="thinkingPills" role="radiogroup" aria-label="思考等级"></div>
-        </div>
-        <label class="field" id="approvalField" hidden>
-          <span class="field-label">本次会话审批</span>
-          <select id="approvalSelect">
-            <option value="">继承 Profile（默认自动审批）</option>
-            <option value="auto">自动审批（引擎自带审核）</option>
-            <option value="ask">高风险操作需审批</option>
-            <option value="bypass">绕过审批（全自动）</option>
-          </select>
-        </label>
-        <div class="field" id="reviewerField" hidden>
-          <label class="switch" title="由 Hub 调用独立模型审批本次会话的「批准一次」请求">
-            <input type="checkbox" id="reviewerOptIn">
-            <span class="switch-track"></span>
-            <span class="field-label">启用自动审批代理 <span class="opt">仅本次会话</span></span>
-          </label>
-          <span class="field-help" id="reviewerHint"></span>
-        </div>
-        <label class="field" id="reviewerNotesField" hidden>
-          <span class="field-label">审批备注 <span class="opt">可选</span></span>
-          <textarea id="reviewerNotes" rows="2" maxlength="2000" class="mono-input" placeholder="告诉审批模型：哪些改动是本次任务允许的" spellcheck="false"></textarea>
-        </label>
-        <label class="field" id="reviewerMaxField" hidden>
-          <span class="field-label">本会话自动审批上限 <span class="opt">可选 · 0–1000</span></span>
-          <input id="reviewerMax" type="number" min="0" max="1000" step="1" placeholder="留空使用全局上限">
-        </label>
-        <div class="run-preview" id="runPreview" hidden></div>
-        <label class="field">
-          <span class="field-label">初始任务 <span class="opt">可选</span></span>
-          <textarea id="taskInput" rows="2" placeholder="留空则直接进入交互界面"></textarea>
-        </label>
-        <label class="field">
-          <span class="field-label">工作目录 <span class="opt">可选</span></span>
-          <input id="cwdInput" type="text" class="mono-input" list="cwdHistory" placeholder="默认：Hub 当前目录" spellcheck="false" />
-          <datalist id="cwdHistory"></datalist>
-        </label>
-        <label class="field">
-          <span class="field-label">环境变量 <span class="opt">可选</span></span>
-          <textarea id="envInput" rows="2" class="mono-input" spellcheck="false" placeholder="每行一个 KEY=VALUE（可覆盖 Profile 内置环境变量）"></textarea>
-        </label>
-        <label class="field" id="extraArgsField">
-          <span class="field-label">本次启动参数 <span class="opt">可选 · JSON 字符串数组</span></span>
-          <textarea id="extraArgsInput" rows="3" class="mono-input" spellcheck="false" placeholder='["-c", "mcp_servers.unused.enabled=false"]'></textarea>
-          <span class="field-help">追加到 Profile 参数后；每个参数或值各占一项。模型、思考等级和审批使用上方选项。仅用于本次会话及其恢复。</span>
-        </label>
-        <details class="field mcp-config" id="mcpConfigField" hidden>
-          <summary class="field-label">本次 MCP 配置 <span class="opt">可选</span></summary>
-          <label class="field">
-            <span class="field-label">新增服务器 <span class="opt">JSON 对象</span></span>
-            <textarea id="mcpServersInput" rows="4" class="mono-input" spellcheck="false" placeholder='{"docs":{"url":"https://example.com/mcp"}}'></textarea>
-            <span class="field-help">HTTP：url、headers；stdio：command、args、env。同名配置遵循 Agent 的原生合并规则。</span>
-          </label>
-          <label class="field" id="disabledMcpField">
-            <span class="field-label">禁用服务器 <span class="opt">JSON 名称数组</span></span>
-            <textarea id="disabledMcpInput" rows="2" class="mono-input" spellcheck="false" placeholder='["unused"]'></textarea>
-          </label>
-          <label class="field" id="strictMcpField" hidden>
-            <span><input id="strictMcpInput" type="checkbox" /> 仅加载本次指定 MCP</span>
-            <span class="field-help">Claude / 豆包：只加载本次指定的服务器；新增列表为空时不加载其他配置来源。企业策略仍然适用。</span>
-          </label>
-          <span class="field-help" id="codexMcpHint" hidden>Codex 仅逐项禁用普通 MCP，不能据此排除插件或其他未知来源。</span>
-          <span class="field-help" id="doubaoMcpHint" hidden>豆包 CLI 通过 Hub 会话级连接池代理 MCP，无继承来源，仅加载本次配置的服务器；不支持禁用列表。</span>
-          <span class="field-help">仅用于本次会话及恢复；连接与认证由 Agent 完成。高级选项可改用启动参数，不可同时重复配置 MCP。</span>
-        </details>
-        <button class="btn btn-primary btn-lg btn-block" id="launchBtn" title="启动 Sub-Agent（Ctrl + Enter）">
-          <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>启动 <kbd>Ctrl ↵</kbd>
-        </button>
-        </div>
-      </section>
-
-      <section class="sessions-section" aria-labelledby="sessionsTitle">
-        <div class="section-head">
-          <h2 class="section-title" id="sessionsTitle">会话</h2>
-          <span class="section-meta grow" id="sessionSummary" style="text-align:right"></span>
-          <button type="button" class="icon-btn sm" data-cmd="toggle-session-board" aria-pressed="false"
-            title="会话总览：在工作区里用卡片平铺全部会话（Esc 关闭）" aria-label="会话总览">
-            <svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg>
-          </button>
-          <button class="icon-btn sm" data-cmd="refresh-sessions" title="立即刷新会话列表" aria-label="刷新会话列表">
-            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
-          </button>
-        </div>
-        <div class="sessions-switch" role="group" aria-label="会话列表视图">
-          <button type="button" data-session-tab="live" aria-pressed="true">进行中 <span class="count-badge" id="liveCount">0</span></button>
-          <button type="button" data-session-tab="history" aria-pressed="false">归档 <span class="count-badge" id="historyCount">0</span></button>
-        </div>
-        <input id="archiveSearch" type="search" class="archive-search" hidden
-          placeholder="搜索会话 ID、任务、目录或 Profile" spellcheck="false" autocomplete="off"
-          aria-label="搜索归档会话" />
-        <div class="session-list" id="sessionList" role="listbox" aria-label="会话列表"></div>
-      </section>
-
-      <section class="events-section" id="eventsSection">
-        <button type="button" class="events-toggle" id="eventsToggle" aria-expanded="true" aria-controls="eventFeed">
-          <svg class="icon icon-sm chev" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
-          <span class="section-title">事件流</span>
-        </button>
-        <div class="event-feed" id="eventFeed"></div>
-      </section>
-    </aside>
-    <div class="sidebar-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical"
-      aria-label="调整侧边栏宽度" tabindex="0" title="拖动调整侧边栏宽度（双击恢复默认）"></div>
-
-    <main class="workspace">
+    <div id="fleetRailMount">
+      <aside class="fleet-rail" id="fleetRail" aria-label="会话"></aside>
+    </div>
+    <main class="workspace" id="workspaceRoot">
       <div class="conn-banner" id="connBanner" role="status" aria-live="polite" hidden></div>
-      <div id="gridContainer" class="grid grid-single"></div>
-      <section class="session-board" id="sessionBoard" tabindex="-1" aria-labelledby="sessionBoardTitle" hidden>
-        <header class="board-head">
-          <h2 class="board-title" id="sessionBoardTitle">
-            <svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg>会话总览
-          </h2>
-          <div class="board-chips" id="sessionBoardChips" role="group" aria-label="按状态筛选"></div>
-          <label class="search-input board-search">
-            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-search"></use></svg>
-            <input id="sessionBoardFilter" type="search" placeholder="按标题、引擎、模型、目录或任务筛选"
-              aria-label="筛选会话" spellcheck="false" autocomplete="off" />
-          </label>
-          <button type="button" class="icon-btn" data-cmd="close-session-board" title="关闭会话总览 (Esc)" aria-label="关闭会话总览">
-            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
-          </button>
-        </header>
-        <div class="board-body" id="sessionBoardBody"></div>
-      </section>
+      <div id="workspaceMount"></div>
+      <div id="inspectorDrawerMount"></div>
     </main>
+  </div>
+
+  <div class="modal-backdrop" id="launchModal" hidden>
+    <div class="modal lm-modal" role="dialog" aria-modal="true" aria-labelledby="launcherTitle" tabindex="-1">
+      <header class="modal-head">
+        <h3 class="modal-title" id="launcherTitle">
+          <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>启动 Sub-Agent
+        </h3>
+        <div class="grow"></div><kbd>Esc</kbd>
+        <button type="button" class="icon-btn" data-close-modal aria-label="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+        </button>
+      </header>
+      <form id="launcherForm">
+        <div class="modal-body" id="launcherBody">
+          <div class="lm-grid">
+            <label class="field">
+              <span class="field-label">Profile</span>
+              <select id="profileSelect" data-autofocus></select>
+            </label>
+            <label class="field" id="modelField">
+              <span class="field-label">模型</span>
+              <select id="modelSelect"></select>
+            </label>
+            <div class="hint-box full" id="whenToUseHint" title="点击展开 / 收起"></div>
+            <div class="field full" id="thinkingField">
+              <span class="field-label">思考等级</span>
+              <div class="level-pills" id="thinkingPills" role="radiogroup" aria-label="思考等级"></div>
+            </div>
+            <label class="field full">
+              <span class="field-label">初始任务 <span class="opt">可选</span></span>
+              <textarea id="taskInput" rows="4" placeholder="留空则直接进入交互界面"></textarea>
+            </label>
+            <label class="field full">
+              <span class="field-label">工作目录 <span class="opt">可选</span></span>
+              <input id="cwdInput" type="text" class="mono-input" list="cwdHistory" placeholder="默认：Hub 当前目录" spellcheck="false" />
+              <datalist id="cwdHistory"></datalist>
+            </label>
+          </div>
+          <details class="lm-advanced">
+            <summary>高级：审批 / 环境变量 / 启动参数 / MCP</summary>
+            <div class="lm-advanced-fields">
+              <label class="field" id="approvalField" hidden>
+                <span class="field-label">本次会话审批</span>
+                <select id="approvalSelect">
+                  <option value="">继承 Profile（默认自动审批）</option>
+                  <option value="auto">自动审批（引擎自带审核）</option>
+                  <option value="ask">高风险操作需审批</option>
+                  <option value="bypass">绕过审批（全自动）</option>
+                </select>
+              </label>
+              <div class="field" id="reviewerField" hidden>
+                <label class="switch" title="由 Hub 调用独立模型审批本次会话的「批准一次」请求">
+                  <input type="checkbox" id="reviewerOptIn">
+                  <span class="switch-track"></span>
+                  <span class="field-label">启用自动审批代理 <span class="opt">仅本次会话</span></span>
+                </label>
+                <span class="field-help" id="reviewerHint"></span>
+              </div>
+              <label class="field" id="reviewerNotesField" hidden>
+                <span class="field-label">审批备注 <span class="opt">可选</span></span>
+                <textarea id="reviewerNotes" rows="2" maxlength="2000" class="mono-input" placeholder="告诉审批模型：哪些改动是本次任务允许的" spellcheck="false"></textarea>
+              </label>
+              <label class="field" id="reviewerMaxField" hidden>
+                <span class="field-label">本会话自动审批上限 <span class="opt">可选 · 0–1000</span></span>
+                <input id="reviewerMax" type="number" min="0" max="1000" step="1" placeholder="留空使用全局上限">
+              </label>
+              <label class="field">
+                <span class="field-label">环境变量 <span class="opt">可选</span></span>
+                <textarea id="envInput" rows="2" class="mono-input" spellcheck="false" placeholder="每行一个 KEY=VALUE（可覆盖 Profile 内置环境变量）"></textarea>
+              </label>
+              <label class="field" id="extraArgsField">
+                <span class="field-label">本次启动参数 <span class="opt">可选 · JSON 字符串数组</span></span>
+                <textarea id="extraArgsInput" rows="3" class="mono-input" spellcheck="false" placeholder='["-c", "mcp_servers.unused.enabled=false"]'></textarea>
+                <span class="field-help">追加到 Profile 参数后；每个参数或值各占一项。模型、思考等级和审批使用上方选项。仅用于本次会话及其恢复。</span>
+              </label>
+              <details class="field mcp-config" id="mcpConfigField" hidden>
+                <summary class="field-label">本次 MCP 配置 <span class="opt">可选</span></summary>
+                <label class="field">
+                  <span class="field-label">新增服务器 <span class="opt">JSON 对象</span></span>
+                  <textarea id="mcpServersInput" rows="4" class="mono-input" spellcheck="false" placeholder='{"docs":{"url":"https://example.com/mcp"}}'></textarea>
+                  <span class="field-help">HTTP：url、headers；stdio：command、args、env。同名配置遵循 Agent 的原生合并规则。</span>
+                </label>
+                <label class="field" id="disabledMcpField">
+                  <span class="field-label">禁用服务器 <span class="opt">JSON 名称数组</span></span>
+                  <textarea id="disabledMcpInput" rows="2" class="mono-input" spellcheck="false" placeholder='["unused"]'></textarea>
+                </label>
+                <label class="field" id="strictMcpField" hidden>
+                  <span><input id="strictMcpInput" type="checkbox" /> 仅加载本次指定 MCP</span>
+                  <span class="field-help">Claude / 豆包：只加载本次指定的服务器；新增列表为空时不加载其他配置来源。企业策略仍然适用。</span>
+                </label>
+                <span class="field-help" id="codexMcpHint" hidden>Codex 仅逐项禁用普通 MCP，不能据此排除插件或其他未知来源。</span>
+                <span class="field-help" id="doubaoMcpHint" hidden>豆包 CLI 通过 Hub 会话级连接池代理 MCP，无继承来源，仅加载本次配置的服务器；不支持禁用列表。</span>
+                <span class="field-help">仅用于本次会话及恢复；连接与认证由 Agent 完成。高级选项可改用启动参数，不可同时重复配置 MCP。</span>
+              </details>
+            </div>
+          </details>
+          <div class="run-preview" id="runPreview" hidden></div>
+        </div>
+        <footer class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close-modal>取消</button>
+          <button type="submit" class="btn btn-primary btn-lg" id="launchBtn" title="启动 Sub-Agent（Ctrl + Enter）">
+            <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>启动 <kbd>Ctrl ↵</kbd>
+          </button>
+        </footer>
+      </form>
+      <div id="launchModalMount"></div>
+    </div>
   </div>
 
   <!-- Profile & model settings -->
@@ -274,7 +236,7 @@
     <div class="modal modal-xl" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle" tabindex="-1">
       <header class="modal-head">
         <h3 class="modal-title" id="profileModalTitle">
-          <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>Profile 与模型
+          <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>设置
         </h3>
         <div class="tabs" role="tablist" aria-label="设置分区">
           <button type="button" class="tab" role="tab" data-tab="profiles" aria-selected="true">

@@ -1,0 +1,89 @@
+/* The existing launcher fields share the dialog and the modal stack. */
+.lm-modal { width: 700px; }
+.lm-modal #launcherForm { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.lm-modal .lm-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+.lm-modal .full { grid-column: 1 / -1; }
+.lm-modal textarea { max-height: 200px; }
+.lm-advanced { padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line-2); border-radius: var(--r-2); }
+.lm-advanced > summary { color: var(--text-2); cursor: pointer; }
+.lm-advanced-fields { display: grid; gap: var(--sp-3); padding-top: var(--sp-3); }
+.lm-modal .preview-error { overflow-wrap: anywhere; }
+@media (max-width: 440px) {
+  .lm-modal .lm-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.lm-modal .hint-box {
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+  cursor: pointer;
+}
+.lm-modal .hint-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.lm-modal .hint-box.expanded .hint-text { display: block; -webkit-line-clamp: unset; }
+.lm-modal .hint-box:empty { display: none; }
+.lm-modal .hint-box .hint-label { margin-right: 6px; color: var(--accent-text); font-weight: var(--fw-strong); }
+.lm-modal .hint-box .hint-empty { color: var(--text-3); }
+
+.lm-modal .level-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+.lm-modal .level-pill {
+  height: var(--ctl-sm);
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-round);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-dense)/1 var(--font-ui);
+  cursor: pointer;
+}
+.lm-modal .level-pill:hover { border-color: var(--line-3); color: var(--text-1); }
+.lm-modal .level-pill[aria-checked="true"] { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+
+.lm-modal .run-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: var(--sp-2) 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+}
+.lm-modal .run-preview:empty { display: none; }
+.lm-modal .preview-head { color: var(--text-1); font-weight: var(--fw-regular); overflow-wrap: anywhere; }
+.lm-modal .preview-note { color: var(--warning-text); font-size: var(--fs-dense); }
+.lm-modal .preview-error { color: var(--danger-text); font-size: var(--fs-dense); }
+.lm-modal .run-command summary { color: var(--text-3); font-size: var(--fs-dense); cursor: pointer; }
+.lm-modal .run-pre {
+  margin: 6px 0 0;
+  padding: 7px var(--sp-2);
+  border-radius: var(--r-1);
+  background: var(--bg-0);
+  color: var(--code-text);
+  font: var(--fw-regular) var(--fs-mono)/var(--lh-prose) var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.lm-modal .run-env { margin-top: var(--sp-1); color: var(--text-2); }
+.lm-modal .run-cwd { margin-top: 6px; color: var(--text-3); font-size: var(--fs-dense); }
+.lm-modal .run-cwd code { font-size: var(--fs-meta); }
+
+/* The launch preview's "this will be refused" line keeps the command visible. */
+.lm-modal .preview-capacity {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px var(--sp-2);
+  border: 1px solid var(--warning-line);
+  border-radius: var(--r-2);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+}
+.lm-modal .preview-capacity .icon { flex: none; margin-top: 1px; }

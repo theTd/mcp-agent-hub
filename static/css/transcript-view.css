@@ -327,7 +327,6 @@
   pointer-events: none;
 }
 .tx-dock > * { pointer-events: auto; }
-.tx-dock:has(.tx-pending) { background: linear-gradient(to bottom, transparent, var(--bg-term) 28px); padding-top: 18px; }
 .tx-jump {
   display: flex;
   align-items: center;
@@ -344,47 +343,6 @@
 }
 .tx-jump:hover { border-color: var(--line-3); }
 .tx-jump.has-new { border-color: var(--accent); background: var(--accent); color: var(--text-on-accent); }
-
-.tx-pending {
-  padding: 11px 14px var(--sp-3);
-  border: 1px solid var(--warning-line);
-  border-radius: var(--r-3);
-  background: var(--bg-2);
-  box-shadow: var(--shadow-1);
-}
-.tx-pending-head { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; font-size: var(--fs-dense); }
-.tx-pending-head strong { flex: 1; min-width: 0; overflow: hidden; color: var(--text-1); font-weight: var(--fw-strong); text-overflow: ellipsis; white-space: nowrap; }
-/* A question waiting for a human: a static amber dot with its halo, nothing to blink. */
-.tx-pending-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--warning); box-shadow: 0 0 0 2px var(--warning-soft); }
-.tx-pending-kind { flex: none; color: var(--warning-text); font-weight: var(--fw-strong); }
-.tx-pending-prompt { max-height: min(240px, 24cqh); margin: var(--sp-2) 0 10px; overflow: auto; color: var(--text-1); font-size: var(--fs-dense); line-height: var(--lh-prose); }
-.tx-choices { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 9px; }
-.tx-choice {
-  padding: 5px 13px;
-  border: 1px solid var(--line-3);
-  border-radius: var(--r-round);
-  background: var(--bg-3);
-  color: var(--text-1);
-  font: var(--fw-regular) var(--fs-dense) var(--font-ui);
-  cursor: pointer;
-}
-.tx-choice:hover { border-color: var(--accent); background: var(--accent-soft); }
-.tx-choice.is-danger:hover { border-color: var(--danger); background: var(--danger-soft); }
-.tx-choice:disabled { opacity: 0.5; cursor: default; }
-.tx-reply { display: flex; align-items: center; gap: 7px; }
-.tx-reply-input {
-  flex: 1;
-  min-width: 0;
-  height: var(--ctl-lg);
-  padding: 0 11px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-2);
-  background: var(--bg-1);
-  color: var(--text-1);
-  font: var(--fw-regular) var(--fs-body) var(--font-ui);
-}
-.tx-reply-input:focus { border-color: var(--accent-line); outline: 0; box-shadow: 0 0 0 3px var(--accent-soft); }
-.tx-reply-input.is-invalid { border-color: var(--danger); }
 
 /* The message box: always at the bottom while no question or approval waits. */
 .tx-dock:has(.tx-compose:not([hidden])) { background: linear-gradient(to bottom, transparent, var(--bg-term) 22px); padding-top: 14px; }
@@ -646,11 +604,6 @@
   .tx-msg-tools { opacity: 1; }
 }
 @container transcript (max-height: 460px) {
-  .tx-pending { padding: var(--sp-2) var(--sp-3) 9px; }
-  .tx-pending-prompt { margin: 5px 0 7px; }
-  .tx-choices { margin-bottom: 6px; }
-  .tx-choice { padding: 3px 11px; }
-  .tx-reply-input { height: var(--ctl-md); }
   .tx-compose-row { padding: var(--sp-1) var(--sp-1) var(--sp-1) 10px; }
   .tx-compose-input { max-height: 96px; }
   .tx-ctx-pop { padding: 9px 11px var(--sp-2); }

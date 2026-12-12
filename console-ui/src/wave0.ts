@@ -7,6 +7,15 @@
  * relies on.
  */
 import './wave0.css';
+import './status-rail.css';
+import './topbar-shell.css';
+import './fleet-rail.css';
+import './thumbnail-wall.css';
+import './workspace-tabs.css';
+import './approval-deck.css';
+import './launch-modal.css';
+
+export { mountWave1 } from './wave1';
 
 import { h, render } from 'preact';
 

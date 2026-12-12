@@ -5,6 +5,7 @@ import unittest
 
 from transcript_feed import (
     build_transcript_feed,
+    console_pending_interaction,
     interaction_summary,
     json_valued_arguments,
     parse_parent_notice,
@@ -178,12 +179,18 @@ class InteractionTests(unittest.TestCase):
     def test_pending_interaction_is_marked_and_exposed(self):
         pending = {"request_id": "q1", "kind": "question", "title": "选择方案", "prompt": "继续吗？",
                    "options": ["继续", "停止"], "metadata": {"token": "secret"}}
-        result = feed([event(1, "question", "继续吗？", request_id="q1", data={"interaction": pending})],
-                      meta={"status": "waiting_parent", "last_task": "t"}, pending_interaction=pending)
+        events = [event(1, "question", "继续吗？", request_id="q1", data={"interaction": pending})]
+        result = feed(events, meta={"status": "waiting_parent", "last_task": "t"},
+                      pending_interaction=console_pending_interaction(pending, session_id="s", live=True))
         self.assertEqual(result["pending_interaction"]["options"], ["继续", "停止"])
         self.assertNotIn("metadata", result["pending_interaction"])
         ask = next(entry for entry in result["entries"] if entry["kind"] == "interaction")
         self.assertTrue(ask["pending"])
+        self.assertEqual(ask["interaction"], result["pending_interaction"])
+        self.assertTrue(ask["interaction"]["can_respond"])
+        historical = next(entry for entry in feed(events)["entries"] if entry["kind"] == "interaction")
+        self.assertFalse(historical["interaction"]["can_respond"])
+        self.assertNotIn("metadata", historical["interaction"])
 
 
 class MessageTests(unittest.TestCase):

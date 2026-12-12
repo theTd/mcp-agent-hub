@@ -19,8 +19,8 @@ def check(condition, message):
     print("PASS:", message, flush=True)
 
 
-def check_wave0_payload(client, base, source):
-    """Wave 0 payload: a deterministic offline bundle, mirrored theme tokens and the bare-Python seams."""
+def check_console_payload(client, base, source):
+    """Verify the offline console, mirrored theme tokens and bare-Python bridge endpoints."""
     for route in ("/", "/ui"):
         response = client.get(base + route)
         check(response.status_code == 200, f"{route} serves the console")
@@ -28,6 +28,8 @@ def check_wave0_payload(client, base, source):
         check("wave0.css" in html and "tokens.css" in html,
               f"{route} loads the Wave 0 stylesheet and the design tokens")
         check("cdn.jsdelivr.net" not in html, f"{route} keeps the console fully offline")
+        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "launchModalMount", "inspectorDrawerMount"):
+            check(f'id="{root}"' in html, f"{route} declares the {root} mount")
 
     assets = (
         ("/static/css/tokens.css", "text/css", source / "static/css/tokens.css"),
@@ -46,9 +48,12 @@ def check_wave0_payload(client, base, source):
               f"{url} is served as {mime} (got {content_type or 'no content type'})")
         check("no-cache" in cache_control, f"{url} asks the browser to revalidate")
         check(response.content == path.read_bytes(), f"{url} matches the packaged bytes")
+        if url.endswith("/wave0.mjs"):
+            check(b"mountWave1" in response.content, "the packaged module exports the Wave 1 mount")
 
-    check(not (source / "static/js/desktop-update.js").exists(),
-          "retired static/js/desktop-update.js is not packaged")
+    for name in ("desktop-update.js", "session-board.js", "event-feed.js"):
+        check(not (source / "static/js" / name).exists(), f"retired {name} is not packaged")
+        check(client.get(base + "/static/js/" + name).status_code == 404, f"retired {name} is not served")
 
     status = client.get(base + "/api/hub/desktop-update/status")
     check(status.status_code == 200, "bare-Python Hub answers the desktop update probe")
@@ -162,10 +167,7 @@ def main():
             check("cdn.jsdelivr.net" not in index, "console does not depend on CDN resources")
             for asset in ("xterm.js", "xterm.css", "addon-fit.js"):
                 check(client.get(base + "/static/vendor/" + asset).status_code == 200, f"offline terminal resource {asset} is served")
-            if (source / "static/dist/wave0.mjs").is_file():
-                check_wave0_payload(client, base, source)
-            else:
-                print("SKIP: payload has no Wave 0 console bundle (static/dist/wave0.mjs)", flush=True)
+            check_console_payload(client, base, source)
             check((data / "hub_state.db").is_file() and not (source / "hub_state.db").exists(), "database is stored separately from extracted code")
             check(client.get(base + "/api/sessions").json()["sessions"] == [], "isolated test Hub has no personal live sessions")
             empty = client.post(base + "/api/sessions/payload-empty-check/respond", json={"text": ""})

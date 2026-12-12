@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,8 +12,9 @@ from unittest.mock import AsyncMock, patch
 class SessionViewTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="session-views-")
-        os.environ["HUB_DATA_DIR"] = self.tmp.name
-        self.server = importlib.import_module("server")
+        self.enterContext(patch.dict(os.environ, {"HUB_DATA_DIR": self.tmp.name}))
+        with patch("session_manager.HubSessionManager._initial_discovery", lambda hub: hub._discovery_ready.set()):
+            self.server = importlib.import_module("server")
 
     async def asyncTearDown(self):
         self.tmp.cleanup()
@@ -166,6 +168,52 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
         entry = next(x for x in result["historical_sessions"] if x["session_id"] == "persisted")
         self.assertTrue(entry["final_response_exists"])
         self.assertEqual(entry["final_response_length"], 0)
+
+    async def test_review_subject_view_gives_up_on_a_cwd_that_never_answers(self):
+        """An unreachable SMB cwd would otherwise hold the caller's write lock forever."""
+        session = SimpleNamespace(session_id="s-slow-share", cwd=r"\\share\never")
+        release = asyncio.Event()
+
+        async def hang(*_args, **_kwargs):
+            await release.wait()
+
+        try:
+            with patch("session_manager.asyncio.to_thread", side_effect=hang), \
+                 patch("session_manager.REVIEW_SUBJECT_TIMEOUT", 0.05), \
+                 patch("session_manager.logger") as log:
+                subject = await self.server.hub._review_subject_view(session, {"engine": "omp"})
+        finally:
+            release.set()
+        self.assertIsNone(subject)
+        self.assertTrue(log.warning.called)
+
+    async def test_adoption_still_persists_when_the_answer_lands_mid_review(self):
+        """The remapped ids are already live; a bail-out must not leave them only in memory."""
+        hub = self.server.hub
+        cand = {
+            "request_id": "old", "kind": "approval_request", "source": "screen_detector",
+            "metadata": {"command": "rm -rf build"}, "created_at": time.time(), "waiting_on": "parent",
+        }
+        session = SimpleNamespace(
+            session_id="s-adopt", cwd=self.tmp.name, pending_interaction=cand,
+            pending_question_id="old", _unadopted_screen_interaction=cand,
+            _console_approval_subject=(None, None),
+        )
+
+        async def answered_during_review(*_args, **_kwargs):
+            session.pending_interaction = None  # the parent pressed the key while we normalised
+            return {"kind": "shell", "family": "shell", "summary": "rm -rf build"}
+
+        with patch.object(hub, "_review_subject_view", side_effect=answered_during_review), \
+             patch.object(hub, "persist_session", new=AsyncMock()) as persist:
+            adopted = await hub._adopt_screen_interaction(
+                session, "approval_request", "new", "Run?", "rm -rf build", "agy wire",
+                {"command": "rm -rf build"},
+            )
+        self.assertIs(adopted, cand)
+        self.assertEqual(cand["request_id"], "new")
+        self.assertEqual(session.pending_question_id, "new")
+        persist.assert_awaited_once()
 
 
 if __name__ == "__main__":

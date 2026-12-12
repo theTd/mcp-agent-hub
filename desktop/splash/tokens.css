@@ -17,7 +17,9 @@
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
   --r-1: 4px;  --r-2: 6px;  --r-3: 10px;  --r-round: 999px;
   --ctl-sm: 24px; --ctl-md: 28px; --ctl-lg: 32px;
-  --topbar-h: 48px; --sidebar-w: 320px;
+  --topbar-h: 48px; --tabbar-h: 36px;
+  --fleet-w: 320px; --fleet-min: 280px; --fleet-max: 420px;
+  --row-compact: 28px; --row-comfy: 44px; --rail-w: 3px;
   --icon-sm: 14px; --icon-md: 16px; --icon-stroke: 1.75;
 
   --dur-fast: 120ms;
@@ -53,6 +55,7 @@
   --danger-strong: #c93734;  --danger-hover: #b8302d;  --danger-halo: rgba(240, 82, 79, 0.22);
   --success: #3cc785;  --success-text: #6fdca6;  --success-soft: #13281f;  --success-line: #1f5a3d;
   --done: #687181;     --done-text: #8790a0;     --done-soft: #1e232c;     --done-line: #2e3644;
+  --escalated: #f2703a; --escalated-text: #ffa178; --escalated-soft: #311b12; --escalated-line: #6e3520;
 
   --badge-bg: #1e232c;  --badge-line: #2a313d;  --badge-text: #aab2c0;
   --code-text: #c9d5f0;  --kbd-bg: rgba(255, 255, 255, 0.10);
@@ -61,6 +64,7 @@
   --shadow-1: 0 8px 24px -6px rgba(0, 0, 0, 0.60), 0 2px 6px rgba(0, 0, 0, 0.30);
   --shadow-2: 0 24px 64px -12px rgba(0, 0, 0, 0.70), 0 4px 12px rgba(0, 0, 0, 0.35);
   --shadow-knob: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-lift: 0 4px 12px -4px rgba(0, 0, 0, 0.55);
   --backdrop: rgba(5, 7, 10, 0.62);
 
   /* xterm.js dark palette */
@@ -107,6 +111,7 @@
   --danger-strong: #c42b28;  --danger-hover: #b02421;  --danger-halo: rgba(208, 48, 45, 0.16);
   --success: #1e9a5c;  --success-text: #16693f;  --success-soft: #e2f3e9;  --success-line: #a6d8bb;
   --done: #7d838e;     --done-text: #5f6571;     --done-soft: #eaeae6;     --done-line: #d3d4cd;
+  --escalated: #c8501c; --escalated-text: #a03a0e; --escalated-soft: #fcebe2; --escalated-line: #efb99c;
 
   --badge-bg: #eaeae6;  --badge-line: #d9d9d3;  --badge-text: #454b56;
   --code-text: #2a3550;  --kbd-bg: rgba(22, 25, 31, 0.07);
@@ -115,6 +120,7 @@
   --shadow-1: 0 8px 24px -6px rgba(24, 28, 36, 0.18), 0 2px 6px rgba(24, 28, 36, 0.06);
   --shadow-2: 0 24px 64px -12px rgba(24, 28, 36, 0.28), 0 4px 12px rgba(24, 28, 36, 0.08);
   --shadow-knob: 0 1px 2px rgba(24, 28, 36, 0.25), 0 0 0 1px rgba(24, 28, 36, 0.08);
+  --shadow-lift: 0 4px 12px -4px rgba(24, 28, 36, 0.16);
   --backdrop: rgba(32, 36, 44, 0.32);
 
   /* xterm.js light palette */
@@ -163,6 +169,7 @@
     --danger-strong: #c42b28;  --danger-hover: #b02421;  --danger-halo: rgba(208, 48, 45, 0.16);
     --success: #1e9a5c;  --success-text: #16693f;  --success-soft: #e2f3e9;  --success-line: #a6d8bb;
     --done: #7d838e;     --done-text: #5f6571;     --done-soft: #eaeae6;     --done-line: #d3d4cd;
+    --escalated: #c8501c; --escalated-text: #a03a0e; --escalated-soft: #fcebe2; --escalated-line: #efb99c;
 
     --badge-bg: #eaeae6;  --badge-line: #d9d9d3;  --badge-text: #454b56;
     --code-text: #2a3550;  --kbd-bg: rgba(22, 25, 31, 0.07);
@@ -171,6 +178,7 @@
     --shadow-1: 0 8px 24px -6px rgba(24, 28, 36, 0.18), 0 2px 6px rgba(24, 28, 36, 0.06);
     --shadow-2: 0 24px 64px -12px rgba(24, 28, 36, 0.28), 0 4px 12px rgba(24, 28, 36, 0.08);
     --shadow-knob: 0 1px 2px rgba(24, 28, 36, 0.25), 0 0 0 1px rgba(24, 28, 36, 0.08);
+    --shadow-lift: 0 4px 12px -4px rgba(24, 28, 36, 0.16);
     --backdrop: rgba(32, 36, 44, 0.32);
 
     /* xterm.js light palette */
@@ -201,6 +209,7 @@
 
 /* Wave 0 migration aliases: the console markup and the console-ui bundle still speak these names. */
 :root {
+  --sidebar-w: var(--fleet-w);
   --line: var(--line-1);  --bg-4: var(--bg-3);  --accent-2: var(--accent-hover);
   --violet: var(--done);  --violet-soft: var(--done-soft);
   --r-sm: var(--r-2);  --r-md: var(--r-2);  --r-lg: var(--r-3);  --r-xl: var(--r-3);

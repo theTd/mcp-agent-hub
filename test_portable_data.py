@@ -254,6 +254,17 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
         for asset in ("static/dist/wave0.mjs", "static/dist/wave0.css"):
             self.assertIn(asset, payload_entries())
 
+    def test_wave1_mounts_and_retired_modules(self):
+        index = (ROOT / "static/index.html").read_text(encoding="utf-8")
+        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "launchModalMount", "inspectorDrawerMount"):
+            self.assertIn(f'id="{root}"', index)
+        self.assertIn("mountWave1", (ROOT / "static/dist/wave0.mjs").read_text(encoding="utf-8"))
+        payload = payload_entries()
+        for name in ("session-board.js", "event-feed.js"):
+            relative = f"static/js/{name}"
+            self.assertNotIn(relative, payload)
+            self.assertFalse((ROOT / relative).exists())
+
     def test_claude_hook_uses_same_data_root(self):
         path = Path(__file__).parent / "engine_policies" / "claude_pre_tool_hook.py"
         spec = importlib.util.spec_from_file_location("portable_hook_test", path)

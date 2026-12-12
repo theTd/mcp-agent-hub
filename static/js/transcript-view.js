@@ -4,7 +4,7 @@
 // conversation: the task, the agent's messages, runs of tool calls and reasoning folded into
 // activity groups, questions and approvals with their answers, and the final reply.
 //
-// The pane polls every second, so rendering is keyed: an entry's node is created once and only
+// Live panes poll for updates, so rendering is keyed: an entry's node is created once and only
 // replaced when its content changes. Expanded rows, a reply being typed, a text selection and the
 // reading position therefore survive every poll. UI state lives in a plain object owned by the
 // caller (one per session), so it also survives a pane being re-mounted.
@@ -505,7 +505,10 @@ function reconcile(container, items, { key, sig, render, patch }) {
  * `onSend(text)` (optional) adds the message box under the transcript; it resolves to
  * `{ ok, error? }` and the box keeps the text when the send fails.
  */
-export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry, onSend = null }) {
+export function createTranscriptView(host, ui, {
+  onRespond, onLoadMore, onRetry, onSend = null, pendingMode = 'inline',
+}) {
+  const externalPending = pendingMode === 'external';
   host.innerHTML = `
     <div class="tx">
       <div class="tx-list">
@@ -537,6 +540,8 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
   if (els.composeInput) els.composeInput.value = ui.compose || '';
   let sending = false;
   let composeLock = null; // { hint } while the caller knows a send cannot succeed (see setCompose)
+  let snapshotPending;
+  let transcriptPending = false;
   const byId = new Map();
   let data = null;
   let lastEntryIds = new Set();
@@ -683,6 +688,8 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
     // The response's pending_interaction is authoritative: its entry may lie before the loaded window.
     const pending = [...entries].reverse().find((entry) => entry.kind === 'interaction' && entry.pending);
     const view = data?.pending_interaction || pending?.interaction;
+    transcriptPending = Boolean(view || pending);
+    if (externalPending) return;
     if (!view) {
       els.pending.replaceChildren();
       els.pending.dataset.sig = '';
@@ -714,6 +721,10 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
     </section>`;
   }
 
+  function isExternallyLocked() {
+    return externalPending && (snapshotPending ?? transcriptPending);
+  }
+
   // The gauge sits in the message box and, while a question waits, in the reply card (whose markup
   // is only rebuilt for a new question, so its slot is filled here on every poll). Unchanged markup
   // is left alone; changed markup is patched in place so an open details card stays open.
@@ -740,18 +751,16 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
   function renderCompose() {
     renderContextWindow();
     if (!els.compose) return;
-    const waiting = Boolean(els.pending.firstElementChild);
+    const waiting = !externalPending && transcriptPending;
     if (els.compose.hidden !== waiting) els.compose.hidden = waiting;
     const status = String(data?.status || '');
-    const hint = composeLock ? composeLock.hint
+    const hint = isExternallyLocked() ? '请先处理待回复请求' : composeLock ? composeLock.hint
       : !data || RECEIVING_STATUSES.has(status) ? '发消息给 Agent（Enter 发送，Shift+Enter 换行）'
         : '继续这个会话：发送后自动恢复（Enter 发送，Shift+Enter 换行）';
     if (els.composeInput.placeholder !== hint) els.composeInput.placeholder = hint;
-    const locked = Boolean(composeLock);
-    if (els.composeInput.disabled !== locked) {
-      els.composeInput.disabled = locked;
-      els.composeSend.disabled = locked || sending;
-    }
+    const locked = Boolean(composeLock) || isExternallyLocked();
+    els.composeInput.disabled = locked;
+    els.composeSend.disabled = locked || sending;
   }
 
   function fitCompose() {
@@ -771,7 +780,7 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
 
   async function send() {
     const input = els.composeInput;
-    if (!input || sending || composeLock) return;
+    if (!input || sending || composeLock || isExternallyLocked()) return;
     const text = input.value;
     if (!text.trim()) {
       input.focus();
@@ -792,7 +801,7 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
     }
     sending = false;
     input.readOnly = false;
-    els.composeSend.disabled = false;
+    renderCompose();
     els.composeSend.textContent = '发送';
     if (result?.ok) {
       // Only clear what was sent: text typed while the send was in flight stays.
@@ -1050,6 +1059,10 @@ export function createTranscriptView(host, ui, { onRespond, onLoadMore, onRetry,
     /** `{ disabled: true, hint }` locks the message box with the reason; null unlocks it. */
     setCompose(lock) {
       composeLock = lock?.disabled ? { hint: String(lock.hint || '') } : null;
+      renderCompose();
+    },
+    setPendingInteraction(pending) {
+      snapshotPending = Boolean(pending);
       renderCompose();
     },
     dispose() {

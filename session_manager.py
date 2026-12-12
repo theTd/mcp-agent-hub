@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import ntpath
 import os
 import re
 import secrets
@@ -56,7 +57,8 @@ from codex_daemon_client import (
 
 from transcript_tail import TranscriptTail, read_complete_lines, read_complete_records
 from transcript_feed import (
-    FEED_DEFAULT_LIMIT, FEED_MAX_LIMIT, build_transcript_feed, json_valued_arguments, tool_output_text,
+    APPROVAL_ANSWERED_STATES, FEED_DEFAULT_LIMIT, FEED_MAX_LIMIT, build_transcript_feed,
+    console_pending_interaction, json_valued_arguments, tool_output_text,
     tool_title, interaction_view as transcript_interaction_view,
 )
 from restart_resume_request import (REQUEST_NAME as RESTART_REQUEST_NAME,
@@ -690,6 +692,12 @@ TERMINATED_MESSAGES = {
     "mcp": "主 Agent 终止了会话",
     "auto_cleanup": "Sub Agent 完成后闲置超时，Hub 自动关闭了会话",
 }
+# F1: an archive-only close (`DELETE /api/sessions/<id>?archive_only=true`) must never kill work
+# that went live between the console's last poll and the click. A status in this list still owns a
+# turn (or a queued/starting ticket owns a slot), so it refuses the archive with `session_live`.
+# `completed` is deliberately absent: it is a live status too, but an ended row waiting to be
+# archived carries it with a dead process, and that row must archive cleanly.
+ARCHIVE_BLOCKED_STATUSES = ("starting", "recovering", "running", "waiting_parent", "resumed", "queued")
 DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES = 60
 SUBAGENT_CLEANUP_INTERVAL_SEC = 30.0
 INACTIVE_SESSION_STATUSES = frozenset({"completed", *END_REASONS})
@@ -1297,9 +1305,6 @@ def doubao_cancel_content(result: Dict[str, Any]) -> str:
 
 class DoubaoRecoveryAborted(Exception):
     """The recovery loop must stop without spawning (terminate, close, shutdown, planned restart)."""
-# The states in which a prompt already has an answer in flight: a second respond call must not
-# write another keystroke, and the parent must not be asked again.
-APPROVAL_ANSWERED_STATES = ("sending", "sent", "unconfirmed", "confirmed")
 # K1 (fix 9): a banner that never shows (a kimi update that changes the text) must not hang the
 # spawn: this long after the trust dialog was answered (or after spawn without one) the gate falls
 # back to composer + busy + stable, with a warning in the log. The fallback always leaves the
@@ -2249,6 +2254,9 @@ SCREEN_ADOPT_WINDOW_SEC = 20.0
 # After an interaction is answered or resolved, the screen detector waits this long before it
 # reads prompts again, so the closing prompt still on screen is not registered a second time.
 TUI_PROMPT_REDETECT_QUIET_SEC = 2.5
+# The approval subject normaliser reads the session's cwd, which may be an SMB share that never
+# answers. It runs off-loop, but a hung read still holds the caller's write lock, so it is capped.
+REVIEW_SUBJECT_TIMEOUT = 2.0
 _OPTION_LINE_RE = re.compile(r"^\s*[>❯›▶]?\s*(\d+)\.\s+(.*\S)\s*$")
 
 
@@ -4242,6 +4250,7 @@ class AgentSession:
         self.files_changed: List[str] = []
         self.pending_question_id: Optional[str] = None
         self.pending_interaction: Optional[Dict[str, Any]] = None
+        self._console_approval_subject = (None, None)
         self._responded_request_ids: Dict[str, Dict[str, Any]] = {}
         self.engine: str = "generic"
         self.transcript_path: Optional[Path] = None
@@ -4285,6 +4294,7 @@ class AgentSession:
         # begin_new_turn clears it). `last_turn_error` is {kind, retryable, message}.
         self.last_turn_outcome: Optional[str] = None
         self.last_turn_error: Optional[Dict[str, Any]] = None
+        self.last_turn_error_at: Optional[float] = None
         # This turn's live messages the worker never read (the wait_inbox undelivered_entry shape),
         # listed in the turn's done result; begin_new_turn clears it. Kept in memory only: the
         # undelivered wake itself is durable in the wait inbox.
@@ -5187,6 +5197,21 @@ QUEUE_CANCEL_REASONS = {
 }
 
 
+def console_spawned_by(caller: Any) -> Optional[Dict[str, Any]]:
+    """The recorded parent or process fields that are safe to show in the console."""
+    if not isinstance(caller, dict):
+        return None
+    parent = caller.get("hub_session_id")
+    if isinstance(parent, str) and parent:
+        title = caller.get("hub_session_title")
+        return {"session_id": parent, "title": title if isinstance(title, str) else None}
+    process = caller.get("process")
+    process = ntpath.basename(process.strip()) if isinstance(process, str) else ""
+    pid = caller.get("pid")
+    pid = pid if type(pid) is int else None
+    return {"process": process or None, "pid": pid} if process or pid is not None else None
+
+
 @dataclass
 class QueuedLaunch:
     """A spawn held back by an engine/model-group limit: never a member of `sessions`.
@@ -5313,7 +5338,7 @@ class QueuedLaunch:
             "group": self.group,
             "turn_open": False,
             "queue": view,
-            "spawned_by": self.spawned_by,
+            "spawned_by": console_spawned_by(self.profile_snapshot.get("spawned_by")),
             "text": "",
         }
 
@@ -9474,26 +9499,65 @@ class HubSessionManager:
         console never shows it vanishing between "queued" and "starting". P2: the counts each
         ticket needs come from one snapshot, not one scan of every session per ticket.
         """
-        views = [sess.to_dict() for sess in list(self.sessions.values())]
+        views = [self.console_session_view(sess) for sess in list(self.sessions.values())]
         if not self.queued_launches and not self._launching_queued:
             return views
         counts = self._concurrency_counts()
-        views.extend(self._launching_view(entry, counts) for entry in list(self._launching_queued.values()))
-        views.extend(entry.to_dict(self, counts) for entry in list(self.queued_launches.values()))
+        views.extend(self._console_ticket_view(entry, counts, launching=True) for entry in self._launching_queued.values())
+        views.extend(self._console_ticket_view(entry, counts) for entry in self.queued_launches.values())
         return views
 
     def get_session_view(self, session_id: str) -> Optional[Dict[str, Any]]:
         sid = str(session_id or "")
         sess = self.sessions.get(sid)
         if sess is not None:
-            return sess.to_dict()
+            return self.console_session_view(sess)
         entry = self._launching_queued.get(sid)
         if entry is not None:
-            return self._launching_view(entry)
+            return self._console_ticket_view(entry, launching=True)
         entry = self.queued_launches.get(sid)
         if entry is not None:
-            return entry.to_dict(self)
+            return self._console_ticket_view(entry)
         return None
+
+    @staticmethod
+    def _console_pending_view(session) -> Optional[Dict[str, Any]]:
+        pending = getattr(session, "pending_interaction", None)
+        if not pending:
+            return None
+        cached, subject = getattr(session, "_console_approval_subject", (None, None))
+        return console_pending_interaction(
+            pending, session_id=session.session_id, engine=getattr(session, "engine", None),
+            live=True, subject=subject if cached is pending else None,
+        )
+
+    def console_session_view(self, session: AgentSession) -> Dict[str, Any]:
+        view = session.to_dict()
+        undelivered = self._undelivered_view(session, reconcile=False)
+        oldest = None
+        for item in undelivered:
+            try:
+                stamp = float(item.get("at"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(stamp) and (oldest is None or stamp < oldest):
+                oldest = stamp
+        view.update(
+            spawned_by=console_spawned_by((getattr(session, "profile_snapshot", None) or {}).get("spawned_by")),
+            pending_interaction=self._console_pending_view(session),
+            last_turn_error_at=getattr(session, "last_turn_error_at", None),
+            undelivered_count=len(undelivered), undelivered_since=oldest, queue=None, launch_pending=False,
+            approval_principle_group=self._session_group_name(session),
+        )
+        return view
+
+    def _console_ticket_view(self, entry: QueuedLaunch, counts=None, *, launching=False) -> Dict[str, Any]:
+        view = self._launching_view(entry, counts) if launching else entry.to_dict(self, counts)
+        view.update(
+            last_turn_error_at=None, undelivered_count=0,
+            undelivered_since=None, launch_pending=launching, approval_principle_group=self._session_group_name(entry),
+        )
+        return view
 
     def _queued_row(self, entry: QueuedLaunch) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         record = entry.to_dict(self)
@@ -11501,7 +11565,46 @@ class HubSessionManager:
             await self.db.update_archive_fields(sid, **fields)
         return live_at_stop
 
-    async def close_session(self, session_id: str, source: str = "console") -> Dict[str, Any]:
+    def _archive_blocked(self, session_id: str) -> bool:
+        """F1: True while the id still owns work an archive-only close must not take down.
+
+        A queued or starting ticket has no process yet, but it is admitted work holding a slot; a
+        registered session is live while its process answers or while its status still says a turn
+        is open. Nothing here is async: the caller holds the session's lifecycle (resume) lock, so
+        this is the atomic check the terminate path queues behind.
+        """
+        if session_id in self.queued_launches or session_id in self._launching_queued:
+            return True
+        sess = self.sessions.get(session_id)
+        if sess is None:
+            return False
+        if str(sess.status or "") in ARCHIVE_BLOCKED_STATUSES:
+            return True
+        return bool(sess.is_process_alive())
+
+    def _archive_conflict(self, session_id: str) -> Dict[str, Any]:
+        """The structured refusal `server.py` answers with HTTP 409 `session_live`.
+
+        No side effect has run: the ticket, the process and the persisted row are all untouched.
+        """
+        sess = self.sessions.get(session_id)
+        if sess is not None:
+            status = str(sess.status or "") or None
+        elif session_id in self.queued_launches:
+            status = "queued"
+        else:
+            status = "starting"
+        return {
+            "found": True,
+            "error": "session_live",
+            "session_id": session_id,
+            "status": status,
+            "was_alive": bool(sess is not None and sess.is_process_alive()),
+            "archived": False,
+        }
+
+    async def close_session(self, session_id: str, source: str = "console", *,
+                            archive_only: bool = False) -> Dict[str, Any]:
         """Close a session, never hanging behind a Doubao recovery that holds the resume lock.
 
         P0-2: `_recover_doubao_once` holds `_resume_lock(session_id)` across its spawn, which may
@@ -11510,10 +11613,19 @@ class HubSessionManager:
         spawn blocks. The recovery is therefore cancelled and awaited OUTSIDE the lock: it unwinds
         at its next await, and its `async with` releases the lock. Only then is the lock taken (bounded,
         a backstop only) and `_close_session` run against whatever live object the id now lists.
+
+        F1: `archive_only=True` is the console archiving an ended row, not terminating anything. It
+        answers `{"found": True, "error": "session_live", ...}` instead of closing when the id is a
+        queued/starting ticket or still has a live process, and it is checked before the recovery
+        is cancelled so a refused archive leaves the session exactly as it was found. The same
+        refusal answers a lifecycle lock that could not be taken: an archive never runs its cleanup
+        while a resume owns the id, because the two would overlap on the same row.
         """
         if session_id in self.queued_launches:
             # Concurrency: a queued spawn has no process and no turn, so there is nothing to kill
             # and no resume lock to take. Cancel its ticket instead: one terminal row, one wake.
+            if archive_only:
+                return self._archive_conflict(session_id)
             await self.cancel_queued_launch(session_id, reason="cancelled", activity="排队启动已取消")
             return {
                 "ok": True,
@@ -11528,6 +11640,8 @@ class HubSessionManager:
             # still no process to kill here, so the launch is flagged instead; `_launch_queued`
             # closes the session it registered as soon as the spawn returns, and the slot goes
             # back with it.
+            if archive_only:
+                return self._archive_conflict(session_id)
             self._launching_queued[session_id].cancelled_while_launching = True
             return {
                 "ok": True,
@@ -11537,6 +11651,8 @@ class HubSessionManager:
                 "cancelled": True,
                 "session_id": session_id,
             }
+        if archive_only and self._archive_blocked(session_id):
+            return self._archive_conflict(session_id)
         await self._cancel_doubao_recovery(session_id)
         lock = self._resume_lock(session_id)
         acquired = False
@@ -11544,6 +11660,17 @@ class HubSessionManager:
             await asyncio.wait_for(lock.acquire(), CLOSE_RESUME_LOCK_WAIT_SEC)
             acquired = True
         except asyncio.TimeoutError:
+            if archive_only:
+                # P1: an archive must never run its cleanup behind a resume that still owns the id.
+                # The lifecycle lock is the only place that ownership is observable, so a lock that
+                # could not be taken in time is a refusal (the same 409 `session_live` the liveness
+                # pre-check answers), never a reason to fall through into archive cleanup: a slow
+                # resume would then overlap the archiving of the very row it is bringing back.
+                logger.warning(
+                    "[%s] archive refused: the resume lock was still held %.1f s after cancelling "
+                    "the recovery", session_id, CLOSE_RESUME_LOCK_WAIT_SEC,
+                )
+                return self._archive_conflict(session_id)
             logger.warning(
                 "[%s] close: the resume lock was still held %.1f s after cancelling the recovery; "
                 "closing anyway", session_id, CLOSE_RESUME_LOCK_WAIT_SEC,
@@ -11552,7 +11679,7 @@ class HubSessionManager:
             # A death that landed while the close was cancelling may have scheduled the recovery
             # again; it is stopped here too, before the object is closed.
             await self._cancel_doubao_recovery(session_id)
-            return await self._close_session(session_id, source)
+            return await self._close_session(session_id, source, archive_only=archive_only)
         finally:
             if acquired:
                 lock.release()
@@ -11658,7 +11785,8 @@ class HubSessionManager:
             "data": {"state": state, "evidence": result.get("evidence")},
         })
 
-    async def _close_session(self, session_id: str, source: str) -> Dict[str, Any]:
+    async def _close_session(self, session_id: str, source: str, *,
+                             archive_only: bool = False) -> Dict[str, Any]:
         """B9: removes a session from the live list without rewriting the status an ended process already earned.
 
         A session whose process was alive is terminated and emits a `terminated` worker event; one
@@ -11667,9 +11795,15 @@ class HubSessionManager:
         K5: `source` says who did it -- "console" (the 总控台 pane) or "mcp" (the parent agent through
         terminate_subagent), because the event text used to claim the user did it even when the parent
         had. "auto_cleanup" identifies the Hub's completed-session timeout.
+        F1: `archive_only=True` repeats the liveness check here, under the caller's resume lock, so a
+        resume that landed since the first check is still caught: it answers `session_live` before a
+        single field is retired, a turn is cancelled or a row is archived.
         Returns {"found": bool, "was_alive": bool, "status": str}, plus an additive "doubao_cancel"
-        diagnostic for a Doubao session (the pre-kill cloud cancel's outcome).
+        diagnostic for a Doubao session (the pre-kill cloud cancel's outcome), or the structured
+        `{"error": "session_live"}` refusal for an archive-only close of live work.
         """
+        if archive_only and self._archive_blocked(session_id):
+            return self._archive_conflict(session_id)
         # Doubao auto-recovery runs in its own task; a close must end it first, or the recovery would
         # spawn a CLI for a session the user is closing. Not a terminate message: the close writes
         # its own one lifecycle event below.
@@ -12472,9 +12606,12 @@ class HubSessionManager:
         sess = self.sessions.get(session_id)
         if sess is None:
             return None
+        return self._transcript_version(sess, limit, self._console_pending_view(sess))
+
+    def _transcript_version(self, sess: AgentSession, limit: int, pending: Optional[Dict[str, Any]]) -> str:
+        session_id = sess.session_id
         box = self.parent_messages.get(session_id) or []
         last = box[-1] if box and isinstance(box[-1], dict) else {}
-        pending = sess.pending_interaction if isinstance(sess.pending_interaction, dict) else {}
         parts = (
             self._transcript_boot, limit,
             self._transcript_event_seq.get(session_id, 0),
@@ -12482,8 +12619,7 @@ class HubSessionManager:
             len(box), str(last.get("id") or ""),
             str(sess.status or ""), bool(sess.final_response_from_previous_turn),
             str(sess.final_response or ""), str(sess.last_task or ""),
-            str(pending.get("request_id") or ""), str(pending.get("prompt") or ""),
-            pending.get("waiting_on"), (pending.get("review") or {}).get("review_id"),
+            pending,
             context_window_signature(sess.context_window_snapshot()),
         )
         return hashlib.sha1(repr(parts).encode("utf-8", "replace")).hexdigest()[:16]
@@ -12712,6 +12848,10 @@ class HubSessionManager:
                         }
                         if outcome == "error" else None
                     )
+                    if outcome == "aborted":
+                        sess.last_turn_error_at = None
+                    elif sess.last_turn_error_at is None:
+                        sess.last_turn_error_at = time.time()
 
         record = {
             "session_id": session_id,
@@ -13438,6 +13578,9 @@ class HubSessionManager:
             # D7: remembered until a machine record adopts it (also after it has been answered).
             session._unadopted_screen_interaction = interaction
         await self.review_host.abandon_input(session)
+        if kind == "approval_request":
+            subject = await self._review_subject_view(session, interaction)
+            session._console_approval_subject = (interaction, subject)
         self.approval_reviews.cancel(session.session_id)
         session.pending_interaction = interaction
         session.pending_question_id = req_id
@@ -13514,6 +13657,10 @@ class HubSessionManager:
         req_id = interaction["request_id"]
         kind, title = interaction["kind"], interaction["title"]
         prompt, source, options = interaction["prompt"], interaction["source"], interaction["options"]
+        if kind == "approval_request" and session._console_approval_subject[0] is not interaction:
+            subject = await self._review_subject_view(session, interaction)
+            if session.pending_interaction is interaction:
+                session._console_approval_subject = (interaction, subject)
         opts_lines = "\n".join(f"  [{i + 1}] {opt}" for i, opt in enumerate(options)) if options else "  (free-text reply)"
         ev_type = "approval_request" if kind == "approval_request" else "question"
         cap_note = ""
@@ -13588,7 +13735,7 @@ class HubSessionManager:
         )
 
     @staticmethod
-    def _session_group_name(session: Optional[AgentSession]) -> Optional[str]:
+    def _session_group_name(session: Optional[AgentSession | QueuedLaunch]) -> Optional[str]:
         """The group a launch shares a standing principle with (a project's sibling sessions)."""
         snapshot = getattr(session, "profile_snapshot", None)
         if not isinstance(snapshot, dict):
@@ -13637,21 +13784,33 @@ class HubSessionManager:
         return {"count": max(int(total or 0), len(items)), "items": items[:5]}
 
     async def _review_subject_view(self, session: AgentSession, interaction: Dict[str, Any]):
-        """(kind, family, summary) of the subject an escalation is about, or None.
+        """Display fields of the subject an approval is about, or None.
 
         The reviewer's row names the stage and the reason; the subject summary is what a parent's
         principle would have to vouch for, so the parent can read it in one sentence. A subject
         that cannot be normalised yields None and the reviewer's detail stands in for it.
+
+        The normaliser reads the session's cwd, which can sit on an SMB share: it runs on a worker
+        and is capped so an unresponsive share cannot hold `@logical_write` / `db.unit` open.
         """
         try:
             from approval_subject import subject_from_interaction
-            subject = await asyncio.to_thread(
-                subject_from_interaction, interaction.get("engine"), interaction,
-                str(getattr(session, "cwd", "") or ""), (),
-                (),
-                None,
-                (str(self.data_dir),),
+            subject = await asyncio.wait_for(
+                asyncio.to_thread(
+                    subject_from_interaction, interaction.get("engine"), interaction,
+                    str(getattr(session, "cwd", "") or ""), (),
+                    (),
+                    None,
+                    (str(self.data_dir),),
+                ),
+                REVIEW_SUBJECT_TIMEOUT,
             )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[%s] subject normalisation timed out after %.1fs; the reviewer's detail stands in",
+                session.session_id, REVIEW_SUBJECT_TIMEOUT,
+            )
+            return None
         except Exception:
             return None
         return {"kind": subject.kind, "family": subject.family, "summary": subject.summary}
@@ -13672,7 +13831,9 @@ class HubSessionManager:
         if not view:
             return ""
         meta = interaction.setdefault("metadata", {})
-        subject = await self._review_subject_view(session, interaction)
+        cached, subject = session._console_approval_subject
+        if cached is not interaction:
+            subject = await self._review_subject_view(session, interaction)
         if subject:
             meta["review_subject"] = subject
             view["subject_summary"] = view.get("subject_summary") or subject.get("summary")
@@ -13763,6 +13924,15 @@ class HubSessionManager:
                 entry["interaction"] = cand
                 self.pending_questions[request_id] = entry
             session._unadopted_screen_interaction = None
+            if kind == "approval_request":
+                subject = await self._review_subject_view(session, cand)
+                if session.pending_interaction is not cand:
+                    # The remap above already rewrote request_id / pending_question_id /
+                    # pending_questions; answering it landed while the subject was normalising, so
+                    # write the row now instead of returning with the remap only in memory.
+                    await self.persist_session(session)
+                    return cand
+                session._console_approval_subject = (cand, subject)
             if cand.get("waiting_on") == "reviewer":
                 self.approval_reviews.cancel(session.session_id)
                 if not self.approval_reviews.start(session, cand, self._interaction_ids(cand)):
@@ -13810,6 +13980,7 @@ class HubSessionManager:
             resolved.pop(next(iter(resolved)))
         session._resolved_interactions = resolved
         session.pending_interaction = None
+        session._console_approval_subject = (None, None)
         if session.pending_question_id in ids:
             session.pending_question_id = None
         for qid in ids:
@@ -15461,6 +15632,7 @@ class HubSessionManager:
         session.completion_reported = False
         session.last_turn_outcome = None
         session.last_turn_error = None
+        session.last_turn_error_at = None
         session.undelivered_messages = []
         session._agy_late_submit_proofs.clear()
         session._pending_engine_error = None
@@ -15507,6 +15679,7 @@ class HubSessionManager:
         session.completion_reported = False
         session.last_turn_outcome = ""
         session.last_turn_error = None
+        session.last_turn_error_at = None
         session.undelivered_messages = []
         session._agy_late_submit_proofs.clear()
         session._pending_engine_error = None
@@ -15789,6 +15962,7 @@ class HubSessionManager:
         sess.completion_reported = bool(turn_before["completion_reported"])
         sess.last_turn_outcome = turn_before.get("last_turn_outcome")
         sess.last_turn_error = turn_before.get("last_turn_error")
+        sess.last_turn_error_at = turn_before.get("last_turn_error_at")
         sess._turn_completion_emitted = bool(turn_before["turn_completion_emitted"])
         sess.final_response_from_previous_turn = bool(turn_before["from_previous_turn"])
         # Concurrency: the turn this message opened never started, so the slot goes back to the
@@ -15859,6 +16033,7 @@ class HubSessionManager:
                 "completion_reported": sess.completion_reported,
                 "last_turn_outcome": sess.last_turn_outcome,
                 "last_turn_error": sess.last_turn_error,
+                "last_turn_error_at": sess.last_turn_error_at,
                 "turn_completion_emitted": getattr(sess, "_turn_completion_emitted", False),
                 "from_previous_turn": sess.final_response_from_previous_turn,
                 "turn_open": bool(getattr(sess, "turn_open", False)),
@@ -16119,9 +16294,12 @@ class HubSessionManager:
             limit = FEED_DEFAULT_LIMIT
         # Taken before anything is read: a change that lands during the build gets a new version.
         sess = self.sessions.get(session_id)
+        pending = None
+        version = None
         if sess is not None:
             self._ensure_session_context_tracker(sess)
-        version = self.transcript_version(session_id, limit)
+            pending = self._console_pending_view(sess)
+            version = self._transcript_version(sess, limit, pending)
         if since and version and since == version:
             return {"session_id": session_id, "unchanged": True, "version": version}
         if sess is not None:
@@ -16130,6 +16308,8 @@ class HubSessionManager:
             meta = await self.db.get_session_record(session_id)
             if not meta:
                 raise ValueError(f"找不到会话 {session_id}")
+            pending = console_pending_interaction(meta.get("pending_interaction"), session_id=session_id,
+                                                  engine=meta.get("engine"))
             if meta.get("context_window") is None:
                 eng = str(meta.get("engine") or "").strip().lower()
                 if eng in SUPPORTED_CONTEXT_ENGINES:
@@ -16169,7 +16349,7 @@ class HubSessionManager:
             events=events,
             messages=messages,
             parent_messages=parent_messages,
-            pending_interaction=sess.pending_interaction if sess else meta.get("pending_interaction"),
+            pending_interaction=pending,
             limit=limit,
             window_saturated=len(persisted_events) >= window,
         )
@@ -18086,6 +18266,8 @@ class HubSessionManager:
         # already emitted by another observer returns before the event data is applied).
         session.last_turn_outcome = "error"
         session.last_turn_error = {"kind": kind, "retryable": retryable, "message": message}
+        if session.last_turn_error_at is None:
+            session.last_turn_error_at = time.time()
         session.set_final_response(summary, "engine_error")
         await self.record_worker_event(
             session.session_id,

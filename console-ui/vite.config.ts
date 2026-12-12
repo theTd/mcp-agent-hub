@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import preact from '@preact/preset-vite';
 import { defineConfig, type Plugin, type ViteDevServer } from 'vite';
+import { terminalPalette } from './scripts/terminal-palette';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -117,7 +118,7 @@ const hubProxy = {
 };
 
 export default defineConfig({
-  plugins: [preact(), wave0DevPlugin(hubPort)],
+  plugins: [preact(), terminalPalette(), wave0DevPlugin(hubPort)],
   server: { proxy: hubProxy },
   publicDir: false,
   build: {

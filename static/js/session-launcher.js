@@ -1,10 +1,10 @@
-// Sidebar launcher (启动 Sub-Agent): pick a Profile, model and thinking level, preview the exact
+// Launch modal (启动 Sub-Agent): pick a Profile, model and thinking level, preview the exact
 // command the hub will run, then start the session in the console (spec F1).
 import { hubApi, errorText, capacityFactsText } from './hub-api.js';
 import {
-  state, prefs, savePrefs, on, emit, engineModels, engineDefaultModel, setActiveSession, upsertSession,
+  state, prefs, savePrefs, on, engineModels, engineDefaultModel,
 } from './console-state.js';
-import { $, $$, escapeHtml, icon, announce, banner, fieldError, setBusy } from './ui-kit.js';
+import { $, $$, escapeHtml, icon, announce, fieldError, setBusy } from './ui-kit.js';
 
 const MAX_RECENT_CWDS = 8;
 const PREVIEW_DEBOUNCE_MS = 250;
@@ -15,6 +15,7 @@ const PREVIEW_DEBOUNCE_MS = 250;
 let preview = { status: 'idle', data: null, notice: '' };
 let previewSeq = 0;
 let previewTimer = 0;
+let previewRequest = null;
 let currentLevel = '';
 let reviewerInfo = null;
 // True once the person ticked or unticked the box themselves: their choice outranks the global
@@ -23,12 +24,6 @@ let reviewerOptInTouched = false;
 const REVIEWER_ENGINES = new Set(['omp', 'agy', 'doubao', 'claude', 'codex', 'kimi']);
 
 export function initSessionLauncher() {
-  applyCollapsed(prefs.launcherCollapsed !== false);
-  $('#launcherToggle').addEventListener('click', () => {
-    const collapsed = !$('#launcherSection').classList.contains('collapsed');
-    applyCollapsed(collapsed);
-    savePrefs({ launcherCollapsed: collapsed });
-  });
   $('#profileSelect').addEventListener('change', () => {
     savePrefs({ lastProfileId: $('#profileSelect').value });
     renderProfileDetails({ reset: true });
@@ -64,14 +59,6 @@ export function initSessionLauncher() {
   $('#disabledMcpInput').addEventListener('input', schedulePreview);
   $('#strictMcpInput').addEventListener('change', schedulePreview);
   if ($('#envInput')) $('#envInput').addEventListener('input', schedulePreview);
-  $('#launchBtn').addEventListener('click', launchSession);
-  // Ctrl+Enter starts from any field inside the launcher section.
-  $('#launcherSection').addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
-      ev.preventDefault();
-      launchSession();
-    }
-  });
   $('#whenToUseHint').addEventListener('click', (ev) => ev.currentTarget.classList.toggle('expanded'));
 
   on('profiles:changed', () => {
@@ -96,14 +83,15 @@ export function initSessionLauncher() {
   syncLaunchButton();
 }
 
-/** Opens the launcher for this visit only; the saved collapsed/expanded choice is left alone. */
-export function expandLauncher() {
-  applyCollapsed(false);
+export function openLauncher() {
+  schedulePreview();
 }
 
-function applyCollapsed(collapsed) {
-  $('#launcherSection').classList.toggle('collapsed', collapsed);
-  $('#launcherToggle').setAttribute('aria-expanded', String(!collapsed));
+export function closeLauncher() {
+  clearTimeout(previewTimer);
+  previewRequest?.abort();
+  previewRequest = null;
+  previewSeq++;
 }
 
 // ------------------------------------------------------------------ profiles
@@ -170,7 +158,7 @@ function renderProfileDetails({ reset }) {
   hint.classList.remove('expanded');
   hint.innerHTML = text
     ? `<div class="hint-text"><span class="hint-label">何时调用</span>${escapeHtml(text)}</div>`
-    : '<div class="hint-text hint-empty">尚未填写调用说明，可在「Profile 与模型」中补充。</div>';
+    : '<div class="hint-text hint-empty">尚未填写调用说明，可在设置中补充。</div>';
   schedulePreview();
 }
 
@@ -298,7 +286,8 @@ function defaultThinkingLevel() {
 
 // ----------------------------------------------------------------- preview
 function schedulePreview() {
-  clearTimeout(previewTimer);
+  closeLauncher();
+  if ($('#launchModal').hidden) return;
   previewTimer = setTimeout(runPreview, PREVIEW_DEBOUNCE_MS);
 }
 
@@ -331,7 +320,8 @@ async function runPreview() {
       syncLaunchButton();
       return;
     }
-    const data = await hubApi.launchPreview(body);
+    previewRequest = new AbortController();
+    const data = await hubApi.launchPreview(body, previewRequest.signal);
     if (seq !== previewSeq) return;
     if (data && data.ok === false) preview = { status: 'error', data, notice: '' };
     // A fresh answer supersedes whatever refusal the last attempt produced.
@@ -341,6 +331,8 @@ async function runPreview() {
     // The hub may not have /api/launch-preview yet; hide the line but keep launching.
     if (seq !== previewSeq) return;
     preview = { status: 'failed', data: null, notice: '' };
+  } finally {
+    if (seq === previewSeq) previewRequest = null;
   }
   updateDefaultPillLabel();
   renderPreview();
@@ -435,7 +427,7 @@ function syncCapacityNote() {
 
 function syncLaunchButton() {
   const btn = $('#launchBtn');
-  if (!btn) return;
+  if (!btn || btn.getAttribute('aria-busy') === 'true') return;
   const hasProfile = !!$('#profileSelect').value;
   const connected = state.hubConnected !== false;
   const blocked = preview.status === 'error';
@@ -606,13 +598,13 @@ function sessionReviewerOptIn() {
   };
 }
 
-async function launchSession() {
+export async function launchSession() {
   const btn = $('#launchBtn');
   if (btn.disabled) return;
   const profileId = $('#profileSelect').value;
   if (!profileId) {
     const select = $('#profileSelect');
-    fieldError(select, '请先在「Profile 与模型」中启用至少一个 Profile');
+    fieldError(select, '请先在设置中启用至少一个 Profile');
     select.focus();
     return;
   }
@@ -622,6 +614,7 @@ async function launchSession() {
   const cwd = $('#cwdInput').value.trim();
   const env = ($('#envInput')?.value || '').trim();
   const reviewerOpt = sessionReviewerOptIn();
+  closeLauncher();
   setBusy(btn, true);
   try {
     const data = await hubApi.createSession({
@@ -647,34 +640,19 @@ async function launchSession() {
     renderReviewerField();
     $('#extraArgsInput').value = '';
     resetMcpConfig();
-    schedulePreview();
     if (cwd) rememberCwd(cwd);
-    upsertSession(session);
-    setActiveSession(session.session_id);
-    emit('sessions:refresh-request');
     const model = session.effective_model || preview.data?.model || '';
     const level = session.effective_thinking_level || preview.data?.thinking_level || '';
     const parts = [p.name || profileId, model, level].filter(Boolean);
-    // The new row in the sidebar and the collapsing form are the confirmation; no floating message.
     announce(`已启动 ${parts.join(' · ')}`);
-    // Collapse for this visit only: the saved collapsed/expanded preference is untouched (decision 10).
-    applyCollapsed(true);
+    return session;
   } catch (err) {
     // A 409 is the capacity refusal: keep the prepared command visible and say exactly which limit
     // was full, instead of a message that disappears.
-    if (err?.status === 409) {
-      const text = errorText(err);
-      preview = { ...preview, notice: text };
-      renderPreview();
-      announce(`启动被拒绝：${text}`);
-      return;
-    }
-    banner({
-      id: 'session-launch',
-      tone: 'danger',
-      message: `启动失败：${errorText(err)}`,
-      action: { label: '重试', run: () => { void launchSession(); } },
-    });
+    const text = errorText(err);
+    preview = { ...preview, notice: text };
+    renderPreview();
+    announce(`启动失败：${text}`);
   } finally {
     setBusy(btn, false);
     syncLaunchButton();

@@ -16,6 +16,7 @@ the records and calls `build_transcript_feed`.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -34,6 +35,9 @@ STEP_MARKER_TOOL = "llm_inference"  # pre-data_json events marked Hub step count
 LIVE_STATUSES = ("starting", "running", "waiting_parent")
 ASSISTANT_EVENT_TYPES = ("progress", "message", "message_to_parent")
 INTERACTION_EVENT_TYPES = ("question", "approval_request")
+# An answer in flight blocks another responder and stops the parent from being asked again.
+APPROVAL_ANSWERED_STATES = ("sending", "sent", "unconfirmed", "confirmed")
+OPTION_ACTIONS = ("approve_once", "approve_session", "deny", "deny_feedback", "other")
 NOTICE_EVENTS = {
     "exited": ("info", "进程已结束"),
     "session_exited": ("info", "会话已结束"),
@@ -80,7 +84,7 @@ PARENT_NOTICE = re.compile(
     r"- Details: (?P<details>.*?)(?:\n- Options:\n(?P<options>.*?))?(?:\nUse respond_to_\w+\(.*)?\Z",
     re.DOTALL,
 )
-NOTICE_OPTION = re.compile(r"^\s*\[\d+\]\s+(.+)$", re.MULTILINE)
+NOTICE_OPTION = re.compile(r"^[ \t]*\[\d+\][ \t]*(.*)$", re.MULTILINE)
 # A Hub-written intermediate message starts with a bracketed tag ("[Parent replied] ...");
 # a Markdown link at the start of an agent message is not one.
 NOTICE_TAG = re.compile(r"\[[^\]\n]{1,58}\](?!\()")
@@ -111,9 +115,9 @@ def _text(value: Any, limit: int = TEXT_LIMIT) -> str:
 def _ts(value: Any) -> Optional[float]:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return number if number > 0 else None
+    return number if number > 0 and math.isfinite(number) else None
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:
@@ -380,13 +384,16 @@ def parse_parent_notice(text: str) -> Optional[Dict[str, Any]]:
 def interaction_view(interaction: Dict[str, Any]) -> Dict[str, Any]:
     """The display fields of an interaction; engine metadata (tokens, ids) stays server-side."""
     metadata = _as_dict(interaction.get("metadata"))
-    options = [str(option) for option in (interaction.get("options") or []) if str(option).strip()]
+    raw_options = interaction.get("options")
+    has_options = isinstance(raw_options, (list, tuple))
+    options = [option if isinstance(option, str) else "" for option in raw_options] if has_options else []
     prompt = _text(metadata.get("display_prompt") or interaction.get("prompt")
                    or interaction.get("question") or interaction.get("text"))
     notice = parse_parent_notice(prompt)
     if notice:
         prompt = notice["prompt"]
-        options = options or notice["options"]
+        if not has_options:
+            options = notice["options"]
     return {
         "request_id": str(interaction.get("request_id") or interaction.get("id") or ""),
         "kind": "approval_request" if interaction.get("kind") == "approval_request" else "question",
@@ -396,6 +403,93 @@ def interaction_view(interaction: Dict[str, Any]) -> Dict[str, Any]:
         "options": options,
         **({"waiting_on": interaction["waiting_on"]} if interaction.get("waiting_on") else {}),
         **({"review": interaction["review"]} if interaction.get("review") else {}),
+    }
+
+
+def _optional_text(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    return _text(value) or None
+
+
+def console_pending_interaction(
+    interaction: Any, *, session_id: str, engine: Optional[str] = None, live: bool = False,
+    subject: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Project pending and historical cards without engine protocol metadata."""
+    if not isinstance(interaction, dict) or not interaction:
+        return None
+    display = interaction_view(interaction)
+    metadata = _as_dict(interaction.get("metadata"))
+    stored = _as_dict(metadata.get("review_view"))
+    review = _as_dict(interaction.get("review"))
+    subject = _as_dict(metadata.get("review_subject")) or subject or {}
+    options = display["options"]
+    actions = metadata.get("option_actions", interaction.get("option_actions"))
+    action_view = None
+    if isinstance(actions, (list, tuple)) and len(actions) == len(options):
+        action_view = [action if action in OPTION_ACTIONS else "other" for action in actions]
+
+    response_state = metadata.get("response_state", interaction.get("response_state"))
+    waiting_on = "confirmation" if response_state == "unconfirmed" else interaction.get("waiting_on")
+    waiting_on = waiting_on if waiting_on in ("parent", "reviewer", "confirmation") else None
+    principles = _as_dict(metadata.get("active_principles")) or _as_dict(stored.get("active_principles"))
+    principles = principles or _as_dict(interaction.get("active_principles"))
+    raw_items = principles.get("items")
+    items = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
+    count = principles.get("count")
+
+    def field(key, verdict_key=None, fallback=None):
+        return (_optional_text(stored.get(key)) or _optional_text(review.get(verdict_key or key))
+                or _optional_text(interaction.get(key)) or _optional_text(fallback))
+
+    escalated = stored.get("escalated_by_reviewer", interaction.get("escalated_by_reviewer", bool(stored)))
+    if isinstance(review.get("escalated_by_reviewer"), bool):
+        escalated = review["escalated_by_reviewer"]
+    elif review.get("decision"):
+        escalated = review["decision"] == "escalate"
+    required = review.get("principle_required")
+    if required is None:
+        required = stored.get("principle_required", interaction.get("principle_required"))
+
+    return {
+        "request_id": display["request_id"],
+        "session_id": _optional_text(interaction.get("session_id")) or session_id,
+        "engine": _optional_text(interaction.get("engine")) or _optional_text(engine),
+        "kind": display["kind"],
+        "title": display["title"],
+        "summary": display["summary"],
+        "prompt": display["prompt"],
+        "source": _optional_text(interaction.get("source")),
+        "created_at": _ts(interaction.get("created_at")),
+        "waiting_on": waiting_on,
+        "can_respond": (live and bool(interaction.get("request_id")) and waiting_on != "confirmation"
+                        and not interaction.get("already_resolved")
+                        and response_state not in APPROVAL_ANSWERED_STATES),
+        "options": options,
+        "option_actions": action_view,
+        "escalated_by_reviewer": bool(escalated),
+        "escalation_reason": field("escalation_reason", "reason_code"),
+        "gate_stage": field("gate_stage", "stage"),
+        "gate_detail": field("gate_detail", "detail"),
+        "subject_kind": field("subject_kind", fallback=subject.get("kind")),
+        "subject_family": field("subject_family", fallback=subject.get("family")),
+        "subject_summary": field("subject_summary", fallback=subject.get("summary") or review.get("detail")),
+        "principle_required": bool(required),
+        "active_principles": {
+            "count": max(len(items), count) if type(count) is int else len(items),
+            "items": [
+                {key: (_optional_text(item.get(key)) or "")[:160]
+                 for key in ("principle_id", "decision", "subject_kind", "subject_family", "text")}
+                for item in items[:5]
+            ],
+        },
+        "review": {
+            "summary": _optional_text(review.get("summary")) or "",
+            "suggestion": "deny" if review.get("suggestion") == "deny" else None,
+            "decision": _optional_text(review.get("decision")),
+            "reason_code": _optional_text(review.get("reason_code")),
+        } if review else None,
     }
 
 
@@ -604,7 +698,9 @@ def build_transcript_feed(
                 interaction = {"request_id": ev.get("request_id") or f"event-{seq}", "kind": ev_type,
                                "title": "需要审批" if ev_type == "approval_request" else "需要回答",
                                "prompt": content}
-            view = interaction_view(interaction)
+            view = console_pending_interaction(interaction, session_id=session_id, engine=meta.get("engine"))
+            if view is None:
+                continue
             key = view["request_id"] or f"event-{seq}"
             if key in interactions:
                 continue
@@ -615,8 +711,8 @@ def build_transcript_feed(
         elif ev_type == "approval_auto_resolved":
             request_id = str(ev.get("request_id") or "")
             # An automatic approval never raises an approval_request event of its own.
-            if isinstance(data.get("interaction"), dict):
-                view = interaction_view(data["interaction"])
+            view = console_pending_interaction(data.get("interaction"), session_id=session_id, engine=meta.get("engine"))
+            if view is not None:
                 key = view["request_id"] or request_id or f"event-{seq}"
                 if key not in interactions:
                     entry = {"id": f"ask:{key}", "kind": "interaction", "timestamp": stamp,
@@ -672,18 +768,18 @@ def build_transcript_feed(
             if item["kind"] == "final" and item.get("text") == final_text:
                 item["previous_turn"] = True
 
-    pending = pending_interaction if isinstance(pending_interaction, dict) else None
+    pending = pending_interaction
     if pending:
-        view = interaction_view(pending)
-        key = view["request_id"]
+        key = pending["request_id"]
         entry = interactions.get(key)
         if entry is None:
             entry = {"id": f"ask:{key or 'pending'}", "kind": "interaction",
-                     "timestamp": _ts(pending.get("created_at")), "interaction": view,
+                     "timestamp": _ts(pending.get("created_at")),
                      "pending": True, "resolution": None}
             interactions[key] = entry
             entries.append(entry)
         entry["pending"] = True
+        entry["interaction"] = pending
     for key, entry in interactions.items():
         if not entry["pending"] and key in resolutions:
             entry["resolution"] = resolutions[key]
@@ -736,7 +832,7 @@ def build_transcript_feed(
         "status": meta.get("status"),
         "step_count": meta.get("step_count", 0),
         "current_activity": meta.get("current_activity", ""),
-        "pending_interaction": interaction_view(pending) if pending else None,
+        "pending_interaction": pending,
         "final_response": final_text,
         "updated_at": meta.get("updated_at"),
         "context_window": meta.get("context_window") if isinstance(meta.get("context_window"), dict) else None,

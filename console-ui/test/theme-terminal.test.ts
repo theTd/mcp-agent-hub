@@ -15,6 +15,7 @@ import {
   type ThemeStorage,
 } from '../src/theme';
 import { readTerminalTheme, XTERM_THEME_DARK, XTERM_THEME_LIGHT } from '../src/terminal-theme';
+import palette from 'virtual:hub-terminal-palette';
 
 function memoryStorage(seed: Record<string, string> = {}): ThemeStorage & { dump(): Record<string, string> } {
   const map = new Map(Object.entries(seed));
@@ -161,6 +162,14 @@ describe('theme resolution', () => {
 });
 
 describe('terminal theme', () => {
+  it('uses the generated token palette for opaque fallbacks across both themes', () => {
+    expect(XTERM_THEME_DARK.background).toBe(palette.dark['--term-bg']);
+    expect(XTERM_THEME_LIGHT.foreground).toBe(palette.light['--term-fg']);
+    for (const theme of [XTERM_THEME_DARK, XTERM_THEME_LIGHT]) {
+      expect(Object.values(theme)).toHaveLength(22);
+      for (const color of Object.values(theme)) expect(color).toMatch(/^#[\da-f]{6}$/i);
+    }
+  });
   it('keeps xterm opaque and gives the light canvas a 4.5 contrast floor', () => {
     document.documentElement.dataset.theme = 'light';
     const light = readTerminalTheme();

@@ -166,6 +166,7 @@ test('the built bundle imports with no DOM and exposes the console surface', () 
     'createUpdateController',
     'createHubTransport',
     'mountWave0',
+    'mountWave1',
     'banner',
     'snackbar',
     'morph',
@@ -185,15 +186,22 @@ test('static/dist holds exactly the two Wave 0 artifacts', () => {
 
 test('index.html declares every mount point and loads the bundle last', () => {
   const html = readFileSync(path.join(ROOT, 'static', 'index.html'), 'utf8');
-  for (const id of ['updateIsland', 'themeIsland', 'updateSettingsIsland', 'bannerSlot', 'snackbarSlot']) {
+  for (const id of [
+    'updateIsland', 'themeIsland', 'updateSettingsIsland', 'bannerSlot', 'snackbarSlot',
+    'attnPillMount', 'fleetRailMount', 'workspaceMount', 'launchModalMount', 'inspectorDrawerMount',
+  ]) {
     assert.ok(html.includes(`id="${id}"`), `index.html must declare #${id}`);
   }
   assert.ok(html.includes('href="/static/dist/wave0.css"'), 'the page must link the bundle stylesheet');
   const bootAt = html.indexOf('subAgentHub.console.theme.v1');
   const firstSheetAt = html.indexOf('<link rel="stylesheet"');
   assert.ok(bootAt > 0 && bootAt < firstSheetAt, 'the theme must resolve before the first stylesheet');
-  for (const stale of ['updateCluster', 'updateBanner', 'updateHint', 'toastHost']) {
+  for (const stale of ['updateCluster', 'updateBanner', 'updateHint', 'toastHost',
+    'launcherSection', 'eventsSection', 'archiveSearch', 'sessionBoard']) {
     assert.equal(html.includes(`id="${stale}"`), false, `#${stale} belongs to the retired markup`);
+  }
+  for (const module of ['session-board.js', 'event-feed.js']) {
+    assert.ok(!readdirSync(path.join(ROOT, 'static', 'js')).includes(module), `retired module ${module}`);
   }
 });
 

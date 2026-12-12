@@ -1,0 +1,83 @@
+.approval-deck {
+  --ad-tone: var(--warning);
+  --ad-tone-text: var(--warning-text);
+  --ad-tone-soft: var(--warning-soft);
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  max-height: 52%;
+  min-height: 35px;
+  border-top: 2px solid var(--ad-tone);
+  background: var(--bg-1);
+  color: var(--text-1);
+  box-shadow: var(--shadow-lift);
+}
+.approval-deck[data-escalated="true"] {
+  --ad-tone: var(--escalated);
+  --ad-tone-text: var(--escalated-text);
+  --ad-tone-soft: var(--escalated-soft);
+}
+.ad-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+  padding: 4px var(--sp-3);
+  background: var(--ad-tone-soft);
+  color: var(--ad-tone-text);
+}
+.ad-title, .ad-wait { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ad-wait { color: var(--text-2); font-size: var(--fs-dense); }
+.ad-collapse { margin-inline-start: auto; }
+.ad-content { display: grid; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); overflow: auto; }
+.ad-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px var(--sp-3); margin: 0; }
+.ad-grid dt, .ad-gate, .ad-caveat { color: var(--text-3); font-size: var(--fs-dense); }
+.ad-grid dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ad-chips { display: flex; align-items: baseline; gap: var(--sp-1); flex-wrap: wrap; }
+.ad-chips > span, .ad-verdict { border-radius: var(--r-1); padding: 0 5px; color: var(--text-2); background: var(--bg-3); font-size: var(--fs-dense); }
+.ad-chips > [data-tone="danger"], .ad-verdict[data-decision="forbid"] { color: var(--danger-text); background: var(--danger-soft); }
+.ad-chips > [data-tone="warning"] { color: var(--warning-text); background: var(--warning-soft); }
+.ad-verdict[data-decision="permit"] { color: var(--success-text); background: var(--success-soft); }
+.ad-cmd { margin: 0; padding: 5px var(--sp-2); background: var(--pre-bg); border-radius: var(--r-1); font: var(--fs-mono)/var(--lh-mono) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ad-raw summary, .ad-principles summary, .ad-templates summary { color: var(--text-2); cursor: pointer; }
+.ad-raw-body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
+.ad-principle { padding: var(--sp-2); background: var(--bg-2); border-radius: var(--r-2); }
+.ad-principle label { font-weight: var(--fw-strong); }
+.ad-hint { padding-inline-start: var(--sp-2); color: var(--ad-tone-text); font-size: var(--fs-dense); }
+.ad-principle-row { display: flex; align-items: center; gap: var(--sp-2); margin-top: 5px; flex-wrap: wrap; }
+.ad-principle-input { flex: 1 1 150px; }
+.ad-principle .seg-xs { flex: none; }
+.ad-principle .seg-xs button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.ad-principle button:disabled { opacity: 0.5; cursor: default; }
+.ad-templates { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-top: 5px; font-size: var(--fs-dense); }
+.ad-templates > button { display: block; min-width: 0; max-width: min(100%, 210px); overflow: hidden; text-overflow: ellipsis; background: var(--bg-1); }
+.ad-templates details { position: relative; }
+.ad-templates summary { padding: 2px 4px; }
+.ad-template-menu { display: grid; background: var(--bg-elevated); border: 1px solid var(--line-2); border-radius: var(--r-2); box-shadow: var(--shadow-lift); padding: var(--sp-1); }
+.ad-template-menu .btn { justify-content: start; white-space: normal; height: auto; min-height: var(--ctl-sm); text-align: start; }
+.ad-actions, .ad-stepper { display: flex; align-items: center; gap: var(--sp-1); flex-wrap: wrap; }
+.ad-actions .ad-option { white-space: normal; height: auto; min-height: var(--ctl-md); text-align: start; }
+/* §6: 拒绝 is an outlined danger control, never another grey button beside the primary approve. */
+.ad-actions .ad-deny { background: transparent; border-color: var(--danger-line); color: var(--danger-text); }
+.ad-actions .ad-deny:hover { background: var(--danger-soft); border-color: var(--danger); color: var(--danger-text); }
+.ad-feedback { display: flex; align-items: flex-end; gap: var(--sp-2); width: 100%; margin-top: var(--sp-1); }
+.ad-error { color: var(--danger-text); overflow-wrap: anywhere; }
+.ad-foot { display: grid; gap: var(--sp-1); }
+.ad-stepper { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.ad-principles, .ad-principle-entry { border-top: 1px solid var(--line-1); padding-block: 4px; }
+.ad-principle-entry { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: var(--sp-2); align-items: baseline; overflow-wrap: anywhere; }
+.ad-principle-entry small { color: var(--text-3); }
+.ad-settled {
+  padding: var(--sp-2) var(--sp-3);
+  border-top-color: var(--done);
+  background: var(--done-soft);
+  color: var(--done-text);
+  animation: ad-settle-in var(--dur-morph) var(--ease-out) 1;
+}
+.ad-recorded { font-size: var(--fs-dense); }
+@keyframes ad-settle-in {
+  from { opacity: 0.5; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ad-settled { animation: none; }
+}
