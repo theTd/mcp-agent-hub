@@ -36,6 +36,7 @@ import type {
   FleetDensity,
   GroupByMode,
   HubSession,
+  InspectorTab,
   SessionsSnapshotEnvelope,
   SlotView,
   ViewMode,
@@ -155,6 +156,15 @@ export interface HubSnapshot {
   batchBusy: boolean;
   batchFailures: readonly BatchFailure[];
   inspectorOpen: boolean;
+  /** Which reading the drawer shows; survives closing so it reopens where it was left. */
+  inspectorTab?: InspectorTab;
+  /**
+   * The pane `⋯` menu that is open, by pane and session. It lives here rather than in the pane's own
+   * `useState` because a menu action moves tabs, which re-renders the tree the menu is mounted in.
+   */
+  paneMenu?: { slot: 0 | 1; sessionId: string } | null;
+  /** The last 清空终端草稿 request; `seq` makes asking twice for one session two separate asks. */
+  draftClear?: { sessionId: string; seq: number } | null;
 }
 
 /** The actions every component is allowed to call; `createHubStore` returns this plus the store. */
@@ -169,6 +179,12 @@ export interface HubStoreActions {
   setSlotView(slot: 0 | 1, view: SlotView, options?: { moveTerminal?: boolean }): void;
   toggleSplit(): void;
   openInOtherSlot(sessionId: string, view?: SlotView): void;
+  /**
+   * Drag / menu placement, in one atomic layout commit: enable the split when a session is dropped
+   * into slot 1 from single mode, swap the two panes when the dragged tab is already on screen, or
+   * replace the target pane while the displaced tab stays open.
+   */
+  moveTabToSlot(sessionId: string, targetSlot: 0 | 1): void;
   setViewMode(mode: ViewMode): void;
   setFleetQuery(query: string): void;
   setGroupBy(mode: GroupByMode): void;
@@ -189,6 +205,15 @@ export interface HubStoreActions {
   batchTerminateSelected(sessionIds?: readonly string[]): Promise<void>;
   archiveSession(sessionId: string): Promise<boolean>;
   toggleInspector(): void;
+  /** Open the drawer, optionally on a tab and on a session that is not focused yet. */
+  openInspector(tab?: InspectorTab, sessionId?: string): void;
+  closeInspector(): void;
+  setInspectorTab(tab: InspectorTab): void;
+  /** Open the pane `⋯` menu, or close it when it is already open on the same pane and session. */
+  togglePaneMenu(slot: 0 | 1, sessionId: string): void;
+  closePaneMenu(): void;
+  /** Ask a pane's composer to clear the Codex TUI draft; the request is an event, not component state. */
+  requestDraftClear(sessionId: string): void;
 }
 
 export interface HubStore extends HubStoreActions {
@@ -521,6 +546,9 @@ export function createHubStore(options: HubStoreOptions): HubStore {
     batchBusy: false,
     batchFailures: [],
     inspectorOpen: false,
+    inspectorTab: 'overview',
+    paneMenu: null,
+    draftClear: null,
   });
 
   // The Wave 0 sidebar width is written into our own record once, right after the boot snapshot
@@ -944,7 +972,79 @@ export function createHubStore(options: HubStoreOptions): HubStore {
   }
 
   function setViewMode(mode: ViewMode): void {
-    commit({ viewMode: mode, inspectorOpen: mode === 'workspace' && snapshot.inspectorOpen });
+    commit({
+      viewMode: mode,
+      inspectorOpen: mode === 'workspace' && snapshot.inspectorOpen,
+      // A menu whose pane is off screen is not a menu anyone can see; reopening is one click.
+      paneMenu: mode === 'workspace' ? (snapshot.paneMenu ?? null) : null,
+    });
+  }
+
+  /**
+   * Place `sessionId` in `targetSlot` in one commit. Three cases, and the difference between them is
+   * the whole point of the gesture:
+   *
+   *   1. Single pane → slot 1 opens the split. The dropped session keeps slot 0's view untouched and
+   *      gets the complementary one, because a session may hold the terminal in at most one pane.
+   *   2. The tab is already visible in the other pane → the two panes swap places, each keeping the
+   *      view it was showing. Nothing is unloaded, nothing is duplicated.
+   *   3. The tab is off screen → it replaces the target pane; the displaced tab stays open as a tab.
+   */
+  function moveTabToSlot(sessionId: string, targetSlot: 0 | 1): void {
+    if (!sessionId) return;
+    const tabs = withTab(sessionId);
+    const unreadCounts = withoutKey(snapshot.unreadCounts, sessionId);
+
+    if (targetSlot === 1 && !snapshot.splitEnabled) {
+      const baseView = snapshot.slotViews[0];
+      const complementary: SlotView = snapshot.splitSlots[0] === sessionId
+        ? oppositeView(baseView)
+        : 'transcript';
+      commit({
+        openTabs: tabs,
+        ...normalizeLayout({
+          splitEnabled: true,
+          activeSlot: 1,
+          splitSlots: [snapshot.splitSlots[0], sessionId],
+          slotViews: [baseView, complementary],
+        }),
+        unreadCounts,
+      });
+      return;
+    }
+
+    const existing: 0 | 1 | null = snapshot.splitSlots[targetSlot] === sessionId
+      ? targetSlot
+      : snapshot.splitSlots[0] === sessionId
+        ? 0
+        : snapshot.splitSlots[1] === sessionId
+          ? 1
+          : null;
+
+    if (existing === targetSlot) {
+      // Dropping a pane onto itself is a focus, not a move.
+      commit({ openTabs: tabs, activeSlot: targetSlot, unreadCounts });
+      return;
+    }
+
+    const slots: [string | null, string | null] = [snapshot.splitSlots[0], snapshot.splitSlots[1]];
+    const views: [SlotView, SlotView] = [snapshot.slotViews[0], snapshot.slotViews[1]];
+    if (existing !== null) {
+      // On screen in the other pane: swap the panes and their views, so neither loses its reading.
+      slots[0] = snapshot.splitSlots[1];
+      slots[1] = snapshot.splitSlots[0];
+      views[0] = snapshot.slotViews[1];
+      views[1] = snapshot.slotViews[0];
+    } else {
+      slots[targetSlot] = sessionId;
+    }
+    const layout = normalizeLayout({
+      splitEnabled: true,
+      activeSlot: targetSlot,
+      splitSlots: slots,
+      slotViews: views,
+    });
+    commit({ openTabs: tabs, ...layout, unreadCounts });
   }
 
   // ------------------------------------------------------------------------------ fleet
@@ -1375,6 +1475,7 @@ export function createHubStore(options: HubStoreOptions): HubStore {
     setSlotView,
     toggleSplit,
     openInOtherSlot,
+    moveTabToSlot,
     setViewMode,
     setFleetQuery,
     setGroupBy,
@@ -1393,6 +1494,49 @@ export function createHubStore(options: HubStoreOptions): HubStore {
     batchTerminateSelected,
     toggleInspector() {
       commit({ inspectorOpen: !snapshot.inspectorOpen });
+    },
+    openInspector(tab?: InspectorTab, sessionId?: string) {
+      // A drawer about another session is a lie: focus that session first, in the same gesture.
+      if (sessionId) {
+        const visible = snapshot.splitSlots[0] === sessionId ? 0
+          : snapshot.splitSlots[1] === sessionId ? 1 : null;
+        if (visible === null) openSession(sessionId);
+        else if (snapshot.activeSlot !== visible) setActiveSlot(visible);
+      }
+      const next = snapshot;
+      commit({
+        viewMode: 'workspace',
+        inspectorOpen: true,
+        // No tab means "wherever it was left", not "back to overview".
+        ...(tab ? { inspectorTab: tab } : {}),
+        unreadCounts: sessionId
+          ? withoutKey(next.unreadCounts, sessionId)
+          : next.unreadCounts,
+      });
+    },
+    closeInspector() {
+      if (!snapshot.inspectorOpen) return;
+      commit({ inspectorOpen: false });
+    },
+    setInspectorTab(tab: InspectorTab) {
+      if (snapshot.inspectorTab === tab) return;
+      commit({ inspectorTab: tab });
+    },
+    togglePaneMenu(slot, sessionId) {
+      const current = snapshot.paneMenu;
+      if (current && current.slot === slot && current.sessionId === sessionId) {
+        commit({ paneMenu: null });
+        return;
+      }
+      commit({ paneMenu: { slot, sessionId } });
+    },
+    closePaneMenu() {
+      if (!snapshot.paneMenu) return;
+      commit({ paneMenu: null });
+    },
+    requestDraftClear(sessionId) {
+      const seq = (snapshot.draftClear?.seq ?? 0) + 1;
+      commit({ draftClear: { sessionId, seq } });
     },
   };
 }

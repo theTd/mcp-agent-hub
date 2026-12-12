@@ -104,6 +104,44 @@ export interface TurnError {
   message?: string;
 }
 
+// ------------------------------------------------------------------ steering & diff payloads
+
+/**
+ * How far one steered message got. The console draws its delivery strip from these receipts only:
+ * there is no timer that "promotes" a send, so `pending` means the hub has not answered yet, not
+ * that the UI is waiting politely.
+ */
+export type SteerDeliveryState = 'pending' | 'landed' | 'acknowledged' | 'failed' | 'unconfirmed';
+
+/** One `/message` receipt, keyed by the hub's `submit_id` so late proof updates the same send. */
+export interface SteerDelivery {
+  submit_id: string;
+  state: SteerDeliveryState;
+  at: number | null;
+  /** Why this state: `live_write_unchecked`, `argv_launch`, a failure code, … */
+  reason: string | null;
+  retryable: boolean;
+  /** The engine may still be holding a half-typed draft; the composer offers 清空终端草稿. */
+  recovery_required: boolean;
+  /** Only transcript responses carry the text back; a receipt from `/message` usually does not. */
+  text?: string | null;
+}
+
+/** A tool call's change, in one of the two shapes the feed emits. */
+export type ToolDiff =
+  | { kind: 'unified'; text: string }
+  | { kind: 'edit'; before: string; after: string };
+
+/** Which inspector tab is open; the drawer is one surface with three readings. */
+export type InspectorTab = 'overview' | 'approvals' | 'activity';
+
+/** The reviewer block's live state, flattened for the pane header. */
+export interface ApprovalReviewerStatus {
+  requested?: boolean;
+  active?: boolean;
+  reason?: string | null;
+}
+
 /**
  * One session row: a live shell, a queued launch, or a persisted record folded into the same shape.
  * The list is exactly what `/api/sessions` returns in `sessions` / `persisted_sessions`.
@@ -144,6 +182,25 @@ export interface HubSession {
   approval_principle_group?: string | null;
   final_response_preview?: string | null;
   last_response?: string | null;
+  /**
+   * Wave 2 Slice 2B additions. Every one of them is optional on the wire: a hub started before this
+   * bundle answers without them, and `normalizeSession` fills the neutral value a component may use.
+   */
+  /** The turn a steered message lands in; `null` when the hub does not report one. */
+  turn_id?: string | null;
+  /** Paths this session touched, newest last (file chips read this). */
+  files_changed?: readonly string[];
+  /** `/message` receipts, oldest first; one entry per `submit_id`. */
+  steer_deliveries?: readonly SteerDelivery[];
+  /** The engine's TUI is holding typed but unsubmitted input (Codex). */
+  tui_draft_pending?: boolean | null;
+  /** Opaque engine handle a resume needs; passed back untouched. */
+  conversation_ref?: Record<string, unknown> | string | null;
+  /** `false` means the engine says this session cannot be resumed; `null` is "not reported". */
+  resumable?: boolean | null;
+  resume_block_reason?: string | null;
+  approval_reviewer?: Record<string, unknown> | null;
+  approval_reviewer_status?: ApprovalReviewerStatus | null;
 }
 
 /** The concurrency block `/api/sessions` already carries (saved caps + live counts). */
@@ -190,7 +247,8 @@ export interface ArchiveRecord {
   resume_count?: number | null;
   last_resumed_at?: number | null;
   conversation_ref?: unknown;
-  resumable?: boolean;
+  /** `null` is "the hub did not say", which is not the same answer as `false`. */
+  resumable?: boolean | null;
   resume_block_reason?: string | null;
   archived?: boolean;
   has_final_response?: boolean;
@@ -431,7 +489,7 @@ export function normalizePendingInteraction(raw: unknown): ConsolePendingInterac
     option_actions: optionActions,
     escalated_by_reviewer: bool(row.escalated_by_reviewer),
     escalation_reason: str(row.escalation_reason),
-    gate_stage: str(row.gate_stage),
+    gate_stage: str(row.gate_stage) ?? str(row.stage) ?? str(reviewRow?.stage),
     gate_detail: str(row.gate_detail),
     subject_kind: str(row.subject_kind),
     subject_family: str(row.subject_family),
@@ -485,6 +543,168 @@ function normalizeTurnError(raw: unknown): TurnError | null {
   return error;
 }
 
+const STEER_STATES: readonly SteerDeliveryState[] = [
+  'pending',
+  'landed',
+  'acknowledged',
+  'failed',
+  'unconfirmed',
+];
+
+/**
+ * One delivery receipt. `submit_id` is the only field a reader may rely on: without it two receipts
+ * could not be the same send, so a receipt without one is dropped rather than shown twice. An
+ * unknown state degrades to `unconfirmed` — the honest reading of "the hub said something we cannot
+ * classify" — never to `landed`.
+ */
+export function normalizeSteerDelivery(raw: unknown): SteerDelivery | null {
+  const row = record(raw);
+  if (!row) return null;
+  const submitId = str(row.submit_id);
+  if (!submitId) return null;
+  const state = STEER_STATES.includes(row.state as SteerDeliveryState)
+    ? (row.state as SteerDeliveryState)
+    : 'unconfirmed';
+  return {
+    submit_id: submitId,
+    state,
+    at: num(row.at),
+    reason: str(row.reason),
+    retryable: bool(row.retryable),
+    recovery_required: bool(row.recovery_required),
+    text: str(row.text),
+  };
+}
+
+/**
+ * How far a receipt has got, as an order that only ever moves forward. A `POST /message` that
+ * resolves after the transcript poller already reported `acknowledged` carries the state it saw at
+ * submit time (`pending`); letting it overwrite the newer proof would walk 已读 back to 发送中.
+ */
+const DELIVERY_RANK: Record<SteerDeliveryState, number> = {
+  pending: 0,
+  landed: 1,
+  unconfirmed: 2,
+  failed: 2,
+  acknowledged: 3,
+};
+
+export function steerDeliveryRank(state: SteerDeliveryState): number {
+  return DELIVERY_RANK[state] ?? 0;
+}
+
+/** A newer receipt usually arrives without `text`; the earlier one's copy must survive. */
+function keepDeliveryText(next: SteerDelivery, before: SteerDelivery | undefined): SteerDelivery {
+  if (!before) return next;
+  if (next.text !== null && next.text !== undefined) return next;
+  return { ...next, text: before.text ?? null };
+}
+
+/** Fold one receipt onto the row it belongs to, keeping the newer text but never the older state. */
+function foldDelivery(next: SteerDelivery, before: SteerDelivery | undefined): SteerDelivery {
+  const merged = keepDeliveryText(next, before);
+  if (!before || steerDeliveryRank(next.state) >= steerDeliveryRank(before.state)) return merged;
+  // The downgrade is refused, but the newer row may still carry the only copy of the text.
+  return {
+    ...merged,
+    state: before.state,
+    reason: before.reason ?? merged.reason,
+    retryable: before.retryable,
+    recovery_required: before.recovery_required || merged.recovery_required,
+    at: merged.at ?? before.at,
+  };
+}
+
+/** A receipt list, in arrival order, with duplicate `submit_id`s folded onto their newest row. */
+export function normalizeSteerDeliveries(raw: unknown): SteerDelivery[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SteerDelivery[] = [];
+  const index = new Map<string, number>();
+  for (const entry of raw) {
+    const delivery = normalizeSteerDelivery(entry);
+    if (!delivery) continue;
+    const at = index.get(delivery.submit_id);
+    if (at === undefined) {
+      index.set(delivery.submit_id, out.length);
+      out.push(delivery);
+    } else {
+      out[at] = foldDelivery(delivery, out[at]);
+    }
+  }
+  return out;
+}
+
+/**
+ * Fold a newer receipt list over an older one: the same `submit_id` is one delivery whose state the
+ * late proof owns, and a receipt list that only carries the newest send never erases the history.
+ * The state itself is monotonic (see `DELIVERY_RANK`), so a late `pending` can never undo 已读.
+ */
+export function mergeSteerDeliveries(
+  previous: readonly SteerDelivery[],
+  incoming: readonly SteerDelivery[],
+): SteerDelivery[] {
+  const merged = [...previous];
+  const index = new Map(merged.map((delivery, position) => [delivery.submit_id, position]));
+  for (const delivery of incoming) {
+    const at = index.get(delivery.submit_id);
+    if (at === undefined) {
+      index.set(delivery.submit_id, merged.length);
+      merged.push(delivery);
+      continue;
+    }
+    merged[at] = foldDelivery(delivery, merged[at]);
+  }
+  return merged;
+}
+
+/** A tool's diff payload; an unknown shape is "no diff", never a half-rendered one. */
+export function normalizeToolDiff(raw: unknown): ToolDiff | null {
+  const row = record(raw);
+  if (!row) return null;
+  if (row.kind === 'unified' && typeof row.text === 'string') {
+    return { kind: 'unified', text: row.text };
+  }
+  if (row.kind === 'edit' && typeof row.before === 'string' && typeof row.after === 'string') {
+    return { kind: 'edit', before: row.before, after: row.after };
+  }
+  return null;
+}
+
+/** The paths a session changed. Strings only: an object shape belongs to the entry, not the row. */
+function normalizeFilesChanged(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const path = typeof entry === 'string'
+      ? entry
+      : str(record(entry)?.path) ?? str(record(entry)?.file);
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    out.push(path);
+  }
+  return out;
+}
+
+function normalizeOptionalBool(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null;
+}
+
+function normalizeConversationRef(value: unknown): Record<string, unknown> | string | null {
+  if (typeof value === 'string') return value || null;
+  return record(value);
+}
+
+function normalizeReviewerStatus(raw: unknown): ApprovalReviewerStatus | null {
+  const row = record(raw);
+  if (!row) return null;
+  const status: ApprovalReviewerStatus = {};
+  if (typeof row.requested === 'boolean') status.requested = row.requested;
+  if (typeof row.active === 'boolean') status.active = row.active;
+  if (row.reason === null || typeof row.reason === 'string') status.reason = str(row.reason);
+  return status;
+}
+
 /**
  * One session row. `session_id` is the only field a reader may rely on: everything else degrades to
  * a neutral default (`status` becomes `unknown`) instead of `undefined` leaking into a component.
@@ -530,6 +750,15 @@ export function normalizeSession(raw: unknown): HubSession | null {
     approval_principle_group: str(row.approval_principle_group),
     final_response_preview: str(row.final_response_preview),
     last_response: str(row.last_response),
+    turn_id: str(row.turn_id),
+    files_changed: normalizeFilesChanged(row.files_changed),
+    steer_deliveries: normalizeSteerDeliveries(row.steer_deliveries),
+    tui_draft_pending: normalizeOptionalBool(row.tui_draft_pending),
+    conversation_ref: normalizeConversationRef(row.conversation_ref),
+    resumable: normalizeOptionalBool(row.resumable),
+    resume_block_reason: str(row.resume_block_reason),
+    approval_reviewer: record(row.approval_reviewer),
+    approval_reviewer_status: normalizeReviewerStatus(row.approval_reviewer_status),
   };
 }
 
@@ -599,7 +828,7 @@ export function normalizeArchiveRecord(raw: unknown): ArchiveRecord | null {
     resume_count: num(row.resume_count),
     last_resumed_at: num(row.last_resumed_at),
     conversation_ref: row.conversation_ref ?? null,
-    resumable: bool(row.resumable),
+    resumable: normalizeOptionalBool(row.resumable),
     resume_block_reason: str(row.resume_block_reason),
     archived: bool(row.archived) || num(row.archived_at) !== null,
     has_final_response: bool(row.has_final_response),

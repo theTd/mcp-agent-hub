@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import math
+import ntpath
+import posixpath
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -26,6 +28,8 @@ TEXT_LIMIT = 6000
 # The task and the messages sent to the agent are kept longer: a brief is often the longest text
 # of a session and the reader needs all of it (the view clamps it and offers 展开全文).
 PROMPT_TEXT_LIMIT = 20000
+TOOL_DIFF_LIMIT = 12000
+FILES_CHANGED_LIMIT = 30
 # hub_database keeps this many characters of an intermediate message; the worker event that
 # carries the same text keeps more, so the two copies are matched on this head.
 STORED_MESSAGE_HEAD = 4000
@@ -112,12 +116,140 @@ def _text(value: Any, limit: int = TEXT_LIMIT) -> str:
     return f"{text[:limit]}\n…（已截断，原文 {len(text)} 字符）"
 
 
-def _ts(value: Any) -> Optional[float]:
+def _finite_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return number if number > 0 and math.isfinite(number) else None
+    return number if math.isfinite(number) else None
+
+
+def _ts(value: Any) -> Optional[float]:
+    number = _finite_number(value)
+    return number if number is not None and number >= 0 else None
+
+
+def normalized_changed_paths(*groups: Any) -> List[str]:
+    paths: List[str] = []
+    seen = set()
+    for group in groups:
+        if not isinstance(group, (list, tuple)):
+            continue
+        for raw in group:
+            if (not isinstance(raw, str) or len(raw) > 4096 or not raw.strip()
+                    or any(c in raw for c in "\r\n\x00")):
+                continue
+            path = raw.strip().replace("\\", "/")
+            windows_path = bool(ntpath.splitdrive(path)[0])
+            path = ntpath.normpath(path).replace("\\", "/") if windows_path else posixpath.normpath(path)
+            key = path.casefold() if windows_path else path
+            if path != "." and key not in seen:
+                paths.append(path)
+                seen.add(key)
+                if len(paths) == FILES_CHANGED_LIMIT:
+                    return paths
+    return paths
+
+
+_FILE_MUTATORS = {
+    "write", "edit", "multiedit", "notebookedit", "write_file", "edit_file", "create_file",
+    "delete_file", "replace_file_content", "multi_replace_file_content", "str_replace",
+    "writefile", "editfile", "createfile", "deletefile", "patch_file", "move_file",
+}
+_PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.M)
+_CODEX_COMMAND_RESULT = re.compile(
+    r"\AChunk ID: [^\r\n]+\r?\nWall time: ([\d.]+) seconds\r?\nProcess exited with code (-?\d{1,10})\b"
+)
+
+
+def _structured_diff(value: Any) -> Optional[Dict[str, str]]:
+    fields = _as_dict(value)
+    before = next((fields[k] for k in ("before", "old_string", "oldString", "old_text")
+                   if isinstance(fields.get(k), str)), None)
+    after = next((fields[k] for k in ("after", "new_string", "newString", "new_text")
+                  if isinstance(fields.get(k), str)), None)
+    if before is not None and after is not None:
+        return {"kind": "edit", "before": before[:TOOL_DIFF_LIMIT // 2],
+                "after": after[:TOOL_DIFF_LIMIT // 2]}
+    patch = value if isinstance(value, str) else fields.get("text")
+    if isinstance(patch, str) and patch.strip():
+        return {"kind": "unified", "text": patch[:TOOL_DIFF_LIMIT]}
+    return None
+
+
+def _tool_record(value: Any) -> Any:
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            pass
+    return json_valued_arguments(value)
+
+
+def tool_evidence(name: str, args: Any, result: Any, *metadata: Any, is_result: bool = False) -> Dict[str, Any]:
+    """Extract bounded evidence from structured tool records before clipping their display text."""
+    parsed_args = _tool_record(args)
+    parsed_result = _tool_record(result)
+    inputs = _as_dict(parsed_args)
+    output = _as_dict(parsed_result)
+    sources = [fields for item in (*metadata, output) if isinstance(item, dict)
+               for fields in (item, _as_dict(item.get("metadata")), _as_dict(item.get("details")))]
+    paths = [fields.get(key) for fields in (*sources, inputs)
+             for key in ("files_changed", "changed_paths", "changed_files", "filesChanged")]
+    tool = name.lower().rsplit(".", 1)[-1]
+    patch = inputs.get("patch") or inputs.get("input") or parsed_args
+    if tool == "apply_patch" and isinstance(patch, str):
+        paths.append(_PATCH_PATH.findall(patch))
+    if tool in _FILE_MUTATORS:
+        paths.append([value for key, value in inputs.items() if key.lower() in
+                      ("file_path", "filepath", "path", "filename", "notebook_path", "targetfile",
+                       "target_file", "source", "destination")])
+    diff = next((diff for fields in (*sources, inputs) for key in ("diff", "patch", "unified_diff")
+                 if (diff := _structured_diff(fields.get(key)))), None)
+    if diff is None:
+        if tool == "apply_patch" and isinstance(patch, str) and patch.startswith("*** Begin Patch"):
+            diff = _structured_diff(patch)
+        elif tool in _FILE_MUTATORS:
+            diff = _structured_diff(inputs)
+
+    evidence: Dict[str, Any] = {}
+    if changed := normalized_changed_paths(*paths):
+        evidence["files_changed"] = changed
+    if diff:
+        evidence["diff"] = diff
+    for fields in sources:
+        for key in ("started_at", "ended_at"):
+            if (stamp := _ts(fields.get(key))) is not None:
+                evidence.setdefault(key, stamp)
+        if "duration_ms" not in evidence:
+            duration = next((n for key in ("duration_ms", "durationMs", "elapsed_ms", "elapsedMs")
+                             if (n := _ts(fields.get(key))) is not None), None)
+            seconds = next((n for key in ("elapsed_seconds", "duration_seconds", "wall_time_seconds")
+                            if (n := _ts(fields.get(key))) is not None), None)
+            if duration is None and seconds is not None:
+                duration = seconds * 1000
+            if duration is not None and math.isfinite(duration) and duration >= 0:
+                evidence["duration_ms"] = round(duration)
+        if is_result and "exit_code" not in evidence:
+            code = next((fields[k] for k in ("exit_code", "exitCode", "returncode") if k in fields), None)
+            if type(code) is int:
+                evidence["exit_code"] = code
+        if is_result and "ok" not in evidence:
+            for key in ("ok", "success", "is_error", "isError"):
+                if isinstance(fields.get(key), bool):
+                    evidence["ok"] = fields[key] if key in ("ok", "success") else not fields[key]
+                    break
+    # Codex encodes process metadata in a header before the actual command output.
+    if (is_result and isinstance(result, str)
+            and any(fields.get("source") == "codex_jsonl" for fields in sources)
+            and (match := _CODEX_COMMAND_RESULT.match(result))):
+        evidence.setdefault("exit_code", int(match[2]))
+        seconds = _ts(match[1])
+        if seconds is not None and math.isfinite(seconds * 1000):
+            evidence.setdefault("duration_ms", round(seconds * 1000))
+    return evidence
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:
@@ -636,13 +768,16 @@ def build_transcript_feed(
                 continue  # the Hub's step counter, not a tool the agent ran
             name = str(data.get("tool") or legacy_name or "tool")
             raw_input = data.get("input") if data.get("input") is not None else legacy_body
+            evidence = tool_evidence(name, raw_input, None, data, ev)
             tool_input = pretty_tool_input(_text(raw_input))
+            started_at = evidence.get("started_at", stamp)
             entry = {
                 "id": f"tool:{seq}", "kind": "tool", "timestamp": stamp,
                 "tool": {
                     "name": name, "title": tool_title(name, tool_input, str(data.get("title") or "")),
                     "input": tool_input, "output": "", "status": "running",
-                    "started_at": stamp, "ended_at": None,
+                    "started_at": started_at, "ended_at": None,
+                    **evidence,
                 },
                 "_call_id": str(data.get("call_id") or ""),
             }
@@ -654,12 +789,14 @@ def build_transcript_feed(
             if not call_id and legacy_name.startswith("call_"):
                 call_id = legacy_name
             name = str(data.get("tool") or ("" if legacy_name.startswith("call_") else legacy_name))
-            output = tool_output_text(data.get("output") if data.get("output") is not None else legacy_body)
+            raw_output = data.get("output") if data.get("output") is not None else legacy_body
+            output = tool_output_text(raw_output)
             match = next((item for item in open_tools if call_id and item["_call_id"] == call_id), None)
             if match is None and name:
                 match = next((item for item in open_tools if item["tool"]["name"] == name and not item["_call_id"]), None)
             if match is None:
                 match = next((item for item in open_tools if not (call_id and item["_call_id"])), None)
+            paired = match is not None
             if match is None:
                 match = {
                     "id": f"tool:{seq}", "kind": "tool", "timestamp": stamp, "_call_id": call_id,
@@ -669,9 +806,33 @@ def build_transcript_feed(
                 entries.append(match)
             else:
                 open_tools.remove(match)
-            ok = data.get("ok")
-            failed = ok is False or (ok is None and _looks_failed(output))
-            match["tool"].update({"output": _text(output), "status": "error" if failed else "ok", "ended_at": stamp})
+            tool = match["tool"]
+            evidence = tool_evidence(tool["name"], None, raw_output, data, ev, is_result=True)
+            ok = evidence.pop("ok", None)
+            changed = normalized_changed_paths(tool.get("files_changed"), evidence.get("files_changed"))
+            if ok is False or evidence.get("exit_code") not in (None, 0):
+                # A failed result proves nothing about the files it meant to change -- the same gate
+                # session-level files_changed applies, so the card never claims a failed edit landed.
+                tool.pop("files_changed", None)
+                evidence.pop("files_changed", None)
+            elif changed:
+                evidence["files_changed"] = changed
+            ended_at = evidence.get("ended_at", stamp)
+            started_at = evidence.get("started_at")
+            if started_at is not None:
+                tool["started_at"] = started_at
+            elif paired:
+                started_at = tool["started_at"]
+            if "duration_ms" not in tool and "duration_ms" not in evidence and (
+                started_at is not None and ended_at is not None and ended_at >= started_at
+            ):
+                duration = (ended_at - started_at) * 1000
+                if math.isfinite(duration):
+                    evidence["duration_ms"] = round(duration)
+            failed = ok is False or (
+                ok is None and (evidence.get("exit_code", 0) != 0 or _looks_failed(output))
+            )
+            tool.update(evidence, output=_text(output), status="error" if failed else "ok", ended_at=ended_at)
         elif ev_type == "reasoning":
             if content:
                 entries.append({"id": f"think:{seq}", "kind": "thinking", "text": content, "timestamp": stamp})

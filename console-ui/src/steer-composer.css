@@ -1,0 +1,186 @@
+/* The pane's message box: one form, four modes, and the receipt strip under it.
+ *
+ * These `.tx-compose*` rules used to live in static/css/transcript-view.css, where the legacy view
+ * built the same box in plain DOM. The Preact composer now owns that markup, so the rules moved
+ * here — same class names, because the pane is the pane whichever bundle drew it (and the doorbell
+ * shortcut Ctrl+Enter still finds `form.tx-compose`).
+ *
+ * The strip is a receipt, not a spinner show: pending, landed, acknowledged, failed and unconfirmed
+ * each get their own glyph and word, and only 已读 fades (after the hub proved it).
+ */
+
+.sc {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(900px, 100%);
+  margin: 0 auto;
+  padding: 0 var(--sp-4) var(--sp-3);
+}
+
+/* ------------------------------------------------------------ the box */
+.tx-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tx-compose-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 7px;
+  padding: 6px 6px 6px var(--sp-3);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-3);
+  background: var(--bg-2);
+  box-shadow: var(--shadow-1);
+}
+.tx-compose-row:focus-within {
+  border-color: var(--accent-line);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+.tx-compose-row:has(.tx-compose-input:disabled) { background: var(--bg-1); box-shadow: none; }
+
+/* The pill says which of the four things this message is, so the send button can stay short. */
+.sc-pill {
+  flex: none;
+  align-self: center;
+  padding: 1px 7px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-round);
+  background: var(--bg-3);
+  color: var(--text-2);
+  font: var(--fw-strong) var(--fs-meta) / 16px var(--font-ui);
+}
+.sc-pill[data-mode="interject"] { border-color: var(--accent-line); color: var(--accent-text); }
+.sc-pill[data-mode="resume"] { color: var(--text-1); }
+.sc-pill[data-mode="disabled"] { color: var(--text-3); }
+
+/* The row is the visible box: the console's textarea frame, minimum height and ring are off. */
+.tx-compose-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  max-height: 168px;
+  padding: 5px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-1);
+  font: var(--fw-regular) var(--fs-body) / var(--lh-prose) var(--font-ui);
+  resize: none;
+  overflow-y: auto;
+}
+.tx-compose-input:focus, .tx-compose-input:focus-visible { outline: 0; box-shadow: none; }
+.tx-compose-input::placeholder { color: var(--text-3); }
+.tx-compose-input.is-invalid::placeholder { color: var(--danger-text); }
+.tx-compose-input[readonly] { color: var(--text-2); }
+.tx-compose-input:disabled { cursor: not-allowed; }
+
+.sc-send { flex: none; }
+
+.sc-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 16px;
+  padding: 0 var(--sp-1);
+}
+.sc-hint {
+  color: var(--text-3);
+  font: var(--fw-regular) var(--fs-meta) / 16px var(--font-ui);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-hint[data-mode="disabled"] { color: var(--text-2); }
+.sc-hint[data-mode="interject"] { color: var(--accent-text); }
+
+.sc-error {
+  margin: 0;
+  padding: 0 var(--sp-1);
+  color: var(--danger-text);
+  font: var(--fw-regular) var(--fs-meta) / 16px var(--font-ui);
+}
+
+/* ------------------------------------------------------------ delivery strip */
+.sc-delivery {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  margin-left: auto;
+  padding: 1px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-round);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-meta) / 16px var(--font-ui);
+  transition: opacity var(--dur-fast) linear;
+}
+.sc-delivery[data-state="landed"] { border-color: var(--line-3); color: var(--text-1); }
+.sc-delivery[data-state="acknowledged"] { color: var(--text-2); }
+.sc-delivery[data-state="failed"],
+.sc-delivery[data-state="unconfirmed"] { border-color: var(--danger-text); color: var(--danger-text); }
+.sc-delivery[data-fading="true"] { opacity: 0.45; }
+.sc-delivery .icon { flex: none; }
+.sc-delivery-text { white-space: nowrap; }
+.sc-strip-spin { width: 9px; height: 9px; border-width: 1.5px; }
+
+.sc-retry {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--danger-text);
+  border-radius: var(--r-round);
+  background: transparent;
+  color: var(--danger-text);
+  font: var(--fw-strong) var(--fs-meta) / 16px var(--font-ui);
+  cursor: pointer;
+}
+.sc-retry:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* ------------------------------------------------------------ collapsed 补充上下文 */
+/* 32px, one line, no box: while a question waits the reply card owns the composer area, and this
+   bar is only the way back to the supplementary context field (Alt+S / click). */
+.sc-pending-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 32px;
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  border: 1px dashed var(--line-2);
+  border-radius: var(--r-round);
+  background: transparent;
+}
+.sc-pending-label {
+  color: var(--text-3);
+  font: var(--fw-regular) var(--fs-meta) / 16px var(--font-ui);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-pending-expand { flex: none; margin-left: auto; color: var(--text-2); }
+
+/* ------------------------------------------------------------ stuck TUI draft banner */
+.sc-draft-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 5px var(--sp-2) 5px var(--sp-3);
+  border: 1px solid var(--warning-text);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+}
+.sc-draft-text {
+  color: var(--text-1);
+  font: var(--fw-regular) var(--fs-meta) / 18px var(--font-ui);
+}
+.sc-draft-clear { flex: none; margin-left: auto; }
+.sc-draft-banner[data-state="cleared"] { border-color: var(--line-2); }
+.sc-draft-banner .sc-error { padding: 0; }
+
+/* ------------------------------------------------------------ archive modal reuse */
+/* Inside the archive record modal the composer is a reading aid, not the desk: no shadow, no lift. */
+.sc.is-suspended { padding: 0; }
+.sc.is-suspended .tx-compose-row { box-shadow: none; background: var(--bg-1); }

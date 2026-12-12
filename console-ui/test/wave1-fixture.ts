@@ -72,6 +72,7 @@ export function harness(
   class MockTerminal {
     readonly cols = 80;
     readonly rows = 24;
+    options = {};
     loadAddon() {}
     open(host: HTMLElement) {
       const element = document.createElement('div');
@@ -80,6 +81,7 @@ export function harness(
     }
     onData() {}
     onResize() {}
+    reset() {}
     write(_text: string, callback?: () => void) { callback?.(); }
     dispose = vi.fn();
     constructor() { terminals.push(this); }
@@ -91,11 +93,17 @@ export function harness(
   vi.stubGlobal('WebSocket', MockSocket);
   vi.stubGlobal('Terminal', MockTerminal);
   vi.stubGlobal('FitAddon', { FitAddon: MockFit });
-  workspace.initSessionWorkspace();
+  type Wave = ReturnType<typeof mountWave1>;
+  workspace.initSessionWorkspace(
+    (record: Parameters<Wave['setArchiveRecord']>[0]) => app.setArchiveRecord(record),
+    (signal: AbortSignal, start: () => Promise<unknown>) => app.startArchiveGet(signal, start),
+  );
 
   const app = mountWave1({
     api: { ...hubApi, deleteSession: hubApi.terminateSession },
     adapters: { ...workspace, cancelSession: hubApi.terminateSession },
+    onSendMessage: workspace.sendSteerMessage,
+    onClearDraft: workspace.clearSessionDraft,
     launcher: {
       modal: { open: modal.openModal, close: modal.closeModal, register: modal.registerModal },
       submit: async () => undefined, onOpen: () => undefined, onClose: () => undefined,

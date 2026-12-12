@@ -39,6 +39,8 @@ from session_manager import (
     LiveSessionCountChanged,
     MCP_CALLER_TOKEN_HEADER,
     QueuedLaunch,
+    SteerDelivery,
+    SteerInteractionPending,
     console_spawned_by,
     default_profiles_path,
     extract_model_group,
@@ -47,6 +49,7 @@ from session_manager import (
     parent_turn_outcome_fields,
     resolve_session_approval_fields,
 )
+from transcript_feed import PROMPT_TEXT_LIMIT
 from transcript_summarizer import sanitize_tui_screen_text
 from mcp_session_pool import error_result as mcp_error_result
 from hub_persistence import PersistenceUnavailable
@@ -1891,7 +1894,7 @@ async def api_revoke_approval_principle(session_id: str, principle_id: str):
 @app.get("/api/sessions/{session_id}/final")
 async def api_get_session_final(session_id: str):
     try:
-        return await hub.get_subagent_final_response(session_id)
+        return await hub.get_subagent_final_response(session_id, console=True)
     except ValueError as e:
         return not_found(f"找不到会话 {session_id}")
 
@@ -2229,7 +2232,8 @@ async def api_toggle_engine(engine: str, req: Request):
 
 def _with_git_identity(view: Dict[str, Any]) -> Dict[str, Any]:
     root, worktree, label = git_identity_cache.lookup(view.get("cwd"))
-    view.update(git_root=root, worktree_name=worktree, git_repo_label=label)
+    for key, value in zip(("git_root", "worktree_name", "git_repo_label"), (root, worktree, label)):
+        view.setdefault(key, value)
     return view
 
 
@@ -2261,9 +2265,9 @@ async def api_get_session(session_id: str):
     view = hub.get_session_view(session_id)
     if view is not None:
         return _with_git_identity(view)
-    rec = await hub.get_archive_record(session_id)
+    rec = await hub.get_archive_record(session_id, inspector=True)
     if rec:
-        return rec
+        return _with_git_identity(rec)
     return not_found(f"找不到会话 {session_id}")
 
 
@@ -2398,7 +2402,7 @@ async def api_launch_preview(req: Request):
 @app.get("/api/sessions/{session_id}/transcript-summary")
 async def api_session_transcript_summary(session_id: str):
     try:
-        return await hub.summarize_transcript(session_id)
+        return await hub.summarize_transcript(session_id, console=True)
     except ValueError as e:
         return not_found(f"找不到会话 {session_id}")
 
@@ -2480,7 +2484,8 @@ async def api_send_input(session_id: str, req: Request):
             source="console")
     except ValueError as e:
         return bad_request(str(e))
-    return {"ok": delivery.get("delivered") is True or delivery.get("input_cleared") is True,
+    return {"ok": delivery.get("delivered") is True or delivery.get("input_cleared") is True
+            or delivery.get("reason") == "input_already_empty",
             "delivery": delivery}
 
 
@@ -2496,9 +2501,13 @@ async def api_send_message(session_id: str, req: Request):
         body = await req.json()
     except Exception:
         body = {}
-    text = str((body or {}).get("text") or "")
+    body = body if isinstance(body, dict) else {}
+    text = str(body.get("text") or "")
     if not text.strip():
         return bad_request("消息为空")
+    opted_in = body.get("intent") == "steer"
+    if opted_in and len(text) > PROMPT_TEXT_LIMIT:
+        return bad_request(f"消息不能超过 {PROMPT_TEXT_LIMIT} 个字符")
     queued = hub.queued_launches.get(session_id)
     if queued is not None:
         # Concurrency: a queued session has no process to type into; the console shows its line.
@@ -2524,19 +2533,23 @@ async def api_send_message(session_id: str, req: Request):
             status_code=409,
         )
     session = hub.sessions.get(session_id)
+    steer = SteerDelivery(text) if opted_in else None
+    options = {"steer": steer} if steer else {}
     try:
         if session is not None and _session_can_receive(session):
-            if not session.last_task:
+            if steer is None and not session.last_task:
                 session.last_task = text
             delivery = await hub.deliver_parent_message(session_id=session_id, text=text, also_write_pty=True,
-                                                        press_enter=True, source="console")
+                                                        press_enter=True, source="console", **options)
             resumed = False
         else:
-            result = await hub.resume_subagent(session_id, text=text, source="console")
+            result = await hub.resume_subagent(session_id, text=text, source="console", **options)
             session = result.get("session") or hub.sessions.get(session_id)
             delivery = result.get("delivery") or {"delivered": bool(result.get("delivered")),
                                                   "injection": result.get("injection") or "none"}
             resumed = bool(result.get("resumed"))
+    except SteerInteractionPending as e:
+        return JSONResponse(e.to_dict(), status_code=409)
     except CapacityError as e:
         # A resume carrying text opens a turn: refused instead of started, with the snapshot.
         return JSONResponse(e.to_dict(), status_code=409)
@@ -2559,6 +2572,8 @@ async def api_send_message(session_id: str, req: Request):
     accepted = delivery.get("delivered") is True or delivery.get("injection") in ("pending", "argv")
     reply = {"ok": bool(accepted), "resumed": resumed, "delivery": delivery,
              "session": _with_git_identity(hub.console_session_view(session)) if session is not None else None}
+    if steer:
+        reply["steer_delivery"] = steer.view()
     if not accepted:
         reply["error"] = str(delivery.get("reason") or "消息未送达")
     return reply

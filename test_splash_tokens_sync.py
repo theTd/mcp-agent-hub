@@ -18,8 +18,7 @@ ROOT = Path(__file__).resolve().parent
 TOKENS_CSS = ROOT / "static/css/tokens.css"
 SPLASH_TOKENS_CSS = ROOT / "desktop/splash/tokens.css"
 TOKEN_FREE_STYLESHEETS = (
-    ROOT / "static/css/hub-console.css",
-    ROOT / "static/css/transcript-view.css",
+    *sorted(path for path in (ROOT / "static/css").glob("*.css") if path != TOKENS_CSS),
     ROOT / "desktop/splash/splash.css",
     # Recursive: a future subfolder under console-ui/src is covered without editing this gate.
     *sorted((ROOT / "console-ui/src").rglob("*.css")),
@@ -36,6 +35,8 @@ ENCODED_HEX = re.compile(r"%23[0-9a-fA-F]{3,8}")
 PULSE_KEYFRAMES = re.compile(r"@keyframes\s+pulse\b")
 PULSE_ANIMATION = re.compile(r"animation(?:-name)?\s*:[^;{}]*\bpulse\b")
 FROZEN_MOTION = re.compile(r"animation-duration\s*:\s*0\.01ms\b")
+ITALIC = re.compile(r"font-style\s*:\s*italic\b", re.IGNORECASE)
+TOAST = re.compile(r"\btoast\s*\(")
 
 
 def strip_css_comments(text):
@@ -192,10 +193,15 @@ class SplashTokensSyncTest(unittest.TestCase):
         )
 
     def test_console_sources_use_tokenized_palette_and_current_feedback(self):
+        for path in TOKEN_FREE_STYLESHEETS:
+            with self.subTest(path=str(path.relative_to(ROOT))):
+                css = "\n".join(strip_css_comments(read_css(path)))
+                self.assertNotRegex(css, ITALIC)
+                self.assertNotRegex(css, TOAST)
         for path in (ROOT / "console-ui/src").rglob("*"):
             if path.suffix in {".ts", ".tsx"}:
                 with self.subTest(path=path.name):
-                    self.assertNotRegex(path.read_text(encoding="utf-8"), r"\btoast\s*\(")
+                    self.assertNotRegex(path.read_text(encoding="utf-8"), TOAST)
         self.assertNotRegex(
             (ROOT / "console-ui/src/terminal-theme.ts").read_text(encoding="utf-8"), RAW_HEX,
         )

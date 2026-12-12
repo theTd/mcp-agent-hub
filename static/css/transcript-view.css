@@ -56,7 +56,8 @@
 .tx-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }
 .tx-badge { flex: none; padding: 0 7px; border-radius: var(--r-round); font: var(--fw-strong) var(--fs-meta)/18px var(--font-ui); }
 .tx-badge[data-tone="error"] { background: var(--danger-soft); color: var(--danger-text); }
-.tx :focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
+/* A focus ring, not an accent line: the system token also survives forced-colors and high contrast. */
+.tx :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 
 /* ------------------------------------------------------------ messages */
 .tx-msg-head { display: flex; align-items: center; gap: 7px; min-height: 22px; color: var(--text-3); font-size: var(--fs-dense); }
@@ -192,7 +193,9 @@
 /* Reasoning is neutral chrome: no hue of its own, only the label says "thinking". */
 .tx-thinking .tx-row-icon { color: var(--text-3); }
 .tx-thinking .tx-tool-name { background: var(--badge-bg); color: var(--text-2); font-family: var(--font-ui); }
-.tx-thinking .tx-row-title { color: var(--text-3); font-style: italic; }
+/* Thinking is a quieter reading, not a different voice: no italic (it is unreadable at 13px in a
+   dense pane and CJK has no true italic). */
+.tx-thinking .tx-row-title { color: var(--text-3); }
 
 .tx-row-body { margin: 2px 0 var(--sp-2) 32px; }
 .tx-io { overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-2); }
@@ -343,46 +346,15 @@
 }
 .tx-jump:hover { border-color: var(--line-3); }
 .tx-jump.has-new { border-color: var(--accent); background: var(--accent); color: var(--text-on-accent); }
+/* The paused pill carries its own state: "已暂停跟随 · 回到最新" while nothing new has arrived. */
+.tx-jump-note { color: var(--text-3); }
+.tx-jump-note::after { content: '·'; margin: 0 5px; }
+.tx-jump-note[hidden] { display: none; }
+.tx-jump.has-new .tx-jump-note { display: none; }
 
-/* The message box: always at the bottom while no question or approval waits. */
-.tx-dock:has(.tx-compose:not([hidden])) { background: linear-gradient(to bottom, transparent, var(--bg-term) 22px); padding-top: 14px; }
-.tx-compose[hidden] { display: none; }
-.tx-compose-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 7px;
-  padding: 6px 6px 6px var(--sp-3);
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-3);
-  background: var(--bg-2);
-  box-shadow: var(--shadow-1);
-}
-.tx-compose-row:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-1); }
-/* The row is the visible box: the console's own textarea frame, minimum height and focus ring are off. */
-.tx-compose-input {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  max-height: 168px;
-  padding: 5px 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-1);
-  font: var(--fw-regular) var(--fs-body)/var(--lh-prose) var(--font-ui);
-  resize: none;
-  overflow-y: auto;
-}
-.tx-compose-input:focus, .tx-compose-input:focus-visible { outline: 0; box-shadow: none; }
-.tx-compose-input::placeholder { color: var(--text-3); }
-.tx-compose-input.is-invalid::placeholder { color: var(--danger-text); }
-.tx-compose-input[readonly] { color: var(--text-2); }
-.tx-compose-input:disabled { cursor: not-allowed; }
-.tx-compose-row:has(.tx-compose-input:disabled) { background: var(--bg-1); box-shadow: none; }
-.tx-compose-send { flex: none; }
-.tx-compose-note { margin: 6px var(--sp-1) 0; color: var(--danger-text); font-size: var(--fs-dense); }
-.tx-compose-note[data-tone="info"] { color: var(--text-3); }
+/* The message box lives in console-ui/src/SteerComposer.tsx now (see steer-composer.css); the dock
+   keeps only the jump button and the reply card for a pending question. */
+.tx-dock:has(.tx-pending) { background: linear-gradient(to bottom, transparent, var(--bg-term) 22px); padding-top: 14px; }
 
 /* ------------------------------------------------------------ context window gauge */
 /* A 26px instrument chip beside 发送 (transcript-view.js renderContextWindowHtml): a 16px ring
@@ -395,7 +367,7 @@
   flex: none;
 }
 .tx-ctx[hidden] { display: none; }
-.tx-compose-row:has(.tx-compose-input:disabled) .tx-ctx { --tx-ctx-surface: var(--bg-1); }
+.tx-pending .tx-ctx { --tx-ctx-surface: var(--bg-2); }
 
 .tx-ctx-wrap {
   --tx-ctx-tone: var(--text-2);
@@ -604,8 +576,6 @@
   .tx-msg-tools { opacity: 1; }
 }
 @container transcript (max-height: 460px) {
-  .tx-compose-row { padding: var(--sp-1) var(--sp-1) var(--sp-1) 10px; }
-  .tx-compose-input { max-height: 96px; }
   .tx-ctx-pop { padding: 9px 11px var(--sp-2); }
   .tx-ctx-meter { margin: var(--sp-2) 0 9px; }
   .tx-ctx-pop-rows { row-gap: 2px; }

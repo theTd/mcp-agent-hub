@@ -1,13 +1,16 @@
-import { useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { ApprovalDeck } from './ApprovalDeck';
+import { SteerComposer, clearTerminalDraft } from './SteerComposer';
+import type { SteerSendPayload, SteerSendResult, ClearDraftResult } from './SteerComposer';
 import { deriveApprovalDeck, interactionKey } from './approval-deck';
 import type { ApprovalApi, ApprovalState, SettledResponse } from './approval-deck';
 import { engineCode, engineLabel, sessionLabel, statusLabel } from './fleet-derivations';
 import type { HubSnapshot, HubStore } from './hub-store';
-import { COMPLETED_STATUSES } from './hub-types';
-import type { AttentionItem, SlotView } from './hub-types';
+import { COMPLETED_STATUSES, mergeSteerDeliveries, normalizeSteerDeliveries } from './hub-types';
+import type { AttentionItem, HubSession, InspectorTab, SlotView } from './hub-types';
 import { isStartingSession } from './transcript-poller';
 import type { TranscriptData, TranscriptPoller } from './transcript-poller';
+import './transcript-diff.css';
 
 type Slot = 0 | 1;
 type PaneMode = SlotView | 'starting' | 'archive' | 'missing';
@@ -16,6 +19,7 @@ interface TranscriptRenderer {
   update(data: TranscriptData): void;
   setPendingInteraction(pending: boolean): void;
   reveal(): void;
+  jumpToFile?(path: string): boolean;
   dispose(): void;
 }
 
@@ -25,8 +29,12 @@ export interface WorkspaceAdapters {
     id: string; onLoadMore(): void; onRetry(): void;
   }): TranscriptRenderer;
   mountTerminal(host: HTMLElement, id: string, propagate: () => boolean): (() => void) | undefined;
-  openArchive(id: string): void;
-  openReviewerHistory?(id: string): void;
+  /**
+   * Optional: park a background terminal's work while a modal owns the screen (`#historyModal`),
+   * then resume it. Adapters that cannot suspend simply omit it.
+   */
+  suspendTerminal?(id: string, suspended: boolean): void;
+  openArchive(id: string, path?: string): void;
   closeArchive(): void;
   cancelSession(id: string): Promise<unknown>;
 }
@@ -64,7 +72,24 @@ export function paneDescriptor(
 export function createWorkspaceRuntime(adapters: WorkspaceAdapters) {
   const readers = new Map<Slot, { key: string; terminalId: string | null; dispose(): void }>();
   const drafts = new Map<string, unknown>();
+  let fileJump: { id: string; path: string } | undefined;
+  const transcripts = new Map<string, { jump(path: string): boolean; refresh(): void }>();
   return {
+    jumpToFile(id: string, path: string) {
+      const reader = transcripts.get(id);
+      fileJump = reader?.jump(path) ? undefined : { id, path };
+      if (fileJump) reader?.refresh();
+    },
+    setFileReader(id: string, reader: { jump(path: string): boolean; refresh(): void }) {
+      transcripts.set(id, reader);
+      return () => { if (transcripts.get(id) === reader) transcripts.delete(id); };
+    },
+    revealFile(id: string, exhausted: boolean) {
+      if (fileJump?.id !== id) return true;
+      if (!transcripts.get(id)?.jump(fileJump.path) && !exhausted) return false;
+      fileJump = undefined;
+      return true;
+    },
     mount(slot: Slot, key: string, dispose: () => void, options?: { terminalId?: string }) {
       readers.get(slot)?.dispose();
       const reader = { key, terminalId: options?.terminalId ?? null, dispose };
@@ -80,6 +105,9 @@ export function createWorkspaceRuntime(adapters: WorkspaceAdapters) {
       return readers.get(slot)?.terminalId ?? null;
     },
     reconcile(snapshot: HubSnapshot) {
+      // A file jump is only meaningful while its session is still on screen: switching away before
+      // the transcript loads must not fire an outdated scroll/flash on a later visit.
+      if (fileJump && !snapshot.splitSlots.includes(fileJump.id)) fileJump = undefined;
       for (const [slot, reader] of readers) {
         if (snapshot.viewMode !== 'workspace' || (slot === 1 && !snapshot.splitEnabled)
           || paneDescriptor(snapshot, slot, reader.terminalId).key !== reader.key) {
@@ -115,8 +143,118 @@ export interface WorkspaceProps {
   onTranscript(id: string, data: TranscriptData): void;
   openLaunch(): void;
   toggleInspector(): void;
+  /**
+   * Optional: open the Inspector on `tab` for `sessionId` from the pane `⋯` menu, restoring focus to
+   * `trigger` when it closes. Without it the pane calls the store directly, which is all the drawer
+   * needs to appear; the hook exists for hosts that also manage focus.
+   */
+  openInspector?(sessionId: string, tab: InspectorTab, trigger: HTMLElement | null): void;
+  /** A modal (`#historyModal`) owns the screen: background terminals and the composer stand down. */
+  suspended?: boolean;
+  /** Optional transports for the composer; defaults to `POST /api/sessions/{id}/message`. */
+  onSendMessage?(sessionId: string, payload: SteerSendPayload): Promise<SteerSendResult>;
+  onClearDraft?(sessionId: string): Promise<ClearDraftResult>;
 }
 
+/** One row of the pane `⋯` menu. `hint` is the why, for a disabled item; `run` gets its trigger. */
+interface PaneMenuItem {
+  label: string;
+  hint?: string;
+  disabled?: boolean;
+  run(trigger: HTMLElement | null): void;
+}
+
+/**
+ * The pane `⋯` menu: the single authority for the actions that used to be scattered across the
+ * header. A menu, not a popover of buttons — arrow keys move, Escape closes and returns focus.
+ *
+ * `open` comes from the store, not from `useState` here: running an item moves tabs, which re-renders
+ * this subtree from the outside, and a menu that owns its own open flag can lose a click to a stale
+ * closure. Every interaction below is a store commit, so whichever render handles the click, the
+ * snapshot — not this component — decides what is on screen.
+ */
+function PaneMoreMenu({
+  label, open, slot, sessionId, store, items,
+}: {
+  label: string;
+  open: boolean;
+  slot: Slot;
+  sessionId: string;
+  store: HubStore;
+  items: PaneMenuItem[];
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+
+  const close = (focusTrigger = false) => {
+    store.closePaneMenu();
+    if (focusTrigger) trigger.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) store.closePaneMenu();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [open, store]);
+
+  useEffect(() => {
+    if (!open) return;
+    const first = menu.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])');
+    first?.focus();
+  }, [open]);
+
+  function onMenuKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close(true);
+      return;
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return;
+    const options = Array.from(
+      menu.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])') ?? [],
+    );
+    if (!options.length) return;
+    event.preventDefault();
+    const current = options.indexOf(document.activeElement as HTMLElement);
+    const at = event.key === 'Home' ? 0
+      : event.key === 'End' ? options.length - 1
+        : (current + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+    options[at]?.focus();
+  }
+
+  return (
+    <div class="ws-more" ref={root}>
+      <button type="button" class="icon-btn ws-more-btn" ref={trigger}
+        aria-haspopup="menu" aria-expanded={open} aria-label={label} title="更多操作"
+        onClick={() => store.togglePaneMenu(slot, sessionId)}>
+        <svg class="icon" aria-hidden="true"><use href="#i-more-horizontal" /></svg>
+      </button>
+      {open && (
+        <div class="ws-menu" role="menu" aria-label={label} ref={menu} onKeyDown={onMenuKeydown}>
+          {items.map((item, index) => (
+            <button key={item.label + index} type="button" role="menuitem" class="ws-menu-item"
+              aria-disabled={item.disabled ? 'true' : undefined}
+              title={item.hint}
+              onClick={() => {
+                // A disabled item still explains itself; it just does not run.
+                if (item.disabled) return;
+                close(true);
+                item.run(trigger.current);
+              }}>
+              <span class="ws-menu-label">{item.label}</span>
+              {item.hint && <span class="ws-menu-hint">{item.hint}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
   const { snapshot, store, adapters, runtime, poller, approvals, api, queue, settled, onSettled } = props;
   const { id, session, archive, mode, key } = paneDescriptor(snapshot, slot, runtime.terminalId(slot));
@@ -124,9 +262,12 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
   const visible = snapshot.viewMode === 'workspace' && (slot === 0 || snapshot.splitEnabled);
   const host = useRef<HTMLDivElement>(null);
   const transcript = useRef<TranscriptRenderer>();
+  const [deliveries, setDeliveries] = useState<HubSession['steer_deliveries']>();
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelError, setCancelError] = useState('');
   const cancelLock = useRef(false);
+  const otherSlot: Slot = slot === 0 ? 1 : 0;
+  const inOther = Boolean(id) && snapshot.splitSlots[otherSlot] === id;
 
   useLayoutEffect(() => {
     if (!visible || !host.current || !id || !session) return;
@@ -138,15 +279,24 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
     if (mode !== 'transcript') return;
     const registration = poller.register(slot, session, (data) => {
       transcript.current?.update(data);
+      if (data.steer_deliveries) setDeliveries(normalizeSteerDeliveries(data.steer_deliveries));
+      const page = data as TranscriptData & { has_more?: boolean; limit?: number };
+      const more = Boolean(page.has_more) && (page.limit ?? 400) < 400;
+      if (!page.error && !runtime.revealFile(id, !more)) registration?.loadMore();
       props.onTranscript(id, data);
     });
     const renderer = adapters.mountTranscript(target, runtime.draft(id), {
       id, onLoadMore: () => registration?.loadMore(), onRetry: () => registration?.refresh(),
     });
     transcript.current = renderer;
+    const forgetReader = runtime.setFileReader(id, {
+      jump: (path) => renderer.jumpToFile?.(path) ?? false,
+      refresh: () => registration?.refresh(),
+    });
     renderer.reveal();
     return runtime.mount(slot, key, () => {
       registration?.dispose();
+      forgetReader();
       renderer.dispose();
       transcript.current = undefined;
       target.replaceChildren();
@@ -156,6 +306,26 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
   useLayoutEffect(() => {
     transcript.current?.setPendingInteraction(Boolean(session?.pending_interaction));
   }, [key, visible, session?.pending_interaction]);
+
+  // A modal owns the screen: the background terminal parks its resize work instead of fighting for
+  // layout, and resumes when the modal closes.
+  useLayoutEffect(() => {
+    if (!props.suspended || !id || mode !== 'terminal') return undefined;
+    adapters.suspendTerminal?.(id, true);
+    return () => adapters.suspendTerminal?.(id, false);
+  }, [props.suspended, id, mode]);
+
+  // The pane menu's 清空终端草稿 ask for this session, as a bump the panes below act on.
+  const clearRequest = snapshot.draftClear && snapshot.draftClear.sessionId === id
+    ? snapshot.draftClear.seq
+    : 0;
+
+  // A live `终端` pane mounts xterm, not the composer: the ask has no banner to reach there, so the
+  // pane runs it itself instead of leaving the menu item a no-op.
+  useLayoutEffect(() => {
+    if (!id || mode !== 'terminal' || !clearRequest) return;
+    void clearTerminalDraft(id, clearRequest, props.onClearDraft);
+  }, [mode, clearRequest, id]);
 
   if (!id) return <section class="ws-pane ws-empty">选择会话或启动 Sub-Agent</section>;
   const model = session && (mode === 'transcript' || mode === 'terminal')
@@ -181,6 +351,44 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
     }
   }
 
+  /** Open the Inspector on a tab, from this pane's `⋯` menu (focus returns to it on close). */
+  function openInspector(tab: InspectorTab, trigger: HTMLElement | null) {
+    if (props.openInspector) {
+      props.openInspector(id!, tab, trigger);
+      return;
+    }
+    store.setActiveSlot(slot);
+    store.openInspector(tab, id!);
+  }
+
+  const codex = String(session?.engine ?? '').toLowerCase().includes('codex');
+  const live = Boolean(session?.process_alive);
+  const draftLocked = Boolean(session?.turn_open || session?.pending_interaction);
+  const menuItems: PaneMenuItem[] = [
+    {
+      label: snapshot.splitEnabled ? '移至另一栏' : '在另一栏打开',
+      disabled: inOther,
+      hint: inOther ? '已在另一栏显示' : undefined,
+      run: () => store.moveTabToSlot(id!, otherSlot),
+    },
+    { label: '打开检查器', run: (trigger) => openInspector('overview', trigger) },
+    { label: '审批记录', run: (trigger) => openInspector('approvals', trigger) },
+  ];
+  if (codex && live) {
+    menuItems.push({
+      label: '清空终端草稿',
+      disabled: draftLocked,
+      hint: draftLocked ? '当前一轮进行中，结束后可清空' : '清掉 TUI 里未提交的输入（不会重发）',
+      run: () => store.requestDraftClear(id!),
+    });
+  }
+
+  const menuOpen = snapshot.paneMenu?.slot === slot && snapshot.paneMenu?.sessionId === id;
+
+  // The composer belongs to the reading surfaces only. A live terminal keeps xterm (and the Deck
+  // when this pane is the focused one) to itself, with no second message box underneath it.
+  const showComposer = mode === 'transcript' || mode === 'archive';
+
   return (
     <section class="ws-pane" data-active={active} data-pane-slot={slot + 1} role="tabpanel"
       aria-label={title} onPointerDown={() => store.setActiveSlot(slot)} onFocusIn={() => store.setActiveSlot(slot)}>
@@ -189,10 +397,6 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
         <span class="status-dot" data-status={model?.request.escalated_by_reviewer ? 'escalated' : session?.status || archive?.status} />
         <strong class="ws-pane-title" title={title}>{title}</strong>
         <span class="ws-pane-status">{statusLabel(session?.status || archive?.status)}</span>
-        {id && session && model?.approval && adapters.openReviewerHistory && (
-          <button type="button" class="btn btn-ghost btn-sm ws-review-history"
-            onClick={() => adapters.openReviewerHistory?.(id)}>审批记录</button>
-        )}
         {(mode === 'starting' || mode === 'transcript' || mode === 'terminal') && (
           <div class="segmented ws-pane-views" role="group" aria-label="会话视图">
             <button type="button" aria-pressed={snapshot.slotViews[slot] === 'transcript'}
@@ -201,6 +405,14 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
               onClick={() => store.setSlotView(slot, 'terminal', { moveTerminal: true })}>终端</button>
           </div>
         )}
+        <PaneMoreMenu
+          label={`${title} 的更多操作`}
+          open={menuOpen}
+          slot={slot}
+          sessionId={id!}
+          store={store}
+          items={menuItems}
+        />
       </header>
       <div class="pane-body">
         {(mode === 'terminal' || mode === 'transcript') && (
@@ -238,6 +450,19 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
         ) : deckPending && <button type="button" class="ws-passive" onClick={() => store.setActiveSlot(slot)}>
           {model.approval ? '待审批' : '待回复'} · 切换至此栏
         </button>}
+      {showComposer && (
+        <SteerComposer
+          session={session ?? null}
+          sessionId={id!}
+          archive={archive ?? null}
+          ended={mode === 'archive'}
+          deliveries={deliveries && mergeSteerDeliveries(deliveries, session?.steer_deliveries ?? [])}
+          suspended={props.suspended}
+          clearRequest={clearRequest}
+          onSend={props.onSendMessage}
+          onClearDraft={props.onClearDraft}
+        />
+      )}
       <footer class="pane-foot">
         {session?.current_activity && <span title={session.current_activity}>{session.current_activity}</span>}
         {session?.cwd && <code title={session.cwd}>{session.cwd}</code>}
@@ -256,6 +481,11 @@ export function Workspace(props: WorkspaceProps) {
   const activeId = snapshot.splitSlots[snapshot.activeSlot];
   const sessions = new Map(snapshot.sessions.map((session) => [session.session_id, session]));
   const tabStrip = useRef<HTMLDivElement>(null);
+  const stage = useRef<HTMLDivElement>(null);
+  /** The tab being dragged, and whether the pointer is over the right half of the stage. */
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropSide, setDropSide] = useState<Slot | null>(null);
+
   function close(id: string) {
     store.closeTab(id);
     if (tabStrip.current) {
@@ -263,8 +493,37 @@ export function Workspace(props: WorkspaceProps) {
       focusWorkspaceTab(tabStrip.current, updated.splitSlots[updated.activeSlot]);
     }
   }
+
+  function resetDrag() {
+    setDragId(null);
+    setDropSide(null);
+  }
+
+  /**
+   * A tab dropped on the right half opens in slot 1 — which splits the pane when there is only one.
+   * The menu (`⋯` → 移至另一栏) is the same action without a pointer, and the only one a keyboard
+   * can reach; this gesture is an accelerator, not the sole path.
+   */
+  function onDragOver(event: DragEvent) {
+    if (!dragId) return;
+    const rect = stage.current?.getBoundingClientRect();
+    if (!rect) return;
+    const right = event.clientX > rect.left + rect.width / 2;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    setDropSide(right ? 1 : null);
+  }
+
+  function onDrop(event: DragEvent) {
+    if (!dragId) return;
+    event.preventDefault();
+    if (dropSide === 1) store.moveTabToSlot(dragId, 1);
+    resetDrag();
+  }
+
   return (
-    <div class="ws-shell" data-split={snapshot.splitEnabled ? '2' : '1'}>
+    <div class="ws-shell" inert={Boolean(props.suspended)} data-split={snapshot.splitEnabled ? '2' : '1'}
+      data-dragging={dragId ? 'tab' : undefined}>
       <div class="ws-tabs" ref={tabStrip}>
         <div class="ws-tabs-scroll" role="tablist" aria-label="打开的会话" onKeyDown={(ev) => {
           if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
@@ -285,10 +544,20 @@ export function Workspace(props: WorkspaceProps) {
             return (
               <div class="ws-tab-wrap" key={id} data-selected={id === activeId}>
                 <button type="button" class="ws-tab" role="tab" data-id={id} data-slot={slot}
+                  draggable
                   aria-selected={id === activeId} tabIndex={id === activeId || (!activeId && index === 0) ? 0 : -1}
                   onClick={() => store.openSession(id)} onAuxClick={(ev) => {
                     if (ev.button === 1) { ev.preventDefault(); close(id); }
-                  }} title={title}>
+                  }}
+                  onDragStart={(ev) => {
+                    setDragId(id);
+                    if (ev.dataTransfer) {
+                      ev.dataTransfer.effectAllowed = 'move';
+                      ev.dataTransfer.setData('text/plain', id);
+                    }
+                  }}
+                  onDragEnd={resetDrag}
+                  title={title}>
                   <span class="status-dot" data-status={session?.pending_interaction?.escalated_by_reviewer ? 'escalated' : session?.status} />
                   <span class="engine-badge" title={engineLabel(session?.engine)}>{engineCode(session?.engine)}</span>
                   <span class="ws-tab-title">{title}</span>
@@ -311,22 +580,17 @@ export function Workspace(props: WorkspaceProps) {
         <button type="button" class="btn btn-ghost btn-sm ws-inspector-toggle" aria-controls="inspectorDrawer"
           aria-expanded={snapshot.inspectorOpen} onClick={props.toggleInspector}>检查器</button>
       </div>
-      <div class="ws-stage" data-split={snapshot.splitEnabled ? '2' : '1'}>
+      <div class="ws-stage" ref={stage} data-split={snapshot.splitEnabled ? '2' : '1'}
+        onDragOver={onDragOver} onDragLeave={(ev) => {
+          if (ev.currentTarget === ev.target) setDropSide(null);
+        }} onDrop={onDrop}>
         <WorkspacePane key={'first-' + snapshot.splitSlots[0]} slot={0} props={props} />
         {snapshot.splitEnabled && <WorkspacePane key={'second-' + snapshot.splitSlots[1]} slot={1} props={props} />}
+        <div class="ws-drop-zone" data-visible={dragId ? 'true' : undefined}
+          data-active={dropSide === 1 ? 'true' : undefined} aria-hidden="true">
+          <span>{snapshot.splitEnabled ? '拖到此处在右栏打开' : '拖到此处分屏打开'}</span>
+        </div>
       </div>
     </div>
-  );
-}
-
-export function InspectorDrawer({ close }: { close(): void }) {
-  const button = useRef<HTMLButtonElement>(null);
-  useLayoutEffect(() => { button.current?.focus(); }, []);
-  return (
-    <aside id="inspectorDrawer" class="ws-inspector" aria-labelledby="inspectorTitle">
-      <header><strong id="inspectorTitle">检查器 · Wave 2 交付</strong>
-        <button type="button" class="icon-btn" aria-label="关闭检查器" ref={button} onClick={close}>×</button>
-      </header>
-    </aside>
   );
 }

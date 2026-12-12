@@ -14,6 +14,7 @@ import {
   isNativeActivatable,
   isSuppressedRepeat,
   isTextOrTerminalTarget,
+  resolveEscapeScope,
 } from '../src/keybinds';
 import type { KeybindContext, KeybindEvent, KeybindHandlers } from '../src/keybinds';
 
@@ -431,5 +432,177 @@ describe('key classification — held chords', () => {
     expect(isSuppressedRepeat(ev('w', { ctrlKey: true }), base)).toBe(false);
     expect(isSuppressedRepeat(ev(']', { repeat: true }), base)).toBe(false);
     expect(isSuppressedRepeat(ev('x', { repeat: true }), base)).toBe(false);
+  });
+});
+
+describe('key classification — wave 2 chords', () => {
+  function pressKey(key: string, patch: KeyboardEventInit = {}): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...patch });
+    document.dispatchEvent(event);
+    return event;
+  }
+
+  it('answers the pane-view, drawer and context chords from any layer', () => {
+    for (const context of [base, text, fleet, deckOnBody, deckOnDeck]) {
+      expect(classifyKey(ev('t', { ctrlKey: true, altKey: true }), context)).toEqual({ type: 'slot-view-toggle' });
+      expect(classifyKey(ev('i', { ctrlKey: true }), context)).toEqual({ type: 'inspector-toggle' });
+      expect(classifyKey(ev('s', { altKey: true }), context)).toEqual({ type: 'context-expand' });
+    }
+    expect(classifyKey(ev('T', { metaKey: true, altKey: true }), text)).toEqual({ type: 'slot-view-toggle' });
+  });
+
+  it('does not confuse them with the keys they are close to', () => {
+    // Ctrl+T / Alt+T on their own are the browser's; only the pair is ours.
+    expect(classifyKey(ev('t', { ctrlKey: true }), base)).toBeNull();
+    expect(classifyKey(ev('t', { altKey: true }), base)).toBeNull();
+    // Ctrl+Alt+I is AltGr territory on some layouts and a third modifier on others.
+    expect(classifyKey(ev('i', { ctrlKey: true, altKey: true }), base)).toBeNull();
+    // Bare s is the Deck's answer, bare i is nothing.
+    expect(classifyKey(ev('i'), base)).toBeNull();
+    expect(classifyKey(ev('s'), deckOnBody)).toEqual({ type: 'deck-approve-session' });
+  });
+
+  it('treats all three as mutations: held keys fire once', () => {
+    for (const chord of [
+      ev('t', { ctrlKey: true, altKey: true, repeat: true }),
+      ev('i', { ctrlKey: true, repeat: true }),
+      ev('s', { altKey: true, repeat: true }),
+    ]) {
+      expect(classifyKey(chord, base)).toBeNull();
+      expect(isSuppressedRepeat(chord, base)).toBe(true);
+    }
+  });
+
+  it('dispatches each chord to its own handler', () => {
+    const handlers: KeybindHandlers = {
+      slotViewToggle: vi.fn(),
+      inspectorToggle: vi.fn(),
+      contextExpand: vi.fn(),
+    };
+    dispatchIntent(handlers, { type: 'slot-view-toggle' });
+    dispatchIntent(handlers, { type: 'inspector-toggle' });
+    dispatchIntent(handlers, { type: 'context-expand' });
+    expect(handlers.slotViewToggle).toHaveBeenCalledTimes(1);
+    expect(handlers.inspectorToggle).toHaveBeenCalledTimes(1);
+    expect(handlers.contextExpand).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs and claims them through the installer', () => {
+    const slotViewToggle = vi.fn();
+    const inspectorToggle = vi.fn();
+    const off = installKeybinds({ slotViewToggle, inspectorToggle });
+    try {
+      expect(pressKey('t', { ctrlKey: true, altKey: true }).defaultPrevented).toBe(true);
+      expect(pressKey('i', { ctrlKey: true }).defaultPrevented).toBe(true);
+      expect(slotViewToggle).toHaveBeenCalledTimes(1);
+      expect(inspectorToggle).toHaveBeenCalledTimes(1);
+    } finally {
+      off();
+    }
+  });
+});
+
+describe('Escape priority', () => {
+  let host: HTMLElement;
+
+  beforeEach(() => {
+    document.body.textContent = '';
+    host = document.createElement('div');
+    document.body.appendChild(host);
+  });
+
+  function scopeFor(target: Element | null, textTarget = false) {
+    return resolveEscapeScope(document, target, { ...base, textTarget, bodyFocused: !textTarget });
+  }
+
+  it('gives a modal the key before anything under it', () => {
+    const modal = document.createElement('div');
+    modal.className = 'modal-backdrop';
+    host.appendChild(modal);
+    expect(scopeFor(document.body)).toBe('modal');
+  });
+
+  it('closes the drawer from inside it, and from the command layer while it is open', () => {
+    const drawer = document.createElement('aside');
+    drawer.id = 'inspectorDrawer';
+    drawer.dataset.open = 'false';
+    const button = document.createElement('button');
+    drawer.appendChild(button);
+    host.appendChild(drawer);
+
+    expect(scopeFor(button)).toBe('inspector');
+    // `<aside id="inspectorDrawer">` never unmounts, so bare presence proves nothing: a closed
+    // drawer must not swallow the command layer's Escape.
+    expect(scopeFor(document.body)).toBe('none');
+
+    drawer.dataset.open = 'true';
+    // The console layer (not a text field, not a terminal) while the drawer is open closes it too.
+    expect(scopeFor(document.body)).toBe('inspector');
+  });
+
+  it('prefers the host`s own openness flag over the DOM when one is installed', () => {
+    const drawer = document.createElement('aside');
+    drawer.id = 'inspectorDrawer';
+    drawer.dataset.open = 'true';
+    host.appendChild(drawer);
+    const context = { ...base, textTarget: false, bodyFocused: true };
+    expect(resolveEscapeScope(document, document.body, context, { isInspectorOpen: () => false })).toBe('none');
+    expect(resolveEscapeScope(document, document.body, context, { isInspectorOpen: () => true })).toBe('inspector');
+  });
+
+  it('leaves a bare Escape in the terminal to the running TUI', () => {
+    const drawer = document.createElement('aside');
+    drawer.id = 'inspectorDrawer';
+    host.appendChild(drawer);
+    const term = document.createElement('div');
+    term.className = 'xterm';
+    host.appendChild(term);
+
+    expect(scopeFor(term, true)).toBe('terminal');
+    expect(resolveEscapeScope(document, term, { ...base, textTarget: true })).toBe('terminal');
+  });
+
+  it('reports nothing when there is nothing to close', () => {
+    expect(scopeFor(document.body)).toBe('none');
+  });
+
+  it('does not let the installer claim an Escape the terminal owns', () => {
+    const term = document.createElement('div');
+    term.className = 'xterm';
+    // xterm keeps focus on a hidden textarea inside the screen; that is what the console sees.
+    const helper = document.createElement('textarea');
+    term.appendChild(helper);
+    host.appendChild(term);
+    helper.focus();
+    const scope = vi.fn(() => true);
+    const off = installKeybinds({ escapeScope: scope, escape: vi.fn(() => true) });
+    try {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      term.dispatchEvent(event);
+      // Never even offered to the console: the TUI owns Escape, and claiming it would kill the turn.
+      expect(scope).not.toHaveBeenCalled();
+      expect(event.defaultPrevented).toBe(false);
+    } finally {
+      off();
+    }
+  });
+
+  it('hands a drawer Escape over with its scope, and claims it when handled', () => {
+    const drawer = document.createElement('aside');
+    drawer.id = 'inspectorDrawer';
+    drawer.dataset.open = 'true';
+    const button = document.createElement('button');
+    drawer.appendChild(button);
+    host.appendChild(drawer);
+    const scope = vi.fn(() => true);
+    const off = installKeybinds({ escapeScope: scope });
+    try {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      button.dispatchEvent(event);
+      expect(scope).toHaveBeenCalledWith('inspector');
+      expect(event.defaultPrevented).toBe(true);
+    } finally {
+      off();
+    }
   });
 });

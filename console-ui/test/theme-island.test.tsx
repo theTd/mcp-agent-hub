@@ -3,6 +3,7 @@
  * current preference and what the next click does. The Settings segmented control keeps the words.
  */
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ThemeIsland } from '../src/ThemeIsland';
@@ -40,11 +41,6 @@ class FakeTheme implements ThemeController {
   destroy(): void {}
 }
 
-async function flush(): Promise<void> {
-  for (let index = 0; index < 6; index += 1) await Promise.resolve();
-  await new Promise((resolve) => setTimeout(resolve, 32));
-}
-
 let host: HTMLDivElement;
 
 beforeEach(() => {
@@ -60,8 +56,7 @@ afterEach(() => {
 describe('theme button', () => {
   it('is an icon-only control with the preference glyph and a truthful label', async () => {
     const theme = new FakeTheme();
-    render(<ThemeIsland theme={theme} />, host);
-    await flush();
+    await act(() => { render(<ThemeIsland theme={theme} />, host); });
 
     const button = host.querySelector<HTMLButtonElement>('#themeButton');
     expect(button?.className).toBe('theme-btn');
@@ -75,20 +70,17 @@ describe('theme button', () => {
   it('speaks each preference and promises the next one', async () => {
     const theme = new FakeTheme();
     theme.state = { preference: 'dark', resolved: 'dark' };
-    render(<ThemeIsland theme={theme} />, host);
-    await flush();
+    await act(() => { render(<ThemeIsland theme={theme} />, host); });
 
     const button = host.querySelector<HTMLButtonElement>('#themeButton');
     expect(button?.querySelector('use')?.getAttribute('href')).toBe('#i-moon');
     expect(button?.getAttribute('title')).toBe('外观主题：深色（点击切换为浅色）');
 
-    button?.click();
-    await flush();
+    await act(async () => { button?.click(); });
     expect(button?.querySelector('use')?.getAttribute('href')).toBe('#i-sun');
     expect(button?.getAttribute('title')).toBe('外观主题：浅色（点击切换为跟随系统）');
 
-    button?.click();
-    await flush();
+    await act(async () => { button?.click(); });
     expect(button?.querySelector('use')?.getAttribute('href')).toBe('#i-monitor');
     expect(button?.getAttribute('title')).toBe('外观主题：跟随系统（点击切换为深色）');
   });

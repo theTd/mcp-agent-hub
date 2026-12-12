@@ -14,8 +14,12 @@ import './thumbnail-wall.css';
 import './workspace-tabs.css';
 import './approval-deck.css';
 import './launch-modal.css';
+import './transcript-diff.css';
+import './steer-composer.css';
+import './inspector-drawer.css';
 
 export { mountWave1 } from './wave1';
+export { withResumeGap } from './pane-terminal';
 
 import { h, render } from 'preact';
 

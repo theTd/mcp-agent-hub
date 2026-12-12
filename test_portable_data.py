@@ -254,11 +254,20 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
         for asset in ("static/dist/wave0.mjs", "static/dist/wave0.css"):
             self.assertIn(asset, payload_entries())
 
-    def test_wave1_mounts_and_retired_modules(self):
+    def test_wave2_mounts_and_retired_modules(self):
         index = (ROOT / "static/index.html").read_text(encoding="utf-8")
-        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "launchModalMount", "inspectorDrawerMount"):
+        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "launchModalMount",
+                     "inspectorDrawerMount", "historyModal", "historyComposerMount"):
             self.assertIn(f'id="{root}"', index)
-        self.assertIn("mountWave1", (ROOT / "static/dist/wave0.mjs").read_text(encoding="utf-8"))
+        bundle = (ROOT / "static/dist/wave0.mjs").read_text(encoding="utf-8")
+        for marker in ("mountWave1", "执行结果未知", "historyComposerMount"):
+            self.assertIn(marker, bundle)
+        styles = (ROOT / "static/dist/wave0.css").read_text(encoding="utf-8")
+        for selector in (".insp-timeline", ".sc-delivery", ".tx-file-chip"):
+            self.assertIn(selector, styles)
+        workspace = (ROOT / "static/js/session-workspace.js").read_text(encoding="utf-8")
+        for source in (index, workspace, bundle):
+            self.assertNotRegex(source, r"(?i)reviewHistoryModal|openReviewerHistory|tui[-_]?waiting[-_]?banner")
         payload = payload_entries()
         for name in ("session-board.js", "event-feed.js"):
             relative = f"static/js/{name}"

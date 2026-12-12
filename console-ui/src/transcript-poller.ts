@@ -1,4 +1,9 @@
-import type { ConsolePendingInteraction, HubSession } from './hub-types';
+import {
+  mergeSteerDeliveries,
+  normalizeSteerDeliveries,
+  type ConsolePendingInteraction,
+  type HubSession,
+} from './hub-types';
 
 export const TRANSCRIPT_PAGE = 80;
 export const TRANSCRIPT_POLL_MS = 250;
@@ -11,6 +16,23 @@ export interface TranscriptData {
   status?: string;
   pending_interaction?: ConsolePendingInteraction | null;
   error?: string;
+  /**
+   * `/message` receipts that ride along with the transcript. A poll carries whatever the hub knows
+   * at that moment — usually only the newest send — so the reader's copy is merged, not replaced:
+   * otherwise a `landed` receipt would erase the `pending` one the strip is still explaining.
+   */
+  steer_deliveries?: unknown;
+}
+
+/**
+ * Fold one poll into the reader's transcript. Receipts accumulate by `submit_id` (late proof owns a
+ * send's state); every other field is the poll's to replace.
+ */
+export function mergeTranscriptData(previous: TranscriptData, next: TranscriptData): TranscriptData {
+  const before = normalizeSteerDeliveries(previous.steer_deliveries);
+  const incoming = normalizeSteerDeliveries(next.steer_deliveries);
+  if (!before.length && !incoming.length) return next;
+  return { ...next, steer_deliveries: mergeSteerDeliveries(before, incoming) };
 }
 
 export interface TranscriptTransport {
@@ -86,8 +108,8 @@ export function createTranscriptPoller(api: TranscriptTransport, doc: Document =
       if (slot.generation !== generation) return;
       if (!data.unchanged) {
         reader.fullAt = Date.now();
-        reader.data = data;
-        reader.receive(data);
+        reader.data = mergeTranscriptData(reader.data, data);
+        reader.receive(reader.data);
       } else if (reader.data.error) {
         reader.data = { ...reader.data, error: undefined };
         reader.receive(reader.data);

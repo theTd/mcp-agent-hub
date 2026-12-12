@@ -8,8 +8,8 @@ import { $, $$, banner, copyText, openModal, closeModal, registerModal, initModa
 import { mountWave0, mountWave1 } from '../dist/wave0.mjs';
 import { initSessionLauncher, openLauncher, closeLauncher, launchSession } from './session-launcher.js';
 import {
-  initSessionWorkspace, createTranscriptUiState, mountTranscript, mountTerminal,
-  openArchive, closeArchive, openReviewerHistory,
+  initSessionWorkspace, createTranscriptUiState, mountTranscript, openArchive, closeArchive,
+  sendSteerMessage, clearSessionDraft,
 } from './session-workspace.js';
 import { initProfileManager, openProfileManager } from './profile-manager.js';
 
@@ -99,16 +99,19 @@ function init() {
   setFleetCollapsed(prefs.fleetCollapsed);
   setConnected(null);
   initSessionLauncher();
-  initSessionWorkspace();
+  initSessionWorkspace((record) => wave?.setArchiveRecord(record),
+    (signal, start) => wave.startArchiveGet(signal, start));
   initProfileManager();
   mountWave0({ client: { kind: 'desktop' }, getActiveSessionCount });
 
   wave = mountWave1({
     api: { ...hubApi, deleteSession: hubApi.terminateSession },
     adapters: {
-      createTranscriptUiState, mountTranscript, mountTerminal, openArchive, closeArchive, openReviewerHistory,
+      createTranscriptUiState, mountTranscript, openArchive, closeArchive,
       cancelSession: hubApi.terminateSession,
     },
+    onSendMessage: sendSteerMessage,
+    onClearDraft: clearSessionDraft,
     launcher: {
       modal: { open: openModal, close: closeModal, register: registerModal },
       onOpen: openLauncher, onClose: closeLauncher, submit: launchSession,

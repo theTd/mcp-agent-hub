@@ -1,4 +1,5 @@
 import type { ActivePrincipleSet, ApprovalPrincipleRow, AttentionItem, HubSession, OptionAction } from './hub-types';
+import { createPrinciplesCache } from './principles-cache';
 
 export const SETTLE_HOLD_MS = 900;
 export type PrincipleScope = 'session' | 'group' | 'once';
@@ -20,11 +21,15 @@ export interface ResponseReceipt {
 
 export interface ApprovalApi {
   respondInteraction(id: string, body: HumanResponse): Promise<ResponseReceipt>;
-  listApprovalPrinciples(id: string): Promise<{ principles: ConsolePrincipleRow[] }>;
+  listApprovalPrinciples(id: string, signal?: AbortSignal): Promise<{ principles: ConsolePrincipleRow[] }>;
   revokeApprovalPrinciple(id: string, principleId: string): Promise<unknown>;
 }
 
-export type ConsolePrincipleRow = ApprovalPrincipleRow & { group_shared?: boolean; one_off?: boolean };
+export type ConsolePrincipleRow = ApprovalPrincipleRow & {
+  group_shared?: boolean;
+  group_name?: string | null;
+  one_off?: boolean;
+};
 
 const LEGACY_ACTIONS = new Map<string, OptionAction>([
   ['approve once', 'approve_once'], ['allow once', 'approve_once'], ['yes, proceed', 'approve_once'],
@@ -154,7 +159,7 @@ export function createApprovalState() {
     },
     clearDraft(id: string) { drafts.delete(id); },
     answered: new Set<string>(),
-    principles: new Map<string, { group: string | null; promise: Promise<ApprovalPrincipleRow[]> }>(),
+    principles: createPrinciplesCache(),
   };
 }
 

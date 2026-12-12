@@ -113,8 +113,9 @@ export const hubApi = {
   testApprovalReviewerConfig: () => request('POST', '/api/approval-reviewer/test', {}),
   setSessionApprovalReviewer: (id, payload) =>
     request('PUT', `/api/sessions/${enc(id)}/approval-reviewer`, payload),
-  getSessionApprovalReviews: (id, limit = 50) =>
-    request('GET', `/api/sessions/${enc(id)}/approval-reviews?limit=${encodeURIComponent(limit)}`),
+  getSessionApprovalReviews: (id, limit = 50, signal) =>
+    request('GET', `/api/sessions/${enc(id)}/approval-reviews?limit=${encodeURIComponent(limit)}`, undefined, { signal }),
+  getSessionDetail: (id, signal) => request('GET', `/api/sessions/${enc(id)}`, undefined, { signal }),
 
   listSessions: () => request('GET', '/api/sessions', undefined, { timeoutMs: 10000 }),
   // Archive spec §6: the 归档 list, one record, its raw scrollback, revive and delete. `signal` lets
@@ -142,7 +143,8 @@ export const hubApi = {
   launchPreview: (body, signal) => request('POST', '/api/launch-preview', body, { signal }),
   sendInput: (id, text) => request('POST', `/api/sessions/${enc(id)}/input`, { text }),
   // The transcript's message box: delivered to a live session, or resumes an ended one with it.
-  sendMessage: (id, text) => request('POST', `/api/sessions/${enc(id)}/message`, { text }),
+  sendMessage: (id, text, { intent } = {}) => request('POST', `/api/sessions/${enc(id)}/message`, { text, intent }),
+  clearSessionDraft: (id) => request('POST', `/api/sessions/${enc(id)}/input`, { text: '', clear_input: true }),
   respondInteraction: (id, {
     request_id, decision, option_index, custom_input, approval_principle,
     principle_one_off, principle_group_scope,
@@ -150,7 +152,8 @@ export const hubApi = {
     request_id, decision, option_index, custom_input, approval_principle,
     principle_one_off, principle_group_scope,
   }),
-  listApprovalPrinciples: (id) => request('GET', `/api/sessions/${enc(id)}/approval-principles`),
+  listApprovalPrinciples: (id, signal) =>
+    request('GET', `/api/sessions/${enc(id)}/approval-principles`, undefined, { signal }),
   revokeApprovalPrinciple: (id, principleId) =>
     request('DELETE', `/api/sessions/${enc(id)}/approval-principles/${enc(principleId)}`),
   // `archiveOnly` files a finished session away without killing anything: the hub answers 409 if the

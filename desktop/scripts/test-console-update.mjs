@@ -189,6 +189,7 @@ test('index.html declares every mount point and loads the bundle last', () => {
   for (const id of [
     'updateIsland', 'themeIsland', 'updateSettingsIsland', 'bannerSlot', 'snackbarSlot',
     'attnPillMount', 'fleetRailMount', 'workspaceMount', 'launchModalMount', 'inspectorDrawerMount',
+    'historyModal', 'historyComposerMount',
   ]) {
     assert.ok(html.includes(`id="${id}"`), `index.html must declare #${id}`);
   }
@@ -197,12 +198,30 @@ test('index.html declares every mount point and loads the bundle last', () => {
   const firstSheetAt = html.indexOf('<link rel="stylesheet"');
   assert.ok(bootAt > 0 && bootAt < firstSheetAt, 'the theme must resolve before the first stylesheet');
   for (const stale of ['updateCluster', 'updateBanner', 'updateHint', 'toastHost',
-    'launcherSection', 'eventsSection', 'archiveSearch', 'sessionBoard']) {
+    'launcherSection', 'eventsSection', 'archiveSearch', 'sessionBoard', 'reviewHistoryModal', 'tuiWaitingBanner']) {
     assert.equal(html.includes(`id="${stale}"`), false, `#${stale} belongs to the retired markup`);
   }
   for (const module of ['session-board.js', 'event-feed.js']) {
     assert.ok(!readdirSync(path.join(ROOT, 'static', 'js')).includes(module), `retired module ${module}`);
   }
+});
+
+test('the served Wave 2 bundle includes the Inspector, composer, and transcript diff styles', () => {
+  const asset = (...parts) => readFileSync(path.join(ROOT, 'static', ...parts), 'utf8');
+  const css = asset('dist', 'wave0.css');
+  for (const selector of ['.insp-timeline', '.sc-delivery', '.tx-file-chip']) {
+    assert.ok(css.includes(selector), `missing served style ${selector}`);
+  }
+  const bundle = asset('dist', 'wave0.mjs');
+  for (const expected of ['执行结果未知', 'inspectorDrawer', 'historyComposerMount', 'approval_reviewer_status']) {
+    assert.ok(bundle.includes(expected), `missing served behavior ${expected}`);
+  }
+  const workspace = asset('js', 'session-workspace.js');
+  const consoleEntry = asset('js', 'hub-console.js');
+  for (const code of [workspace, consoleEntry, bundle]) {
+    assert.doesNotMatch(code, /reviewHistoryModal|openReviewerHistory|tui[-_]?waiting[-_]?banner/i);
+  }
+  assert.doesNotMatch(workspace, /function mountTerminal\b/);
 });
 
 // ------------------------------------------------------------------------ fixture parity

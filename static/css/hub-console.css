@@ -622,9 +622,6 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
 .reviewer-badge.tone-ok { color: var(--success-text); }
 .reviewer-badge.tone-warn { color: var(--warning-text); }
 .reviewer-badge.tone-danger, .reviewer-error { color: var(--danger-text); }
-.review-history-entry { padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
-.review-history-entry time { margin-inline-start: var(--sp-2); color: var(--text-3); font-variant-numeric: tabular-nums; }
-.review-history-entry p { margin-top: 5px; }
 @media (max-width: 600px) {
   .reviewer-col { padding: 14px; }
   .reviewer-col .form-grid { grid-template-columns: minmax(0, 1fr); }

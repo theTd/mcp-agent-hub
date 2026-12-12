@@ -5,6 +5,7 @@ import type {
   ApprovalApi, ApprovalDeckModel, ApprovalState, ConsolePrincipleRow, HumanResponse, PrincipleScope, SettledResponse,
 } from './approval-deck';
 import type { HubSession } from './hub-types';
+import { gateStageLabel, reasonCodeLabel } from './review-labels';
 
 interface ApprovalDeckProps {
   model: ApprovalDeckModel;
@@ -43,6 +44,7 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [principles, setPrinciples] = useState<ConsolePrincipleRow[] | null>(null);
   const [listError, setListError] = useState('');
+  const [revokeError, setRevokeError] = useState('');
   const [armed, setArmed] = useState<string | null>(null);
   const [revoking, setRevoking] = useState(false);
   const revokeLock = useRef(false);
@@ -125,26 +127,12 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
   }
 
   const group = session.approval_principle_group || null;
-  function invalidatePrinciples() {
-    for (const [sessionId, entry] of state.principles) {
-      if (sessionId === id || (group && entry.group === group)) state.principles.delete(sessionId);
-    }
-  }
-
-  async function loadPrinciples() {
-    setListError('');
-    let cached = state.principles.get(id);
-    if (!cached || cached.group !== group) {
-      cached = { group, promise: api.listApprovalPrinciples(id).then((data) => data.principles ?? []) };
-      state.principles.set(id, cached);
-    }
-    try {
-      setPrinciples(await cached.promise);
-    } catch (error) {
-      if (state.principles.get(id) === cached) state.principles.delete(id);
-      setListError(message(error));
-    }
-  }
+  const invalidatePrinciples = () => state.principles.invalidate(id, group);
+  useLayoutEffect(() => {
+    if (collapsed || !drawerOpen) return;
+    return state.principles.subscribe(id, group, (id, signal) => api.listApprovalPrinciples(id, signal),
+      ({ rows, error }) => { setPrinciples(rows); setListError(error); });
+  }, [collapsed, drawerOpen, group, id, api, state]);
 
   async function revoke(principleId: string) {
     if (revokeLock.current) return;
@@ -154,17 +142,16 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
     }
     revokeLock.current = true;
     setRevoking(true);
+    setRevokeError('');
     try {
       await api.revokeApprovalPrinciple(id, principleId);
       invalidatePrinciples();
-      await loadPrinciples();
     } catch (error) {
       if (httpStatus(error) === 404) {
         invalidatePrinciples();
-        await loadPrinciples();
         refresh();
       }
-      setListError(message(error));
+      setRevokeError(message(error));
     } finally {
       setArmed(null);
       revokeLock.current = false;
@@ -177,7 +164,7 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
     : request.waiting_on === 'reviewer' ? '审批代理评审中 · 可接管'
     : canRespond ? '等待回复' : '等待处理';
   const icon = escalated ? 'shield-alert' : approval ? 'shield' : 'help-circle';
-  const gate = [request.gate_stage, request.gate_detail].filter(Boolean).join(' · ');
+  const gate = [request.gate_stage && gateStageLabel(request.gate_stage), request.gate_detail].filter(Boolean).join(' · ');
   const scope = model.family.startsWith('file_') ? model.familyKey.split('|')[1] : '';
   const outside = ['outside', 'outside_workspace', 'system', 'protected', 'extra_root', 'engine_private'].includes(scope);
   const inside = scope === 'workspace';
@@ -208,7 +195,7 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
                 <code>{model.familyKey}</code>
               </dd></>}
               {request.subject_summary && <><dt>详情</dt><dd><pre class="ad-cmd">{request.subject_summary}</pre></dd></>}
-              {escalated && <><dt>为何升级</dt><dd>{request.escalation_reason}
+              {escalated && <><dt>为何升级</dt><dd>{reasonCodeLabel(request.escalation_reason)}
                 {gate && <div class="ad-gate">{gate}</div>}
               </dd></>}
               {request.review?.summary && <><dt>摘要</dt><dd>
@@ -303,13 +290,13 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
               <span>{model.queueIndex + 1} / {model.queueTotal}</span>
               <button type="button" class="btn btn-ghost btn-sm" onClick={() => step(1)}>下一条 →</button>
             </div>}
-            {approval && <details class="ad-principles" ref={principlesPanel} onToggle={(ev) => {
+            {approval && <details class="ad-principles" ref={principlesPanel} open={drawerOpen} onToggle={(ev) => {
               const open = ev.currentTarget.open;
-              if (open && !drawerOpen) void loadPrinciples();
               setDrawerOpen(open);
             }}>
               <summary>已有原则 {principles?.length ?? model.principleCount} 条</summary>
               {listError && <div class="ad-error" role="alert">{listError}</div>}
+              {revokeError && <div class="ad-error" role="alert">{revokeError}</div>}
               {!listError && !principles && <div role="status">正在读取原则…</div>}
               {principles && !principles.length && <div>暂无原则</div>}
               {principles?.map((row) => (

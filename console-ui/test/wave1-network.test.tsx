@@ -40,13 +40,29 @@ async function measureWindow(current: ReturnType<typeof harness>, ms = 60_000) {
   return current.calls.filter((call) => call.at >= start && call.at < start + ms);
 }
 
-describe('production Wave 1 network composition', () => {
-  it('30 sessions, 60 seconds, two Transcript slots within the request budget', async () => {
+function maxRollingSecond(calls: RecordedRequest[]) {
+  const starts = calls.filter(({ method }) => method === 'GET').map(({ at }) => at);
+  let left = 0;
+  let max = 0;
+  for (let right = 0; right < starts.length; right++) {
+    while (starts[right] - starts[left] >= 1000) left++;
+    max = Math.max(max, right - left + 1);
+  }
+  return max;
+}
+
+const inspectorReads = (calls: RecordedRequest[]) => calls.filter(({ url, method }) => method === 'GET'
+  && /\/api\/sessions\/[^/]+(?:\/approval-(?:principles|reviews))?$/.test(url.pathname));
+
+describe('production Wave 2 network composition', () => {
+  it('30 sessions, 60 seconds, two Transcript slots and an open Inspector within the rolling request budget', async () => {
     app = harness(fleet);
     await settle();
     app.openTab('s0');
     app.store.openInOtherSlot('s1', 'transcript');
+    app.store.openInspector('approvals');
     await vi.advanceTimersByTimeAsync(750);
+    expect(inspectorReads(app.calls)).toHaveLength(2);
     const window = await measureWindow(app);
     const snapshotCount = snapshots(window).length;
     const bySession = transcripts(window).reduce<Record<string, number>>((counts, call) => {
@@ -61,10 +77,39 @@ describe('production Wave 1 network composition', () => {
     expect(transcripts(window).length).toBeLessThanOrEqual(480);
     expect(window.length).toBeLessThanOrEqual(504);
     expect(tickets(window)).toHaveLength(0);
-    console.log('30-session rate gate', {
-      snapshots: snapshotCount, transcriptBySession: bySession, total: window.length, perSecond: window.length / 60,
-    });
+    expect(inspectorReads(window)).toHaveLength(0);
+    const rollingPeak = maxRollingSecond(app.calls);
+    expect(rollingPeak).toBeLessThanOrEqual(10);
+    app.store.setInspectorTab('activity');
+    element<HTMLButtonElement>('.insp-activity-bar button:last-child').click();
+    const activity = await measureWindow(app, 1000);
+    const activityRequests = activity.length - snapshots(activity).length - transcripts(activity).length;
+    expect(activityRequests).toBe(0);
+    console.log('30-session rate gate', { snapshots: snapshotCount, transcriptBySession: bySession,
+      total: window.length, rollingPeak, recurringInspector: inspectorReads(window).length, activityRequests });
   }, 15_000);
+
+  it('caps bursts across Inspector refreshes and session switches and drops aborted queued reads', async () => {
+    app = harness(fleet);
+    await settle();
+    app.openTab('s0');
+    app.store.openInOtherSlot('s1', 'transcript');
+    app.store.openInspector('approvals');
+    await settle();
+    for (let index = 0; index < 20; index++) {
+      const refresh = Array.from(document.querySelectorAll<HTMLButtonElement>('.insp-card header button'))
+        .find((button) => button.textContent === '刷新');
+      refresh?.click();
+      app.store.setActiveSlot(index % 2 === 0 ? 0 : 1);
+      await settle();
+    }
+    expect(maxRollingSecond(app.calls)).toBe(10);
+    expect(snapshots(app.calls)).toHaveLength(1);
+    app.store.setViewMode('wall');
+    const opened = inspectorReads(app.calls).length;
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(inspectorReads(app.calls)).toHaveLength(opened);
+  });
 
   it('polls one visible Transcript while the same session uses Terminal in the other slot', async () => {
     app = harness(fleet);

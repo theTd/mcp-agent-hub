@@ -17,6 +17,8 @@
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
   --r-1: 4px;  --r-2: 6px;  --r-3: 10px;  --r-round: 999px;
   --ctl-sm: 24px; --ctl-md: 28px; --ctl-lg: 32px;
+  --inspector-w: 360px;
+  --z-drawer: 7;
   --topbar-h: 48px; --tabbar-h: 36px;
   --fleet-w: 320px; --fleet-min: 280px; --fleet-max: 420px;
   --row-compact: 28px; --row-comfy: 44px; --rail-w: 3px;
@@ -49,6 +51,8 @@
   --focus-ring: #8fb3ff;  --focus-halo: rgba(61, 111, 216, 0.28);
   --selection: rgba(61, 111, 216, 0.40);
 
+  --diff-add-bg: #10251b;
+  --diff-del-bg: #2b1518;
   --run: #7f9cc9;      --run-text: #9fb6dc;      --run-soft: #1a2232;      --run-line: #2e3d57;
   --warning: #f0a020;  --warning-text: #ffc35c;  --warning-soft: #2c2213;  --warning-line: #5a4214;
   --danger: #f0524f;   --danger-text: #ff8f8a;   --danger-soft: #311a1c;   --danger-line: #5c2a2c;
@@ -105,6 +109,8 @@
   --focus-ring: #2a5bc4;  --focus-halo: rgba(42, 91, 196, 0.20);
   --selection: rgba(42, 91, 196, 0.22);
 
+  --diff-add-bg: #dcf2e4;
+  --diff-del-bg: #f8dedb;
   --run: #5a7cb0;      --run-text: #365a91;      --run-soft: #e8eef7;      --run-line: #b8c8e2;
   --warning: #b86c00;  --warning-text: #8a4b00;  --warning-soft: #fbefd9;  --warning-line: #ecc98a;
   --danger: #d0302d;   --danger-text: #a8211f;   --danger-soft: #fbe7e5;   --danger-line: #efb5b1;
@@ -163,6 +169,8 @@
     --focus-ring: #2a5bc4;  --focus-halo: rgba(42, 91, 196, 0.20);
     --selection: rgba(42, 91, 196, 0.22);
 
+    --diff-add-bg: #dcf2e4;
+    --diff-del-bg: #f8dedb;
     --run: #5a7cb0;      --run-text: #365a91;      --run-soft: #e8eef7;      --run-line: #b8c8e2;
     --warning: #b86c00;  --warning-text: #8a4b00;  --warning-soft: #fbefd9;  --warning-line: #ecc98a;
     --danger: #d0302d;   --danger-text: #a8211f;   --danger-soft: #fbe7e5;   --danger-line: #efb5b1;
@@ -209,6 +217,12 @@
 
 /* Wave 0 migration aliases: the console markup and the console-ui bundle still speak these names. */
 :root {
+  --diff-add-text: var(--success-text);
+  --diff-add-bar: var(--success);
+  --diff-del-text: var(--danger-text);
+  --diff-del-bar: var(--danger);
+  --diff-hunk-bg: var(--run-soft);
+  --diff-hunk-text: var(--run-text);
   --sidebar-w: var(--fleet-w);
   --line: var(--line-1);  --bg-4: var(--bg-3);  --accent-2: var(--accent-hover);
   --violet: var(--done);  --violet-soft: var(--done-soft);

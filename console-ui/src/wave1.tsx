@@ -4,21 +4,33 @@ import { FleetRail } from './FleetRail';
 import { ReadOnlyWall } from './ReadOnlyWall';
 import { createLaunchModal, LaunchModal } from './LaunchModal';
 import type { LaunchModalOptions } from './LaunchModal';
-import { createWorkspaceRuntime, focusWorkspaceTab, InspectorDrawer, Workspace } from './Workspace';
+import { createWorkspaceRuntime, focusWorkspaceTab, paneDescriptor, Workspace } from './Workspace';
 import type { WorkspaceAdapters } from './Workspace';
+import { InspectorDrawer } from './InspectorDrawer';
+import type { InspectorApi } from './InspectorDrawer';
+import { SteerComposer } from './SteerComposer';
+import type { ClearDraftResult, SteerSendPayload, SteerSendResult } from './SteerComposer';
+import { createPaneTerminalRegistry } from './pane-terminal';
+import type { PaneTerminalHandle, Ticket } from './pane-terminal';
+import { readTerminalTheme } from './terminal-theme';
 import { createApprovalState, interactionKey, SETTLE_HOLD_MS } from './approval-deck';
 import type { ApprovalApi, SettledResponse } from './approval-deck';
 import { deriveFleetSections } from './fleet-derivations';
 import { createHubStore } from './hub-store';
 import type { HubApi, HubSnapshot, StoreStorage } from './hub-store';
 import { normalizePendingInteraction } from './hub-types';
+import type { ArchiveRecord, InspectorTab } from './hub-types';
 import { installKeybinds, isTextOrTerminalTarget } from './keybinds';
 import { createTranscriptPoller } from './transcript-poller';
 import type { TranscriptData, TranscriptTransport } from './transcript-poller';
 
 export interface Wave1Options {
-  api: HubApi & TranscriptTransport & ApprovalApi;
-  adapters: WorkspaceAdapters;
+  api: HubApi & TranscriptTransport & ApprovalApi & InspectorApi & {
+    terminalTicket?(id: string, signal: AbortSignal): Promise<Ticket | null>;
+  };
+  adapters: Omit<WorkspaceAdapters, 'mountTerminal'> & Partial<Pick<WorkspaceAdapters, 'mountTerminal'>>;
+  onSendMessage?(id: string, payload: SteerSendPayload): Promise<SteerSendResult>;
+  onClearDraft?(id: string): Promise<ClearDraftResult>;
   launcher: Pick<LaunchModalOptions, 'submit' | 'modal' | 'onOpen' | 'onClose'>;
   document?: Document;
   storage?: StoreStorage | null;
@@ -26,6 +38,56 @@ export interface Wave1Options {
   onShellChange?(snapshot: HubSnapshot): void;
   openSettings(): void;
   revealFleet(): void;
+}
+
+interface GetStart {
+  run(): void;
+  signal: AbortSignal;
+  abort(): void;
+}
+
+function createGetBudget() {
+  const starts: number[] = [];
+  const queue = new Set<GetStart>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function drain() {
+    clearTimeout(timer);
+    timer = undefined;
+    const now = Date.now();
+    while (starts.length && now - starts[0] >= 1000) starts.shift();
+    for (const job of queue) {
+      if (starts.length >= 10) break;
+      queue.delete(job);
+      job.signal.removeEventListener('abort', job.abort);
+      starts.push(Date.now());
+      job.run();
+    }
+    if (queue.size) timer = setTimeout(drain, Math.max(0, starts[0] + 1000 - Date.now()));
+  }
+
+  return function get<T>(signal: AbortSignal, start: () => Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const job: GetStart = {
+        signal,
+        run: () => {
+          try { resolve(start()); } catch (error) { reject(error); }
+        },
+        abort: () => {
+          queue.delete(job);
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+          drain();
+        },
+      };
+      if (signal.aborted) {
+        job.abort();
+        return;
+      }
+      queue.add(job);
+      signal.addEventListener('abort', job.abort, { once: true });
+      drain();
+    });
+  };
 }
 
 export function mountWave1(options: Wave1Options) {
@@ -37,16 +99,62 @@ export function mountWave1(options: Wave1Options) {
     attention: find('attnPillMount'),
     launch: find('launchModalMount'),
     inspector: find('inspectorDrawerMount'),
+    historyComposer: find('historyComposerMount'),
   };
-  const api = options.api;
+  const source = options.api;
+  const lifetime = new AbortController();
+  const get = createGetBudget();
+  const listArchive: HubApi['listArchive'] = source.listArchive && ((query, options) =>
+    get(options?.signal ?? lifetime.signal, () => source.listArchive!(query, options)));
+  const api = {
+    ...source,
+    listSessions: () => get(lifetime.signal, () => source.listSessions()),
+    listArchive,
+    transcript: (id: string, limit: number, since: string, signal: AbortSignal) =>
+      get(signal, () => source.transcript(id, limit, since, signal)),
+    listApprovalPrinciples: (id: string, signal = lifetime.signal) =>
+      get(signal, () => source.listApprovalPrinciples(id, signal)),
+    getSessionDetail: source.getSessionDetail && ((id: string, signal: AbortSignal) =>
+      get(signal, () => source.getSessionDetail!(id, signal))),
+    getSessionApprovalReviews: source.getSessionApprovalReviews && ((id: string, limit: number, signal: AbortSignal) =>
+      get(signal, () => source.getSessionApprovalReviews!(id, limit, signal))),
+  };
   const store = createHubStore({
     api, document: doc, storage: options.storage, onLegacySync: options.syncLegacy,
   });
   const poller = createTranscriptPoller(api, doc);
   const approvals = createApprovalState();
-  const runtime = createWorkspaceRuntime(options.adapters);
+  const terminals = createPaneTerminalRegistry({ readTheme: () => readTerminalTheme(doc.documentElement) });
+  const terminalHandles = new Map<string, PaneTerminalHandle>();
+  const adapters: WorkspaceAdapters = {
+    ...options.adapters,
+    mountTerminal: options.adapters.mountTerminal ?? ((container, id, propagate) => {
+      const handle = terminals.mount({
+        container, sessionId: id, propagate,
+        ticket: (id, signal) => get(signal, () => source.terminalTicket?.(id, signal) ?? Promise.resolve(null)),
+        isLive: (id) => store.getSnapshot().sessions.some((session) => session.session_id === id && session.process_alive),
+        onClosed: () => { void store.refreshSessions(); },
+      });
+      terminalHandles.set(id, handle);
+      return () => {
+        if (terminalHandles.get(id) === handle) terminalHandles.delete(id);
+        handle.dispose();
+      };
+    }),
+    suspendTerminal: options.adapters.suspendTerminal ?? ((id, suspended) => {
+      const handle = terminalHandles.get(id);
+      if (suspended) handle?.suspend();
+      else handle?.resume();
+    }),
+  };
+  const updateTheme = () => terminals.updateTheme();
+  doc.documentElement.addEventListener('hub:themechange', updateTheme);
+  const runtime = createWorkspaceRuntime(adapters);
   let lastMode: HubSnapshot['viewMode'];
+  let lastSplit: boolean;
+  let wasInspectorOpen = false;
   let inspectorTrigger: HTMLElement | null = null;
+  let historyRecord: ArchiveRecord | null = null;
   let settled: SettledResponse | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
   let destroyed = false;
@@ -146,24 +254,52 @@ export function mountWave1(options: Wave1Options) {
 
   function openArchive(id: string) {
     store.setViewMode('workspace');
-    options.adapters.openArchive(id);
+    adapters.openArchive(id);
   }
 
   function toggleInspector() {
-    const { inspectorOpen } = store.getSnapshot();
-    if (!inspectorOpen) inspectorTrigger = roots.workspace?.querySelector('.ws-inspector-toggle') ?? null;
-    store.toggleInspector();
-    if (inspectorOpen) {
-      inspectorTrigger?.focus();
-      inspectorTrigger = null;
+    if (store.getSnapshot().inspectorOpen) store.closeInspector();
+    else openInspector(undefined, undefined, roots.workspace?.querySelector('.ws-inspector-toggle') ?? null);
+  }
+
+  function openInspector(id?: string, tab?: InspectorTab, trigger?: HTMLElement | null) {
+    inspectorTrigger = trigger ?? (doc.activeElement instanceof HTMLElement ? doc.activeElement : null);
+    if (inspectorTrigger === doc.body || roots.inspector?.contains(inspectorTrigger)) inspectorTrigger = null;
+    store.openInspector(tab, id);
+  }
+
+  function openFile(id: string, path: string) {
+    store.openSession(id);
+    const snapshot = store.getSnapshot();
+    if (paneDescriptor(snapshot, snapshot.activeSlot).mode === 'archive'
+      || !snapshot.sessions.some((session) => session.session_id === id)) {
+      adapters.openArchive(id, path);
+      return;
     }
+    store.setSlotView(snapshot.activeSlot, 'transcript');
+    runtime.jumpToFile(id, path);
+  }
+
+  async function continueArchive(id: string, payload: SteerSendPayload) {
+    const result = await options.onSendMessage?.(id, payload) ?? { ok: false, error: '无法发送消息' };
+    if (result.ok && historyRecord?.session_id === id) {
+      adapters.closeArchive();
+      openTab(id);
+    }
+    return result;
+  }
+
+  function setArchiveRecord(record: ArchiveRecord | null) {
+    if (destroyed) return;
+    historyRecord = record;
+    redraw(store.getSnapshot());
   }
 
   function redraw(snapshot: HubSnapshot) {
     if (snapshot.viewMode !== lastMode) {
       lastMode = snapshot.viewMode;
       poller.setEnabled(snapshot.viewMode === 'workspace');
-      if (snapshot.viewMode === 'wall') options.adapters.closeArchive();
+      if (snapshot.viewMode === 'wall') adapters.closeArchive();
     }
     runtime.reconcile(snapshot);
     for (const id of transcriptMismatches.keys()) {
@@ -182,13 +318,32 @@ export function mountWave1(options: Wave1Options) {
       escalated={sections.attention.some((item) => item.escalated)} onReveal={options.revealFleet}
       onOpenTop={() => focusAttention(store.jumpAttention())} doc={doc} />, roots.attention);
     if (roots.workspace) render(snapshot.viewMode === 'workspace'
-      ? <Workspace snapshot={snapshot} store={store} adapters={options.adapters} runtime={runtime}
+      ? <Workspace snapshot={snapshot} store={store} adapters={adapters} runtime={runtime}
           poller={poller} approvals={approvals} api={api} queue={queue} settled={settled}
           onSettled={onSettled} stepAttention={stepAttention} onTranscript={onTranscript}
-          openLaunch={launch.open} toggleInspector={toggleInspector} />
+          openLaunch={launch.open} toggleInspector={toggleInspector} openInspector={openInspector}
+          suspended={Boolean(historyRecord)} onSendMessage={options.onSendMessage} onClearDraft={options.onClearDraft} />
       : <ReadOnlyWall snapshot={snapshot} sections={sections} actions={store} />, roots.workspace);
-    if (roots.inspector) render(snapshot.inspectorOpen && snapshot.viewMode === 'workspace'
-      ? <InspectorDrawer close={toggleInspector} /> : null, roots.inspector);
+    if (lastSplit !== snapshot.splitEnabled) {
+      lastSplit = snapshot.splitEnabled;
+      for (const handle of terminalHandles.values()) handle.fit();
+    }
+    if (roots.inspector) render(<InspectorDrawer snapshot={snapshot} api={api} principles={approvals.principles}
+      setTab={store.setInspectorTab} close={store.closeInspector} openSession={openTab} openFile={openFile}
+      updateReviewer={(id, reviewer) => {
+        const current = store.getSnapshot().sessions.find((session) => session.session_id === id);
+        if (current) store.upsertSession({ ...current, ...reviewer });
+      }} />, roots.inspector);
+    if (wasInspectorOpen && !snapshot.inspectorOpen) {
+      if (inspectorTrigger?.isConnected) inspectorTrigger.focus();
+      else if (snapshot.viewMode === 'workspace') focusTab(snapshot.splitSlots[snapshot.activeSlot]);
+      inspectorTrigger = null;
+    }
+    wasInspectorOpen = snapshot.inspectorOpen;
+    if (roots.historyComposer) render(historyRecord
+      ? <SteerComposer key={historyRecord.session_id} sessionId={historyRecord.session_id}
+        session={null} archive={historyRecord} ended onSend={continueArchive} />
+      : null, roots.historyComposer);
     options.onShellChange?.(snapshot);
   }
 
@@ -230,13 +385,35 @@ export function mountWave1(options: Wave1Options) {
     toggleSplit: outsideModal(() => {
       if (store.getSnapshot().viewMode === 'workspace') store.toggleSplit();
     }),
+    slotViewToggle: outsideModal(() => {
+      const snapshot = store.getSnapshot();
+      if (snapshot.viewMode !== 'workspace') return;
+      const slot = snapshot.activeSlot;
+      store.setSlotView(slot, snapshot.slotViews[slot] === 'terminal' ? 'transcript' : 'terminal', { moveTerminal: true });
+    }),
+    inspectorToggle: outsideModal(() => {
+      const snapshot = store.getSnapshot();
+      if (snapshot.viewMode !== 'workspace') return;
+      if (snapshot.inspectorOpen) store.closeInspector();
+      else openInspector();
+    }),
+    contextExpand: outsideModal(() => {
+      const pane = roots.workspace?.querySelector('.ws-pane[data-active="true"]');
+      const expand = pane?.querySelector<HTMLElement>('.sc-pending-expand');
+      if (expand) expand.click();
+      else pane?.querySelector<HTMLTextAreaElement>('form.tx-compose textarea')?.focus();
+    }),
     submit: () => {
       if (launch.isOpen()) {
         doc.querySelector<HTMLFormElement>('#launcherForm')?.requestSubmit();
         return;
       }
-      if (modalOpen()) return;
       const active = doc.activeElement;
+      if (modalOpen()) {
+        const form = active?.closest<HTMLFormElement>('#historyComposerMount form.tx-compose');
+        if (form && !form.querySelector('textarea:disabled')) form.requestSubmit();
+        return;
+      }
       if (active?.closest('.xterm')) return;
       const form = active?.closest<HTMLFormElement>('form.ad-feedback, form.tx-compose')
         ?? roots.workspace?.querySelector<HTMLFormElement>('.ws-pane[data-active="true"] .tx-compose');
@@ -245,7 +422,13 @@ export function mountWave1(options: Wave1Options) {
     escape: () => {
       if (modalOpen()) return false; // The existing modal stack owns the topmost dialog.
       const snapshot = store.getSnapshot();
-      if (snapshot.inspectorOpen && snapshot.viewMode === 'workspace') toggleInspector();
+      // A pane `⋯` menu is the most specific surface in the console: Escape closes it and nothing
+      // else — one keystroke, one layer, even when the Inspector is open behind it.
+      if (snapshot.paneMenu) {
+        store.closePaneMenu();
+        return true;
+      }
+      if (snapshot.inspectorOpen && snapshot.viewMode === 'workspace') store.closeInspector();
       else if (snapshot.viewMode === 'wall') store.setViewMode('workspace');
       else return false;
       return true;
@@ -282,6 +465,11 @@ export function mountWave1(options: Wave1Options) {
     document: doc,
     isDeckOpen: () => !isTextOrTerminalTarget(doc.activeElement)
       && Boolean(roots.workspace?.querySelector('.approval-deck:not(.ad-settled)')),
+    // The drawer element stays mounted while closed, so openness comes from the store that owns it.
+    isInspectorOpen: () => {
+      const snapshot = store.getSnapshot();
+      return snapshot.inspectorOpen && snapshot.viewMode === 'workspace';
+    },
   });
 
   if (roots.launch) render(<LaunchModal controller={launch} />, roots.launch);
@@ -289,7 +477,7 @@ export function mountWave1(options: Wave1Options) {
   redraw(store.getSnapshot());
   store.start();
   return {
-    store, launch, openTab,
+    store, launch, openTab, setArchiveRecord, startArchiveGet: get,
     destroy() {
       destroyed = true;
       unsubscribe();
@@ -298,8 +486,11 @@ export function mountWave1(options: Wave1Options) {
       clearTimeout(settleTimer);
       poller.destroy();
       runtime.stop();
-      options.adapters.closeArchive();
       for (const root of Object.values(roots)) if (root) render(null, root);
+      lifetime.abort();
+      terminals.disposeAll();
+      doc.documentElement.removeEventListener('hub:themechange', updateTheme);
+      adapters.closeArchive();
     },
   };
 }

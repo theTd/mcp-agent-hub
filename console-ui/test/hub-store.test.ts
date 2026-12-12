@@ -1514,3 +1514,195 @@ describe('hub store review regressions', () => {
     expect(sessionOf(store, 'done')).toBeUndefined();
   });
 });
+
+describe('hub store moveTabToSlot', () => {
+  it('opens the split from single mode with the complementary view', () => {
+    const { store } = build();
+    store.openSession('a');
+    store.moveTabToSlot('a', 1);
+
+    const snapshot = store.getSnapshot();
+    expect(snapshot.splitEnabled).toBe(true);
+    expect(snapshot.splitSlots).toEqual(['a', 'a']);
+    expect(snapshot.slotViews).toEqual(['transcript', 'terminal']);
+    expect(snapshot.activeSlot).toBe(1);
+  });
+
+  it('installs a second session in slot 1 and focuses it without touching slot 0', () => {
+    const { store } = build();
+    store.openSession('a');
+    store.moveTabToSlot('b', 1);
+
+    const snapshot = store.getSnapshot();
+    expect(snapshot.splitEnabled).toBe(true);
+    expect(snapshot.splitSlots).toEqual(['a', 'b']);
+    expect(snapshot.slotViews).toEqual(['transcript', 'transcript']);
+    expect(snapshot.activeSlot).toBe(1);
+    expect(snapshot.openTabs).toEqual(['a', 'b']);
+  });
+
+  it('swaps the panes and their views when the dragged tab is already on screen', () => {
+    const { store } = build();
+    store.openSession('a');
+    store.openSession('b');
+    store.toggleSplit();
+    expect(store.getSnapshot().splitSlots).toEqual(['b', 'a']);
+    store.setSlotView(1, 'terminal', { moveTerminal: true });
+    const before = store.getSnapshot();
+    expect(before.slotViews).toEqual(['transcript', 'terminal']);
+
+    // Drag the tab shown in pane 1 onto pane 2: the readings trade places, nothing is unloaded.
+    store.moveTabToSlot(before.splitSlots[0] ?? '', 1);
+    const after = store.getSnapshot();
+    expect(after.splitSlots).toEqual([before.splitSlots[1], before.splitSlots[0]]);
+    expect(after.slotViews).toEqual([before.slotViews[1], before.slotViews[0]]);
+    expect(after.activeSlot).toBe(1);
+    expect(after.openTabs).toEqual(before.openTabs);
+  });
+
+  it('replaces the target pane with an off-screen tab and leaves the displaced one open', () => {
+    const { store } = build();
+    store.openSession('a');
+    store.moveTabToSlot('b', 1);
+    expect(store.getSnapshot().splitSlots).toEqual(['a', 'b']);
+
+    // `c` is only a tab: dropping it on pane 2 replaces `b`, which stays open as a tab.
+    store.moveTabToSlot('c', 1);
+    const snapshot = store.getSnapshot();
+    expect(snapshot.splitSlots).toEqual(['a', 'c']);
+    expect(snapshot.openTabs).toEqual(['a', 'b', 'c']);
+    expect(snapshot.activeSlot).toBe(1);
+  });
+
+  it('clears the target pane unread count and activates it in the same commit', () => {
+    const { store, api } = build();
+    store.start();
+    api.resolveSessions(envelope([row({ session_id: 'a', step_count: 1 })]));
+    store.openSession('a');
+    store.moveTabToSlot('b', 1);
+    store.setActiveSlot(0);
+
+    // A new step lands while `a` is not the focused pane...
+    api.resolveSessions(envelope([row({ session_id: 'a', step_count: 5 }), row({ session_id: 'b' })]));
+    expect(store.getSnapshot().splitSlots).toEqual(['a', 'b']);
+    store.moveTabToSlot('b', 1);
+    const snapshot = store.getSnapshot();
+    expect(snapshot.activeSlot).toBe(1);
+    expect(snapshot.unreadCounts.b ?? 0).toBe(0);
+    expect(snapshot.splitSlots).toEqual(['a', 'b']);
+  });
+
+  it('ignores a drop onto the pane that already shows the tab', () => {
+    const { store } = build();
+    store.openSession('a');
+    const before = store.getSnapshot();
+    store.moveTabToSlot('a', 0);
+    const after = store.getSnapshot();
+    expect(after.splitEnabled).toBe(before.splitEnabled);
+    expect(after.splitSlots).toEqual(before.splitSlots);
+    expect(after.activeSlot).toBe(0);
+  });
+});
+
+describe('hub store inspector', () => {
+  it('opens on overview by default and keeps the chosen tab across close/reopen', () => {
+    const { store } = build();
+    expect(store.getSnapshot().inspectorTab).toBe('overview');
+    store.openInspector();
+    expect(store.getSnapshot().inspectorOpen).toBe(true);
+    expect(store.getSnapshot().inspectorTab).toBe('overview');
+
+    store.setInspectorTab('activity');
+    store.closeInspector();
+    expect(store.getSnapshot().inspectorOpen).toBe(false);
+    expect(store.getSnapshot().inspectorTab).toBe('activity');
+
+    store.openInspector();
+    expect(store.getSnapshot().inspectorTab).toBe('activity');
+  });
+
+  it('focuses the requested session before opening the drawer on it', () => {
+    const { store } = build();
+    store.openSession('a');
+    store.openSession('b');
+    store.toggleSplit();
+    expect(store.getSnapshot().splitSlots).toEqual(['b', 'a']);
+    store.setActiveSlot(0);
+
+    store.openInspector('approvals', 'a');
+    const snapshot = store.getSnapshot();
+    expect(snapshot.inspectorOpen).toBe(true);
+    expect(snapshot.inspectorTab).toBe('approvals');
+    expect(snapshot.activeSlot).toBe(1);
+  });
+
+  it('opens an off-screen session in the focused pane so the drawer is never about another pane', () => {
+    const { store } = build();
+    store.openSession('a');
+    store.openSession('b');
+    store.openInspector('overview', 'a');
+    const snapshot = store.getSnapshot();
+    expect(snapshot.activeSlot).toBe(0);
+    expect(snapshot.splitSlots[0]).toBe('a');
+    expect(snapshot.inspectorOpen).toBe(true);
+  });
+
+  it('closes the drawer when the console leaves the workspace view', () => {
+    const { store } = build();
+    store.openInspector('activity');
+    expect(store.getSnapshot().inspectorOpen).toBe(true);
+    store.setViewMode('wall');
+    expect(store.getSnapshot().inspectorOpen).toBe(false);
+    // ...and the tab is remembered for the way back.
+    expect(store.getSnapshot().inspectorTab).toBe('activity');
+  });
+});
+
+describe('hub store pane menu and draft-clear requests', () => {
+  it('keeps one pane menu open at a time and closes it on a second click', () => {
+    const { store } = build();
+    expect(store.getSnapshot().paneMenu).toBeNull();
+
+    store.togglePaneMenu(0, 'a');
+    expect(store.getSnapshot().paneMenu).toEqual({ slot: 0, sessionId: 'a' });
+
+    // The other pane's menu takes over instead of stacking.
+    store.togglePaneMenu(1, 'b');
+    expect(store.getSnapshot().paneMenu).toEqual({ slot: 1, sessionId: 'b' });
+
+    store.togglePaneMenu(1, 'b');
+    expect(store.getSnapshot().paneMenu).toBeNull();
+  });
+
+  it('closes an open menu once, then leaves the snapshot alone', () => {
+    const { store } = build();
+    store.togglePaneMenu(0, 'a');
+    store.closePaneMenu();
+    const closed = store.getSnapshot();
+    expect(closed.paneMenu).toBeNull();
+    // Nothing is open: closing again must not churn the snapshot every other component renders from.
+    store.closePaneMenu();
+    expect(store.getSnapshot()).toBe(closed);
+  });
+
+  it('drops the menu when the console leaves the workspace view', () => {
+    const { store } = build();
+    store.togglePaneMenu(0, 'a');
+    store.setViewMode('wall');
+    expect(store.getSnapshot().paneMenu).toBeNull();
+  });
+
+  it('numbers every draft-clear request so a repeat ask is a new event', () => {
+    const { store } = build();
+    expect(store.getSnapshot().draftClear).toBeNull();
+
+    store.requestDraftClear('a');
+    expect(store.getSnapshot().draftClear).toEqual({ sessionId: 'a', seq: 1 });
+    store.requestDraftClear('a');
+    expect(store.getSnapshot().draftClear).toEqual({ sessionId: 'a', seq: 2 });
+
+    // A different session picks up the same counter, so no panel can mistake one for the other.
+    store.requestDraftClear('b');
+    expect(store.getSnapshot().draftClear).toEqual({ sessionId: 'b', seq: 3 });
+  });
+});
