@@ -405,6 +405,14 @@
   padding: 2px var(--sp-1) var(--sp-2);
 }
 
+/* Flexbox §4.5: `.fl-row` is `overflow: hidden`, so as a flex item it gets an implied
+   `min-height: 0` and the archive list (whose rows are direct children, unlike the grouped
+   session list) squashed its rows instead of scrolling once they overflowed. Rows keep their
+   `height` and the list scrolls. */
+.fl-list > * {
+  flex-shrink: 0;
+}
+
 .fl-group {
   display: flex;
   flex-direction: column;

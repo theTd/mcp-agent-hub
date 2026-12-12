@@ -3,7 +3,11 @@
 
 /* ------------------------------------------------------------------- base */
 *, *::before, *::after { box-sizing: border-box; }
-html, body { height: 100%; }
+/* `html` is the root scroller: `body { overflow: hidden }` alone does not stop an out-of-flow
+   descendant from inflating `documentElement.scrollHeight` and letting a `scrollIntoView()` drag
+   the whole window (TopBar and page head off the top) with no scrollbar to come back by. The app
+   shell scrolls in its panes, never at the root, so the root is clipped outright. */
+html, body { height: 100%; overflow: hidden; }
 body {
   margin: 0;
   display: flex;
@@ -204,8 +208,14 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
 .search-input input { padding-left: 32px; }
 
 /* toggle switch */
-.switch { display: inline-flex; align-items: center; gap: var(--sp-2); cursor: pointer; user-select: none; font-size: var(--fs-dense); color: var(--text-2); }
-.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+/* `position: relative` is load-bearing, not cosmetic: the native input below is absolutely
+   positioned, so without a positioned switch it resolves against the nearest positioned ancestor
+   (here `.app-body`/`.swb`) and escapes whatever scroll pane the label sits in. Contained, the
+   0×0 input has no painted area, no layout area, and cannot scroll anything. */
+.switch { position: relative; display: inline-flex; align-items: center; gap: var(--sp-2); cursor: pointer; user-select: none; font-size: var(--fs-dense); color: var(--text-2); }
+/* Focus stays on the input (Tab + :focus-visible ring on the track), while the label remains the
+   click target — `pointer-events: none` only stops the invisible box from being hit directly. */
+.switch input { position: absolute; inset: 0; width: 0; height: 0; margin: 0; padding: 0; border: 0; appearance: none; background: transparent; opacity: 0; pointer-events: none; }
 .switch-track {
   position: relative;
   width: 32px;

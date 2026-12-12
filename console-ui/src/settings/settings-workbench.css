@@ -23,6 +23,9 @@
   z-index: var(--z-workbench);
   display: grid;
   grid-template: var(--topbar-h) minmax(0, 1fr) / 208px minmax(0, 1fr);
+  /* The workbench is a fixed fullscreen shell: its panes scroll, never the shell. Clipping here
+     also means no descendant can inflate `body`/`html` scrollHeight and get the window scrolled. */
+  overflow: hidden;
   background: var(--bg-0);
   color: var(--text-1);
   font: var(--fw-regular) var(--fs-body) var(--font-ui);
@@ -309,6 +312,21 @@
   margin: 0 auto;
 }
 
+/* Flexbox §4.5 guard. A flex item whose own `overflow` is not `visible` (here `overflow: hidden`
+   on cards and engine frames) gets an implied `min-height: 0` instead of `min-height: auto`, so
+   when the stack overflows a vertical scroll pane every child shrinks and clips itself instead of
+   letting the pane scroll — an expanded engine clipped its 120 models, and a collapsed engine
+   shrank to a 2px border sliver. Nothing stacked in these ports is meant to absorb that deficit:
+   the pane itself is the only thing that flexes. `flex-shrink: 0` rather than `flex: none`, so a
+   child that legitimately grows (`flex-grow`) can still take spare height. */
+.swb-nav > *,
+.swb-scroll > *,
+.swb-col > *,
+.swb-detail-scroll > *,
+.swb-master-list > * {
+  flex-shrink: 0;
+}
+
 .swb-card {
   display: flex;
   flex-direction: column;
@@ -567,6 +585,41 @@
   cursor: not-allowed;
 }
 
+/* A switch is a `<label class="switch">` plus a hidden native checkbox, not a visible checkbox:
+   the custom chrome above (`.swb input[type="checkbox"]`, 0-2-1) outranks `hub-console.css`'s
+   `.switch input` (0-1-1) and would repaint every switch input as a real 15×15 bordered box.
+   Since that input is absolutely positioned, 177 of them used to escape `.swb-scroll` and inflate
+   `html.scrollHeight` to 9225px — enough for `scrollIntoView({ block: 'center' })` to drag the
+   whole window up. Restore the 0×0 transparent box, and keep the checked/indeterminate
+   pseudo-elements off it (the switch draws its own track). */
+.swb .switch > input[type="checkbox"] {
+  position: absolute;
+  inset: 0;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  appearance: none;
+  opacity: 0;
+  pointer-events: none;
+  cursor: inherit;
+}
+
+.swb .switch > input[type="checkbox"]:checked,
+.swb .switch > input[type="checkbox"]:indeterminate {
+  border: 0;
+  background: transparent;
+}
+
+.swb .switch > input[type="checkbox"]:checked::after,
+.swb .switch > input[type="checkbox"]:indeterminate::after {
+  content: none;
+}
+
 /* Off-state switch track: the border is the control outline, so it uses --text-3. */
 .swb .switch-track {
   box-shadow: inset 0 0 0 1px var(--text-3);
@@ -577,7 +630,10 @@
   box-shadow: none;
 }
 
+/* Belt and braces with `hub-console.css`: `.swb > .switch` is itself positioned, so the switch's
+   absolutely positioned input can never resolve against `.swb` and float over the pane. */
 .swb .switch {
+  position: relative;
   min-width: 0;
 }
 
@@ -1021,6 +1077,9 @@
 
 .swb-engine {
   display: flex;
+  /* Never a flex subject of `.swb-scroll`: the card keeps its full expanded height and the pane
+     scrolls instead (see the §4.5 guard above). */
+  flex: none;
   flex-direction: column;
   gap: 0;
   border: 1px solid var(--line-1);
@@ -1037,6 +1096,7 @@
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  flex: none;
   flex-wrap: wrap;
   padding: var(--sp-3) var(--sp-4);
 }
@@ -1107,6 +1167,9 @@
 
 .swb-engine-body {
   display: flex;
+  /* A collapsed-then-reopened body must never be squeezed to 0 inside the engine frame: `.swb-engine`
+     is `overflow: hidden`, so this child would otherwise inherit `min-height: 0` and collapse. */
+  flex: none;
   flex-direction: column;
   gap: var(--sp-3);
   padding: 0 var(--sp-4) var(--sp-4);

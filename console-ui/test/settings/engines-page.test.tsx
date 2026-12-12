@@ -132,6 +132,62 @@ describe('EnginesPage · catalog', () => {
   });
 });
 
+describe('EnginesPage · collapse', () => {
+  it('collapses only the model body and keeps the engine row mounted', async () => {
+    mountEngines();
+    await flush();
+
+    const card = (): HTMLElement => within(host, '#engine-card-claude');
+    const chevron = (): HTMLButtonElement => within(
+      card(),
+      '.swb-engine-head button[aria-controls="engine-models-claude"]',
+    ) as HTMLButtonElement;
+    const body = (): HTMLElement => within(card(), '#engine-models-claude');
+
+    expect(chevron().getAttribute('aria-expanded')).toBe('true');
+    expect(body().hasAttribute('hidden')).toBe(false);
+
+    click(chevron());
+    await flush();
+
+    // The live bug: the whole row vanished to a 2px border sliver. Only the models may hide — the
+    // frame, its head and the chevron that expands it back all stay in the document.
+    expect(host.querySelector('#engine-card-claude')).not.toBeNull();
+    expect(card().classList.contains('swb-engine')).toBe(true);
+    expect(within(card(), '.swb-engine-head')).toBeTruthy();
+    expect(text(card(), '.swb-engine-name')).toBe('Claude Code');
+    expect(within(card(), '.swb-engine-head .switch, .swb-engine-head label.switch')).toBeTruthy();
+    expect(chevron().getAttribute('aria-expanded')).toBe('false');
+    expect(body().hasAttribute('hidden')).toBe(true);
+    expect(chevron().disabled).toBe(false);
+
+    click(chevron());
+    await flush();
+
+    expect(chevron().getAttribute('aria-expanded')).toBe('true');
+    expect(body().hasAttribute('hidden')).toBe(false);
+    expect(within(card(), '#engine-models-claude')).toBeTruthy();
+  });
+
+  it('collapses one engine without touching its siblings', async () => {
+    mountEngines();
+    await flush();
+
+    const claudeChevron = () => within(
+      within(host, '#engine-card-claude'),
+      '.swb-engine-head button[aria-controls="engine-models-claude"]',
+    );
+    const ompBody = () => within(host, '#engine-models-omp');
+
+    click(claudeChevron());
+    await flush();
+
+    expect(within(host, '#engine-models-claude').hasAttribute('hidden')).toBe(true);
+    expect(ompBody().hasAttribute('hidden')).toBe(false);
+    expect(host.querySelector('#engine-card-omp')).not.toBeNull();
+  });
+});
+
 describe('EnginesPage · models', () => {
   it('asks before disabling a model that a profile uses as its default', async () => {
     const h = mountEngines({
