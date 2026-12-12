@@ -12,6 +12,7 @@ import type { UpdateController, UpdateViewState } from './update-controller';
 import { formatMiBPair, versionLabel, type UpdateActionName, type UpdateControl } from './update-state';
 
 export interface UpdateIslandProps {
+  onOpenSettings?: () => void;
   controller: UpdateController;
   getActiveSessionCount?: () => number;
 }
@@ -92,7 +93,7 @@ function formatClock(iso: string | null): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export function UpdateIsland({ controller, getActiveSessionCount }: UpdateIslandProps): JSX.Element | null {
+export function UpdateIsland({ controller, getActiveSessionCount, onOpenSettings }: UpdateIslandProps): JSX.Element | null {
   const [view, setView] = useState<UpdateViewState>(() => controller.getView());
   const [open, setOpen] = useState(false);
   const [flash, setFlash] = useState<Flash | null>(null);
@@ -474,6 +475,12 @@ export function UpdateIsland({ controller, getActiveSessionCount }: UpdateIsland
                   : button.detail}
               </p>
             </div>
+            {onOpenSettings ? (
+              <button type="button" class="btn btn-ghost btn-sm" onClick={() => {
+                setOpen(false);
+                onOpenSettings();
+              }}>设置</button>
+            ) : null}
             <button type="button" class="upd-pop-close" aria-label="关闭" onClick={() => setOpen(false)}>
               <Icon href="#i-x" />
             </button>

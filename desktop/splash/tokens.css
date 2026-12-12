@@ -30,7 +30,7 @@
   --dur-spin: 800ms;
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
 
-  --z-banner: 9; --z-topbar: 10; --z-popover: 200; --z-modal: 300; --z-snackbar: 400;
+  --z-banner: 9; --z-topbar: 10; --z-workbench: 100; --z-popover: 200; --z-modal: 300; --z-confirm: 350; --z-snackbar: 400;
 
   --brand-from: #4d8dff; --brand-to: #8b6cff;
   --text-on-accent: #ffffff;

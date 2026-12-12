@@ -694,6 +694,29 @@ pub fn resolved_portable_root() -> Result<PathBuf, String> {
     Ok(root)
 }
 
+pub fn desktop_app_root() -> PathBuf {
+    env_dir("LOCALAPPDATA").join(APP_DIR_NAME).join("app-bridge")
+}
+
+pub fn save_update_preferences(
+    path: &Path,
+    preferences: &crate::desktop_app_bridge::UpdatePreferences,
+) -> Result<(), String> {
+    let mut fields: serde_json::Map<String, Value> = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|_| "invalid_updater_config")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(_) => return Err("read_updater_config_failed".into()),
+    };
+    fields.insert("auto_update".into(), preferences.auto_update.into());
+    fields.insert("auto_download".into(), preferences.auto_download.into());
+    fields.insert(
+        "auto_apply_on_restart".into(),
+        preferences.auto_apply_on_restart.into(),
+    );
+    crate::update_store::write_json(path, &fields)
+}
+
 /// Load and resolve the live configuration (process env + config.json if present).
 pub fn load_file() -> Result<FileConfig, String> {
     let path = config_file_path();

@@ -21,6 +21,8 @@ async function request(method, url, body, { timeoutMs, signal } = {}) {
     const detail = data?.detail ?? data?.error ?? `${res.status} ${res.statusText}`;
     const err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
     err.status = res.status;
+    err.code = data?.code ?? data?.error;
+    err.detail = data?.detail;
     // The payload rides along: a 409's `capacity` block has to reach whoever explains the refusal.
     err.data = data ?? null;
     // Desktop-update throttling answers 429 with Retry-After; the caller has to say how long.
@@ -85,7 +87,8 @@ export function errorText(err) {
 
 export const hubApi = {
   listProfiles: (refresh = false) => request('GET', refresh ? '/api/profiles?refresh=true' : '/api/profiles'),
-  saveProfile: (profile) => request('POST', '/api/profiles', profile),
+  saveProfile: (profile, { createOnly } = {}) =>
+    request('POST', '/api/profiles', createOnly ? { ...profile, create_only: true } : profile),
   deleteProfile: (id) => request('DELETE', `/api/profiles/${enc(id)}`),
   toggleEngine: (engine, enabled) =>
     request('POST', `/api/engines/${enc(engine)}/toggle`, { enabled }),
@@ -100,12 +103,13 @@ export const hubApi = {
   // Engine and per-channel concurrency caps, counted in active turns; `null` means unlimited.
   setEngineConcurrency: (engine, payload) =>
     request('POST', `/api/engines/${enc(engine)}/concurrency`, payload),
-  setModelNote: (engine, model, enabled, note) =>
-    request('POST', `/api/engines/${enc(engine)}/models/toggle`, { model, enabled, note }),
-  saveRoutingGuide: (text, timeoutMinutes) => request('POST', '/api/routing-guide', {
-    global_routing_instructions: text,
-    subagent_idle_timeout_minutes: timeoutMinutes,
-  }),
+  setModelNote: (engine, model, note, enabled) =>
+    request('POST', `/api/engines/${enc(engine)}/models/toggle`,
+      { model, note, ...(enabled === undefined ? {} : { enabled }) }),
+  saveGlobalConcurrency: (body) => request('PATCH', '/api/concurrency', body),
+  saveRoutingGuide: (body) => request('POST', '/api/routing-guide', body),
+
+  requestDesktopApp: (body) => request('POST', '/api/hub/desktop-update/app-request', body),
 
   // Hub approval reviewer: the saved document, key status and the fixed-error probe.
   getApprovalReviewerConfig: () => request('GET', '/api/approval-reviewer'),
@@ -117,6 +121,7 @@ export const hubApi = {
     request('GET', `/api/sessions/${enc(id)}/approval-reviews?limit=${encodeURIComponent(limit)}`, undefined, { signal }),
   getSessionDetail: (id, signal) => request('GET', `/api/sessions/${enc(id)}`, undefined, { signal }),
 
+  ackRestartResult: (restartId) => request('POST', '/api/hub/restart-result/ack', { restart_id: restartId }),
   listSessions: () => request('GET', '/api/sessions', undefined, { timeoutMs: 10000 }),
   // Archive spec §6: the 归档 list, one record, its raw scrollback, revive and delete. `signal` lets
   // a superseded search abort the request it replaced instead of leaving two answers racing.
@@ -172,6 +177,4 @@ export const hubApi = {
   // pane's reconnect path instead of stalling the pane forever.
   terminalTicket: (id, signal) => request('GET', `/api/sessions/${enc(id)}/terminal-ticket`, undefined, { timeoutMs: 5000, signal }),
   mcpEndpointUrl: () => `${location.origin}/mcp`,
-  // Desktop update and UI-theme calls live in the Wave 0 bundle (static/dist/wave0.mjs): the islands
-  // own their transport so they can be tested without this module.
 };

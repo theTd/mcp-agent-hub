@@ -98,6 +98,13 @@ class DesktopThemeBridgeTests(unittest.TestCase):
             reply = self.client.post(DESKTOP_THEME_PATH, headers={"Origin": ORIGIN}, content=body)
             self.assertEqual(reply.status_code, 413)
 
+    def test_theme_updates_are_visible_to_a_fresh_splash_reader(self):
+        writer = self.make_client(str(self.path))
+        self.assertEqual(self.post("dark", writer).status_code, 200)
+        self.assertEqual(self.client.get(DESKTOP_THEME_PATH).json(), {"preference": "dark"})
+        self.assertEqual(self.post("light", writer).status_code, 200)
+        self.assertEqual(self.client.get(DESKTOP_THEME_PATH).json(), {"preference": "light"})
+
     def test_replace_failure_keeps_previous_content_and_removes_temp_file(self):
         self.assertEqual(self.post("dark").status_code, 200)
         with patch("desktop_update_bridge.os.replace", side_effect=OSError(str(self.path))):

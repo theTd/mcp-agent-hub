@@ -9,9 +9,12 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 const distDir = path.resolve(repoRoot, 'static/dist');
 
 const REQUIRED = ['wave0.mjs', 'wave0.css'];
-// A closing quote after two backslashes belongs to a JS string for the backslash key.
-// UNC host names cannot start with a quote. Keep detecting raw and JS-escaped UNC paths.
-const ABSOLUTE_HOST_PATH = /(?:^|[^\w:/\\])(?:[A-Za-z]:[\\/]|\\{2,4}[^\\/"'])/;
+// A UNC path includes a host and a share. Match raw and JS-escaped separators at their
+// respective widths so text such as escaped Enter/Tab examples is not mistaken for a UNC path.
+// The first alternative is the URL-wrapped form (`file:///C:/Users/x`), whose `/` prefix the
+// drive-path alternative below deliberately excludes from its boundary; without it a bundler that
+// prints a `file:///` URL would ship an absolute host path past this gate.
+const ABSOLUTE_HOST_PATH = /file:\/{2,3}[A-Za-z]:[\\/]?|(?:^|[^\w:/\\])(?:[A-Za-z]:[\\/]|\\{2}[\p{L}\p{N}_.?$-]+[\\/][^\\/"'\s]|\\{4}[\p{L}\p{N}_.?$-]+(?:\\{2}|\/)[^\\/"'\s])/iu;
 const SOURCE_MAP_REFERENCE = /sourceMappingURL/i;
 
 function fail(message) {

@@ -1,10 +1,6 @@
 // Shared UI primitives: DOM helpers, icons, formatting, the feedback layer, modals and confirm.
 
-import { announce, banner, fieldError, morph, snackbar } from '../dist/wave0.mjs';
-
-// The four feedback tiers live in the Wave 0 bundle; the legacy modules import them from here so the
-// whole page speaks one feedback vocabulary.
-export { announce, banner, fieldError, morph, snackbar };
+export { banner, snackbar } from '../dist/wave0.mjs';
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -20,30 +16,12 @@ export function icon(name, extraClass = '') {
 }
 
 // ----------------------------------------------------------------- formatting
-export function formatDuration(seconds) {
-  const s = Math.max(0, Math.floor(Number(seconds) || 0));
-  if (s < 60) return `${s} 秒`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m} 分钟`;
-  const h = Math.floor(m / 60);
-  return m % 60 ? `${h} 小时 ${m % 60} 分` : `${h} 小时`;
-}
-
 export function formatClock(epochSeconds) {
   if (!epochSeconds) return '';
   return new Date(epochSeconds * 1000).toLocaleTimeString('zh-CN', { hour12: false });
 }
 
 /** First non-empty line of a multi-line text, trimmed; "" when there is none. */
-export function firstLine(text) {
-  for (const line of String(text ?? '').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed) return trimmed;
-  }
-  return '';
-}
-
-/** Clock time today, otherwise date + clock (used by the 历史 list and the record modal). */
 export function formatWhen(epochSeconds) {
   if (!epochSeconds) return '';
   const date = new Date(epochSeconds * 1000);
@@ -56,19 +34,6 @@ export function formatWhen(epochSeconds) {
 }
 
 /** Shortens a long path to its last segments, e.g. "…\\repo\\static". */
-export function shortPath(path, max = 42) {
-  const p = String(path || '');
-  if (p.length <= max) return p;
-  const sep = p.includes('\\') ? '\\' : '/';
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  let tail = parts.pop() || '';
-  while (parts.length && tail.length + parts[parts.length - 1].length + 3 <= max) {
-    tail = `${parts.pop()}${sep}${tail}`;
-  }
-  return `…${sep}${tail}`;
-}
-
-// --------------------------------------------------------------------- busy
 export function setBusy(button, busy) {
   if (!button) return;
   if (busy) {
@@ -148,11 +113,6 @@ export function registerModal(id, hooks) {
   modalHooks.set(id, hooks);
 }
 
-export function isModalOpen(id) {
-  const el = document.getElementById(id);
-  return !!el && !el.hidden;
-}
-
 export function openModal(id) {
   const el = document.getElementById(id);
   if (!el || !el.hidden) return;
@@ -180,12 +140,13 @@ export async function closeModal(id, { force = false } = {}) {
 export function initModalSystem() {
   // Esc closes the top-most modal only; terminals keep Esc when no modal is open.
   document.addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Escape' || !modalStack.length) return;
+    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || !modalStack.length) return;
     // An inline editor that handles Esc itself (e.g. the model note input) keeps the modal open.
-    if (ev.target instanceof Element && ev.target.closest('[data-esc-local]')) return;
+    if (ev.target instanceof Element && ev.target.closest('[data-esc-local], .xterm')) return;
     ev.preventDefault();
     ev.stopPropagation();
-    closeModal(modalStack[modalStack.length - 1].id);
+    const confirm = modalStack.find((entry) => entry.id === 'confirmDialog');
+    closeModal((confirm ?? modalStack[modalStack.length - 1]).id);
   }, true);
 
   // Keep Tab / Shift+Tab inside the top-most modal (spec F9).
@@ -226,7 +187,7 @@ export function initModalSystem() {
       closeModal(closer.closest('.modal-backdrop').id);
       return;
     }
-    if (ev.target.classList?.contains('modal-backdrop') && downTarget === ev.target) {
+    if (ev.target.id && ev.target.classList?.contains('modal-backdrop') && downTarget === ev.target) {
       closeModal(ev.target.id);
     }
   });

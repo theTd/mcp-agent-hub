@@ -28,8 +28,12 @@ def check_console_payload(client, base, source):
         check("wave0.css" in html and "tokens.css" in html,
               f"{route} loads the Wave 0 stylesheet and the design tokens")
         check("cdn.jsdelivr.net" not in html, f"{route} keeps the console fully offline")
-        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "launchModalMount", "inspectorDrawerMount"):
+        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "inspectorDrawerMount",
+                     "quickLaunchMount", "settingsWorkbenchMount", "commandPaletteMount", "shortcutSheetMount",
+                     "historyModal", "confirmDialog", "bannerSlot", "snackbarSlot"):
             check(f'id="{root}"' in html, f"{route} declares the {root} mount")
+        for root in ("profileModal", "mcpModal", "launchModal", "updateSettingsIsland"):
+            check(f'id="{root}"' not in html, f"{route} omits the retired {root} mount")
 
     assets = (
         ("/static/css/tokens.css", "text/css", source / "static/css/tokens.css"),
@@ -51,7 +55,8 @@ def check_console_payload(client, base, source):
         if url.endswith("/wave0.mjs"):
             check(b"mountWave1" in response.content, "the packaged module exports the Wave 1 mount")
 
-    for name in ("desktop-update.js", "session-board.js", "event-feed.js"):
+    for name in ("desktop-update.js", "session-board.js", "event-feed.js", "profile-manager.js",
+                 "engine-catalog.js", "routing-guide.js", "reviewer-settings.js", "session-launcher.js"):
         check(not (source / "static/js" / name).exists(), f"retired {name} is not packaged")
         check(client.get(base + "/static/js/" + name).status_code == 404, f"retired {name} is not served")
 

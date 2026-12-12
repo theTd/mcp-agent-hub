@@ -37,6 +37,7 @@ import type {
   GroupByMode,
   HubSession,
   InspectorTab,
+  RestartResult,
   SessionsSnapshotEnvelope,
   SlotView,
   ViewMode,
@@ -46,6 +47,7 @@ import type {
 
 /** The three REST calls the store owns. The legacy `hubApi` satisfies this structurally. */
 export interface HubApi {
+  ackRestartResult?(restartId: string): Promise<unknown>;
   listSessions(): Promise<SessionsSnapshotEnvelope | unknown>;
   listArchive?(
     query: { limit: number; offset: number; q: string },
@@ -114,6 +116,7 @@ export interface HubSnapshot {
   status: 'idle' | 'loading' | 'ready' | 'error';
   error: string | null;
   globalSeq: number;
+  restartResult: RestartResult | null;
   /** Live views first, then persisted rows — the one list Fleet and the wall both render. */
   sessions: readonly HubSession[];
   persistedSessions: readonly HubSession[];
@@ -169,6 +172,7 @@ export interface HubSnapshot {
 
 /** The actions every component is allowed to call; `createHubStore` returns this plus the store. */
 export interface HubStoreActions {
+  ackRestartResult(restartId: string): Promise<boolean>;
   refreshSessions(): Promise<void>;
   upsertSession(session: unknown): void;
   removeSession(sessionId: string): void;
@@ -507,6 +511,7 @@ export function createHubStore(options: HubStoreOptions): HubStore {
     status: 'idle',
     error: null,
     globalSeq: 0,
+    restartResult: null,
     sessions: [],
     persistedSessions: [],
     archiveTotal: 0,
@@ -698,6 +703,29 @@ export function createHubStore(options: HubStoreOptions): HubStore {
     return flight;
   }
 
+  const ackedRestarts = new Set<string>();
+  const restartAcks = new Map<string, Promise<boolean>>();
+
+  function ackRestartResult(restartId: string): Promise<boolean> {
+    if (ackedRestarts.has(restartId)) return Promise.resolve(true);
+    const pending = restartAcks.get(restartId);
+    if (pending) return pending;
+    if (!api.ackRestartResult) return Promise.resolve(false);
+
+    const ack = Promise.resolve().then(() => api.ackRestartResult!(restartId))
+      .catch((error: unknown) => {
+        if ((error as { status?: number } | null)?.status !== 409) throw error;
+      })
+      .then(() => {
+        ackedRestarts.add(restartId);
+        if (snapshot.restartResult?.restart_id === restartId) commit({ restartResult: null });
+        return true;
+      }, () => false)
+      .finally(() => restartAcks.delete(restartId));
+    restartAcks.set(restartId, ack);
+    return ack;
+  }
+
   function applyEnvelope(raw: unknown): void {
     const envelope = normalizeSessionsSnapshot(raw);
     // Only these ids are live rows the hub can still close; `persisted_sessions` is the archive.
@@ -717,6 +745,8 @@ export function createHubStore(options: HubStoreOptions): HubStore {
       defaultCwd: envelope.default_cwd,
       hubPort: envelope.hub_port,
       concurrency: envelope.concurrency,
+      restartResult: envelope.restart_result && !ackedRestarts.has(envelope.restart_result.restart_id)
+        ? envelope.restart_result : null,
       fetchedAt: clock(),
       unreadCounts,
     });
@@ -1465,6 +1495,7 @@ export function createHubStore(options: HubStoreOptions): HubStore {
       unbindVisibility();
     },
     refreshSessions,
+    ackRestartResult,
     upsertSession,
     removeSession,
     terminateSession,

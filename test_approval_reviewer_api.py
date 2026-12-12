@@ -39,7 +39,50 @@ class ReviewerApiTests(fixtures.IntegrationCase):
     async def update(self, payload, expected=200):
         response = await self.client.put(self.endpoint, json=payload)
         self.assertEqual(response.status_code, expected, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         return response.json()
+
+    async def test_key_mutations_require_a_direct_local_peer_and_same_origin_when_present(self):
+        origin = "http://127.0.0.1"
+        saved = await self.client.put(self.endpoint, headers={"Origin": origin},
+                                      json={**self.config_payload(), "api_key": self.key})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.headers["Cache-Control"], "no-store")
+        before = self.hub.reviewer_secrets.path.read_bytes()
+        for peer, headers in (
+            ("203.0.113.10", {}),
+            ("127.0.0.1", {"Host": "example.invalid"}),
+            ("127.0.0.1", {"Origin": "http://localhost"}),
+            ("127.0.0.1", {"Origin": "http://127.0.0.1:4444"}),
+            ("127.0.0.1", {"X-Forwarded-Host": "127.0.0.1"}),
+            ("127.0.0.1", {"Forwarded": "for=127.0.0.1"}),
+        ):
+            for body in ({"api_key": "rotated-key"}, {"clear_saved_key": True}):
+                with self.subTest(peer=peer, headers=headers, body=body):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=self.server.app, client=(peer, 12345)),
+                        base_url=origin,
+                    ) as client:
+                        res = await client.put(self.endpoint, headers=headers, json=body)
+                    self.assertEqual(res.status_code, 403, res.text)
+                    self.assertEqual(res.headers["Cache-Control"], "no-store")
+                    self.assertEqual(self.hub.reviewer_secrets.path.read_bytes(), before)
+        cleared = await self.client.put(self.endpoint, headers={"Origin": origin},
+                                        json={"clear_saved_key": True})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertFalse(cleared.json()["secret_status"]["has_saved_key"])
+
+    async def test_reviewer_save_preserves_untouched_gate_fields(self):
+        gates = {"gate_mode": "shadow", "require_parent_principle": False,
+                 "max_low_risk_auto_per_session": 12}
+        await self.update({**self.config_payload(), **gates, "api_key": self.key})
+        draft = self.config_payload()
+        for field in gates:
+            del draft[field]
+        saved = await self.update({**draft, "min_confidence": 0.7})
+        self.assertEqual(saved["config"]["min_confidence"], 0.7)
+        self.assertEqual({field: saved["config"][field] for field in gates}, gates)
+        self.assertTrue(saved["secret_status"]["has_saved_key"])
 
     async def test_get_redacts_legacy_headers_and_put_validates_before_mutating(self):
         doc = json.loads(self.hub.profiles_path.read_text(encoding="utf-8"))
@@ -53,6 +96,7 @@ class ReviewerApiTests(fixtures.IntegrationCase):
         secret_before = self.hub.reviewer_secrets.path.read_bytes()
         response = await self.client.get(self.endpoint)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertNotIn(legacy, response.text)
         self.assertNotIn(self.key, response.text)
         self.assertNotIn(self.key.encode(), profile_before)
@@ -100,11 +144,13 @@ class ReviewerApiTests(fixtures.IntegrationCase):
                              "api_key_env": "OTHER_KEY", "extra_headers": {"X-Fake": "x"}}.items():
             response = await self.client.post(self.endpoint + "/test", json={field: value})
             self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
             self.assertEqual(set(response.json()), expected_fields)
             self.assertEqual(response.json()["error_code"], "invalid_request")
         self.assertEqual(calls, [])
 
         response = await self.client.post(self.endpoint + "/test", json={})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertEqual(set(response.json()), expected_fields)
         self.assertEqual(response.json()["error_code"], "auth_failed")
         self.assertNotIn(self.key, response.text)

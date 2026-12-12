@@ -1706,3 +1706,37 @@ describe('hub store pane menu and draft-clear requests', () => {
     expect(store.getSnapshot().draftClear).toEqual({ sessionId: 'b', seq: 3 });
   });
 });
+
+it('normalizes a restart result and coalesces its ACK without clearing a newer restart', async () => {
+  const result = (id: string) => ({
+    restart_id: id, finished_at: '2026-12-13T02:00:00Z', target_count: 2, restored_count: 1,
+    skipped_count: 0, failed_count: 1,
+    failed_sessions: [{ session_id: 'failed', code: 'resume_failed' }, { session_id: 'malformed' }],
+  });
+  let restart = result('old');
+  let failOlder: (error: Error) => void = () => undefined;
+  const ack = vi.fn((id: string) => id === 'old'
+    ? new Promise((_, reject) => { failOlder = reject; }) : Promise.resolve());
+  const store = createHubStore({ api: {
+    listSessions: async () => envelope([], { restart_result: restart }),
+    ackRestartResult: ack,
+  }, timers: new FakeTimers(), notify: null });
+  store.start();
+  await flush();
+  expect(store.getSnapshot().restartResult?.failed_sessions).toEqual([{ session_id: 'failed', code: 'resume_failed' }]);
+  const first = store.ackRestartResult('old');
+  expect(store.ackRestartResult('old')).toBe(first);
+  await flush();
+  expect(ack).toHaveBeenCalledTimes(1);
+
+  restart = result('new');
+  await store.refreshSessions();
+  failOlder(httpError(409, 'stale'));
+  await expect(first).resolves.toBe(true);
+  expect(store.getSnapshot().restartResult?.restart_id).toBe('new');
+  await expect(store.ackRestartResult('new')).resolves.toBe(true);
+  expect(store.getSnapshot().restartResult).toBeNull();
+  await store.refreshSessions();
+  expect(store.getSnapshot().restartResult).toBeNull();
+  store.stop();
+});

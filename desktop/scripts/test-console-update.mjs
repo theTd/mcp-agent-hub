@@ -187,9 +187,10 @@ test('static/dist holds exactly the two Wave 0 artifacts', () => {
 test('index.html declares every mount point and loads the bundle last', () => {
   const html = readFileSync(path.join(ROOT, 'static', 'index.html'), 'utf8');
   for (const id of [
-    'updateIsland', 'themeIsland', 'updateSettingsIsland', 'bannerSlot', 'snackbarSlot',
-    'attnPillMount', 'fleetRailMount', 'workspaceMount', 'launchModalMount', 'inspectorDrawerMount',
-    'historyModal', 'historyComposerMount',
+    'updateIsland', 'themeIsland', 'bannerSlot', 'snackbarSlot',
+    'attnPillMount', 'fleetRailMount', 'workspaceMount', 'inspectorDrawerMount',
+    'quickLaunchMount', 'settingsWorkbenchMount', 'commandPaletteMount', 'shortcutSheetMount',
+    'historyModal', 'historyComposerMount', 'confirmDialog',
   ]) {
     assert.ok(html.includes(`id="${id}"`), `index.html must declare #${id}`);
   }
@@ -198,22 +199,31 @@ test('index.html declares every mount point and loads the bundle last', () => {
   const firstSheetAt = html.indexOf('<link rel="stylesheet"');
   assert.ok(bootAt > 0 && bootAt < firstSheetAt, 'the theme must resolve before the first stylesheet');
   for (const stale of ['updateCluster', 'updateBanner', 'updateHint', 'toastHost',
+    'profileModal', 'mcpModal', 'launchModal', 'updateSettingsIsland', 'launchModalMount',
     'launcherSection', 'eventsSection', 'archiveSearch', 'sessionBoard', 'reviewHistoryModal', 'tuiWaitingBanner']) {
     assert.equal(html.includes(`id="${stale}"`), false, `#${stale} belongs to the retired markup`);
   }
-  for (const module of ['session-board.js', 'event-feed.js']) {
+  const manifest = new Set(readFileSync(path.join(ROOT, 'desktop/portable/payload.txt'), 'utf8').split(/\r?\n/));
+  for (const module of [
+    'session-board.js', 'event-feed.js', 'profile-manager.js', 'engine-catalog.js',
+    'routing-guide.js', 'reviewer-settings.js', 'session-launcher.js',
+  ]) {
+    assert.ok(!manifest.has(`static/js/${module}`), `retired module ${module} is in the portable payload`);
     assert.ok(!readdirSync(path.join(ROOT, 'static', 'js')).includes(module), `retired module ${module}`);
   }
 });
 
-test('the served Wave 2 bundle includes the Inspector, composer, and transcript diff styles', () => {
+test('the served bundle includes the Workspace and Wave 3 surfaces', () => {
   const asset = (...parts) => readFileSync(path.join(ROOT, 'static', ...parts), 'utf8');
   const css = asset('dist', 'wave0.css');
-  for (const selector of ['.insp-timeline', '.sc-delivery', '.tx-file-chip']) {
+  for (const selector of ['.insp-timeline', '.sc-delivery', '.tx-file-chip', '.swb', '.ql-modal', '.cp-modal', '.ks-modal']) {
     assert.ok(css.includes(selector), `missing served style ${selector}`);
   }
   const bundle = asset('dist', 'wave0.mjs');
-  for (const expected of ['执行结果未知', 'inspectorDrawer', 'historyComposerMount', 'approval_reviewer_status']) {
+  for (const expected of [
+    '执行结果未知', 'inspectorDrawer', 'historyComposerMount', 'approval_reviewer_status',
+    'settingsWorkbenchMount', 'quickLaunchMount', 'commandPaletteMount', 'shortcutSheetMount', 'hub-restart',
+  ]) {
     assert.ok(bundle.includes(expected), `missing served behavior ${expected}`);
   }
   const workspace = asset('js', 'session-workspace.js');
@@ -519,7 +529,8 @@ test('the update and feedback sources never build HTML from strings', () => {
   const JSX_PROP = `dangerouslySet${FORBIDDEN_HTML}`;
   for (const relative of [
     'console-ui/src/UpdateIsland.tsx',
-    'console-ui/src/UpdateSettingsIsland.tsx',
+    'console-ui/src/settings/UpdateAppPage.tsx',
+    'console-ui/src/feedback.ts',
     'console-ui/src/FeedbackLayer.tsx',
     'console-ui/src/update-state.ts',
     'console-ui/src/update-controller.ts',

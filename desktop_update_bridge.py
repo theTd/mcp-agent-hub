@@ -1,4 +1,4 @@
-"""Local file handoff between the Hub and its owning portable desktop shell."""
+"""Local file handoff between the Hub and its owning desktop shell."""
 
 import json
 import math
@@ -20,6 +20,14 @@ from starlette.responses import JSONResponse, Response
 DESKTOP_UPDATE_PATH = "/api/hub/desktop-update"
 DESKTOP_UPDATE_STATUS_PATHS = {DESKTOP_UPDATE_PATH, f"{DESKTOP_UPDATE_PATH}/status"}
 DESKTOP_UPDATE_WRITE_PATHS = {f"{DESKTOP_UPDATE_PATH}/request", f"{DESKTOP_UPDATE_PATH}/cli"}
+
+DESKTOP_APP_REQUEST_PATH = f"{DESKTOP_UPDATE_PATH}/app-request"
+# server.py imports this module before initializing discovery and agent launch.
+_APP_DIRECTORY = os.environ.pop("HUB_DESKTOP_APP_DIR", "")
+_APP_BRIDGE_ID = os.environ.pop("HUB_DESKTOP_APP_BRIDGE_ID", "")
+_APP_ACTIONS = ("open_logs", "save_update_preferences")
+_APP_PREFERENCES = {"auto_update", "auto_download", "auto_apply_on_restart"}
+_APP_BODY_LIMIT = 2 * 1024
 
 _REQUEST_TTL = timedelta(seconds=30)
 _CONSOLE_INTERVALS = {
@@ -308,9 +316,36 @@ def _cli_command(command) -> dict:
     }
 
 
+def _app_preferences(raw) -> dict | None:
+    if (isinstance(raw, dict) and raw.keys() == _APP_PREFERENCES
+            and all(type(value) is bool for value in raw.values())):
+        return raw
+    return None
+
+
+def _app_receipts(raw) -> list[dict]:
+    entries = []
+    if isinstance(raw, list):
+        for item in raw[-32:]:
+            if not isinstance(item, dict):
+                continue
+            request_id = _matching_string(item.get("request_id"), _REQUEST_ID)
+            action, phase, at = item.get("action"), item.get("phase"), item.get("at")
+            if (request_id and action in _APP_ACTIONS and phase in ("completed", "rejected", "failed")
+                    and _timestamp(at)):
+                entries.append({
+                    "request_id": request_id, "action": action, "phase": phase, "at": at,
+                    "error_code": _matching_string(item.get("error_code"), _STATUS_CODE),
+                })
+    return entries
+
+
 class DesktopUpdateBridge:
     def __init__(self, directory: str, bridge_id: str, current_version: str,
-                 allow_testclient: bool = False):
+                 allow_testclient: bool = False, *,
+                 app_directory: str = _APP_DIRECTORY, app_bridge_id: str = _APP_BRIDGE_ID):
+        self.app_directory = Path(app_directory) if app_directory and app_bridge_id else None
+        self.app_bridge_id = app_bridge_id if self.app_directory is not None else None
         self.directory = Path(directory) if directory and bridge_id else None
         self.bridge_id = bridge_id if self.directory is not None else None
         self.current_version = current_version
@@ -382,6 +417,67 @@ class DesktopUpdateBridge:
                                     and 0 <= resume_count <= _U64_MAX else None),
             "console_results": _console_results(raw.get("console_results"), datetime.now(timezone.utc)),
         }
+
+    def _desktop_app_status(self) -> dict | None:
+        if self.app_directory is None:
+            return None
+        raw = _read_object(self.app_directory / "app-status.json", _STATUS_LIMIT)
+        if (not raw or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1
+                or raw.get("bridge_id") != self.app_bridge_id or raw.get("mode") not in ("installed", "portable")
+                or not _semver(raw.get("shell_version")) or raw.get("can_open_logs") is not True):
+            return None
+        prefs = raw.get("update_preferences")
+        if not isinstance(prefs, dict):
+            return None
+        effective, saved = (_app_preferences(prefs.get(key)) for key in ("effective", "saved"))
+        if effective is None or saved is None:
+            return None
+        return {
+            "schema_version": 1, "bridge_id": self.app_bridge_id, "mode": raw["mode"],
+            "shell_version": raw["shell_version"], "can_open_logs": True,
+            "update_preferences": {
+                "effective": effective, "saved": saved, "requires_restart": saved != effective,
+            },
+            "receipts": _app_receipts(raw.get("receipts")),
+        }
+
+    def get_status(self) -> dict:
+        return {**self._status(self._active_status()), "desktop_app": self._desktop_app_status()}
+
+    async def submit_app_request(self, request: Request) -> JSONResponse:
+        """Validate and queue one app command for the POST /app-request handler."""
+        try:
+            _require_loopback(request)
+            _require_same_origin(request)
+            body = await _json_body(request, _APP_BODY_LIMIT, require_content_type=True)
+            action = body.get("action")
+            if action not in _APP_ACTIONS or body.keys() - {"action", "bridge_id", "preferences"}:
+                raise HTTPException(400, "Invalid desktop app action")
+            if "bridge_id" in body and not isinstance(body["bridge_id"], str):
+                raise HTTPException(400, "Invalid desktop app bridge ID")
+            preferences = _app_preferences(body.get("preferences"))
+            if (action == "open_logs" and "preferences" in body
+                    or action == "save_update_preferences" and preferences is None):
+                raise HTTPException(400, "Invalid desktop app preferences")
+            if self.app_directory is None:
+                raise HTTPException(404, "Desktop app bridge is disabled")
+            if (("bridge_id" in body and body["bridge_id"] != self.app_bridge_id)
+                    or self._desktop_app_status() is None):
+                raise HTTPException(409, "Desktop app bridge has changed")
+
+            now = datetime.now(timezone.utc)
+            path = self.app_directory / "app-request.json"
+            if _occupied(_read_object(path, _APP_BODY_LIMIT), now):
+                raise HTTPException(409, "A desktop app request is already queued")
+            request_id = uuid.uuid4().hex
+            envelope = {**self._envelope(request_id, now), "bridge_id": self.app_bridge_id, "action": action}
+            if preferences is not None:
+                envelope["preferences"] = preferences
+            _write_object(path, envelope)
+            return JSONResponse({"request_id": request_id}, status_code=202)
+        except HTTPException as error:
+            code = 400 if error.status_code == 413 else error.status_code
+            return JSONResponse({"detail": error.detail}, status_code=code)
 
     def _envelope(self, request_id: str, now: datetime) -> dict:
         return {
@@ -482,7 +578,7 @@ class DesktopUpdateBridge:
         @router.get("/status")
         async def desktop_update_status(request: Request):
             self._loopback(request)
-            return JSONResponse(self._status(self._active_status()), headers={"Cache-Control": "no-store"})
+            return JSONResponse(self.get_status(), headers={"Cache-Control": "no-store"})
 
         @router.post("/request")
         async def desktop_update_request(request: Request):

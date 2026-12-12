@@ -210,11 +210,22 @@ export interface ConcurrencySnapshot {
   [key: string]: unknown;
 }
 
+export interface RestartResult {
+  restart_id: string;
+  finished_at: string;
+  target_count: number;
+  restored_count: number;
+  failed_count: number;
+  skipped_count: number;
+  failed_sessions: readonly { session_id: string; code: string }[];
+}
+
 /** `/api/sessions`: one envelope holds the whole console snapshot. */
 export interface SessionsSnapshotEnvelope {
   global_seq: number;
   sessions: HubSession[];
   persisted_sessions: HubSession[];
+  restart_result: RestartResult | null;
   archive_total: number;
   recent_events: unknown[];
   default_cwd: string;
@@ -776,6 +787,28 @@ function sessionList(raw: unknown): HubSession[] {
  * `/api/sessions`. Live views come first, then persisted rows that are not already in the list (a
  * persisted row for a running session would otherwise shadow it and hide its live status).
  */
+function normalizeRestartResult(raw: unknown): RestartResult | null {
+  const row = record(raw);
+  const restartId = str(row?.restart_id);
+  const finishedAt = str(row?.finished_at);
+  if (!row || !restartId || !finishedAt) return null;
+  const count = (value: unknown) => Math.max(0, Math.floor(num(value) ?? 0));
+  return {
+    restart_id: restartId,
+    finished_at: finishedAt,
+    target_count: count(row.target_count),
+    restored_count: count(row.restored_count),
+    failed_count: count(row.failed_count),
+    skipped_count: count(row.skipped_count),
+    failed_sessions: (Array.isArray(row.failed_sessions) ? row.failed_sessions : []).flatMap((raw) => {
+      const entry = record(raw);
+      const session_id = str(entry?.session_id);
+      const code = str(entry?.code);
+      return session_id && code ? [{ session_id, code }] : [];
+    }),
+  };
+}
+
 export function normalizeSessionsSnapshot(raw: unknown): SessionsSnapshotEnvelope {
   const row = record(raw) ?? {};
   const live = sessionList(row.sessions);
@@ -790,6 +823,7 @@ export function normalizeSessionsSnapshot(raw: unknown): SessionsSnapshotEnvelop
     global_seq: Math.max(0, Math.floor(num(row.global_seq) ?? 0)),
     sessions: live,
     persisted_sessions: persisted,
+    restart_result: normalizeRestartResult(row.restart_result),
     archive_total: Math.max(0, Math.floor(num(row.archive_total) ?? 0)),
     recent_events: Array.isArray(row.recent_events) ? row.recent_events : [],
     default_cwd: str(row.default_cwd) ?? '',

@@ -153,6 +153,9 @@ function hostMarkers() {
 
 export function assertPayloadMemberAllowed(name) {
   if (name.includes('..') || name.includes(':') || name.includes('\\') || /(?:^|\/)(?:config\.json|agent_profiles\.json)|\.(?:db|sqlite|log|exe|pdb|map)$/i.test(name)) throw new Error('Forbidden payload member');
+  if (/(?:^|\/)\.?app-(?:status|request)\.(?:json|tmp|temp|atomic|claimed)\b[^/]*(?:\/|$)/i.test(name)) {
+    throw new Error('Forbidden payload member');
+  }
   // A DPAPI ciphertext is still the reviewer credential: it must never ship, even as a fixture.
   if (/(?:^|\/)approval_reviewer_secret\.json(?:\.tmp[^/]*)?(?:\/|$)/i.test(name)) {
     throw new Error('Forbidden payload member');

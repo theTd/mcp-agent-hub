@@ -7,11 +7,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
 
-from desktop_update_bridge import DESKTOP_UPDATE_PATH, DesktopUpdateBridge
+from desktop_update_bridge import DESKTOP_APP_REQUEST_PATH, DESKTOP_UPDATE_PATH, DesktopUpdateBridge
 from loopback_request_guard import LoopbackRequestGuard
 
 ORIGIN = "http://127.0.0.1:4444"
@@ -27,7 +27,7 @@ STATUS_FIELDS = {
     "staged_version": None, "stage_id": None, "received_bytes": 0, "total_bytes": 0,
     "auto_apply_eligible": False, "busy": False, "enabled_actions": [], "checked_at": None,
     "last_check_result": None, "skipped_versions": [], "error_code": None, "last_result": None,
-    "resume_failed_count": None, "console_results": [],
+    "resume_failed_count": None, "console_results": [], "desktop_app": None,
 }
 CHECK_ACTIONS = ["check", "clear_skipped_versions"]
 STAGE_ACTIONS = ["check", "apply", "skip_version", "clear_skipped_versions"]
@@ -62,6 +62,89 @@ class DesktopUpdateBridgeTests(unittest.TestCase):
         client = TestClient(app, base_url=base_url, client=peer)
         self.addCleanup(client.close)
         return client
+
+    def app_bridge_client(self, *, peer=("127.0.0.1", 50000), base_url=ORIGIN):
+        bridge = DesktopUpdateBridge("", "", "1.0.0", app_directory=str(self.root),
+                                     app_bridge_id=BRIDGE_ID)
+        app = FastAPI()
+        app.include_router(bridge.routes(self.token_error, lambda: 0, lambda: False))
+
+        @app.post(DESKTOP_APP_REQUEST_PATH)
+        async def submit(request: Request):
+            return await bridge.submit_app_request(request)
+
+        client = TestClient(app, base_url=base_url, client=peer)
+        self.addCleanup(client.close)
+        return client
+
+    def app_status(self, **fields):
+        prefs = {"auto_update": True, "auto_download": False, "auto_apply_on_restart": True}
+        self.write("app-status.json", {
+            "schema_version": 1, "bridge_id": BRIDGE_ID, "mode": "installed",
+            "can_open_logs": True, "shell_version": "1.0.0",
+            "update_preferences": {"effective": prefs, "saved": {**prefs, "auto_update": False}},
+            "receipts": [], **fields,
+        })
+
+    def test_desktop_app_status_projects_receipts_for_installed_mode(self):
+        at = datetime.now(timezone.utc).isoformat()
+        receipt = {"request_id": REQUEST_ID, "action": "open_logs", "phase": "completed",
+                   "error_code": None, "at": at}
+        self.app_status(receipts=[{**receipt, "path": "/private"}, {"request_id": "invalid"}])
+        reply = self.app_bridge_client().get(f"{DESKTOP_UPDATE_PATH}/status").json()
+        self.assertFalse(reply["supported"])
+        self.assertEqual(reply["desktop_app"]["mode"], "installed")
+        self.assertTrue(reply["desktop_app"]["update_preferences"]["requires_restart"])
+        self.assertEqual(reply["desktop_app"]["receipts"], [receipt])
+
+    def test_desktop_app_envelope_conflict_and_expiry(self):
+        self.app_status()
+        client = self.app_bridge_client()
+
+        def post(payload):
+            return client.post(DESKTOP_APP_REQUEST_PATH, headers={"Origin": ORIGIN}, json=payload)
+
+        result = post({"action": "open_logs", "bridge_id": BRIDGE_ID})
+        self.assertEqual(result.status_code, 202)
+        envelope = self.read("app-request.json")
+        self.assert_envelope(envelope, result.json()["request_id"])
+        self.assertEqual(envelope["action"], "open_logs")
+        self.assertEqual(post({"action": "open_logs"}).status_code, 409)
+        old = datetime.now(timezone.utc) - timedelta(minutes=1)
+        self.write("app-request.json", {**envelope, "expires_at": old.isoformat()})
+        preferences = {"auto_update": True, "auto_download": False, "auto_apply_on_restart": True}
+        result = post({"action": "save_update_preferences", "preferences": preferences})
+        self.assertEqual(result.status_code, 202)
+        self.assertEqual(self.read("app-request.json")["preferences"], preferences)
+
+    def test_desktop_app_rejects_stale_origin_peer_body_and_fields(self):
+        self.app_status()
+        client = self.app_bridge_client()
+        origin = {"Origin": ORIGIN, "Content-Type": "application/json"}
+        for headers in ({}, {**origin, "Origin": "http://localhost:4444"},
+                        {**origin, "X-Forwarded-For": "127.0.0.1"}):
+            self.assertEqual(client.post(DESKTOP_APP_REQUEST_PATH, headers=headers,
+                                         json={"action": "open_logs"}).status_code, 403)
+        for peer_client, host in (
+            (self.app_bridge_client(peer=("192.0.2.1", 30000)), ORIGIN),
+            (self.app_bridge_client(base_url="http://rebind.invalid:4444"), "http://rebind.invalid:4444"),
+        ):
+            self.assertEqual(peer_client.post(DESKTOP_APP_REQUEST_PATH, headers={"Origin": host},
+                                              json={"action": "open_logs"}).status_code, 403)
+        for body in (b'{"action":"open_logs","action":"open_logs"}',
+                     b'{"action":"open_logs","path":"arbitrary"}',
+                     b'{"action":"open_logs","preferences":null}',
+                     b'{"action":"save_update_preferences","preferences":{"auto_update":1}}',
+                     b'{"action":"open_logs"}'.ljust(2049),
+                     iter([b'{"action":"open_logs"}', b' ' * 2048])):
+            self.assertEqual(client.post(DESKTOP_APP_REQUEST_PATH, headers=origin,
+                                         content=body).status_code, 400)
+        self.assertEqual(client.post(DESKTOP_APP_REQUEST_PATH, headers=origin,
+                                     json={"action": "open_logs", "bridge_id": "stale"}).status_code, 409)
+        self.app_status(bridge_id="stale")
+        self.assertEqual(client.post(DESKTOP_APP_REQUEST_PATH, headers=origin,
+                                     json={"action": "open_logs"}).status_code, 409)
+        self.assertFalse((self.root / "app-request.json").exists())
 
     def token_error(self, request):
         if not self.token:

@@ -13,12 +13,11 @@ import './fleet-rail.css';
 import './thumbnail-wall.css';
 import './workspace-tabs.css';
 import './approval-deck.css';
-import './launch-modal.css';
 import './transcript-diff.css';
 import './steer-composer.css';
 import './inspector-drawer.css';
 
-export { mountWave1 } from './wave1';
+export { createGetBudget, mountWave1 } from './wave1';
 export { withResumeGap } from './pane-terminal';
 
 import { h, render } from 'preact';
@@ -27,6 +26,7 @@ import {
   announce,
   banner,
   bannerEntries,
+  clearBanner,
   fieldError,
   morph,
   mountFeedbackLayer,
@@ -91,12 +91,12 @@ import {
   type UpdateConsoleState,
 } from './update-state';
 import { UpdateIsland } from './UpdateIsland';
-import { UpdateSettingsIsland } from './UpdateSettingsIsland';
 
 export {
   announce,
   banner,
   bannerEntries,
+  clearBanner,
   bridgeChanged,
   canonicalVersion,
   compareVersions,
@@ -132,7 +132,6 @@ export {
   UPDATE_JUST_UPDATED_MS,
   UPDATE_POLL_MS,
   UpdateIsland,
-  UpdateSettingsIsland,
   versionLabel,
   XTERM_THEME_DARK,
   XTERM_THEME_LIGHT,
@@ -265,7 +264,7 @@ export interface Wave0MountOptions {
   /** Overrides for the DOM slots; by default the ids `index.html` renders are used. */
   updateRoot?: Element | null;
   themeRoot?: Element | null;
-  settingsRoot?: Element | null;
+  onOpenUpdateSettings?: () => void;
   bannerSlot?: Element | null;
   snackbarSlot?: Element | null;
   client?: UpdateClientInfo;
@@ -301,7 +300,6 @@ export function mountWave0(options: Wave0MountOptions = {}): Wave0Handle {
   const find = (id: string): Element | null => document.getElementById(id);
   const updateRoot = options.updateRoot ?? find('updateIsland');
   const themeRoot = options.themeRoot ?? find('themeIsland');
-  const settingsRoot = options.settingsRoot ?? find('updateSettingsIsland');
   const theme = options.theme ?? consoleTheme();
 
   const controller = options.withoutUpdate
@@ -323,8 +321,8 @@ export function mountWave0(options: Wave0MountOptions = {}): Wave0Handle {
     add(mountAt(updateRoot, h(UpdateIsland, {
       controller,
       getActiveSessionCount: options.getActiveSessionCount,
+      onOpenSettings: options.onOpenUpdateSettings,
     })));
-    add(mountAt(settingsRoot, h(UpdateSettingsIsland, { controller, theme })));
   }
   add(mountAt(themeRoot, h(ThemeIsland, { theme })));
 

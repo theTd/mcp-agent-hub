@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -114,6 +115,18 @@ class SessionLaunchArgsTests(unittest.IsolatedAsyncioTestCase):
         self.hub.profiles["pwsh"]["kind"] = "web_gui"
         with self.assertRaises(ValueError):
             self.hub.resolve_launch("pwsh", extra_args=["--flag"])
+
+    async def test_desktop_app_handoff_is_removed_from_child_environment(self):
+        with patch.dict(os.environ, {"HUB_DESKTOP_APP_DIR": "private-path",
+                                     "HUB_DESKTOP_APP_BRIDGE_ID": "private-id"}), \
+                patch.object(self.hub.core, "spawn", wraps=self.hub.core.spawn) as spawn:
+            await self.hub.create_session("pwsh", cwd=str(self.root), env={
+                "hub_desktop_app_bridge_id": "override", "FIXTURE_LAUNCH_ENV": "kept",
+            })
+        child_env = spawn.call_args.kwargs["env"]
+        self.assertFalse({"HUB_DESKTOP_APP_DIR", "HUB_DESKTOP_APP_BRIDGE_ID"}
+                         & {name.upper() for name in child_env})
+        self.assertEqual(child_env["FIXTURE_LAUNCH_ENV"], "kept")
 
     async def test_http_and_mcp_forward_same_argv(self):
         extra = ["-c", "mcp_servers.hidden.enabled=false"]

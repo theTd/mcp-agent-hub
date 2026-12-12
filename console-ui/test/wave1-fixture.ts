@@ -1,6 +1,9 @@
 /// <reference types="vite/client" />
 import { vi } from 'vitest';
-import { mountWave1 } from '../src/wave1';
+import { createGetBudget, mountWave1 } from '../src/wave1';
+import { createHubTransport } from '../src/wave0';
+import { createUpdateController } from '../src/update-controller';
+import { baseSnapshot } from './settings/fixtures';
 import type { Wave1Options } from '../src/wave1';
 import html from '../../static/index.html?raw';
 // @ts-expect-error Production adapters are browser ES modules.
@@ -45,12 +48,18 @@ export function harness(
   loadPage();
   const calls: RecordedRequest[] = [];
   let rows = sessions;
+  const settings = baseSnapshot();
   const fetcher = vi.fn(async (path: string, init: RequestInit = {}) => {
     const call = { url: new URL(path, 'http://localhost'), method: init.method ?? 'GET', init, at: Date.now() };
     calls.push(call);
     const answer = intercept?.(call);
     if (answer) return answer;
     if (call.url.pathname === '/api/sessions') return json({ sessions: rows });
+    if (call.url.pathname === '/api/profiles') return json({
+      profiles: settings.profiles, engines_catalog: settings.engines, concurrency: settings.concurrency,
+      default_cwd: settings.defaultCwd, ...settings.routing,
+    });
+    if (call.url.pathname === '/api/approval-reviewer') return json(settings.reviewer);
     const [, , , id, pathType] = call.url.pathname.split('/');
     if (pathType === 'transcript') {
       const session = rows.find((entry) => entry.session_id === id);
@@ -99,21 +108,28 @@ export function harness(
     (signal: AbortSignal, start: () => Promise<unknown>) => app.startArchiveGet(signal, start),
   );
 
+  const getBudget = createGetBudget();
+  const updateController = createUpdateController({
+    client: { kind: 'desktop' },
+    transport: createHubTransport({ fetchImpl: (path, init) => init?.method === 'GET'
+      ? getBudget(init.signal ?? new AbortController().signal, () => fetch(path, init))
+      : fetch(path, init) }),
+  });
   const app = mountWave1({
+    getBudget, updateController,
     api: { ...hubApi, deleteSession: hubApi.terminateSession },
     adapters: { ...workspace, cancelSession: hubApi.terminateSession },
     onSendMessage: workspace.sendSteerMessage,
     onClearDraft: workspace.clearSessionDraft,
-    launcher: {
-      modal: { open: modal.openModal, close: modal.closeModal, register: modal.registerModal },
-      submit: async () => undefined, onOpen: () => undefined, onClose: () => undefined,
-    },
-    openSettings: () => modal.openModal('profileModal'),
+    storage: window.localStorage,
     revealFleet: () => undefined,
     ...overrides,
   });
   modal.initModalSystem();
-  return { ...app, calls, sockets, terminals, fetcher, setRows: (next: typeof rows) => { rows = next; } };
+  return {
+    ...app, calls, sockets, terminals, fetcher, setRows: (next: typeof rows) => { rows = next; },
+    destroy() { updateController.stop(); app.destroy(); },
+  };
 }
 
 export function element<T extends HTMLElement = HTMLElement>(selector: string): T {

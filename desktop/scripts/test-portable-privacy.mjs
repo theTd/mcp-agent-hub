@@ -169,6 +169,17 @@ test('scans data despite zero-size or out-of-range executable sections', () => {
   assert.throws(() => scanPeContent(beyond, cui), /build username/);
 });
 
+test('refuses runtime desktop app status, requests and atomic write artifacts', () => {
+  for (const name of [
+    'app-status.json', 'data/app-request.json', 'runtime/.app-request.json.nonce.tmp',
+    'runtime/app-status.json.tmp', 'runtime/app-status.atomic', 'runtime/app-request.claimed',
+    'runtime/.APP-STATUS.JSON.pending', 'runtime/app-request.tmp',
+  ]) {
+    assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);
+  }
+  assert.doesNotThrow(() => assertPayloadMemberAllowed('desktop_update_bridge.py'));
+});
+
 test('refuses source maps in the payload manifest', () => {
   for (const name of ['static/dist/wave0.mjs.map', 'static/dist/wave0.css.map', 'static/js/app.js.map']) {
     assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);

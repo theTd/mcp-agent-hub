@@ -44,6 +44,7 @@ from concurrency_policy import (
     apply_engine_concurrency_to_raw,
     concurrency_limit,
     normalize_concurrency_config,
+    patch_global_concurrency,
     validate_engine_concurrency_update,
 )
 
@@ -4569,7 +4570,9 @@ class AgentSession:
         env["COLORTERM"] = "truecolor"
         if env_overrides:
             env.update(env_overrides)
-        blocked = getattr(self, "_reviewer_env_names", BackendConfig().protected_env_names)
+        blocked = getattr(self, "_reviewer_env_names", BackendConfig().protected_env_names) | {
+            "HUB_DESKTOP_APP_DIR", "HUB_DESKTOP_APP_BRIDGE_ID",
+        }
         env = {key: value for key, value in env.items() if key.upper() not in blocked}
 
         # `cmd-shim-stays-python`: argv preparation is the hub's, once per spawn, off the output path.
@@ -5428,6 +5431,10 @@ class QueuedLaunch:
         }
 
 
+class ProfileExistsError(ValueError):
+    """A create-only profile write collided with an existing ID."""
+
+
 def _serialize_profile_write(method):
     @functools.wraps(method)
     def locked(self, *args, **kwargs):
@@ -5555,6 +5562,7 @@ class HubSessionManager:
         self._restart_skipped_count: int = 0
         self._restart_failed_count: int = 0
         self._restart_result: Optional[Dict[str, Any]] = None
+        self._restart_result_acknowledged = False
         self.summarizer_registry = TranscriptSummarizerRegistry()
         self.model_discovery = AgentModelDiscovery()
         self.context_window_catalog = ContextWindowCatalog(discovery=self.model_discovery)
@@ -6000,6 +6008,7 @@ class HubSessionManager:
             "sessions": results,
             "skipped": skipped,
         }
+        self._restart_result_acknowledged = False
         self._restart_phase = "ready" if finished and self._restart_failed_count == 0 else "failed"
 
     def _request_awaits_parent(self, session_id: str, request_id: str) -> bool:
@@ -8874,7 +8883,8 @@ class HubSessionManager:
         """One (engine, group) pair's limits, live usage and queue, in one snapshot."""
         eng = str(engine or "").strip().lower()
         grp = str(group or "").strip()
-        limit = concurrency_limit(self.concurrency_config, eng, grp)
+        config = self.concurrency_config
+        limit = concurrency_limit(config, eng, grp)
         engine_active, group_actives = self._live_group_counts(eng, counts)
         engine_queued, group_queues = self._queued_counts(eng, counts)
         group_active = group_actives.get(grp, 0) if grp else 0
@@ -8895,7 +8905,7 @@ class HubSessionManager:
             "at_capacity": at_capacity,
             "queue_depth": int(counts["queue_depth"]) if counts is not None
             else len(self.queued_launches),
-            "max_queue": int(self.concurrency_config.max_queue or 0),
+            "max_queue": config.max_queue,
         }
 
 
@@ -9000,6 +9010,13 @@ class HubSessionManager:
             raise
         self._reload_after_write(raw_data)
         return self.concurrency_payload()
+
+    @_serialize_profile_write
+    def set_global_concurrency(self, updates: Dict[str, Any]) -> None:
+        raw_data = self._read_profiles_file()
+        patch_global_concurrency(raw_data, updates)
+        self._write_profiles_file(raw_data)
+        self._reload_after_write(raw_data)
 
     # ---- The queue itself ----------------------------------------------------------------
 
@@ -9680,7 +9697,6 @@ class HubSessionManager:
         engine: str,
         group: str,
         queue_factory: Optional[Callable[[], QueuedLaunch]] = None,
-        blocked_reason: str = "capacity_full",
     ) -> Tuple[bool, Optional[QueuedLaunch]]:
         """Reserves a slot, or queues the launch, or raises: the one admission decision.
 
@@ -9695,13 +9711,13 @@ class HubSessionManager:
             if not state["at_capacity"]:
                 self._launch_reservations[session_id] = (engine, group)
                 return True, None
-            max_queue = int(self.concurrency_config.max_queue or 0)
-            if queue_factory is not None and max_queue > 0 and len(self.queued_launches) < max_queue:
+            can_queue = queue_factory is not None and state["max_queue"] > 0
+            if can_queue and state["queue_depth"] < state["max_queue"]:
                 entry = queue_factory()
                 self._register_queued(entry)
                 return False, entry
             detail = dict(state)
-            detail["reason"] = blocked_reason
+            detail["reason"] = "queue_full" if can_queue else "capacity_full"
             raise CapacityError(
                 f"{engine} 并发已满{'（分组 ' + group + '）' if group else ''}："
                 f"引擎 {state['engine_active']}/{state['engine_limit']}"
@@ -9883,6 +9899,11 @@ class HubSessionManager:
     @_serialize_profile_write
     def save_or_update_profile(self, profile_data: Dict[str, Any]) -> Dict[str, Any]:
         """B5: persists one Profile as a launch recipe, dropping every enrichment key."""
+        if not isinstance(profile_data, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        create_only = profile_data.get("create_only", False)
+        if type(create_only) is not bool:
+            raise ValueError("create_only 必须是布尔值。")
         pid = str(profile_data.get("id") or "").strip()
         if not pid:
             raise ValueError("Profile 的 id 不能为空。")
@@ -9890,10 +9911,13 @@ class HubSessionManager:
         raw_data = self._read_profiles_file()
         profiles_map = raw_data.setdefault("profiles", {})
         builtins = self._builtin_profiles()
+        deleted_ids = [str(x) for x in (raw_data.get("deleted_profiles") or [])]
+        if create_only and (pid in profiles_map or (pid in builtins and pid not in deleted_ids)):
+            raise ProfileExistsError(f"Profile「{pid}」已存在。")
         existing = dict(builtins.get(pid) or {})
         if isinstance(profiles_map.get(pid), dict):
             existing.update(profiles_map[pid])
-        deleted_list = [str(x) for x in (raw_data.get("deleted_profiles") or []) if str(x) != pid]
+        deleted_list = [sid for sid in deleted_ids if sid != pid]
         if deleted_list:
             raw_data["deleted_profiles"] = deleted_list
         else:
@@ -12194,7 +12218,45 @@ class HubSessionManager:
             "skipped_count": self._restart_skipped_count,
             "failed_count": self._restart_failed_count,
             "result": self._restart_result,
+            "console_result": self.restart_console_result(),
         }
+
+    def restart_console_result(self, *, unacknowledged_only: bool = False) -> Optional[Dict[str, Any]]:
+        result = self._restart_result
+        if (self._restart_phase not in ("ready", "failed") or not result
+                or result["mode"] != "hub" or not result["finished"]
+                or (unacknowledged_only and self._restart_result_acknowledged)):
+            return None
+        restart_id = result["restart_id"] or ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", restart_id):
+            restart_id = hashlib.sha256(restart_id.encode("utf-8", "surrogatepass")).hexdigest()
+        failed_sessions = []
+        for session_id, outcome in result["sessions"].items():
+            if not outcome.get("ok"):
+                # Older/custom profile IDs can contain a path or other free-form text.
+                if not re.fullmatch(r"[\w.-]{1,64}", session_id):
+                    session_id = hashlib.sha256(session_id.encode("utf-8", "surrogatepass")).hexdigest()
+                failed_sessions.append({"session_id": session_id, "code": "resume_failed"})
+                if len(failed_sessions) == 50:
+                    break
+        return {
+            "restart_id": restart_id,
+            "finished_at": datetime.datetime.fromtimestamp(
+                result["finished_at"], datetime.timezone.utc
+            ).isoformat().replace("+00:00", "Z"),
+            "target_count": result["target_count"],
+            "restored_count": result["resumed_count"],
+            "failed_count": result["failed_count"],
+            "skipped_count": result["skipped_count"],
+            "failed_sessions": failed_sessions,
+        }
+
+    def acknowledge_restart_result(self, restart_id: str) -> bool:
+        result = self.restart_console_result()
+        if result is None or result["restart_id"] != restart_id:
+            return False
+        self._restart_result_acknowledged = True
+        return True
 
     async def archive_all_sessions_on_shutdown(self, *, planned: Optional[bool] = None) -> int:
         """Share one shutdown operation between the HTTP stop and lifespan exit.
@@ -13670,6 +13732,8 @@ class HubSessionManager:
         current = self.approval_reviews.config
         if not raw and (key_supplied or clear):
             raw = serialize_config(current)
+        for field in ("gate_mode", "require_parent_principle", "max_low_risk_auto_per_session"):
+            raw.setdefault(field, getattr(current, field))
         preserved = self._preserve_redacted_headers(raw, current)
         new_config = validate_config(raw, strict_headers=True)
         if preserved:
@@ -16627,6 +16691,63 @@ class HubSessionManager:
                 continue
             results.append(ev)
         return results
+
+    async def desktop_telemetry(self, after_seq: int) -> Dict[str, Any]:
+        statuses = {"waiting_parent": 0, "running": 0, "starting": 0}
+        for session in self.sessions.values():
+            if session.status in statuses:
+                statuses[session.status] += 1
+        statuses["starting"] += len(self._launching_queued.keys() - self.sessions.keys())
+
+        global_seq = self.global_seq
+        waits = []
+        session_sources: Dict[str, Optional[str]] = {}
+        for event in self.get_worker_events(after_seq=after_seq):
+            session_id = event.get("session_id")
+            if event.get("launch_source") == "agent" or not isinstance(session_id, str) or not session_id:
+                continue
+            category = event["category"]
+            if category in ("approval", "approval_request", "approval_waiting_reply"):
+                escalation = (event.get("data") or {}).get("escalation")
+                interaction = event.get("interaction")
+                kind = "principle_required" if (
+                    isinstance(escalation, dict) and escalation.get("principle_required") is True
+                    or isinstance(interaction, dict) and interaction.get("principle_required") is True
+                ) else "approval"
+            elif category in ("question", "question_waiting_reply"):
+                kind = "question"
+            elif category == "principle_required":
+                kind = category
+            else:
+                continue
+            launch_source = event.get("launch_source")
+            if launch_source is None:
+                if session_id not in session_sources:
+                    session = self.sessions.get(session_id)
+                    if session is not None:
+                        session_sources[session_id] = session.launch_source
+                    else:
+                        record = await self.db.get_session_record(session_id, consistent=False)
+                        snapshot = (record or {}).get("profile_snapshot")
+                        session_sources[session_id] = snapshot.get("launch_source") if isinstance(snapshot, dict) else None
+                launch_source = session_sources[session_id]
+            if launch_source != "user":
+                continue
+            request_id = event.get("request_id")
+            waits.append({
+                "seq": event["seq"], "session_id": session_id,
+                "request_id": request_id if isinstance(request_id, str) and request_id else None,
+                "timestamp": float(event["timestamp"]), "kind": kind,
+            })
+        return {
+            "schema_version": 1,
+            "global_seq": global_seq,
+            "counts": {"live": sum(statuses.values()), "waiting": statuses["waiting_parent"],
+                       "running": statuses["running"], "starting": statuses["starting"]},
+            "waits": waits,
+            # The desktop shell's shared telemetry decoder still reads `events`.
+            "events": waits,
+        }
 
     async def get_transcript_view(
         self, session_id: str, limit: int = FEED_DEFAULT_LIMIT, since: Optional[str] = None,
@@ -24254,6 +24375,7 @@ class HubSessionManager:
         leaf_worker: bool = False,
         spawned_by: Optional[Dict[str, Any]] = None,
         extra_roots: Any = None,
+        queue_if_full: bool = False,
         # Concurrency plumbing, used by the queue and the revive path and never by a plain caller:
         # `_session_id` is the id a queued ticket already gave the parent, and the launch that
         # carries it skips admission because its slot was reserved (`_reservation`) when dequeued.
@@ -24275,6 +24397,8 @@ class HubSessionManager:
             raise ValueError("Hub 正在关闭或重启")
         if launch_source not in ("user", "agent"):
             raise ValueError("launch_source must be user or agent")
+        if type(queue_if_full) is not bool:
+            raise ValueError("queue_if_full 必须是布尔值。")
         if bypass_approvals is not None and type(bypass_approvals) is not bool:
             raise ValueError("bypass_approvals 只能是 true、false 或 null")
         if type(leaf_worker) is not bool:
@@ -24319,9 +24443,8 @@ class HubSessionManager:
         # A queued spawn already reported its id and turn to the parent, so both come back in.
         session_id = str(_session_id or f'{profile_id}-{uuid.uuid4().hex[:8]}')
         turn_id = str(_turn_id or f"turn-{uuid.uuid4().hex[:12]}")
-        # Concurrency: only a launch that opens a turn takes a slot (an empty console session does
-        # not). Agent spawns that find every slot taken wait in the queue up to `max_queue`; every
-        # other caller (a console spawn, or a queue already full) is refused with the snapshot.
+        # Only a launch that opens a turn takes a slot. Agent launches and console launches
+        # that opt in can queue when every slot is taken.
         # P2: the queue's own length limit is decided inside `_admit_launch`'s lock, not here: two
         # spawns reading the same "one place left" outside it would both take that place.
         has_work = bool((task or "").strip() or brief_text is not None)
@@ -24332,7 +24455,7 @@ class HubSessionManager:
                 reservation_id = _reservation
             else:
                 queue_factory: Optional[Callable[[], QueuedLaunch]] = None
-                if launch_source == "agent" and int(self.concurrency_config.max_queue or 0) > 0:
+                if launch_source == "agent" or queue_if_full:
                     queue_factory = lambda: self._make_queued_launch(
                         session_id=session_id, turn_id=turn_id, wait_handle=_wait_handle,
                         profile_id=profile_id, profile_name=str(prof.get("name", profile_id)),
@@ -24358,14 +24481,9 @@ class HubSessionManager:
                             spawned_by=spawned_by, extra_roots=extra_roots,
                         ),
                     )
-                blocked_reason = (
-                    "queue_full"
-                    if (launch_source == "agent" and int(self.concurrency_config.max_queue or 0) > 0)
-                    else "capacity_full"
-                )
                 admitted, queued_entry = await self._admit_launch(
                     session_id=session_id, engine=engine, group=group,
-                    queue_factory=queue_factory, blocked_reason=blocked_reason,
+                    queue_factory=queue_factory,
                 )
                 if queued_entry is not None:
                     await self._write_queued_row(queued_entry)

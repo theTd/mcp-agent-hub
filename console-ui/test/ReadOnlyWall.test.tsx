@@ -77,6 +77,7 @@ function makeSnapshot(patch: Partial<HubSnapshot> = {}): HubSnapshot {
     status: 'ready',
     error: null,
     globalSeq: 3,
+    restartResult: null,
     sessions: [],
     persistedSessions: [],
     archiveTotal: 0,

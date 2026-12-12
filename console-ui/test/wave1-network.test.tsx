@@ -1,5 +1,6 @@
+import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { element, harness, json, pending, row, settle } from './wave1-fixture';
+import { element, harness, json, pending, press, row, settle } from './wave1-fixture';
 import type { RecordedRequest } from './wave1-fixture';
 
 const fleet = Array.from({ length: 30 }, (_, index) => {
@@ -15,6 +16,7 @@ const fleet = Array.from({ length: 30 }, (_, index) => {
 let app: ReturnType<typeof harness> | undefined;
 beforeEach(() => {
   vi.useFakeTimers();
+  localStorage.clear();
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
 });
@@ -54,7 +56,7 @@ function maxRollingSecond(calls: RecordedRequest[]) {
 const inspectorReads = (calls: RecordedRequest[]) => calls.filter(({ url, method }) => method === 'GET'
   && /\/api\/sessions\/[^/]+(?:\/approval-(?:principles|reviews))?$/.test(url.pathname));
 
-describe('production Wave 2 network composition', () => {
+describe('production Wave 3 network composition', () => {
   it('30 sessions, 60 seconds, two Transcript slots and an open Inspector within the rolling request budget', async () => {
     app = harness(fleet);
     await settle();
@@ -79,7 +81,7 @@ describe('production Wave 2 network composition', () => {
     expect(tickets(window)).toHaveLength(0);
     expect(inspectorReads(window)).toHaveLength(0);
     const rollingPeak = maxRollingSecond(app.calls);
-    expect(rollingPeak).toBeLessThanOrEqual(10);
+    expect(rollingPeak).toBeLessThanOrEqual(9);
     app.store.setInspectorTab('activity');
     element<HTMLButtonElement>('.insp-activity-bar button:last-child').click();
     const activity = await measureWindow(app, 1000);
@@ -103,7 +105,7 @@ describe('production Wave 2 network composition', () => {
       app.store.setActiveSlot(index % 2 === 0 ? 0 : 1);
       await settle();
     }
-    expect(maxRollingSecond(app.calls)).toBe(10);
+    expect(maxRollingSecond(app.calls)).toBe(9);
     expect(snapshots(app.calls)).toHaveLength(1);
     app.store.setViewMode('wall');
     const opened = inspectorReads(app.calls).length;
@@ -250,5 +252,239 @@ describe('production Wave 2 network composition', () => {
     expect(element('#historyModal').hidden).toBe(true);
     expect(requests.every(({ init }) => init.signal?.aborted)).toBe(true);
     expect(app.terminals).toHaveLength(0);
+  });
+});
+
+describe('Wave 3 surface wiring', () => {
+  const reads = (calls: RecordedRequest[]) => calls.filter((call) => call.method === 'GET');
+  const payload = (call: RecordedRequest) => JSON.parse(String(call.init.body));
+  function typeInto(selector: string, value: string) {
+    const input = element<HTMLInputElement | HTMLTextAreaElement>(selector);
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  it('pauses both transcripts in MCP Settings and opens, filters and highlights the palette with zero reads', async () => {
+    app = harness(fleet);
+    await vi.advanceTimersByTimeAsync(120);
+    app.openTab('s0');
+    app.store.openInOtherSlot('s1', 'transcript');
+    await vi.advanceTimersByTimeAsync(350);
+    expect(transcripts(app.calls).map(({ url }) => url.pathname)).toEqual(expect.arrayContaining([
+      '/api/sessions/s0/transcript', '/api/sessions/s1/transcript',
+    ]));
+
+    let start = app.calls.length;
+    await act(() => { app!.openSettings('mcp'); });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(reads(app.calls.slice(start))).toEqual([]);
+    expect(element('.swb').dataset.activePage).toBe('mcp');
+    expect(element('#fleetRailMount').hasAttribute('inert')).toBe(true);
+    expect(element('#workspaceRoot').hasAttribute('inert')).toBe(true);
+    for (const selector of ['.topbar', '#bannerSlot', '#settingsWorkbenchMount']) {
+      expect(element(selector).hasAttribute('inert')).toBe(false);
+    }
+
+    start = app.calls.length;
+    await act(() => { expect(press('k', { ctrlKey: true })).toBe(true); });
+    await vi.advanceTimersByTimeAsync(150);
+    await act(() => typeInto('.cp-search', 's1'));
+    await settle();
+    press('ArrowDown', {}, element('.cp-search'));
+    expect(element('.cp-list [aria-selected="true"]')).toBeTruthy();
+    expect(reads(app.calls.slice(start))).toEqual([]);
+    await act(() => { press('Escape', {}, element('.cp-search')); });
+    expect(element<HTMLInputElement>('.cp-search').value).toBe('');
+    await act(() => { press('Escape', {}, element('.cp-search')); });
+    expect(document.querySelector('.cp-modal')).toBeNull();
+    expect(element('.swb').dataset.activePage).toBe('mcp');
+
+    const covered = await measureWindow(app, 3000);
+    expect(snapshots(covered).length).toBeGreaterThan(0);
+    expect(transcripts(covered)).toHaveLength(0);
+    await act(() => { press('Escape', {}, element('.swb')); });
+    expect(document.querySelector('.swb')).toBeNull();
+    expect(element('#workspaceRoot').hasAttribute('inert')).toBe(false);
+    expect(transcripts(await measureWindow(app, 1000)).length).toBeGreaterThan(0);
+  });
+
+  it('reopens directly to MCP after visiting Updates without profile, reviewer or update reads', async () => {
+    app = harness(fleet);
+    await vi.advanceTimersByTimeAsync(150);
+    await act(() => { app!.openSettings('update'); });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(app.calls.some(({ url }) => url.pathname === '/api/hub/desktop-update/status')).toBe(true);
+    await act(() => { press('Escape', {}, element('.swb')); });
+    await vi.advanceTimersByTimeAsync(150);
+    const start = app.calls.length;
+    await act(() => { app!.openSettings('mcp'); });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(element('.swb').dataset.activePage).toBe('mcp');
+    expect(reads(app.calls.slice(start))).toEqual([]);
+  });
+
+  it('seeds a Quick Launch from the palette, preserves its draft across modals and submits a queued ticket', async () => {
+    const task = '拆分独立回归用例';
+    const capacity = { engine: 'claude', at_capacity: true, engine_limit: 2, engine_active: 2,
+      engine_queued: 0, queue_depth: 0, max_queue: 3 };
+    const prefsKey = 'subAgentHub.console.prefs.v1';
+    localStorage.setItem(prefsKey, JSON.stringify({ lastProfileId: 'code-reviewer', recentCwds: ['E:\\old'] }));
+    app = harness(fleet, (call) => {
+      if (call.url.pathname === '/api/launch-preview') return json({ ok: true, concurrency: capacity });
+      if (call.method !== 'POST' || call.url.pathname !== '/api/sessions') return;
+      if (!payload(call).queue_if_full) return json({ error: 'capacity_full', capacity }, 409);
+      const ticket = row('ticket', { status: 'queued', process_alive: false, queue: { position: 1 } });
+      app?.setRows([...fleet, ticket]);
+      return json({ session: ticket }, 202);
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    await act(() => { app!.openPalette(); });
+    await vi.advanceTimersByTimeAsync(150);
+    await act(() => typeInto('.cp-search', task));
+    await settle();
+    await act(() => { press('Enter', {}, element('.cp-search')); });
+    await vi.advanceTimersByTimeAsync(350);
+    const taskField = '[data-ql-field="task"] textarea';
+    expect(element<HTMLTextAreaElement>(taskField).value).toBe(task);
+    expect(document.querySelector('.cp-modal')).toBeNull();
+
+    await act(() => { press('k', { ctrlKey: true }, element(taskField)); });
+    expect(document.querySelector('.ql-modal')).toBeNull();
+    await act(() => { press('n', { ctrlKey: true }, element('.cp-search')); });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(element<HTMLTextAreaElement>(taskField).value).toBe(task);
+    await act(() => typeInto('#ql-cwd-input', 'E:\\repo'));
+    await settle();
+    const preview = app.calls.find(({ url }) => url.pathname === '/api/launch-preview');
+    expect(preview).toBeDefined();
+    expect(payload(preview!)).not.toHaveProperty('task');
+
+    await act(() => { press('Enter', { ctrlKey: true }, element(taskField)); });
+    await settle();
+    expect(element('.ql-capacity').textContent).toContain('加入队列');
+    const join = [...element('.ql-capacity').querySelectorAll('button')].find((button) => button.textContent === '加入队列');
+    expect(join).toBeDefined();
+    await act(() => { join?.click(); });
+    await settle();
+    const posts = app.calls.filter(({ method, url }) => method === 'POST' && url.pathname === '/api/sessions');
+    expect(posts.map((call) => payload(call).queue_if_full)).toEqual([false, true]);
+    expect(payload(posts[1]).task).toBe(task);
+    expect(app.store.getSnapshot().openTabs).toContain('ticket');
+    expect(app.terminals).toHaveLength(0);
+    expect(tickets(app.calls)).toHaveLength(0);
+    expect(document.querySelector('.ql-modal')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(prefsKey) ?? '{}')).toMatchObject({
+      recentProfileIds: ['code-reviewer'], recentCwds: ['E:\\repo', 'E:\\old'],
+    });
+  });
+
+  it('sends a note-only model write and rescans through the live Settings ports', async () => {
+    app = harness(fleet);
+    await vi.advanceTimersByTimeAsync(150);
+    await act(() => { app!.openSettings('engines', 'engine-claude'); });
+    await act(async () => { await settle(); });
+    const model = [...element('#engine-card-claude').querySelectorAll<HTMLElement>('.swb-model')]
+      .find((row) => row.textContent?.includes('claude/haiku-4'));
+    expect(model?.querySelector<HTMLInputElement>('input')?.checked).toBe(false);
+    await act(() => { model?.querySelector('button')?.click(); });
+    await act(() => typeInto('input[aria-label="claude/haiku-4 的备注"]', '备用模型'));
+    await act(async () => {
+      element<HTMLButtonElement>('[data-action="save-note"]').click();
+      await settle();
+    });
+    const note = app.calls.find(({ url }) => url.pathname === '/api/engines/claude/models/toggle');
+    expect(note?.method).toBe('POST');
+    expect(payload(note!)).toEqual({ model: 'claude/haiku-4', note: '备用模型' });
+    expect(model?.querySelector<HTMLInputElement>('input')?.checked).toBe(false);
+
+    const start = app.calls.length;
+    await act(async () => {
+      element<HTMLButtonElement>('[data-action="rescan"]').click();
+      await settle();
+    });
+    expect(reads(app.calls.slice(start)).map(({ url }) => url.pathname + url.search))
+      .toEqual(['/api/profiles?refresh=true']);
+  });
+
+  it('opens Concurrency Settings on queue_full and launches immediately on a successful retry', async () => {
+    let full = true;
+    app = harness(fleet, (call) => {
+      if (call.method !== 'POST' || call.url.pathname !== '/api/sessions') return;
+      if (full) return json({ error: 'queue_full', capacity: { engine: 'claude', max_queue: 1, queue_depth: 1 } }, 409);
+      const started = row('new-live-session');
+      app?.setRows([...fleet, started]);
+      return json({ session: started });
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    await act(() => { app!.openLaunch({ task: '保留任务草稿' }); });
+    await act(async () => {
+      element<HTMLButtonElement>('.ql-modal .modal-foot .btn-primary').click();
+      await settle();
+    });
+    expect(element('.ql-capacity').textContent).toContain('队列已满');
+    expect(element('.ql-capacity').textContent).not.toContain('加入队列');
+    await act(async () => {
+      element<HTMLButtonElement>('.ql-capacity button').click();
+    });
+    await act(async () => { await settle(); });
+    expect(document.querySelector('.ql-modal')).toBeNull();
+    expect(element('.swb').dataset.activePage).toBe('concurrency');
+    expect(element('#engine-claude')).toBeTruthy();
+
+    full = false;
+    await act(() => { press('n', { ctrlKey: true }, element('.swb')); });
+    expect(element<HTMLTextAreaElement>('[data-ql-field="task"] textarea').value).toBe('保留任务草稿');
+    await act(async () => {
+      element<HTMLButtonElement>('.ql-modal .modal-foot .btn-primary').click();
+      await settle();
+    });
+    expect(document.querySelector('.ql-modal')).toBeNull();
+    expect(element('.swb').dataset.activePage).toBe('concurrency');
+    expect(app.store.getSnapshot().openTabs).toContain('new-live-session');
+    expect(app.terminals).toHaveLength(0);
+  });
+
+  it('shows restart results, opens a cached archive and never clears a newer result on a failed ACK', async () => {
+    let restartId = 'latest-1';
+    let finishAck: (response: Response) => void = () => undefined;
+    const ackEndpoint = '/api/hub/restart-result/ack';
+    app = harness(fleet, (call) => {
+      if (call.method === 'POST' && call.url.pathname === ackEndpoint) {
+        return new Promise<Response>((resolve) => { finishAck = resolve; });
+      }
+      if (call.url.pathname !== '/api/sessions') return;
+      return json({
+        sessions: [],
+        persisted_sessions: [row('failed-archive', { process_alive: false, status: 'failed' })],
+        restart_result: {
+          restart_id: restartId, finished_at: '2026-12-13T02:00:00Z', target_count: 4, restored_count: 2,
+          failed_count: restartId === 'latest-1' ? 1 : 0, skipped_count: 1,
+          failed_sessions: [{ session_id: 'failed-archive', code: 'resume_failed' }],
+        },
+      });
+    });
+    await settle();
+    const selector = '[data-banner-id="hub-restart"]';
+    expect(element(selector).dataset.tone).toBe('warning');
+    expect(element(selector).textContent).toContain('Hub 已重启：恢复 2/4，1 个失败 · 1 个跳过');
+    element<HTMLElement>(selector + ' summary').click();
+    expect(element<HTMLDetailsElement>(selector + ' details').open).toBe(true);
+    element<HTMLButtonElement>(selector + ' details button').click();
+    expect(element('#historyModal').hidden).toBe(false);
+    press('Escape', {}, element('#historyModal'));
+    element<HTMLButtonElement>(selector + ' .banner-close').click();
+    await settle();
+    const oldAck = app.calls.find(({ url }) => url.pathname === ackEndpoint);
+    expect(oldAck).toBeDefined();
+    expect(payload(oldAck!)).toEqual({ restart_id: 'latest-1' });
+    expect((oldAck!.init.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect(document.querySelector(selector)).toBeNull();
+    restartId = 'latest-2';
+    await app.store.refreshSessions();
+    finishAck(json({ detail: 'request failed' }, 503));
+    await settle();
+    expect(element(selector).dataset.tone).toBe('run');
+    expect(element(selector).textContent).toContain('Hub 已重启：已恢复 2/4 个会话 · 1 个跳过');
+    expect(reads(app.calls).every(({ url }) => !url.pathname.includes('restart'))).toBe(true);
   });
 });

@@ -9,6 +9,7 @@ import {
   classifyKey,
   dispatchIntent,
   installKeybinds,
+  KEYBIND_CATALOG,
   isAltGraphHeld,
   isComposingEvent,
   isNativeActivatable,
@@ -16,10 +17,12 @@ import {
   isTextOrTerminalTarget,
   resolveEscapeScope,
 } from '../src/keybinds';
-import type { KeybindContext, KeybindEvent, KeybindHandlers } from '../src/keybinds';
+import type { KeybindContext, KeybindEvent, KeybindHandlers, KeybindIntent } from '../src/keybinds';
 
 const base: KeybindContext = {
   textTarget: false,
+  terminalTarget: false,
+  surface: 'workspace',
   fleetFocused: false,
   deckOpen: false,
   deckFocused: false,
@@ -599,10 +602,93 @@ describe('Escape priority', () => {
     try {
       const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
       button.dispatchEvent(event);
-      expect(scope).toHaveBeenCalledWith('inspector');
+      expect(scope).toHaveBeenCalledWith('inspector', event);
       expect(event.defaultPrevented).toBe(true);
     } finally {
       off();
+    }
+  });
+});
+
+describe('shortcut catalog', () => {
+  type IntentType = KeybindIntent['type'];
+  const chords = {
+    submit: ['Ctrl+Enter'], launch: ['Ctrl+N', 'Alt+N'], palette: ['Ctrl+K'], shortcuts: ['?'],
+    settings: ['Ctrl+,'], 'close-tab': ['Ctrl+W', 'Alt+W'], 'toggle-split': ['Ctrl+\\'],
+    'slot-view-toggle': ['Ctrl+Alt+T'], 'inspector-toggle': ['Ctrl+I'], 'context-expand': ['Alt+S'],
+    'session-prev': ['Alt+↑'], 'session-next': ['Alt+↓'], 'attention-first': ['Alt+A'], escape: ['Esc'],
+    'attention-prev': ['['], 'attention-next': [']'], 'focus-fleet-search': ['/'],
+    'fleet-next': ['J'], 'fleet-prev': ['K'], 'fleet-toggle-select': ['T'], 'fleet-open': ['Enter'],
+    'fleet-terminate': ['Delete'], 'slot-view': ['1', '2'], 'deck-approve-once': ['A'],
+    'deck-approve-session': ['S'], 'deck-deny': ['R'], 'deck-deny-feedback': ['C'],
+    'deck-principle': ['P'], 'deck-choice': ['1–9'],
+  } satisfies Record<IntentType, string[]>;
+  const aliases: Record<string, string> = { '↑': 'ArrowUp', '↓': 'ArrowDown', Esc: 'Escape' };
+
+  it('classifies each documented chord and documents every console intent', () => {
+    const seen = new Set<IntentType>();
+    for (const row of KEYBIND_CATALOG) {
+      const context = row.group === 'terminal' ? { ...text, terminalTarget: true }
+        : row.layer === 'C·deck' ? deckOnDeck : row.layer === 'C·fleet' ? fleet : base;
+      for (const chord of row.keys) {
+        const key = chord[chord.length - 1];
+        const keys = key === '1–9' ? '123456789'.split('') : [key];
+        for (const actualKey of keys) {
+          const event = ev(aliases[actualKey] ?? actualKey, {
+            ctrlKey: chord.includes('Ctrl'), altKey: chord.includes('Alt'), shiftKey: key === '?',
+          });
+          const result = classifyKey(event, context);
+          if (row.group === 'terminal') {
+            expect(result?.type ?? null).toBe(key === 'Esc' ? 'escape' : null);
+          } else {
+            expect(result).not.toBeNull();
+            if (!result) throw new Error('Unclassified chord ' + chord.join('+'));
+            expect(chords[result.type]).toContain(chord.join('+'));
+            seen.add(result.type);
+            if (result.type === 'deck-choice') expect(result.index).toBe(Number(actualKey));
+            if (result.type === 'slot-view') expect(result.view).toBe(key === '1' ? 'transcript' : 'terminal');
+          }
+        }
+      }
+    }
+    expect([...seen].sort()).toEqual(Object.keys(chords).sort());
+  });
+
+  it('leaves workspace letters, numbers and punctuation out of Settings and modal dialogs', () => {
+    for (const surface of ['workbench', 'modal'] as const) {
+      const context = { ...deckOnDeck, surface, fleetFocused: true };
+      for (const key of ['J', 'K', '[', ']', '/', '1', '2', '9', 'A', 'S', 'R', 'C', 'P', '?']) {
+        expect(classifyKey(ev(key), context)).toBeNull();
+      }
+      for (const [key, intent] of [['N', 'launch'], ['K', 'palette'], [',', 'settings']]) {
+        expect(classifyKey(ev(key, { metaKey: true }), context)?.type).toBe(intent);
+      }
+      expect(classifyKey(ev('Escape'), context)?.type).toBe('escape');
+    }
+    expect(classifyKey(ev('K', { ctrlKey: true }), { ...text, terminalTarget: true })).toBeNull();
+  });
+
+  it('resolves exactly one layer in the Escape ladder', () => {
+    const host = document.createElement('div');
+    host.innerHTML = '<input data-esc-local><div id="confirmDialog"></div>'
+      + '<div class="modal-backdrop"></div><div id="updatePopover"></div>';
+    document.body.append(host);
+    const workbench = { ...base, surface: 'workbench' as const };
+    const layers = { isPaneMenuOpen: () => true, isInspectorOpen: () => true, isWallOpen: () => true };
+    try {
+      expect(resolveEscapeScope(document, host.firstElementChild, workbench, layers)).toBe('local');
+      for (const [selector, expected] of [
+        ['#confirmDialog', 'confirm'], ['.modal-backdrop', 'modal'], ['#updatePopover', 'popover'],
+      ]) {
+        expect(resolveEscapeScope(document, document.body, workbench, layers)).toBe(expected);
+        host.querySelector(selector)?.remove();
+      }
+      expect(resolveEscapeScope(document, document.body, workbench, layers)).toBe('workbench');
+      expect(resolveEscapeScope(document, document.body, base, layers)).toBe('pane-menu');
+      expect(resolveEscapeScope(document, document.body, base, { ...layers, isPaneMenuOpen: () => false })).toBe('inspector');
+      expect(resolveEscapeScope(document, document.body, base, { isInspectorOpen: () => false, isWallOpen: () => true })).toBe('wall');
+    } finally {
+      host.remove();
     }
   });
 });

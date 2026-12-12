@@ -37,6 +37,9 @@ export interface BannerOptions {
   action?: FeedbackAction | null;
   dismissible?: boolean;
   autoClearMs?: number;
+  onDismiss?: () => void;
+  details?: readonly { label: string; run?: () => void }[];
+  detailsLabel?: string;
 }
 
 export interface BannerEntry {
@@ -81,6 +84,9 @@ const DEFAULT_SNACKBAR_MS = 4_000;
 
 interface BannerRecord extends BannerEntry {
   host: Element;
+  onDismiss?: BannerOptions['onDismiss'];
+  details?: BannerOptions['details'];
+  detailsLabel?: string;
 }
 
 let bannerSeq = 0;
@@ -139,11 +145,49 @@ function paint(host: Element): void {
   render(
     h(BannerStack, {
       entries: sortedBanners(host),
-      onDismiss: (id: string) => dismissBanner(id),
+      onDismiss: (id: string) => {
+        const entry = banners.find((banner) => banner.id === id);
+        try {
+          entry?.onDismiss?.();
+        } finally {
+          if (banners.find((banner) => banner.id === id) === entry) clearBanner(id);
+        }
+      },
       onAction: (id: string) => runBannerAction(id),
     }),
     state.wrapper,
   );
+  for (const node of state.wrapper.querySelectorAll<HTMLElement>('[data-banner-id]')) {
+    const entry = banners.find((banner) => banner.id === node.dataset.bannerId);
+    const previous = node.querySelector<HTMLDetailsElement>('.banner-details');
+    if (!entry?.details?.length) {
+      previous?.remove();
+      continue;
+    }
+    const details = document.createElement('details');
+    details.className = 'banner-details';
+    details.open = previous?.open ?? false;
+    const summary = document.createElement('summary');
+    summary.textContent = entry.detailsLabel ?? '查看详情';
+    const list = document.createElement('ul');
+    for (const item of entry.details) {
+      const row = document.createElement('li');
+      if (item.run) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'banner-action';
+        button.textContent = item.label;
+        button.addEventListener('click', item.run);
+        row.append(button);
+      } else {
+        row.textContent = item.label;
+      }
+      list.append(row);
+    }
+    details.append(summary, list);
+    if (previous) previous.replaceWith(details);
+    else node.querySelector('.banner-text')?.after(details);
+  }
 }
 
 function paintSnackbar(): void {
@@ -169,7 +213,7 @@ function clearBannerTimer(id: string): void {
   }
 }
 
-function dismissBanner(id: string): void {
+export function clearBanner(id: string): void {
   clearBannerTimer(id);
   const index = banners.findIndex((entry) => entry.id === id);
   if (index < 0) return;
@@ -209,6 +253,9 @@ export function banner(options: BannerOptions): BannerHandle {
     tone: options.tone ?? 'run',
     action: options.action ?? null,
     dismissible: options.dismissible !== false,
+    onDismiss: options.onDismiss,
+    details: options.details,
+    detailsLabel: options.detailsLabel,
     host,
   };
   const existing = banners.findIndex((item) => item.id === id);
@@ -216,10 +263,10 @@ export function banner(options: BannerOptions): BannerHandle {
   banners.push(entry);
   clearBannerTimer(id);
   if (options.autoClearMs && options.autoClearMs > 0) {
-    bannerTimers.set(id, setTimeout(() => dismissBanner(id), options.autoClearMs));
+    bannerTimers.set(id, setTimeout(() => clearBanner(id), options.autoClearMs));
   }
   paint(entry.host);
-  const handle = (() => dismissBanner(id)) as BannerHandle;
+  const handle = (() => clearBanner(id)) as BannerHandle;
   handle.id = id;
   return handle;
 }

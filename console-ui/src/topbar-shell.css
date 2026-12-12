@@ -91,3 +91,36 @@
     animation: none;
   }
 }
+
+
+.tb-conn,
+.tb-search {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  flex: none;
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-round);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-dense) var(--font-ui);
+  cursor: pointer;
+}
+.tb-conn:hover,
+.tb-search:hover {
+  border-color: var(--line-3);
+  color: var(--text-1);
+}
+.tb-search kbd { margin-left: var(--sp-2); }
+
+.banner-details { min-width: 0; overflow-wrap: anywhere; }
+.banner-details summary { cursor: pointer; }
+.banner-details ul { max-height: 30vh; overflow: auto; padding-inline-start: var(--sp-4); }
+
+@media (max-width: 899px) {
+  .tb-search { width: var(--ctl-md); padding: 0; border-radius: var(--r-2); }
+  .tb-search > :where(span, kbd) { display: none; }
+}

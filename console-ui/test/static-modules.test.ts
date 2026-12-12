@@ -71,7 +71,11 @@ describe('legacy modules', () => {
     .map((entry) => entry.name);
 
   it('reads the whole legacy surface', () => {
-    expect(files.length).toBeGreaterThan(10);
+    expect(files.sort()).toEqual([
+      'console-state.js', 'hub-api.js', 'hub-console.js', 'markdown-lite.js',
+      'session-card-fields.js', 'session-status-text.js', 'session-workspace.js',
+      'transcript-view.js', 'ui-kit.js',
+    ]);
     expect(files).toContain('hub-console.js');
   });
 

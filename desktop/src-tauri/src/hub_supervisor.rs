@@ -11,11 +11,12 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-use crate::desktop_toast::{self, ToastClick};
+use crate::desktop_app_bridge::{DesktopAppBridge, UpdatePreferences};
+use crate::desktop_toast;
 #[cfg(not(feature = "portable"))]
 use crate::hub_api::HubInfo;
 use crate::hub_api::{
-    count_sessions, HubApi, RestartError, RestartRequest, RestartStatus, SessionCounts,
+    count_sessions, HubApi, RestartConsoleResult, RestartError, RestartRequest, RestartStatus, SessionCounts,
 };
 use crate::hub_config::{self, HubConfig};
 use crate::hub_log;
@@ -28,13 +29,12 @@ use crate::webview_recovery::{self, PendingRecovery, Trigger};
 use crate::windows_process;
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+const STARTUP_REVEAL_TIMEOUT: Duration = Duration::from_secs(3);
 const EXTERNAL_MISSES_BEFORE_ERROR: u32 = 3;
 /// Checks in a row an owned hub may run without listening on its port before the error view.
 const NOT_LISTENING_BEFORE_ERROR: u32 = 3;
 /// How long the shell waits for the restarted hub to report `ready` / `failed`.
 const RESTART_STATUS_TIMEOUT: Duration = Duration::from_secs(45);
-/// A brand-new hub may report `idle` before it begins resuming; it has to stay idle this long.
-const RESTART_IDLE_POLLS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubMode {
@@ -122,6 +122,11 @@ fn upgrade_handoff_is_ready(plan: &RestartPlan) -> bool {
 /// What the bundled splash page shows (it polls this through the `splash_state` command).
 #[derive(Debug, Clone, Serialize)]
 pub struct SplashView {
+    pub surface: &'static str,
+    pub window_generation: u64,
+    pub recovery_attempt: u64,
+    pub variant: &'static str,
+    pub progress: Option<SplashProgress>,
     pub phase: String,
     pub message: String,
     pub detail: String,
@@ -134,6 +139,64 @@ pub struct SplashView {
     pub console_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SplashProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Default)]
+struct SurfaceState {
+    generation: u64,
+    attempt: u64,
+    recovery: bool,
+    failed: bool,
+    reveal: bool,
+    painted: Option<Instant>,
+    handed_off: bool,
+    startup_reveal_expired: bool,
+    recovery_console_url: Option<Url>,
+}
+
+impl SurfaceState {
+    fn accepts(&self, label: &str, url: &Url, generation: u64, attempt: u64) -> bool {
+        label == webview_recovery::MAIN_LABEL
+            && is_splash_url(url)
+            && generation != 0
+            && self.generation == generation
+            && self.attempt == attempt
+            && !self.handed_off
+    }
+
+    fn waiting_for_paint(&self) -> bool {
+        !self.handed_off && self.painted.is_none() && !self.startup_reveal_expired
+    }
+
+    fn expire_startup_reveal(&mut self, generation: u64) -> bool {
+        if self.generation != generation || self.recovery || !self.waiting_for_paint() {
+            return false;
+        }
+        self.startup_reveal_expired = true;
+        std::mem::take(&mut self.reveal)
+    }
+}
+
+fn console_handoff_target(
+    config: &HubConfig,
+    requested_session: Option<&str>,
+    recovery_url: Option<Url>,
+) -> Option<Url> {
+    let target = Url::parse(&config.console_url(requested_session)).ok()?;
+    if requested_session.is_none() {
+        if let Some(url) = recovery_url.filter(|url| {
+            url.origin() == target.origin() && url.username().is_empty() && url.password().is_none()
+        }) {
+            return Some(url);
+        }
+    }
+    Some(target)
+}
+
 struct ShellState {
     mode: HubMode,
     config: Option<HubConfig>,
@@ -141,6 +204,7 @@ struct ShellState {
     splash: SplashView,
     counts: SessionCounts,
     pending_session: PendingConsoleSession,
+    reported_restart: Option<(u64, String)>,
 }
 
 /// The console session a `"main"` window should open next.
@@ -183,6 +247,32 @@ pub struct ReadyTarget {
     pub api: HubApi,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RestartTarget {
+    generation: u64,
+    launcher: windows_process::ProcessIdentity,
+    listener: windows_process::ProcessIdentity,
+}
+
+fn matching_restart_result<'a>(status: &'a RestartStatus, id: &str) -> Option<&'a RestartConsoleResult> {
+    let result = status.console_result.as_ref()?;
+    (matches!(status.phase.as_str(), "ready" | "failed")
+        && status.mode.as_deref() == Some("hub")
+        && status.restart_id.as_deref() == Some(id)
+        && result.restart_id == id)
+        .then_some(result)
+}
+
+fn restart_result_message(result: Option<&RestartConsoleResult>) -> String {
+    match result {
+        Some(result) => format!(
+            "已恢复 {} / {} 个会话 · {} 个失败 · {} 个跳过",
+            result.restored_count, result.target_count, result.failed_count, result.skipped_count
+        ),
+        None => "会话恢复状态未知".into(),
+    }
+}
+
 pub struct HubShell {
     state: Mutex<ShellState>,
     pub(crate) ops: tokio::sync::Mutex<()>,
@@ -190,31 +280,27 @@ pub struct HubShell {
     cancel_start: AtomicBool,
     close_hint_shown: AtomicBool,
     splash_url: Mutex<Option<Url>>,
+    surface: Mutex<SurfaceState>,
+    effective_preferences: std::sync::OnceLock<UpdatePreferences>,
     log_dir: PathBuf,
 }
 
 /// The bundled splash page's URL: the app's own origin, on either platform form.
 pub fn is_splash_url(url: &Url) -> bool {
-    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
+    matches!((url.scheme(), url.host_str()),
+        ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "/" | "/index.html")
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
-/// Append a line to `desktop.log` through the app's shell, from places that only hold the app.
 pub fn log_from(app: &AppHandle, line: &str) {
     if let Some(shell) = app.try_state::<Arc<HubShell>>() {
         shell.log(line);
     }
-}
-
-/// The URL a **newly built** `"main"` window should load right now, consuming the session that was
-/// waiting for it: the console (on the latest pending session) while the hub answers, otherwise
-/// `None` — the bundled splash / error view.
-///
-/// Called by the rebuild worker *after* the replacement window exists and before it navigates, so a
-/// session that arrived while the rebuild was in flight wins over the snapshot taken when it
-/// started, and a stale session is left nowhere to be replayed from.
-pub fn take_main_target(app: &AppHandle) -> Option<Url> {
-    app.try_state::<Arc<HubShell>>()
-        .and_then(|shell| shell.take_console_target())
 }
 
 /// Bring the `"main"` window back — and repair its WebView2 surface on the way, because a window
@@ -249,11 +335,9 @@ pub fn reveal_main_window(app: &AppHandle) -> bool {
                     app,
                     "reveal: reloading \"main\" for a pending renderer recovery",
                 );
-                match webview_recovery::reload_webview(app, &window) {
+                match webview_recovery::reload_webview(app, &window, true) {
                     Ok(()) => {
-                        show_main_window(&window);
-                        webview_recovery::resync_surface(app, &window);
-                        return true;
+                        return false;
                     }
                     Err(error) => {
                         // The reload could not even be started: a rebuild is the only repair left.
@@ -291,6 +375,13 @@ pub fn reveal_main_window(app: &AppHandle) -> bool {
         webview_recovery::rebuild_main_window(app, true, Trigger::Manual, "reveal_missing_window");
         return false;
     };
+    if let Some(shell) = app.try_state::<Arc<HubShell>>() {
+        let mut surface = shell.surface();
+        if surface.waiting_for_paint() {
+            surface.reveal = true;
+            return false;
+        }
+    }
     show_main_window(&window);
     // Re-create the D3D surface and re-apply the host rect: the repair a wedged compositor needs.
     webview_recovery::resync_surface(app, &window);
@@ -362,6 +453,11 @@ impl HubShell {
                 config: None,
                 owned: None,
                 splash: SplashView {
+                    surface: "startup",
+                    window_generation: 0,
+                    recovery_attempt: 0,
+                    variant: "start",
+                    progress: None,
                     phase: "starting".into(),
                     message: "正在启动 Hub…".into(),
                     detail: String::new(),
@@ -373,12 +469,15 @@ impl HubShell {
                 },
                 counts: SessionCounts::default(),
                 pending_session: PendingConsoleSession::new(),
+                reported_restart: None,
             }),
             ops: tokio::sync::Mutex::new(()),
             generation,
             cancel_start: AtomicBool::new(false),
             close_hint_shown: AtomicBool::new(false),
             splash_url: Mutex::new(None),
+            surface: Mutex::new(SurfaceState::default()),
+            effective_preferences: std::sync::OnceLock::new(),
             log_dir,
         })
     }
@@ -395,6 +494,16 @@ impl HubShell {
         &self.log_dir
     }
 
+    pub(crate) fn poll_desktop_app(&self) -> Result<(), String> {
+        let mut state = self.st();
+        if state.mode == HubMode::Owned {
+            if let Some(bridge) = state.owned.as_mut().and_then(|owned| owned.app_bridge.as_mut()) {
+                bridge.poll(&self.log_dir)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation.subscribe()
     }
@@ -407,12 +516,162 @@ impl HubShell {
         self.st().mode
     }
 
-    pub fn counts(&self) -> SessionCounts {
-        self.st().counts.clone()
+    pub fn tray_state(&self) -> (HubMode, SessionCounts) {
+        let state = self.st();
+        (state.mode, state.counts)
+    }
+
+    fn surface(&self) -> MutexGuard<'_, SurfaceState> {
+        self.surface.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn begin_surface(&self, generation: u64, recovery: bool, reveal: bool) -> u64 {
+        self.replace_surface(generation, recovery, reveal, None)
+    }
+
+    pub fn begin_renderer_reload(&self, generation: u64, reveal: bool, current: Option<Url>) -> u64 {
+        let console_url = self.ready_config()
+            .and_then(|config| Url::parse(&config.console_url(None)).ok())
+            .and_then(|console| current.filter(|url| url.origin() == console.origin()));
+        self.replace_surface(generation, true, reveal, console_url)
+    }
+
+    fn replace_surface(
+        &self,
+        generation: u64,
+        recovery: bool,
+        reveal: bool,
+        console_url: Option<Url>,
+    ) -> u64 {
+        let mut surface = self.surface();
+        let attempt = surface.attempt + if recovery { 1 } else { 0 };
+        let recovery_console_url = console_url.or_else(|| {
+            if recovery && !surface.handed_off {
+                surface.recovery_console_url.take()
+            } else {
+                None
+            }
+        });
+        *surface = SurfaceState {
+            generation, attempt, recovery, reveal, recovery_console_url, ..SurfaceState::default()
+        };
+        attempt
+    }
+
+    pub fn arm_startup_reveal_watchdog(&self, app: &AppHandle, generation: u64) {
+        {
+            let surface = self.surface();
+            if surface.generation != generation || surface.recovery {
+                return;
+            }
+        }
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(STARTUP_REVEAL_TIMEOUT).await;
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if !webview_recovery::generation_is_current(generation) {
+                    return;
+                }
+                let shell = app.state::<Arc<HubShell>>();
+                let reveal = shell.surface().expire_startup_reveal(generation);
+                if reveal {
+                    if let Some(window) = app.get_webview_window(webview_recovery::MAIN_LABEL) {
+                        show_main_window(&window);
+                    }
+                }
+                shell.reconcile_console_if_ready(&app);
+            });
+        });
+    }
+
+    pub fn hide_surface(&self) {
+        self.surface().reveal = false;
+    }
+
+    pub fn splash_navigation_started(&self) {
+        let mut surface = self.surface();
+        if surface.handed_off {
+            surface.recovery = false;
+            surface.failed = false;
+            surface.painted = None;
+            surface.handed_off = false;
+            surface.recovery_console_url = None;
+        }
     }
 
     pub fn splash_view(&self) -> SplashView {
-        self.st().splash.clone()
+        let mut view = self.st().splash.clone();
+        let surface = self.surface();
+        view.window_generation = surface.generation;
+        view.recovery_attempt = surface.attempt;
+        if surface.recovery {
+            view.surface = "webview_recovery";
+            view.variant = "webview";
+            view.phase = if surface.failed { "error" } else { "starting" }.into();
+            view.message = if surface.failed {
+                "控制台窗口恢复失败，Hub 与会话不受影响"
+            } else {
+                "正在恢复控制台窗口…"
+            }.into();
+            view.detail = "Hub 与会话不受影响".into();
+            view.recovery_detail.clear();
+            view.progress = None;
+            view.console_url = None;
+        }
+        view
+    }
+
+    pub fn is_local_splash(&self, window: &tauri::WebviewWindow) -> bool {
+        window.label() == webview_recovery::MAIN_LABEL
+            && window.url().ok().is_some_and(|url| {
+                is_splash_url(&url)
+                    && self.splash_destination().is_some_and(|bundled| {
+                        bundled.scheme() == url.scheme() && bundled.host_str() == url.host_str()
+                    })
+            })
+    }
+
+    pub fn surface_ready(
+        &self,
+        window: &tauri::WebviewWindow,
+        generation: u64,
+        attempt: u64,
+    ) -> Result<(), &'static str> {
+        let url = window.url().map_err(|_| "invalid_splash_origin")?;
+        if !self.is_local_splash(window) || !webview_recovery::generation_is_current(generation) {
+            return Err("invalid_splash_origin");
+        }
+        let reveal = {
+            let mut surface = self.surface();
+            if !surface.accepts(window.label(), &url, generation, attempt) {
+                return Err("stale_splash_surface");
+            }
+            let first = surface.painted.is_none();
+            surface.painted.get_or_insert_with(Instant::now);
+            first && std::mem::take(&mut surface.reveal)
+        };
+        if reveal {
+            show_main_window(window);
+            webview_recovery::resync_surface(window.app_handle(), window);
+        }
+        self.reconcile_console_if_ready(window.app_handle());
+        Ok(())
+    }
+
+    pub fn fail_recovery_surface(&self, generation: u64, attempt: u64) -> Option<bool> {
+        let mut surface = self.surface();
+        if surface.generation != generation || surface.attempt != attempt
+            || !surface.recovery || surface.handed_off || surface.painted.is_some()
+        {
+            return None;
+        }
+        surface.failed = true;
+        Some(surface.reveal)
+    }
+
+    pub fn splash_destination(&self) -> Option<Url> {
+        self.splash_url.lock().unwrap_or_else(|error| error.into_inner()).clone()
     }
 
     pub fn set_splash_url(&self, url: Url) {
@@ -448,52 +707,58 @@ impl HubShell {
         }
     }
 
-    /// Show the window; when the hub answers, load the console (optionally on one session).
-    ///
-    /// The window is revealed first and that step is authoritative: it may reload the page, rebuild
-    /// a wedged `"main"` window, or just repair the WebView2 surface (see `reveal_main_window`).
+    /// Reveal the main window or defer the session to the active surface handoff.
     pub fn open_console(&self, app: &AppHandle, session_id: Option<&str>) {
         self.st().pending_session.request(session_id);
         if !reveal_main_window(app) {
-            // A rebuild owns the window from here: it builds the new one and navigates it to the
-            // console itself — consuming the pending session at that moment, so a session asked
-            // for while the rebuild runs (including this one) is what the new window loads.
+            return;
+        }
+        let Some(window) = app.get_webview_window(webview_recovery::MAIN_LABEL) else {
+            return;
+        };
+        if self.is_local_splash(&window) {
+            self.reconcile_console_if_ready(app);
+        } else {
+            self.deliver_pending_session(&window);
+        }
+    }
+
+    pub fn deliver_pending_session(&self, window: &tauri::WebviewWindow) {
+        if !self.surface().handed_off {
             return;
         }
         let Some(cfg) = self.ready_config() else {
             return;
         };
-        let target_session = self.st().pending_session.take();
-        let effective_session = session_id.or(target_session.as_deref());
-        if let (Some(w), Ok(url)) = (
-            app.get_webview_window("main"),
-            Url::parse(&cfg.console_url(effective_session)),
-        ) {
-            let current = w.url().ok();
-            let on_console = current
-                .as_ref()
-                .map(|c| c.origin() == url.origin())
-                .unwrap_or(false);
-            if on_console {
-                if let Some(sid) = effective_session {
-                    self.log(&format!("activate session in console: {sid}"));
-                    let script = format!(
-                        "if (typeof window.openHubSession === 'function') {{ window.openHubSession({sid:?}); }} else {{ location.href = {url_str:?}; }}",
-                        sid = sid,
-                        url_str = url.as_str()
-                    );
-                    let _ = w.eval(&script);
-                }
-            } else {
-                self.log(&format!("navigate main window: {url}"));
-                let _ = w.navigate(url);
-            }
+        let Ok(origin) = Url::parse(&cfg.console_url(None)) else {
+            return;
+        };
+        if !window.url().is_ok_and(|current| current.origin() == origin.origin()) {
+            return;
+        }
+        let Some(session) = self.st().pending_session.take() else {
+            return;
+        };
+        let target = cfg.console_url(Some(&session));
+        let sid = serde_json::to_string(&session).expect("serialize session ID");
+        let url = serde_json::to_string(&target).expect("serialize console URL");
+        let script = format!(
+            "if (typeof window.openHubSession === 'function') {{ window.openHubSession({sid}); }} else {{ location.href = {url}; }}"
+        );
+        if window.eval(&script).is_err() {
+            self.restore_pending_session(Some(&session));
         }
     }
 
-    /// The console URL a *newly built* window should load, consuming the session that was waiting
-    /// for it (see [`take_main_target`]) — or `None` while the hub is not answering, where the
-    /// window shows the splash / the error view.
+    fn restore_pending_session(&self, session: Option<&str>) {
+        let mut state = self.st();
+        if state.pending_session.peek().is_none() {
+            state.pending_session.request(session);
+        }
+    }
+
+    /// Resolve a console target in the handoff tests.
+    #[cfg(test)]
     pub fn take_console_target(&self) -> Option<Url> {
         let cfg = self.ready_config()?;
         let session = self.st().pending_session.take();
@@ -520,42 +785,57 @@ impl HubShell {
         }
     }
 
-    /// A window that landed back on the splash while the hub answers: send it to the console
-    /// without showing or unminimizing it (the splash page can be reloaded by a stray navigation).
+    /// Page-load callbacks and the IPC acknowledgement share this paint-gated handoff.
     pub fn reconcile_console_if_ready(&self, app: &AppHandle) {
-        let Some(cfg) = self.ready_config() else {
+        let Some(window) = app.get_webview_window(webview_recovery::MAIN_LABEL) else {
             return;
         };
-        let Ok(url) = Url::parse(&cfg.console_url(None)) else {
-            return;
-        };
-        let Some(w) = app.get_webview_window("main") else {
-            return;
-        };
-        let on_console = w.url().map(|c| c.origin() == url.origin()).unwrap_or(false);
-        if on_console {
+        if !self.is_local_splash(&window) {
             return;
         }
-        self.log(&format!("reconcile main window: {url}"));
-        let _ = w.navigate(url);
+        let cfg = self.ready_config();
+        let (generation, attempt, recovery_url) = {
+            let mut surface = self.surface();
+            if surface.handed_off || surface.failed
+                || !webview_recovery::generation_is_current(surface.generation)
+                || !(surface.startup_reveal_expired || surface.painted.is_some_and(|painted| {
+                    !surface.recovery || painted.elapsed() >= Duration::from_millis(150)
+                }))
+            {
+                return;
+            }
+            if cfg.is_none() {
+                // The WebView recovered while the Hub is still starting or showing its own error.
+                surface.recovery = false;
+                return;
+            }
+            surface.handed_off = true;
+            (surface.generation, surface.attempt, surface.recovery_console_url.clone())
+        };
+        let cfg = cfg.expect("a Hub is ready at handoff");
+        let session = self.st().pending_session.take();
+        let result = console_handoff_target(&cfg, session.as_deref(), recovery_url)
+            .ok_or_else(|| "invalid console URL".to_string())
+            .and_then(|url| window.navigate(url).map_err(|error| error.to_string()));
+        if let Err(error) = result {
+            let mut surface = self.surface();
+            if (surface.generation, surface.attempt) == (generation, attempt) {
+                surface.handed_off = false;
+                surface.failed = surface.recovery;
+            }
+            drop(surface);
+            self.restore_pending_session(session.as_deref());
+            self.log(&format!("console handoff failed: {error}"));
+        }
     }
 
     fn navigate_splash(&self, app: &AppHandle) {
-        let Some(splash) = self
-            .splash_url
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
+        let Some(splash) = self.splash_destination() else {
             return;
         };
-        if let Some(w) = app.get_webview_window("main") {
-            let on_splash = w
-                .url()
-                .map(|c| c.origin() == splash.origin())
-                .unwrap_or(false);
-            if !on_splash {
-                let _ = w.navigate(splash);
+        if let Some(window) = app.get_webview_window(webview_recovery::MAIN_LABEL) {
+            if !self.is_local_splash(&window) {
+                let _ = window.navigate(splash);
             }
         }
     }
@@ -578,6 +858,12 @@ impl HubShell {
         let mut st = self.st();
         st.mode = mode;
         st.splash.phase = phase.into();
+        st.splash.variant = match mode {
+            HubMode::Restarting if message.contains("升级") => "upgrade",
+            HubMode::Restarting => "restart",
+            _ => "start",
+        };
+        st.splash.progress = None;
         st.splash.message = message.into();
         st.splash.detail = detail.into();
         st.splash.log_tail.clear();
@@ -756,13 +1042,27 @@ impl HubShell {
             PortProbe::Free => {}
         }
         let log = |line: &str| self.log(line);
-        match OwnedHub::launch(&cfg, &self.log_dir, &log) {
+        let saved = UpdatePreferences::from(&hub_config::load_file().unwrap_or_default().updater);
+        let effective = *self.effective_preferences.get_or_init(|| {
+            #[cfg(feature = "portable")]
+            if let Some(updater) = crate::update_controller::controller(app) {
+                return updater.effective_preferences();
+            }
+            saved
+        });
+        let bridge = match DesktopAppBridge::create(effective, saved) {
+            Ok(bridge) => Some(bridge),
+            Err(error) => {
+                self.log(&format!("desktop app bridge unavailable: {error}"));
+                None
+            }
+        };
+        match OwnedHub::launch_with_bridge(&cfg, &self.log_dir, &log, bridge) {
             Ok(owned) => self.st().owned = Some(owned),
             Err(e) => return self.fail(app, &format!("无法启动 Hub：{e}"), true),
         }
         match owned_hub::wait_ready(&api, &self.cancel_start, || self.owned_exit()).await {
             Ok(info) => {
-                #[cfg(feature = "portable")]
                 if !self
                     .st()
                     .owned
@@ -774,7 +1074,7 @@ impl HubShell {
                     }
                     return self.fail(
                         app,
-                        "启动期间端口被其他 Hub 占用，请重试。便携版不会连接外部 Hub。",
+                        "启动期间端口被其他 Hub 占用，请重试。",
                         false,
                     );
                 }
@@ -793,8 +1093,7 @@ impl HubShell {
                     "hub ready on port {} (hub pid {}, repo {}, started {})",
                     cfg.port, info.pid, info.repo, info.started_at
                 ));
-                let _ = self.refresh_counts().await;
-                self.open_console_quietly(app, &cfg);
+                self.reconcile_console_if_ready(app);
                 tray_menu::refresh(app);
             }
             Err(ReadyError::Cancelled) => self.log("start cancelled by a stop"),
@@ -807,18 +1106,6 @@ impl HubShell {
         }
     }
 
-    /// Load the console without forcing a hidden window into view.
-    fn open_console_quietly(&self, app: &AppHandle, cfg: &HubConfig) {
-        let pending = self.st().pending_session.take();
-        if let (Some(w), Ok(url)) = (
-            app.get_webview_window("main"),
-            Url::parse(&cfg.console_url(pending.as_deref())),
-        ) {
-            self.log(&format!("navigate main window: {url}"));
-            let _ = w.navigate(url);
-        }
-    }
-
     #[cfg(not(feature = "portable"))]
     async fn attach_external(&self, app: &AppHandle, cfg: &HubConfig, info: &HubInfo) {
         self.mark_ready_state(HubMode::External, cfg);
@@ -827,8 +1114,7 @@ impl HubShell {
             "attached to an external hub on port {} (pid {}, repo {}, started {}, shutdown_enabled {})",
             cfg.port, info.pid, info.repo, info.started_at, info.shutdown_enabled
         ));
-        let _ = self.refresh_counts().await;
-        self.open_console_quietly(app, cfg);
+        self.reconcile_console_if_ready(app);
         tray_menu::refresh(app);
     }
 
@@ -1068,7 +1354,7 @@ impl HubShell {
         if let Some(cfg) = config {
             self.mark_ready_state(HubMode::Owned, &cfg);
             if let Some(app) = app {
-                self.open_console_quietly(app, &cfg);
+                self.reconcile_console_if_ready(app);
             }
         } else {
             self.set_starting_state("正在启动 Hub…", "");
@@ -1078,120 +1364,74 @@ impl HubShell {
         }
     }
 
-    /// Poll `/api/hub/restart-status` until the restarted hub says the resume finished, then log it,
-    /// toast the counts and refresh the tray. `idle` only counts after a few polls, because a
-    /// brand-new hub answers `idle` before it starts resuming.
-    pub(crate) async fn settle_restart(
-        &self,
-        app: &AppHandle,
-        restart_id: &str,
-        port: u16,
-    ) -> bool {
-        if port == 0 {
-            self.log("restart: no port to probe for restart status");
+    /// Finish an in-place restart with the result from the new owned Hub.
+    pub(crate) async fn settle_restart(&self, app: &AppHandle, restart_id: &str, port: u16) -> bool {
+        let Some(target) = self.restart_target(port) else {
             return false;
-        }
+        };
         let api = HubApi::new(port);
         let deadline = Instant::now() + RESTART_STATUS_TIMEOUT;
-        let mut last: Option<RestartStatus> = None;
-        let mut idle_polls = 0u32;
-        loop {
-            match api.restart_status(Duration::from_secs(2)).await {
-                Ok(status) => {
-                    self.log(&format!("restart {restart_id} status: {status:?}"));
-                    idle_polls = if status.phase == "idle" {
-                        idle_polls + 1
-                    } else {
-                        0
-                    };
-                    let finished = status.is_terminal()
-                        && (status.phase != "idle" || idle_polls >= RESTART_IDLE_POLLS);
-                    if status.restart_id.as_deref() == Some(restart_id) {
-                        last = Some(status);
-                    }
-                    if finished {
-                        break;
-                    }
+        let result = loop {
+            if self.restart_target(port) != Some(target) {
+                return false;
+            }
+            let status = api.restart_status(Duration::from_secs(2)).await;
+            if self.restart_target(port) != Some(target) {
+                return false;
+            }
+            if let Ok(status) = status {
+                if let Some(result) = matching_restart_result(&status, restart_id) {
+                    self.log(&format!(
+                        "restart phase {}: {} target, {} restored, {} failed, {} skipped",
+                        status.phase, result.target_count, result.restored_count,
+                        result.failed_count, result.skipped_count
+                    ));
+                    break Some((status.phase == "ready", restart_result_message(Some(result))));
                 }
-                Err(error) => self.log(&format!("restart status unavailable: {error}")),
             }
             if Instant::now() >= deadline {
-                self.log(&format!(
-                    "restart status still not final after {} s",
-                    RESTART_STATUS_TIMEOUT.as_secs()
-                ));
-                break;
+                break None;
             }
-            tokio::time::sleep(Duration::from_millis(1000)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        if result.is_none() {
+            let confirmed = api.info(Duration::from_secs(2)).await.is_ok_and(|info| {
+                info.is_agent_hub() && info.pid == target.listener.pid && info.port == port
+            });
+            if !confirmed || self.restart_target(port) != Some(target) {
+                return false;
+            }
+            self.log("restart phase unknown");
         }
-        self.report_restart_result(app, restart_id, last.as_ref());
-        self.refresh_counts_and_tray(app).await;
-        last.is_some_and(|status| status.phase == "ready")
+        let (ready, message) = result.unwrap_or_else(|| (false, restart_result_message(None)));
+        let key = (target.generation, restart_id.to_owned());
+        let mut state = self.st();
+        if state.mode != HubMode::Owned || *self.generation.borrow() != target.generation {
+            return false;
+        }
+        if state.reported_restart.as_ref() != Some(&key) {
+            state.reported_restart = Some(key);
+            drop(state);
+            desktop_toast::show_counts_if_away(app, &message);
+        }
+        ready
     }
 
-    fn report_restart_result(
-        &self,
-        app: &AppHandle,
-        restart_id: &str,
-        status: Option<&RestartStatus>,
-    ) {
-        let Some(status) = status else {
-            self.log(&format!(
-                "restart {restart_id}: the new hub never reported a restart status"
-            ));
-            desktop_toast::show(
-                app,
-                desktop_toast::APP_DISPLAY_NAME,
-                "Hub 已重启",
-                Some("会话恢复状态未知，可在总控台查看"),
-                ToastClick::ShowWindow,
-            );
-            return;
-        };
-        match status.phase.as_str() {
-            "ready" => {
-                self.log(&format!(
-                    "restart {restart_id} ready: {}/{} resumed, {} skipped, {} failed",
-                    status.resumed_count,
-                    status.target_count,
-                    status.skipped_count,
-                    status.failed_count
-                ));
-                let line1 = format!(
-                    "已恢复 {} / {} 个会话",
-                    status.resumed_count, status.target_count
-                );
-                let line2 = (status.skipped_count > 0 || status.failed_count > 0).then(|| {
-                    format!(
-                        "{} 个未能恢复（见「归档」）",
-                        status.skipped_count + status.failed_count
-                    )
-                });
-                desktop_toast::show(
-                    app,
-                    desktop_toast::APP_DISPLAY_NAME,
-                    &line1,
-                    line2.as_deref(),
-                    ToastClick::ShowWindow,
-                );
-            }
-            "failed" => {
-                self.log(&format!(
-                    "restart {restart_id} failed: {}/{} resumed, {} failed",
-                    status.resumed_count, status.target_count, status.failed_count
-                ));
-                desktop_toast::show(
-                    app,
-                    desktop_toast::APP_DISPLAY_NAME,
-                    "Hub 已重启，但会话恢复失败",
-                    Some("可在「归档」里手动恢复"),
-                    ToastClick::ShowWindow,
-                );
-            }
-            other => {
-                self.log(&format!("restart {restart_id} ended in phase {other}"));
-            }
+    fn restart_target(&self, port: u16) -> Option<RestartTarget> {
+        let state = self.st();
+        if state.mode != HubMode::Owned || state.config.as_ref()?.port != port || port == 0 {
+            return None;
         }
+        let owned = state.owned.as_ref()?;
+        let pid = windows_process::listening_pid(port)?;
+        if !owned.owns_server(pid) {
+            return None;
+        }
+        Some(RestartTarget {
+            generation: *self.generation.borrow(),
+            launcher: owned.hub_identity()?,
+            listener: windows_process::process_identity(pid)?,
+        })
     }
 
     /// Tray 接管 Hub: stop the external hub (its pid from /api/hub/info and its process tree) and
@@ -1398,14 +1638,15 @@ impl HubShell {
                             continue;
                         }
                     }
-                    if self.mode() == HubMode::Owned {
-                        self.refresh_counts().await;
-                    }
                 }
                 HubMode::External => {
-                    if self.refresh_counts().await {
-                        external_misses = 0;
-                    } else {
+                    if let Some(target) = self.ready_target() {
+                        if target.api.info(Duration::from_secs(2)).await.is_ok_and(|info| info.is_agent_hub())
+                            || *self.generation.borrow() != target.generation
+                        {
+                            external_misses = 0;
+                            continue;
+                        }
                         external_misses += 1;
                         if external_misses >= EXTERNAL_MISSES_BEFORE_ERROR {
                             external_misses = 0;
@@ -1427,23 +1668,17 @@ impl HubShell {
         }
     }
 
-    async fn refresh_counts(&self) -> bool {
-        let Some(target) = self.ready_target() else {
-            return false;
-        };
-        match target.api.sessions().await {
-            Ok(list) => {
-                self.st().counts = count_sessions(&list);
-                true
-            }
-            Err(_) => false,
+    pub fn publish_counts(&self, app: &AppHandle, generation: u64, counts: SessionCounts) {
+        let mut state = self.st();
+        if *self.generation.borrow() != generation
+            || !matches!(state.mode, HubMode::Owned | HubMode::External)
+            || state.counts == counts
+        {
+            return;
         }
-    }
-
-    pub async fn refresh_counts_and_tray(&self, app: &AppHandle) {
-        if self.refresh_counts().await {
-            tray_menu::refresh_tooltip(app);
-        }
+        state.counts = counts;
+        drop(state);
+        tray_menu::refresh_counts(app);
     }
 
     /// The process is exiting by some other path than 退出: end the owned hub now (no wait).
@@ -1486,13 +1721,92 @@ mod tests {
     }
 
     #[test]
-    fn splash_url_matches_only_the_app_origin() {
-        for url in ["http://tauri.localhost/", "tauri://localhost/"] {
-            assert!(is_splash_url(&Url::parse(url).unwrap()), "{url}");
+    fn splash_surface_validates_label_origin_path_generation_and_attempt() {
+        let surface = SurfaceState { generation: 8, attempt: 2, ..SurfaceState::default() };
+        for url in ["tauri://localhost/index.html", "http://tauri.localhost/", "https://tauri.localhost/index.html"] {
+            assert!(surface.accepts("main", &Url::parse(url).unwrap(), 8, 2), "{url}");
         }
-        for url in ["about:blank", "http://127.0.0.1:4444/"] {
-            assert!(!is_splash_url(&Url::parse(url).unwrap()), "{url}");
+        for url in ["http://127.0.0.1:4444/", "http://tauri.localhost:4444/index.html",
+            "tauri://other/index.html", "http://tauri.localhost/other.html",
+            "http://tauri.localhost/index.html?other=1", "https://tauri.localhost.example/index.html",
+            "https://user@tauri.localhost/index.html"] {
+            assert!(!surface.accepts("main", &Url::parse(url).unwrap(), 8, 2), "{url}");
         }
+        let url = Url::parse("http://tauri.localhost/index.html").unwrap();
+        assert!(!surface.accepts("other", &url, 8, 2));
+        assert!(!surface.accepts("main", &url, 7, 2));
+        assert!(!surface.accepts("main", &url, 8, 1));
+        let consumed = SurfaceState { handed_off: true, ..surface };
+        assert!(!consumed.accepts("main", &url, 8, 2));
+    }
+
+    #[test]
+    fn startup_watchdog_reveals_once_if_paint_is_missing() {
+        let mut surface = SurfaceState { generation: 8, reveal: true, ..SurfaceState::default() };
+        assert!(!surface.expire_startup_reveal(7));
+        assert!(surface.waiting_for_paint());
+        assert!(surface.expire_startup_reveal(8));
+        assert!(!surface.waiting_for_paint());
+        assert!(!surface.expire_startup_reveal(8));
+
+        let mut hidden = SurfaceState { generation: 8, ..SurfaceState::default() };
+        assert!(!hidden.expire_startup_reveal(8));
+        assert!(!hidden.waiting_for_paint(), "a later tray reveal can proceed");
+
+        let mut painted = SurfaceState {
+            generation: 8, painted: Some(Instant::now()), ..SurfaceState::default()
+        };
+        assert!(!painted.expire_startup_reveal(8));
+        assert!(!painted.startup_reveal_expired);
+
+        let mut recovery = SurfaceState {
+            generation: 8, recovery: true, reveal: true, ..SurfaceState::default()
+        };
+        assert!(!recovery.expire_startup_reveal(8));
+        assert!(recovery.waiting_for_paint());
+    }
+
+    #[test]
+    fn renderer_reload_hands_off_to_the_original_console_deep_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = HubShell::new(dir.path().to_path_buf());
+        let config = cfg(4444);
+        shell.st().config = Some(config.clone());
+        shell.st().mode = HubMode::Owned;
+        let original = Url::parse("http://127.0.0.1:4444/?session=a%20b%26c#transcript").unwrap();
+        shell.begin_renderer_reload(8, true, Some(original.clone()));
+        let saved = shell.surface().recovery_console_url.clone();
+        assert_eq!(console_handoff_target(&config, None, saved.clone()), Some(original));
+        assert_eq!(
+            console_handoff_target(&config, Some("new-session"), saved.clone()).unwrap().query(),
+            Some("session=new-session")
+        );
+        assert_eq!(
+            console_handoff_target(&cfg(4445), None, saved).unwrap().as_str(),
+            "http://127.0.0.1:4445/"
+        );
+    }
+
+    #[test]
+    fn matching_restart_result_requires_terminal_hub_mode_and_both_ids() {
+        let mut status: RestartStatus = serde_json::from_value(serde_json::json!({
+            "phase":"ready", "mode":"hub", "restart_id":"original",
+            "console_result":{"restart_id":"original","finished_at":"2026-01-01T00:00:00Z",
+                "target_count":5,"restored_count":3,"failed_count":1,"skipped_count":1,
+                "failed_sessions":[{"session_id":"private-id","code":"private-code"}]}
+        })).unwrap();
+        assert_eq!(restart_result_message(matching_restart_result(&status, "original")),
+            "已恢复 3 / 5 个会话 · 1 个失败 · 1 个跳过");
+        assert!(matching_restart_result(&status, "different").is_none());
+        status.console_result.as_mut().unwrap().restart_id = "different".into();
+        assert!(matching_restart_result(&status, "original").is_none());
+        status.console_result.as_mut().unwrap().restart_id = "original".into();
+        status.mode = Some("replace-exe".into());
+        assert!(matching_restart_result(&status, "original").is_none());
+        status.mode = Some("hub".into());
+        status.phase = "resuming".into();
+        assert!(matching_restart_result(&status, "original").is_none());
+        assert_eq!(restart_result_message(None), "会话恢复状态未知");
     }
 
     #[test]

@@ -13,6 +13,8 @@
  */
 import type { SlotView } from './hub-types';
 
+export { KEYBIND_CATALOG } from './commands/types';
+
 // ------------------------------------------------------------------------------- intents
 
 export type KeybindIntent =
@@ -21,6 +23,8 @@ export type KeybindIntent =
   | { type: 'attention-first' }
   | { type: 'launch' }
   | { type: 'settings' }
+  | { type: 'palette' }
+  | { type: 'shortcuts' }
   | { type: 'close-tab' }
   | { type: 'toggle-split' }
   | { type: 'submit' }
@@ -44,16 +48,9 @@ export type KeybindIntent =
   | { type: 'inspector-toggle' }
   | { type: 'context-expand' };
 
-/**
- * Who owns an Escape right now, most specific first. A host that installs the keybinds reads this to
- * decide what to close, so the priority lives here instead of in each host's own if-chain.
- *
- *   modal     — the topmost dialog owns it; nothing under it may close.
- *   inspector — the drawer (focus inside it, or the console layer with the drawer open).
- *   terminal  — a bare Escape in `.xterm` belongs to the running TUI, never to the console.
- *   none      — the key was not the console's.
- */
-export type EscapeScope = 'modal' | 'inspector' | 'terminal' | 'none';
+/** The most specific surface that can handle Escape. */
+export type EscapeScope = 'local' | 'confirm' | 'modal' | 'popover' | 'workbench'
+  | 'pane-menu' | 'inspector' | 'wall' | 'terminal' | 'none';
 
 export interface KeybindHandlers {
   sessionPrev?(): void;
@@ -61,6 +58,8 @@ export interface KeybindHandlers {
   attentionFirst?(): void;
   launch?(): void;
   settings?(): void;
+  palette?(): void;
+  shortcuts?(): void;
   closeTab?(): void;
   toggleSplit?(): void;
   submit?(): void;
@@ -88,13 +87,15 @@ export interface KeybindHandlers {
   /** `Alt+S`: the collapsed 补充上下文 bar of the focused pane expands and takes focus. */
   contextExpand?(): void;
   /** Escape, with the scope the console resolved; `true` means "this key was consumed". */
-  escapeScope?(scope: EscapeScope): boolean | void;
+  escapeScope?(scope: EscapeScope, event: KeyboardEvent): boolean | void;
 }
 
 /** Everything the classifier needs to know about where the keystroke landed. */
 export interface KeybindContext {
   /** Inside a terminal or a text field — the T layer. */
   textTarget: boolean;
+  terminalTarget: boolean;
+  surface: 'workspace' | 'workbench' | 'modal';
   /** Focus is inside the Fleet rail. */
   fleetFocused: boolean;
   /** The Approval Deck is mounted and visible. */
@@ -123,6 +124,8 @@ export interface KeybindEvent {
 
 const MUTATION_INTENTS: ReadonlySet<KeybindIntent['type']> = new Set([
   'launch',
+  'palette',
+  'shortcuts',
   'close-tab',
   'toggle-split',
   'submit',
@@ -227,6 +230,7 @@ function classify(
   if (isLetter(key, 'n') && mod) return { type: 'launch' };
   if (isLetter(key, 'n') && alt && !(ctrl || meta)) return { type: 'launch' };
   if (key === ',' && mod) return { type: 'settings' };
+  if (isLetter(key, 'k') && mod && !context.terminalTarget) return { type: 'palette' };
   if (isLetter(key, 'w') && mod) return { type: 'close-tab' };
   if (isLetter(key, 'w') && alt && !(ctrl || meta)) return { type: 'close-tab' };
   if ((key === '\\' || key === '|') && mod) return { type: 'toggle-split' };
@@ -241,7 +245,9 @@ function classify(
   if (key === 'Escape') return { type: 'escape' };
 
   // ------------------------------------------------------------------------------ C only
-  if (context.textTarget) return null;
+  if (context.textTarget || context.surface !== 'workspace') return null;
+
+  if (key === '?' && noModifiers(event)) return { type: 'shortcuts' };
 
   if (key === '[' && noModifiers(event)) return { type: 'attention-prev' };
   if (key === ']' && noModifiers(event)) return { type: 'attention-next' };
@@ -282,6 +288,8 @@ export function dispatchIntent(handlers: KeybindHandlers, intent: KeybindIntent)
     case 'attention-first': handlers.attentionFirst?.(); return;
     case 'launch': handlers.launch?.(); return;
     case 'settings': handlers.settings?.(); return;
+    case 'palette': handlers.palette?.(); return;
+    case 'shortcuts': handlers.shortcuts?.(); return;
     case 'close-tab': handlers.closeTab?.(); return;
     case 'toggle-split': handlers.toggleSplit?.(); return;
     case 'submit': handlers.submit?.(); return;
@@ -322,6 +330,9 @@ export interface KeybindOptions {
   inspectorSelector?: string;
   /** The topmost dialog; a modal always owns Escape. */
   modalSelector?: string;
+  surface?(): KeybindContext['surface'];
+  isPaneMenuOpen?(): boolean;
+  isWallOpen?(): boolean;
 }
 
 const DECK_SELECTOR = '#approvalDeck, .approval-deck';
@@ -335,33 +346,24 @@ function defaultDeckOpen(doc: Document, selector: string): boolean {
   return !(deck as HTMLElement).hidden;
 }
 
-/** Whether an Escape that reached the console layer belongs to the drawer rather than the pane. */
 export function resolveEscapeScope(
   doc: Document | null,
   active: Element | null,
   context: KeybindContext,
-  options: {
-    isInspectorOpen?: () => boolean;
-    inspectorSelector?: string;
-    modalSelector?: string;
-  } = {},
+  options: KeybindOptions = {},
 ): EscapeScope {
+  if (context.terminalTarget || active?.closest('.xterm')) return 'terminal';
   if (!doc) return 'none';
-  const modalSelector = options.modalSelector ?? MODAL_SELECTOR;
-  if (doc.querySelector(modalSelector)) return 'modal';
-  const inspectorSelector = options.inspectorSelector ?? INSPECTOR_SELECTOR;
-  const inInspector = Boolean(active && typeof active.closest === 'function'
-    && active.closest(inspectorSelector));
-  if (inInspector) return 'inspector';
-  // `<aside id="inspectorDrawer">` stays mounted while closed (it is a CSS transform, not a mount),
-  // so bare presence is not openness: the drawer marks itself with `data-open="true"`.
-  const open = options.isInspectorOpen
-    ? options.isInspectorOpen()
-    : (doc.querySelector(inspectorSelector) as HTMLElement | null)?.getAttribute('data-open') === 'true';
-  // The drawer is the topmost console surface while it is open: Escape in the command layer closes
-  // it and returns focus to its trigger. A bare Escape inside a terminal is the TUI's own key.
-  if (open && !context.textTarget) return 'inspector';
-  if (active && typeof active.closest === 'function' && active.closest('.xterm')) return 'terminal';
+  if (active?.closest('[data-esc-local]')) return 'local';
+  if (doc.querySelector('#confirmDialog:not([hidden])')) return 'confirm';
+  if (context.surface === 'modal' || doc.querySelector(options.modalSelector ?? MODAL_SELECTOR)) return 'modal';
+  if (doc.querySelector('#updatePopover')) return 'popover';
+  if (context.surface === 'workbench') return 'workbench';
+  if (options.isPaneMenuOpen?.()) return 'pane-menu';
+  const selector = options.inspectorSelector ?? INSPECTOR_SELECTOR;
+  if (active?.closest(selector) || (options.isInspectorOpen?.()
+    ?? doc.querySelector(selector)?.getAttribute('data-open') === 'true')) return 'inspector';
+  if (options.isWallOpen?.()) return 'wall';
   return 'none';
 }
 
@@ -380,10 +382,14 @@ export function installKeybinds(
   const isDeckOpen = options.isDeckOpen ?? (() => defaultDeckOpen(doc, deckSelector));
 
   const onKeyDown = (event: KeyboardEvent): void => {
-    const active: Element | null = doc.activeElement;
+    const target = event.target;
+    const active = target instanceof Element && target !== doc.body ? target : doc.activeElement;
+    if (event.defaultPrevented || event.keyCode === 229) return;
     const deckOpen = isDeckOpen();
     const context: KeybindContext = {
-      textTarget: isTextOrTerminalTarget(active) || isComposingEvent(event),
+      textTarget: isTextOrTerminalTarget(active),
+      terminalTarget: Boolean(active?.closest('.xterm')),
+      surface: options.surface?.() ?? 'workspace',
       fleetFocused: Boolean(active && typeof active.closest === 'function' && active.closest(fleetSelector)),
       deckOpen,
       deckFocused: Boolean(active && typeof active.closest === 'function' && active.closest(deckSelector)),
@@ -399,16 +405,14 @@ export function installKeybinds(
       return;
     }
     if (intent.type === 'escape') {
-      const scope = resolveEscapeScope(doc, active, context, {
-        isInspectorOpen: options.isInspectorOpen,
-        inspectorSelector: options.inspectorSelector,
-        modalSelector: options.modalSelector,
-      });
-      const handled = scope === 'terminal'
-        // Never claim it: the terminal must see a bare Escape as "interrupt this turn".
-        ? false
-        : handlers.escapeScope?.(scope) === true || handlers.escape?.() === true;
-      if (handled) event.preventDefault();
+      const scope = resolveEscapeScope(doc, active, context, options);
+      if (scope === 'terminal' || scope === 'local') return;
+      const handler = handlers.escapeScope;
+      const handled = handler ? handler(scope, event) : handlers.escape?.();
+      if (handled) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
       return;
     }
     event.preventDefault();

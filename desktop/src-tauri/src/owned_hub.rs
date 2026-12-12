@@ -129,6 +129,7 @@ pub struct OwnedHub {
     job: HubJob,
     token: String,
     port: u16,
+    pub app_bridge: Option<crate::desktop_app_bridge::DesktopAppBridge>,
     #[cfg(feature = "portable")]
     _data_lock: File,
     #[cfg(feature = "portable")]
@@ -143,9 +144,29 @@ impl OwnedHub {
         self.job.contains_pid(pid)
     }
 
+    #[cfg(not(feature = "portable"))]
+    pub fn owns_server(&self, pid: u32) -> bool {
+        let root = self.child.id();
+        windows_process::creation_time(root).is_some()
+            && windows_process::list_processes().is_ok_and(|processes| {
+                windows_process::process_tree(root, &processes, &windows_process::creation_time)
+                    .contains(&pid)
+            })
+    }
+
     /// `python server.py` with cwd = repo, `HUB_PORT`, a per-launch `HUB_SHUTDOWN_TOKEN`, no console
     /// window, stdout+stderr appended to `<log_dir>\hub.log` (rotated first when past 10 MB).
+    #[cfg(test)]
     pub fn launch(cfg: &HubConfig, log_dir: &Path, log: LogFn) -> Result<Self, String> {
+        Self::launch_with_bridge(cfg, log_dir, log, None)
+    }
+
+    pub fn launch_with_bridge(
+        cfg: &HubConfig,
+        log_dir: &Path,
+        log: LogFn,
+        app_bridge: Option<crate::desktop_app_bridge::DesktopAppBridge>,
+    ) -> Result<Self, String> {
         let log_path = hub_log::hub_log_path(log_dir);
         std::fs::create_dir_all(log_dir)
             .map_err(|e| format!("无法创建日志目录 {}：{e}", log_dir.display()))?;
@@ -166,7 +187,12 @@ impl OwnedHub {
             .env("HUB_DESKTOP_THEME_FILE", crate::hub_config::ui_theme_path())
             .stdin(Stdio::null())
             .stdout(out)
-            .stderr(err);
+            .stderr(err)
+            .env_remove("HUB_DESKTOP_APP_DIR")
+            .env_remove("HUB_DESKTOP_APP_BRIDGE_ID");
+        if let Some(bridge) = &app_bridge {
+            bridge.set_env(&mut cmd);
+        }
         #[cfg(not(feature = "portable"))]
         cmd.env_remove("HUB_UPDATE_DIR")
             .env_remove("HUB_UPDATE_BRIDGE_ID");
@@ -250,6 +276,7 @@ impl OwnedHub {
             job,
             token,
             port: cfg.port,
+            app_bridge,
             #[cfg(feature = "portable")]
             _data_lock: data_lock,
             #[cfg(feature = "portable")]
@@ -548,6 +575,7 @@ mod restart_guard_tests {
             launch_path: launch_path.to_path_buf(),
             #[cfg(feature = "portable")]
             bridge_id: "0123456789abcdef0123456789abcdef".into(),
+            app_bridge: None,
         }
     }
 

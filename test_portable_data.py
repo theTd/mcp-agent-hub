@@ -34,6 +34,23 @@ def payload_entries() -> set:
     return {line.strip() for line in lines if line.strip()}
 
 
+def _static_only_client():
+    """A TestClient over nothing but the Hub's `/static` mount.
+
+    Deliberately not `from server import app`: that builds a ``HubSessionManager`` against the real
+    default ``HUB_DATA_DIR``, so merely asking whether a deleted asset 404s would create session
+    directories and ``payload.txt`` in the user's own data dir. ``StaticFiles`` is the same code the
+    Hub mounts, and it answers those 404s by itself.
+    """
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    from starlette.staticfiles import StaticFiles
+    from starlette.testclient import TestClient
+
+    routes = [Mount("/static", app=StaticFiles(directory=str(ROOT / "static")))]
+    return TestClient(Starlette(routes=routes), base_url="http://127.0.0.1:4444")
+
+
 class _StaticAssetParser(html.parser.HTMLParser):
     """`/static/` CSS/JS references from index.html, in whichever quotes the tag happens to use."""
 
@@ -254,11 +271,14 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
         for asset in ("static/dist/wave0.mjs", "static/dist/wave0.css"):
             self.assertIn(asset, payload_entries())
 
-    def test_wave2_mounts_and_retired_modules(self):
+    def test_wave3_mounts_and_retired_modules(self):
         index = (ROOT / "static/index.html").read_text(encoding="utf-8")
-        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "launchModalMount",
-                     "inspectorDrawerMount", "historyModal", "historyComposerMount"):
+        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "inspectorDrawerMount",
+                     "quickLaunchMount", "settingsWorkbenchMount", "commandPaletteMount", "shortcutSheetMount",
+                     "historyModal", "confirmDialog", "historyComposerMount"):
             self.assertIn(f'id="{root}"', index)
+        for root in ("profileModal", "mcpModal", "launchModal", "updateSettingsIsland"):
+            self.assertNotIn(f'id="{root}"', index)
         bundle = (ROOT / "static/dist/wave0.mjs").read_text(encoding="utf-8")
         for marker in ("mountWave1", "执行结果未知", "historyComposerMount"):
             self.assertIn(marker, bundle)
@@ -269,10 +289,18 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
         for source in (index, workspace, bundle):
             self.assertNotRegex(source, r"(?i)reviewHistoryModal|openReviewerHistory|tui[-_]?waiting[-_]?banner")
         payload = payload_entries()
-        for name in ("session-board.js", "event-feed.js"):
-            relative = f"static/js/{name}"
-            self.assertNotIn(relative, payload)
-            self.assertFalse((ROOT / relative).exists())
+        # The HTTP half of this check is served by a bare StaticFiles mount, not by importing
+        # `server`: constructing the real app here would build a HubSessionManager against the
+        # user's default `HUB_DATA_DIR` (creating session dirs and payload.txt) just to read 404s.
+        client = _static_only_client()
+        self.addCleanup(client.close)
+        for name in ("session-board.js", "event-feed.js", "profile-manager.js", "engine-catalog.js",
+                     "routing-guide.js", "reviewer-settings.js", "session-launcher.js"):
+            with self.subTest(name=name):
+                relative = f"static/js/{name}"
+                self.assertNotIn(relative, payload)
+                self.assertFalse((ROOT / relative).exists())
+                self.assertEqual(client.get(f"/{relative}").status_code, 404)
 
     def test_claude_hook_uses_same_data_root(self):
         path = Path(__file__).parent / "engine_policies" / "claude_pre_tool_hook.py"

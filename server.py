@@ -13,10 +13,12 @@ from typing import Any, Dict, List, Optional, Union
 from collections.abc import Mapping
 
 from contextlib import AsyncExitStack, asynccontextmanager
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
+from starlette.datastructures import MutableHeaders, QueryParams
+from starlette.types import Message, Receive, Scope, Send
 import fastmcp
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -29,15 +31,18 @@ from concurrency_policy import CapacityError, ConcurrencyValidationError
 from cwd_git_status import GitIdentityCache
 from desktop_theme_bridge import DesktopThemeBridge
 from desktop_update_bridge import (
+    DESKTOP_APP_REQUEST_PATH,
     DESKTOP_UPDATE_STATUS_PATHS,
     DESKTOP_UPDATE_WRITE_PATHS,
     DesktopUpdateBridge,
+    _origin_key as _parse_http_origin,
 )
 from session_manager import (
     ApprovalPrincipleRequired,
     HubSessionManager,
     LiveSessionCountChanged,
     MCP_CALLER_TOKEN_HEADER,
+    ProfileExistsError,
     QueuedLaunch,
     SteerDelivery,
     SteerInteractionPending,
@@ -53,7 +58,7 @@ from transcript_feed import PROMPT_TEXT_LIMIT
 from transcript_summarizer import sanitize_tui_screen_text
 from mcp_session_pool import error_result as mcp_error_result
 from hub_persistence import PersistenceUnavailable
-from loopback_request_guard import LoopbackRequestGuard
+from loopback_request_guard import LoopbackRequestGuard as BaseLoopbackRequestGuard, _is_loopback
 from agent_guidance import SERVER_INSTRUCTIONS
 from codex_daemon_client import daemon_protected_pids
 from mcp_caller_identity import peer_pid, resolve_caller, same_caller
@@ -1768,6 +1773,28 @@ def _is_desktop_update_write(request: Request) -> bool:
     return request.method == "POST" and request.url.path in DESKTOP_UPDATE_WRITE_PATHS
 
 
+def _is_direct_local_request(request: Request, *, require_origin: bool = False) -> bool:
+    if not request.client:
+        return False
+    try:
+        if not ip_address(request.client.host).is_loopback:
+            return False
+    except ValueError:
+        return False
+    if any(name == "forwarded" or name.startswith("x-forwarded-") for name in request.headers):
+        return False
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1:
+        return False
+    host = _parse_http_origin(f"{request.scope['scheme']}://{hosts[0]}")
+    if host is None or not _is_loopback(host[1]):
+        return False
+    origins = request.headers.getlist("origin")
+    if not origins:
+        return not require_origin
+    return len(origins) == 1 and _parse_http_origin(origins[0]) == host
+
+
 @app.middleware("http")
 async def reject_work_during_shutdown(request: Request, call_next):
     if hub._shutting_down and not (_is_hub_probe(request) or _is_desktop_update_write(request)):
@@ -1799,9 +1826,27 @@ async def hold_requests_during_restart_resume(request: Request, call_next):
     return await call_next(request)
 
 
-# Outermost of the app's middlewares: `add_middleware` inserts at the front, so registering the guard
-# last means a DNS-rebinding or cross-site request is refused before any other middleware, route or
-# MCP session handles it. Env allowlists: HUB_ALLOWED_HOSTS, HUB_ALLOWED_ORIGINS.
+class LoopbackRequestGuard(BaseLoopbackRequestGuard):
+    """Apply the Hub's cache policy to sensitive routes, including guard refusals."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path")
+        if scope["type"] == "http" and (
+            path in {"/api/approval-reviewer", "/api/approval-reviewer/test", "/api/hub/restart-result/ack"}
+            or (path == "/api/telemetry/events"
+                and QueryParams(scope["query_string"]).get("view") == "desktop")
+        ):
+            async def send_no_store(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                await send(message)
+
+            await super().__call__(scope, receive, send_no_store)
+        else:
+            await super().__call__(scope, receive, send)
+
+
+# Register the guard last so Host and Origin are checked before the shutdown gates or routes.
 app.add_middleware(LoopbackRequestGuard)
 
 
@@ -1832,6 +1877,9 @@ async def api_put_approval_reviewer(req: Request):
     body = await _json_object_body(req)
     if body is None:
         return bad_request("请求体必须是 JSON 对象。")
+    if ("api_key" in body or body.get("clear_saved_key") is True) and not _is_direct_local_request(req):
+        return JSONResponse({"detail": "Approval reviewer key changes require a direct local request"},
+                            status_code=403)
     try:
         handoffs = hub.save_approval_reviewer_config(body)
     except ValueError as e:
@@ -1915,9 +1963,15 @@ async def api_wait(wait_handle: str, timeout: float = Query(25.0, ge=0.1, le=300
 
 @app.get("/api/telemetry/events")
 async def api_mailbox_events(
+    request: Request,
     session_id: str = Query("all"),
     after_seq: int = Query(0),
+    view: Optional[str] = Query(None),
 ):
+    if view == "desktop":
+        if not _is_direct_local_request(request):
+            raise HTTPException(403, "Desktop telemetry requires a direct local request")
+        return await hub.desktop_telemetry(after_seq)
     events = hub.get_worker_events(session_id=session_id, after_seq=after_seq)
     return {
         "global_seq": hub.global_seq,
@@ -2046,9 +2100,13 @@ async def api_list_profiles(refresh: bool = Query(False)):
 
 @app.post("/api/profiles")
 async def api_save_profile(req: Request):
-    body = await req.json()
+    body = await _json_object_body(req)
+    if body is None:
+        return bad_request("请求体必须是 JSON 对象。")
     try:
         saved = await asyncio.to_thread(hub.save_or_update_profile, body)
+    except ProfileExistsError as e:
+        return JSONResponse({"ok": False, "code": "profile_exists", "detail": str(e)}, status_code=409)
     except ValueError as e:
         # B8: a validation failure is the client's mistake, not a server fault.
         return bad_request(str(e))
@@ -2060,7 +2118,9 @@ async def api_save_profile(req: Request):
 @app.post("/api/routing-guide")
 async def api_save_routing_guide(req: Request):
     """R2: persist the global routing instructions every parent agent reads. 400 on bad input."""
-    body = await req.json()
+    body = await _json_object_body(req)
+    if body is None:
+        return bad_request("请求体必须是 JSON 对象。")
     text = body.get("global_routing_instructions")
     if not isinstance(text, str):
         return bad_request("global_routing_instructions 必须是字符串。")
@@ -2086,6 +2146,19 @@ async def api_delete_profile(profile_id: str):
     payload = await profiles_payload()
     payload["ok"] = True
     return payload
+
+
+@app.patch("/api/concurrency")
+async def api_patch_concurrency(req: Request):
+    body = await _json_object_body(req)
+    if body is None:
+        return _concurrency_bad_request("请求体必须是 JSON 对象。")
+    try:
+        await asyncio.to_thread(hub.set_global_concurrency, body)
+    except ValueError as e:
+        return _concurrency_bad_request(str(e))
+    hub._kick_queue()
+    return {**await profiles_payload(), "ok": True}
 
 
 @app.post("/api/engines/{engine}/concurrency")
@@ -2132,12 +2205,18 @@ async def api_set_engine_concurrency(engine: str, req: Request):
 
 @app.post("/api/engines/{engine}/models/toggle")
 async def api_toggle_engine_model(engine: str, req: Request):
-    body = await req.json()
+    body = await _json_object_body(req)
+    if body is None:
+        return bad_request("请求体必须是 JSON 对象。")
+    for field in ("model", "model_id", "note"):
+        if body.get(field) is not None and not isinstance(body[field], str):
+            return bad_request(f"{field} 必须是字符串。")
     model_id = body.get("model") or body.get("model_id") or ""
     note = body.get("note")
-    enabled_field = body.get("enabled")
     # R6: a missing `enabled` is a note-only update; the model keeps its current state.
-    enabled = None if enabled_field is None else bool(enabled_field)
+    enabled = body.get("enabled")
+    if "enabled" in body and type(enabled) is not bool:
+        return bad_request("enabled 必须是布尔值。")
     try:
         eng_info = await asyncio.to_thread(
             hub.toggle_engine_model, engine, model_id, enabled, note
@@ -2237,14 +2316,18 @@ def _with_git_identity(view: Dict[str, Any]) -> Dict[str, Any]:
     return view
 
 
-@app.get("/api/sessions")
-async def api_list_sessions():
+@app.get("/api/sessions", name="api_list_sessions")
+async def api_list_sessions_http(request: Request, response: Response):
+    return await api_list_sessions(request, response)
+
+
+async def api_list_sessions(request: Optional[Request] = None, response: Optional[Response] = None):
     # B11: never block the first poll on discovery; answer from whatever is already loaded.
     persisted = await hub.db.list_persisted_sessions(limit=50, consistent=False)
     # Concurrency: a queued launch writes its own (queued) row so a parent's ticket survives a
     # restart; that row must never also appear as an ended session beside the live ticket.
     persisted = [_console_persisted_row(row) for row in persisted if str(row.get("status") or "") != "queued"]
-    return {
+    payload = {
         "global_seq": hub.global_seq,
         # Live sessions AND spawns the limits are holding in the queue, one shape for both: the
         # console renders a queued ticket with its `queue` block instead of a terminal.
@@ -2257,6 +2340,11 @@ async def api_list_sessions():
         # The poll is the console's concurrency feed: saved caps, live counts, queue depth.
         "concurrency": hub.concurrency_payload(),
     }
+    if request is not None and _is_direct_local_request(request):
+        if response is not None:
+            response.headers["Cache-Control"] = "no-store"
+        payload["restart_result"] = hub.restart_console_result(unacknowledged_only=True)
+    return payload
 
 
 @app.get("/api/sessions/{session_id}")
@@ -2423,7 +2511,12 @@ async def api_session_transcript(session_id: str, limit: int = Query(80, ge=10, 
 
 @app.post("/api/sessions")
 async def api_create_session(req: Request):
-    body = await req.json()
+    body = await _json_object_body(req, allow_empty=False)
+    if body is None:
+        return bad_request("请求体必须是 JSON 对象。")
+    queue_if_full = body.get("queue_if_full", False)
+    if type(queue_if_full) is not bool:
+        return bad_request("queue_if_full 必须是布尔值。")
     profile_id = body.get("profile_id", "pwsh")
     task = body.get("task")
     cwd = body.get("cwd")
@@ -2454,13 +2547,15 @@ async def api_create_session(req: Request):
             brief_markdown=body.get("brief_markdown"),
             leaf_worker=body.get("leaf_worker", False),
             extra_roots=body.get("extra_roots"),
+            queue_if_full=queue_if_full,
         )
     except CapacityError as e:
-        # Concurrency: a console spawn never queues, so a full engine/group is a 409 with the
-        # snapshot -- exactly what the launcher's "启动被拒绝" line explains.
         return JSONResponse(e.to_dict(), status_code=409)
     except ValueError as e:
         return bad_request(str(e))
+    if isinstance(sess, QueuedLaunch):
+        return JSONResponse({"session": _with_git_identity(hub._console_ticket_view(sess))},
+                            status_code=202)
     return {"session": _with_git_identity(hub.console_session_view(sess))}
 
 
@@ -2728,14 +2823,29 @@ app.include_router(_DESKTOP_UPDATE_BRIDGE.routes(
 app.include_router(_DESKTOP_THEME_BRIDGE.routes())
 
 
-async def _json_object_body(req: Request) -> Optional[Dict[str, Any]]:
-    """The request body as a JSON object, or None when it is not one (an empty body is {})."""
+@app.post(DESKTOP_APP_REQUEST_PATH)
+async def api_desktop_app_request(request: Request):
+    return await _DESKTOP_UPDATE_BRIDGE.submit_app_request(request)
+
+
+def _unique_json_object(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+async def _json_object_body(
+    req: Request, *, allow_empty: bool = True, reject_duplicates: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Read a JSON object, optionally accepting an empty body as an empty object."""
     raw = await req.body()
     if not raw or not raw.strip():
-        return {}
+        return {} if allow_empty else None
     try:
-        body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        body = json.loads(raw.decode("utf-8"),
+                          object_pairs_hook=_unique_json_object if reject_duplicates else None)
+    except (ValueError, RecursionError):
         return None
     return body if isinstance(body, dict) else None
 
@@ -2832,6 +2942,22 @@ async def api_hub_restart_status():
     status = hub.restart_status()
     status.update({"started_at": HUB_STARTED_AT, "port": hub_port(), "pid": os.getpid()})
     return status
+
+
+@app.post("/api/hub/restart-result/ack")
+async def api_ack_restart_result(req: Request):
+    if not _is_direct_local_request(req, require_origin=True):
+        raise HTTPException(403, "Restart acknowledgment requires a same-origin local request")
+    content_types = req.headers.getlist("content-type")
+    if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":
+        return bad_request("Content-Type 必须是 application/json。")
+    body = await _json_object_body(req, reject_duplicates=True)
+    if body is None or body.keys() != {"restart_id"} or not isinstance(body["restart_id"], str):
+        return bad_request("请求体必须仅包含字符串 restart_id。")
+    if not hub.acknowledge_restart_result(body["restart_id"]):
+        return JSONResponse({"ok": False, "error": "stale_restart_id",
+                             "detail": "当前没有匹配的 Hub 重启结果。"}, status_code=409)
+    return Response(status_code=204)
 
 
 @app.post("/api/hub/shutdown")

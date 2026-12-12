@@ -317,6 +317,10 @@ fn require_bridge(shell: &HubShell, bridge: &str) -> Result<(), &'static str> {
 }
 
 impl UpdateController {
+    pub(crate) fn effective_preferences(&self) -> crate::desktop_app_bridge::UpdatePreferences {
+        (&self.config.updater).into()
+    }
+
     pub fn new(shell: &HubShell, boot: &Boot) -> Result<Arc<Self>, String> {
         let root = hub_config::resolved_portable_root()?;
         let store = UpdateStore::from_resolved_root(&root);

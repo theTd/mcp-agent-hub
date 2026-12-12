@@ -1,17 +1,15 @@
 // Console entry point and the bridge between the Wave 1 shell and the legacy controls.
 import { hubApi } from './hub-api.js';
 import {
-  state, prefs, savePrefs, on, setHubConnected, reloadProfiles, getActiveSessionCount,
+  state, prefs, savePrefs, on, setHubConnected, getActiveSessionCount,
   bindSessionStore, syncLegacySessions, emit,
 } from './console-state.js';
-import { $, $$, banner, copyText, openModal, closeModal, registerModal, initModalSystem } from './ui-kit.js';
-import { mountWave0, mountWave1 } from '../dist/wave0.mjs';
-import { initSessionLauncher, openLauncher, closeLauncher, launchSession } from './session-launcher.js';
+import { $, $$, initModalSystem } from './ui-kit.js';
+import { createGetBudget, createHttpThemeMirror, createThemeController, mountWave0, mountWave1, setConsoleTheme } from '../dist/wave0.mjs';
 import {
   initSessionWorkspace, createTranscriptUiState, mountTranscript, openArchive, closeArchive,
   sendSteerMessage, clearSessionDraft,
 } from './session-workspace.js';
-import { initProfileManager, openProfileManager } from './profile-manager.js';
 
 let wave;
 let pendingOpenSessionId = new URL(location.href).searchParams.get('session');
@@ -40,7 +38,8 @@ function spriteIcon(name) {
 function setConnected(ok) {
   if (state.hubConnected === ok && ok !== null) return;
   $('#connDot').dataset.state = ok === null ? 'pending' : ok ? 'ok' : 'error';
-  $('#endpointChip').title = ok === false ? '与 Hub 的连接已断开 · MCP 接入指南' : 'MCP 接入指南';
+  const label = ok === null ? '正在连接 MCP' : ok ? 'MCP 已连接' : 'MCP 连接已断开';
+  $('.tb-conn').title = `${label} · ${endpoint}`;
   const notice = $('#connBanner');
   notice.hidden = ok === true;
   notice.dataset.tone = ok === false ? 'danger' : 'pending';
@@ -55,7 +54,6 @@ function syncShell(snapshot) {
     document.documentElement.style.setProperty('--fleet-w', `${snapshot.fleetWidth}px`);
     if (prefs.fleetWidth !== snapshot.fleetWidth) savePrefs({ fleetWidth: snapshot.fleetWidth });
   }
-  state.activeSessionId = snapshot.splitSlots[snapshot.activeSlot];
   for (const button of $$('.tb-view [data-view]')) {
     button.setAttribute('aria-pressed', String(button.dataset.view === snapshot.viewMode));
   }
@@ -86,23 +84,26 @@ window.openHubSession = (id) => {
 
 const commands = {
   'toggle-fleet': () => setFleetCollapsed(!fleet.hidden),
-  'open-settings': () => openProfileManager(),
-  'open-mcp-guide': () => openModal('mcpModal'),
-  'copy-target': (element) => copyText($(element.dataset.target)?.textContent ?? '', element, '已复制'),
+  'open-settings': () => wave.openSettings(),
+  'open-mcp': () => wave.openSettings('mcp'),
+  'open-search': () => wave.openPalette(),
 };
 
 function init() {
-  $('#endpointUrl').textContent = endpoint;
-  $('#mcpConfigSnippet').textContent = JSON.stringify(
-    { mcpServers: { 'subagent-hub': { type: 'http', url: endpoint } } }, null, 2,
-  );
   setFleetCollapsed(prefs.fleetCollapsed);
   setConnected(null);
-  initSessionLauncher();
   initSessionWorkspace((record) => wave?.setArchiveRecord(record),
     (signal, start) => wave.startArchiveGet(signal, start));
-  initProfileManager();
-  mountWave0({ client: { kind: 'desktop' }, getActiveSessionCount });
+  const getBudget = createGetBudget();
+  const fetchImpl = (url, init) => init?.method === 'GET'
+    ? getBudget(init.signal ?? new AbortController().signal, () => fetch(url, init))
+    : fetch(url, init);
+  const theme = createThemeController({ mirror: createHttpThemeMirror({ fetchImpl }) });
+  setConsoleTheme(theme);
+  const { updateController } = mountWave0({
+    client: { kind: 'desktop' }, getActiveSessionCount, fetchImpl, theme,
+    onOpenUpdateSettings: () => wave.openSettings('update'),
+  });
 
   wave = mountWave1({
     api: { ...hubApi, deleteSession: hubApi.terminateSession },
@@ -112,22 +113,17 @@ function init() {
     },
     onSendMessage: sendSteerMessage,
     onClearDraft: clearSessionDraft,
-    launcher: {
-      modal: { open: openModal, close: closeModal, register: registerModal },
-      onOpen: openLauncher, onClose: closeLauncher, submit: launchSession,
-    },
+    getBudget, updateController, theme,
     storage: window.localStorage,
     syncLegacy(snapshot) {
       syncLegacySessions(snapshot);
       openDeepLink();
     },
     onShellChange: syncShell,
-    openSettings: commands['open-settings'],
     revealFleet: () => setFleetCollapsed(false),
   });
   bindSessionStore(wave.store);
   openDeepLink();
-  // The Wave 1 capture handler offers Escape to the existing modal system first.
   initModalSystem();
 
   on('sessions:refresh-request', wave.store.refreshSessions);
@@ -138,14 +134,6 @@ function init() {
   for (const button of $$('.tb-view [data-view]')) {
     button.addEventListener('click', () => wave.store.setViewMode(button.dataset.view));
   }
-
-  const loadProfiles = () => reloadProfiles(false).catch((error) => banner({
-    id: 'profiles-load',
-    tone: 'danger',
-    message: `加载 Profile 失败：${error.message}`,
-    action: { label: '重试', run: loadProfiles },
-  }));
-  void loadProfiles();
 }
 
 init();

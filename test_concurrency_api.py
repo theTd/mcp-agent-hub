@@ -315,7 +315,8 @@ class SessionSurfacesTests(_ApiCase):
                 history = (await client.get("/api/history/sessions")).json()
         views = {view["session_id"]: view for view in result["sessions"]}
         self.assertEqual(set(result), {"global_seq", "sessions", "persisted_sessions", "archive_total", "recent_events",
-                                       "default_cwd", "hub_port", "concurrency"})
+                                       "default_cwd", "hub_port", "concurrency", "restart_result"})
+        self.assertIsNone(result["restart_result"])
         self.assertEqual(detail["spawned_by"], {"session_id": "parent-1", "title": "Parent title"})
         for rows in (result["persisted_sessions"], history["sessions"]):
             persisted = next(row for row in rows if row["session_id"] == live.session_id)
@@ -883,6 +884,124 @@ class SessionReportingToolTests(_ApiCase):
 
 
 class ConfigChangeApiTests(_ApiCase):
+    async def test_global_patch_validates_before_writing(self):
+        before = self.profiles.read_bytes()
+        async with self.client() as client:
+            for content in ("[]", "null", "{", "{}", '{"unknown":1}', '{"default":2,"unknown":1}',
+                            '{"default":true}', '{"default":-1}', '{"default":65}', '{"default":2.0}',
+                            '{"max_queue":false}', '{"max_queue":-1}', '{"max_queue":1001}',
+                            '{"max_queue":null}', '{"max_queue":"2"}', '{"default":3,"max_queue":false}'):
+                with self.subTest(content=content):
+                    res = await client.patch("/api/concurrency", content=content)
+                    self.assertEqual(res.status_code, 400, res.text)
+                    body = res.json()
+                    self.assertIs(body["ok"], False)
+                    self.assertEqual(body["error"], "invalid_concurrency")
+                    self.assertEqual(body["detail"], body["message"])
+                    self.assertEqual(self.profiles.read_bytes(), before)
+
+    async def test_disjoint_global_patches_preserve_limits_and_timeout(self):
+        self.set_limits(default=1, engines={"codex": 3}, groups={"codex": {"test": 2}}, max_queue=5)
+        doc = json.loads(self.profiles.read_text(encoding="utf-8"))
+        doc["concurrency"]["queue_timeout_sec"] = 120
+        self.hub._write_profiles_file(doc)
+        async with self.client() as client:
+            replies = await asyncio.gather(
+                client.patch("/api/concurrency", json={"default": 64}),
+                client.patch("/api/concurrency", json={"max_queue": 1000}),
+            )
+            for reply in replies:
+                self.assertEqual(reply.status_code, 200, reply.text)
+                self.assertIs(reply.json()["ok"], True)
+                self.assertIn("profiles", reply.json())
+            saved = json.loads(self.profiles.read_text(encoding="utf-8"))["concurrency"]
+            self.assertEqual(saved, {**doc["concurrency"], "default": 64, "max_queue": 1000})
+            for clear in (None, 0):
+                if clear == 0:
+                    await client.patch("/api/concurrency", json={"default": 2})
+                reply = await client.patch("/api/concurrency", json={"default": clear})
+                config = reply.json()["concurrency"]["config"]
+                self.assertIsNone(config["default"])
+                self.assertEqual(config["max_queue"], 1000)
+                self.assertEqual(config["queue_timeout_sec"], 120)
+
+    async def test_console_queue_opt_in_and_lowering_global_limits(self):
+        self.set_limits(default=2, max_queue=1)
+        launch = {"profile_id": "codex-a", "task": "test", "cwd": str(self.root)}
+        async with self.client() as client:
+            for opt_in in (None, 1, "true"):
+                res = await client.post("/api/sessions", json={**launch, "queue_if_full": opt_in})
+                self.assertEqual(res.status_code, 400, res.text)
+            first = await client.post("/api/sessions", json=launch)
+            second = await client.post("/api/sessions", json={**launch, "queue_if_full": True})
+            self.assertEqual((first.status_code, second.status_code), (200, 200))
+            for body in (launch, {**launch, "queue_if_full": False}):
+                blocked = await client.post("/api/sessions", json=body)
+                self.assertEqual(blocked.status_code, 409, blocked.text)
+                self.assertEqual(blocked.json()["error"], "capacity_full")
+            queued = await client.post("/api/sessions", json={**launch, "queue_if_full": True})
+            self.assertEqual(queued.status_code, 202, queued.text)
+            ticket = queued.json()["session"]
+            self.assertEqual((ticket["status"], ticket["launch_source"]), ("queued", "user"))
+            self.assertIsInstance(ticket["queue"], dict)
+            full = await client.post("/api/sessions", json={**launch, "queue_if_full": True})
+            self.assertEqual(full.status_code, 409)
+            self.assertEqual(full.json()["error"], "queue_full")
+            self.assertEqual(full.json()["capacity"]["queue_depth"], 1)
+            empty = await client.post("/api/sessions", json={**launch, "task": "", "queue_if_full": True})
+            self.assertEqual(empty.status_code, 200, empty.text)
+            reduced = await client.patch("/api/concurrency", json={"default": 1, "max_queue": 0})
+            self.assertEqual(reduced.status_code, 200, reduced.text)
+            self.assertEqual(reduced.json()["concurrency"]["queue_depth"], 1)
+            disabled = await client.post("/api/sessions", json={**launch, "queue_if_full": True})
+            self.assertEqual(disabled.status_code, 409)
+            self.assertEqual(disabled.json()["error"], "capacity_full")
+            self.assertEqual(disabled.json()["capacity"]["engine_active"], 2)
+            self.assertEqual(disabled.json()["capacity"]["max_queue"], 0)
+            self.assertIn(ticket["session_id"], self.hub.queued_launches)
+            raised = await client.patch("/api/concurrency", json={"default": 3})
+            self.assertEqual(raised.status_code, 200, raised.text)
+        await self.settle()
+        self.assertIn(ticket["session_id"], self.hub.sessions)
+        self.assertEqual(self.hub.sessions[ticket["session_id"]].launch_source, "user")
+
+    async def test_profile_create_only_is_serialized_and_regular_saves_can_update(self):
+        profile = {"id": "codex-copy", "name": "New Profile", "engine": "codex", "command": "codex",
+                   "create_only": True}
+        async with self.client() as client:
+            replies = await asyncio.gather(*(client.post("/api/profiles", json=profile) for _ in range(2)))
+            self.assertEqual(sorted(reply.status_code for reply in replies), [200, 409])
+            conflict = next(reply.json() for reply in replies if reply.status_code == 409)
+            self.assertIs(conflict["ok"], False)
+            self.assertEqual(conflict["code"], "profile_exists")
+            self.assertIn(profile["id"], conflict["detail"])
+            builtin = await client.post("/api/profiles", json={"id": "pwsh", "create_only": True})
+            self.assertEqual(builtin.status_code, 409, builtin.text)
+            updated = await client.post("/api/profiles", json={**profile, "name": "Updated", "create_only": False})
+            self.assertEqual(updated.status_code, 200, updated.text)
+            self.assertEqual(updated.json()["profile"]["name"], "Updated")
+            saved = json.loads(self.profiles.read_text(encoding="utf-8"))["profiles"][profile["id"]]
+            self.assertNotIn("create_only", saved)
+
+    async def test_settings_routes_reject_malformed_nonobject_and_invalid_field_values(self):
+        endpoints = {
+            "/api/profiles": ('{"id":"copy","create_only":1}', '{"id":"copy","create_only":null}'),
+            "/api/routing-guide": ('{"global_routing_instructions":[]}',),
+            "/api/engines/codex/models/toggle": (
+                '{"model":"a","enabled":"false"}', '{"model":"a","enabled":null}',
+                '{"model":[],"enabled":true}', '{"model":"a","note":false}',
+            ),
+        }
+        before = self.profiles.read_bytes()
+        async with self.client() as client:
+            for path, invalid in endpoints.items():
+                for content in ("{", "[]", "null", '"text"', *invalid):
+                    with self.subTest(path=path, body=content):
+                        res = await client.post(path, content=content)
+                        self.assertEqual(res.status_code, 400, res.text)
+                        self.assertEqual(set(res.json()), {"detail"})
+                        self.assertEqual(self.profiles.read_bytes(), before)
+
     """P0-2: a config change writes the file off the loop and cancels the queue on the loop."""
 
     async def test_disabling_an_engine_over_http_cancels_its_queue(self):

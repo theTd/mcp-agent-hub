@@ -391,6 +391,10 @@ pub fn show(app: &AppHandle, title: &str, line1: &str, line2: Option<&str>, clic
     });
 }
 
+pub fn show_counts_if_away(app: &AppHandle, body: &str) -> bool {
+    notify_if_away(app, || show(app, APP_DISPLAY_NAME, body, None, ToastClick::ShowWindow))
+}
+
 pub fn notify_if_away(app: &AppHandle, send: impl FnOnce()) -> bool {
     notify_if_away_with_probe(
         || {

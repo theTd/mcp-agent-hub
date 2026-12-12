@@ -9,7 +9,8 @@
     (function () {
       var root = document.documentElement;
       var media = window.matchMedia('(prefers-color-scheme: light)');
-      var pref = 'system';
+      var seed = window.__HUB_INITIAL_THEME_PREF__;
+      var pref = seed === 'light' || seed === 'dark' ? seed : 'system';
       function apply() {
         var theme = pref === 'system' ? (media.matches ? 'light' : 'dark') : pref;
         root.setAttribute('data-theme', theme);
@@ -31,15 +32,18 @@
   <link rel="stylesheet" href="splash.css" />
 </head>
 <body>
-  <main id="starting">
+  <main id="starting" role="status">
     <img class="logo" src="hub-icon.svg" alt="" width="72" height="72" />
     <h1 id="starting-message">正在启动 Hub…</h1>
     <p id="starting-detail" class="detail"></p>
-    <div class="spinner" aria-hidden="true"></div>
+    <div id="spinner" class="spinner" aria-hidden="true"></div>
+    <div id="progress" class="splash-progress" role="progressbar" aria-label="启动进度" hidden>
+      <div id="progress-fill"></div>
+    </div>
   </main>
   <main id="error" hidden>
     <img class="logo" src="hub-icon.svg" alt="" width="48" height="48" />
-    <h1>Hub 未能启动</h1>
+    <h1 id="error-heading">Hub 未能启动</h1>
     <div class="splash-alert" role="alert">
       <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
       <p id="error-message"></p>
@@ -48,10 +52,11 @@
       <h2>hub.log 最后 40 行</h2>
       <pre id="error-log"></pre>
     </section>
-    <p class="detail">日志：<span id="log-path"></span></p>
+    <p id="log-detail" class="detail">日志：<span id="log-path"></span></p>
     <p id="recovery-detail" class="detail" hidden></p>
     <div class="actions">
       <button id="recover" class="btn" type="button" hidden>结束残留 Hub 并重试</button>
+      <button id="open-logs" class="btn" type="button" hidden>打开日志目录</button>
       <button id="retry" class="btn btn-primary" type="button">重试</button>
     </div>
   </main>

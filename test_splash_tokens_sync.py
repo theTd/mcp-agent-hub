@@ -131,6 +131,39 @@ class SplashTokensSyncTest(unittest.TestCase):
                 self.assertNotIn(b"\r", data, f"{path.name} must use LF line endings only")
                 self.assertTrue(data.endswith(b"\n"), f"{path.name} must end with a newline")
 
+    def test_new_z_indices_are_theme_independent(self):
+        text = read_css(TOKENS_CSS)
+        independent = declaration_map(block_body(text, re.compile(r"(?m)^:root\s*\{"), "layout"))
+        self.assertEqual(independent.get("--z-workbench"), "100")
+        self.assertEqual(independent.get("--z-confirm"), "350")
+        for selector in (DARK_SELECTOR, LIGHT_SELECTOR):
+            body = declaration_map(block_body(text, selector, "theme"))
+            self.assertNotIn("--z-workbench", body)
+            self.assertNotIn("--z-confirm", body)
+
+    def test_shared_splash_renders_recovery_and_reports_paint(self):
+        splash = ROOT / "desktop/splash"
+        html = (splash / "index.html").read_text(encoding="utf-8")
+        js = (splash / "splash.js").read_text(encoding="utf-8")
+        css = read_css(splash / "splash.css")
+        self.assertIn('role="status"', html)
+        self.assertIn('role="alert"', html)
+        self.assertIn("正在恢复控制台窗口…", js)
+        self.assertIn("Hub 与会话不受影响", js)
+        self.assertIn("重试恢复控制台窗口", js)
+        self.assertIn("retry_webview", js)
+        self.assertIn("splash_surface_ready", js)
+        self.assertIn("await stylesLoaded", js)
+        self.assertIn("requestAnimationFrame", js)
+        self.assertIn("var(--fs-heading)", css)
+        self.assertIn("var(--lh-heading)", css)
+        self.assertIn("var(--danger-soft)", css)
+        self.assertIn("var(--track)", css)
+        self.assertNotRegex(css, RAW_HEX)
+        self.assertNotRegex(css, RAW_RGB)
+        self.assertNotRegex(css, ITALIC)
+        self.assertNotRegex(css, PULSE_KEYFRAMES)
+
     def test_light_block_matches_no_js_fallback(self):
         text = read_css(TOKENS_CSS)
         light = declarations(block_body(text, LIGHT_SELECTOR, ':root[data-theme="light"]'))
