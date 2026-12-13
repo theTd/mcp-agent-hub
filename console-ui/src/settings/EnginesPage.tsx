@@ -9,6 +9,12 @@
  * double-click can never land out of order; every write carries an intent token, so a stale failure
  * never overwrites a newer queued intent; and a failure restores the **server-confirmed** values
  * (per model, so a mixed group comes back mixed) instead of flattening the row to one boolean.
+ *
+ * Aggregator engines (OMP, Kimi, …) carry a vendor-prefixed model id per upstream, so their groups
+ * fold: the legacy `engine-catalog.js` default opens small active groups and folds disabled or >30
+ * model dumps, a manual fold survives every refresh, and a per-engine filter unfolds its matches
+ * only for as long as the query is live. Toggling a group's switch is a catalog decision and never
+ * touches the fold, and folding never touches the switch — the two live in separate controls.
  */
 import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -26,6 +32,7 @@ import {
   sortEngineIds,
   type EngineInfo,
   type EngineModel,
+  type ModelGroupView,
   type ProfileRecipe,
   type SettingsPageProps,
   type SettingsSnapshot,
@@ -78,6 +85,28 @@ function enabledModels(models: readonly EngineModel[]): EngineModel[] {
   return models.filter((model) => model.enabled !== false);
 }
 
+/**
+ * The legacy `engine-catalog.js` fold rule, restored: an aggregator's small active groups (`aliyun
+ * 1/1`, `clay 6/6`) open themselves, while a disabled group (`0/N`) or a >30-model dump starts
+ * folded so 120 models never flood the pane. A single-group engine only folds when it is long.
+ */
+function defaultGroupCollapsed(group: ModelGroupView, namedGroupCount: number): boolean {
+  if (namedGroupCount <= 1) return group.total > 20;
+  return !(group.enabledCount > 0 && group.total <= 30);
+}
+
+/** Manual fold choices are keyed per engine *and* group, so two engines may share a group name. */
+function groupStateKey(engine: string, group: ModelGroupView): string {
+  return `${engine}:${group.name}`;
+}
+
+/** Case-insensitive substring test over the fields the engine search advertises. */
+function hitsQuery(query: string, ...fields: readonly (string | null | undefined)[]): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return fields.some((field) => String(field ?? '').toLowerCase().includes(needle));
+}
+
 export function EnginesPage({
   data, loading, error, onRetry, active, anchor, ports, bridge, rescan,
 }: EnginesPageProps): JSX.Element {
@@ -128,6 +157,10 @@ export function EnginesPage({
   }, []);
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  /** Manual fold choices (`engine:group`), which outlive data refreshes and engine re-expansion. */
+  const [groupCollapsed, setGroupCollapsed] = useState<Record<string, boolean>>({});
+  /** Per-engine model filter; empty means "show everything, in its own fold state". */
+  const [searchByEngine, setSearchByEngine] = useState<Record<string, string>>({});
   const linkedEngine = active && anchor?.match(/^engine-(?:card-)?(.+)$/)?.[1];
   useEffect(() => {
     if (linkedEngine) setCollapsed((current) => ({ ...current, [linkedEngine]: false }));
@@ -505,6 +538,108 @@ export function EnginesPage({
           const rowBusy = Boolean(busy[engine]);
           const toEnable = models.filter((model) => model.enabled === false).length;
           const toDisable = models.filter((model) => model.enabled !== false).length;
+
+          // Aggregator engines (OMP, Kimi) own named groups and fold; a flat engine (Codex, Claude
+          // without prefixes) yields one switchless bucket and keeps rendering plain rows.
+          const hasNamedGroups = groups.some((group) => !group.switchless);
+          const namedGroupCount = groups.filter((group) => !group.switchless).length;
+          const queryInput = searchByEngine[engine] ?? '';
+          const query = queryInput.trim().toLowerCase();
+          const searching = query.length > 0;
+          const showSearch = hasNamedGroups || models.length > 10;
+          const foldOf = (group: ModelGroupView): boolean => {
+            const manual = groupCollapsed[groupStateKey(engine, group)];
+            return manual === undefined ? defaultGroupCollapsed(group, namedGroupCount) : manual;
+          };
+          const everyGroupExpanded = groups.every((group) => !foldOf(group));
+          const everyGroupCollapsed = groups.every((group) => foldOf(group));
+          const visibleGroups = groups
+            .map((group) => {
+              if (!query) return { group, models: group.models };
+              // A group-name hit keeps the whole group: searching "aliyun" means the vendor, not 40 ids.
+              if (!group.switchless && hitsQuery(query, group.label)) {
+                return { group, models: group.models };
+              }
+              return {
+                group,
+                models: group.models.filter((model) => hitsQuery(query, model.id, model.label, model.note)),
+              };
+            })
+            .filter((entry) => !query || entry.models.length > 0);
+          const visibleCount = visibleGroups.reduce((total, entry) => total + entry.models.length, 0);
+
+          const renderModel = (model: EngineModel): JSX.Element => {
+            const isDefault = String(info.default_model ?? '') === model.id;
+            const noteOpen = noteEditing?.engine === engine && noteEditing.model === model.id;
+            return (
+              <div class="swb-model-block" key={model.id}>
+                <div class="swb-model">
+                  <Switch
+                    checked={model.enabled !== false}
+                    onChange={(next) => toggleModel(engine, model, next)}
+                    label={model.id}
+                  />
+                  {model.label && model.label !== model.id && (
+                    <span class="swb-model-caption">{model.label}</span>
+                  )}
+                  {isDefault && <span class="swb-badge is-accent">默认</span>}
+                  {model.note && <span class="swb-model-note"><span class="swb-model-note-text">{model.note}</span></span>}
+                  <span class="swb-spacer" />
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    aria-expanded={noteOpen}
+                    onClick={() => setNoteEditing(
+                      noteOpen ? null : { engine, model: model.id, text: model.note ?? '' },
+                    )}
+                  >
+                    备注
+                  </button>
+                </div>
+                {noteOpen && (
+                  <div class="swb-model-note-edit">
+                    <input
+                      type="text"
+                      value={noteEditing.text}
+                      placeholder="这条备注只给人和主 Agent 看，不参与启动"
+                      aria-label={`${model.id} 的备注`}
+                      autoFocus
+                      onInput={(event) => setNoteEditing({
+                        engine, model: model.id, text: (event.currentTarget as HTMLInputElement).value,
+                      })}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          saveNote(engine, model.id, noteEditing.text);
+                        } else if (event.key === 'Escape') {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setNoteEditing(null);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      data-action="save-note"
+                      disabled={noteSaving}
+                      onClick={() => saveNote(engine, model.id, noteEditing.text)}
+                    >
+                      {noteSaving ? '正在保存…' : '保存备注'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-ghost"
+                      onClick={() => setNoteEditing(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          };
+
           return (
             <section
               class="swb-engine"
@@ -587,98 +722,128 @@ export function EnginesPage({
                     >
                       全部停用
                     </button>
+                    {hasNamedGroups && groups.length >= 2 && (
+                      <>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-ghost"
+                          data-action="expand-all-groups"
+                          disabled={everyGroupExpanded}
+                          title={everyGroupExpanded ? '所有分组都已展开' : '展开这个引擎的全部分组'}
+                          onClick={() => setGroupCollapsed((current) => {
+                            const next = { ...current };
+                            for (const group of groups) next[groupStateKey(engine, group)] = false;
+                            return next;
+                          })}
+                        >
+                          展开全部组
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-ghost"
+                          data-action="collapse-all-groups"
+                          disabled={everyGroupCollapsed}
+                          title={everyGroupCollapsed ? '所有分组都已折叠' : '折叠这个引擎的全部分组'}
+                          onClick={() => setGroupCollapsed((current) => {
+                            const next = { ...current };
+                            for (const group of groups) next[groupStateKey(engine, group)] = true;
+                            return next;
+                          })}
+                        >
+                          折叠全部组
+                        </button>
+                      </>
+                    )}
                     <span class="swb-spacer" />
+                    {showSearch && (
+                      <label class="swb-engine-search">
+                        <Icon name="search" />
+                        <input
+                          type="search"
+                          value={queryInput}
+                          placeholder="筛选分组、模型或备注"
+                          aria-label={`${engineName(engine, mirror)}：筛选分组、模型或备注`}
+                          autoComplete="off"
+                          spellcheck={false}
+                          data-esc-local
+                          onInput={(event) => {
+                            const value = event.currentTarget.value;
+                            setSearchByEngine((prev) => ({ ...prev, [engine]: value }));
+                          }}
+                          onKeyDown={(event) => {
+                            // Escape belongs to this field while it holds a query — never to the workbench.
+                            if (event.key !== 'Escape' || !event.currentTarget.value) return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setSearchByEngine((prev) => ({ ...prev, [engine]: '' }));
+                          }}
+                        />
+                      </label>
+                    )}
                     <span class="swb-meta">已启用 {enabled} 个</span>
                   </div>
 
-                  {groups.map((group) => (
-                    <div class="swb-group" key={group.name || 'flat'}>
-                      {!group.switchless && (
+                  {hasNamedGroups ? visibleGroups.map(({ group, models: rows }) => {
+                    const domKey = group.name || 'ungrouped';
+                    const bodyId = `engine-group-${engine}-${domKey}`;
+                    // A live query unfolds matching groups *temporarily*: clearing it restores the
+                    // manual/default fold state because `groupCollapsed` was never written.
+                    const folded = searching ? false : foldOf(group);
+                    return (
+                      <div
+                        class={group.switchless ? 'swb-group is-ungrouped' : 'swb-group'}
+                        key={domKey}
+                        data-group={group.name}
+                        data-collapsed={folded ? 'true' : 'false'}
+                      >
                         <div class="swb-group-head">
-                          <Switch
-                            checked={group.allEnabled}
-                            indeterminate={group.partial}
-                            onChange={(next) => toggleGroup(engine, group.name, next)}
-                            title={`${group.label}：整组开关`}
-                          />
-                          <span class="swb-group-name">{group.label}</span>
-                          <span class="swb-group-count">{group.enabledCount}/{group.total}</span>
-                          {group.groupDisabled && <span class="swb-badge">整组停用</span>}
-                        </div>
-                      )}
-                      {group.models.map((model) => {
-                        const isDefault = String(info.default_model ?? '') === model.id;
-                        const noteOpen = noteEditing?.engine === engine && noteEditing.model === model.id;
-                        return (
-                          <div class="swb-model-block" key={model.id}>
-                            <div class="swb-model">
-                              <Switch
-                                checked={model.enabled !== false}
-                                onChange={(next) => toggleModel(engine, model, next)}
-                                label={model.id}
-                              />
-                              {model.label && model.label !== model.id && (
-                                <span class="swb-model-caption">{model.label}</span>
-                              )}
-                              {isDefault && <span class="swb-badge is-accent">默认</span>}
-                              {model.note && <span class="swb-model-note"><span class="swb-model-note-text">{model.note}</span></span>}
-                              <span class="swb-spacer" />
-                              <button
-                                type="button"
-                                class="btn btn-sm btn-ghost"
-                                aria-expanded={noteOpen}
-                                onClick={() => setNoteEditing(
-                                  noteOpen ? null : { engine, model: model.id, text: model.note ?? '' },
-                                )}
+                          <button
+                            type="button"
+                            class="swb-group-toggle"
+                            aria-expanded={!folded}
+                            aria-controls={bodyId}
+                            title={folded ? `展开 ${group.label}` : `折叠 ${group.label}`}
+                            onClick={() => setGroupCollapsed((current) => ({
+                              ...current,
+                              [groupStateKey(engine, group)]: !folded,
+                            }))}
+                          >
+                            <Icon name={folded ? 'chevron-right' : 'chevron-down'} />
+                            <span class={group.switchless ? 'swb-group-name is-ungrouped' : 'swb-group-name'}>
+                              {group.label}
+                            </span>
+                            <span class="swb-group-count">{group.enabledCount}/{group.total}</span>
+                          </button>
+                          {group.groupDisabled && (group.enabledCount > 0
+                            ? (
+                              <span
+                                class="swb-group-stale"
+                                title="分组已停用，只有显式启用的模型保持开启；新发现的模型默认停用"
                               >
-                                备注
-                              </button>
-                            </div>
-                            {noteOpen && (
-                              <div class="swb-model-note-edit">
-                                <input
-                                  type="text"
-                                  value={noteEditing.text}
-                                  placeholder="这条备注只给人和主 Agent 看，不参与启动"
-                                  aria-label={`${model.id} 的备注`}
-                                  autoFocus
-                                  onInput={(event) => setNoteEditing({
-                                    engine, model: model.id, text: (event.currentTarget as HTMLInputElement).value,
-                                  })}
-                                  onKeyDown={(event) => {
-                                    if (event.key === 'Enter') {
-                                      event.preventDefault();
-                                      saveNote(engine, model.id, noteEditing.text);
-                                    } else if (event.key === 'Escape') {
-                                      event.preventDefault();
-                                      event.stopPropagation();
-                                      setNoteEditing(null);
-                                    }
-                                  }}
-                                />
-                                <button
-                                  type="button"
-                                  class="btn btn-sm btn-primary"
-                                  data-action="save-note"
-                                  disabled={noteSaving}
-                                  onClick={() => saveNote(engine, model.id, noteEditing.text)}
-                                >
-                                  {noteSaving ? '正在保存…' : '保存备注'}
-                                </button>
-                                <button
-                                  type="button"
-                                  class="btn btn-sm btn-ghost"
-                                  onClick={() => setNoteEditing(null)}
-                                >
-                                  取消
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ))}
+                                新模型默认停用
+                              </span>
+                            )
+                            : <span class="swb-badge">整组停用</span>)}
+                          <span class="swb-spacer" />
+                          {!group.switchless && (
+                            <Switch
+                              checked={group.allEnabled}
+                              indeterminate={group.partial}
+                              onChange={(next) => toggleGroup(engine, group.name, next)}
+                              title={`${group.label}：整组开关`}
+                            />
+                          )}
+                        </div>
+                        <div class="swb-group-body" id={bodyId} hidden={folded}>
+                          {rows.map(renderModel)}
+                        </div>
+                      </div>
+                    );
+                  }) : visibleGroups.flatMap((entry) => entry.models).map(renderModel)}
+
+                  {searching && visibleCount === 0 && (
+                    <div class="list-empty">没有匹配的分组或模型</div>
+                  )}
                 </div>
               )}
             </section>

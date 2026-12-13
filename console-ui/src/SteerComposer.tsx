@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { ContextWindowChip } from './ContextWindowChip';
 import {
   mergeSteerDeliveries,
   normalizeSteerDelivery,
   type ArchiveRecord,
+  type ContextWindowInfo,
   type HubSession,
   type SteerDelivery,
   type SteerDeliveryState,
@@ -58,6 +60,8 @@ export interface SteerComposerProps {
   suspended?: boolean;
   /** Receipts from the transcript poller; `session.steer_deliveries` is used when absent. */
   deliveries?: readonly SteerDelivery[];
+  /** The live context-window reading, normally straight from the transcript poll. */
+  contextWindow?: ContextWindowInfo | null;
   /** Bumped by the pane `⋯` menu's 清空终端草稿 item. */
   clearRequest?: number;
   onSend?(sessionId: string, payload: SteerSendPayload): Promise<SteerSendResult> | SteerSendResult;
@@ -384,6 +388,7 @@ export function SteerComposer({
   ended = false,
   suspended = false,
   deliveries,
+  contextWindow,
   clearRequest = 0,
   onSend,
   onClearDraft,
@@ -395,6 +400,9 @@ export function SteerComposer({
   const resumable = session?.resumable ?? archive?.resumable ?? null;
   const resumeBlocked = mode === 'resume' && resumable === false;
   const blockReason = session?.resume_block_reason ?? archive?.resume_block_reason ?? '这个会话不可恢复';
+  // The poll's reading is the live one; a row (live or archived) is the fallback for a pane whose
+  // transcript has not answered yet, and for the archive modal's composer, which never polls.
+  const windowInfo = contextWindow ?? session?.context_window ?? archive?.context_window ?? null;
 
   const [value, setValue] = useState(() => drafts.get(sessionId) ?? '');
   const [busy, setBusy] = useState(() => sendState(sessionId).inFlight);
@@ -516,12 +524,14 @@ export function SteerComposer({
     void clearDraft();
   }, [clearRequest, sessionId]);
 
-  // Auto-grow the box with its text, up to about seven lines.
+  // Auto-grow the box with its text, up to about eight lines. No fudge added to `scrollHeight`: it
+  // already includes the 3px padding above and below, so one line lands on exactly 26px — the height
+  // of the send button and the gauge beside it, which is what keeps the row on one centreline.
   useEffect(() => {
     const el = inputRef.current;
     if (!el || !el.scrollHeight) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight + 2, COMPOSE_MAX_PX)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, COMPOSE_MAX_PX)}px`;
   }, [value, mode]);
 
   const sendDisabled = mode === 'disabled' || mode === 'context' || resumeBlocked || busy;
@@ -723,6 +733,8 @@ export function SteerComposer({
             onInput={(event) => updateValue((event.target as HTMLTextAreaElement).value)}
             onKeyDown={onKeydown}
           />
+          {/* The gauge sits at the right, immediately left of the send button: `[ring 23%] [插话]`. */}
+          <ContextWindowChip contextWindow={windowInfo} />
           <button
             type="submit"
             class={`btn btn-sm sc-send${copy.primary ? ' btn-primary' : ''}`}

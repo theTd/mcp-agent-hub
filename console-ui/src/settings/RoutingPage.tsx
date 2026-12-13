@@ -134,6 +134,13 @@ export function RoutingPage({
   const lines = useMemo(() => guide.split('\n'), [guide]);
   const preview = expanded ? guide : lines.slice(0, GUIDE_PREVIEW_LINES).join('\n');
   const truncated = lines.length > GUIDE_PREVIEW_LINES;
+  // `.swb-guide` is what makes a long guide wrap and stop widening `.swb-card`; `.is-stale` marks a
+  // guide that predates the unsaved edits above it, `.is-expanded` lifts the 360px scroll trap.
+  const guideClasses = [
+    'swb-guide',
+    dirty ? 'is-stale' : '',
+    expanded ? 'is-expanded' : '',
+  ].filter(Boolean).join(' ');
 
   const copyGuide = async (): Promise<void> => {
     const ok = await copyText(guide);
@@ -241,7 +248,7 @@ export function RoutingPage({
           )}
         >
           {guide ? (
-            <div class="code-block">
+            <div class={guideClasses}>
               <pre>{preview}</pre>
             </div>
           ) : (

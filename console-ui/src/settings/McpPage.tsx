@@ -134,8 +134,10 @@ export function McpPage({ data, ports, bridge }: McpPageProps): JSX.Element {
         </Card>
 
         <Card title="调用示例" sub="主 Agent 最常用的一个调用：按 Profile 起一个会话，模型与思考等级可以直接指定。">
-          <div class="code-block">
-            <pre>{MCP_CALL_SAMPLE}</pre>
+          <div class="swb-snippet">
+            <div class="code-block">
+              <pre>{MCP_CALL_SAMPLE}</pre>
+            </div>
           </div>
           <p class="field-help">
             模型名用 <code>引擎/模型</code> 前缀（例如 <code>kimi-code/k3.1-pro</code>）；不传则用 Profile 的默认值。

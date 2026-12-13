@@ -319,6 +319,98 @@ describe('ReadOnlyWall sections', () => {
   });
 });
 
+describe('ReadOnlyWall model line', () => {
+  it('reads the effective model and thinking level as one line, with the full string in the tooltip', async () => {
+    await mount({
+      sessions: [
+        row({
+          session_id: 'model',
+          effective_model: 'person-deepseek-v4-1-flash-261017',
+          effective_thinking_level: 'max',
+        }),
+      ],
+    });
+
+    const card = host.querySelector<HTMLElement>('.wall-card[data-id="model"]');
+    const line = card?.querySelector<HTMLElement>('.wc-model');
+    expect(line?.textContent).toBe('person-deepseek-v4-1-flash-261017 · max');
+    expect(line?.getAttribute('title')).toBe('person-deepseek-v4-1-flash-261017 · max');
+    expect(card?.getAttribute('aria-label')).toBe(
+      'Ship the wall，运行中，模型 person-deepseek-v4-1-flash-261017 · max',
+    );
+
+    // Directly beneath the engine/title/duration row, above whatever the body of the card holds.
+    expect(Array.from(card?.children ?? []).map((child) => child.className))
+      .toEqual(['wc-top', 'wc-model', 'wc-preview', 'wc-foot']);
+  });
+
+  it('falls back to the requested model when the hub reports no effective one', async () => {
+    await mount({
+      sessions: [
+        row({ session_id: 'null-fallback', model: 'gpt-5-codex', effective_model: null, effective_thinking_level: 'high' }),
+        row({ session_id: 'blank-fallback', model: 'gpt-5-codex', effective_model: '', effective_thinking_level: 'high' }),
+      ],
+    });
+
+    for (const id of ['null-fallback', 'blank-fallback']) {
+      const line = host.querySelector<HTMLElement>(`.wall-card[data-id="${id}"] .wc-model`);
+      expect(line?.textContent).toBe('gpt-5-codex · high');
+      expect(line?.getAttribute('title')).toBe('gpt-5-codex · high');
+    }
+  });
+
+  it('omits the line when the snapshot carries no model and no thinking level', async () => {
+    await mount({
+      sessions: [
+        row({ session_id: 'bare', model: null, effective_model: null, effective_thinking_level: null }),
+        row({ session_id: 'spaced', model: '   ', effective_model: '  ', effective_thinking_level: '' }),
+        row({ session_id: 'level-only', model: null, effective_model: null, effective_thinking_level: 'medium' }),
+      ],
+    });
+
+    expect(host.querySelector('.wall-card[data-id="bare"] .wc-model')).toBeNull();
+    expect(host.querySelector('.wall-card[data-id="spaced"] .wc-model')).toBeNull();
+    expect(host.querySelector('.wall-card[data-id="level-only"] .wc-model')?.textContent).toBe('medium');
+
+    // A bare card keeps the original label, with no dangling separator.
+    expect(host.querySelector('.wall-card[data-id="bare"]')?.getAttribute('aria-label')).toBe('Ship the wall，运行中');
+  });
+
+  it('carries the line on callout cards and preview cards alike', async () => {
+    await mount({
+      sessions: [
+        row({
+          session_id: 'esc',
+          title: 'Delete dist',
+          pending_interaction: { ...pending('approval_request'), escalated_by_reviewer: true },
+          step_count: 12,
+          effective_model: 'claude-opus-4-1',
+          effective_thinking_level: 'medium',
+        }),
+        row({
+          session_id: 'live',
+          title: 'Live turn',
+          engine: 'claude',
+          last_output_at: NOW_SECONDS - 5,
+          effective_model: 'claude-opus-4-1',
+          effective_thinking_level: 'medium',
+        }),
+      ],
+    });
+
+    const callout = host.querySelector<HTMLElement>('.wall-card[data-id="esc"]');
+    expect(callout?.querySelector('.wc-callout')).not.toBeNull();
+    expect(callout?.querySelector('.wc-preview')).toBeNull();
+    expect(callout?.querySelector('.wc-model')?.textContent).toBe('claude-opus-4-1 · medium');
+    expect(callout?.getAttribute('aria-label')).toBe('Delete dist，运行中，12 步，模型 claude-opus-4-1 · medium');
+
+    const preview = host.querySelector<HTMLElement>('.wall-card[data-id="live"]');
+    expect(preview?.querySelector('.wc-callout')).toBeNull();
+    expect(preview?.querySelector('.wc-preview')).not.toBeNull();
+    expect(preview?.querySelector('.wc-model')?.textContent).toBe('claude-opus-4-1 · medium');
+  });
+});
+
 describe('ReadOnlyWall interaction', () => {
   it('opens a session on click and never runs a terminal', async () => {
     const fetchSpy = typeof globalThis.fetch === 'function' ? vi.spyOn(globalThis, 'fetch') : null;

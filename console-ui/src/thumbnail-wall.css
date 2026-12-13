@@ -92,6 +92,12 @@
   padding: var(--sp-3);
 }
 
+/* Flexbox §4.5: the scrolling column owns the overflow, so its children keep their natural height
+   and the body scrolls instead of squashing sections. */
+.wall-body > * {
+  flex-shrink: 0;
+}
+
 .wall-section {
   display: flex;
   flex-direction: column;
@@ -188,6 +194,17 @@
   color: var(--text-3);
   font: var(--fs-meta)/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* The model readout: one crisp mono line directly under the engine/title/duration row. A long name
+   such as `person-deepseek-v4-1-flash-261017 · max` ellipsizes here and stays whole in the tooltip. */
+.wc-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font: var(--fs-meta)/var(--lh-meta) var(--font-mono);
 }
 
 .wc-preview {

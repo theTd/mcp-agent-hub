@@ -87,10 +87,34 @@ pub struct DesktopAppBridge {
     dirty: bool,
 }
 
+/// Resolve the bridge root so an OS-relocated trusted base directory still works.
+///
+/// `%LOCALAPPDATA%` can be a directory junction onto another local drive (for example
+/// `C:\Users\<user>\AppData\Local` -> `E:\AppData\Local`). The whole trusted base is
+/// resolved through `update_store::resolve_real_root`, which accepts a relocated local
+/// directory and rejects network or otherwise nonlocal volumes. Only that trusted
+/// ancestor is resolved: the `app-bridge` leaf is joined onto the resolved base and
+/// still goes through `update_store::ensure_dir`, so a reparse point placed at or below
+/// `app-bridge` itself keeps being rejected.
+fn resolve_bridge_root(raw_root: &Path) -> Result<PathBuf, String> {
+    let parent = raw_root.parent().ok_or("invalid_desktop_app_root")?;
+    let leaf = raw_root.file_name().ok_or("invalid_desktop_app_root")?;
+    let root = update_store::resolve_real_root(parent)?.join(leaf);
+    update_store::ensure_dir(&root)?;
+    Ok(root)
+}
+
 impl DesktopAppBridge {
     pub fn create(effective: UpdatePreferences, saved: UpdatePreferences) -> Result<Self, String> {
-        let root = hub_config::desktop_app_root();
-        update_store::ensure_dir(&root)?;
+        Self::create_at(&hub_config::desktop_app_root(), effective, saved)
+    }
+
+    fn create_at(
+        raw_root: &Path,
+        effective: UpdatePreferences,
+        saved: UpdatePreferences,
+    ) -> Result<Self, String> {
+        let root = resolve_bridge_root(raw_root)?;
         Self::create_in(&root, effective, saved)
     }
 
@@ -405,5 +429,60 @@ mod tests {
         assert_eq!(status["receipts"][0]["phase"], "rejected");
         assert_eq!(status["receipts"][0]["error_code"], "stale_bridge");
         assert_eq!(status["receipts"][1]["error_code"], "request_expired");
+    }
+
+    fn create_junction(junction: &Path, target: &Path) {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(junction)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn bridge_follows_a_base_directory_relocated_through_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("relocated");
+        fs::create_dir(&target).unwrap();
+        let alias = dir.path().join("junction_local");
+        create_junction(&alias, &target);
+        let raw_root = alias.join("mcp-agent-hub-portable").join("app-bridge");
+        let prefs = UpdatePreferences::from(&UpdaterConfig::default());
+        let bridge = DesktopAppBridge::create_at(&raw_root, prefs, prefs).unwrap();
+        let base = update_store::resolve_real_root(&target)
+            .unwrap()
+            .join("mcp-agent-hub-portable")
+            .join("app-bridge");
+        assert_eq!(bridge.directory.parent().unwrap(), base.as_path());
+        assert!(!bridge.directory.starts_with(alias.join("mcp-agent-hub-portable")));
+        let status = read_status(&bridge);
+        assert_eq!(status["bridge_id"], bridge.status.bridge_id);
+        assert_eq!(status["schema_version"], 1);
+        let directory = bridge.directory.clone();
+        drop(bridge);
+        assert!(!directory.exists());
+        assert!(!directory.join(STATUS).exists());
+        assert!(base.is_dir());
+        fs::remove_dir(&alias).unwrap();
+    }
+
+    #[test]
+    fn bridge_rejects_a_junction_at_the_app_bridge_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("hostile");
+        fs::create_dir(&target).unwrap();
+        let base = dir.path().join("base");
+        fs::create_dir(&base).unwrap();
+        let leaf = base.join("app-bridge");
+        create_junction(&leaf, &target);
+        let prefs = UpdatePreferences::from(&UpdaterConfig::default());
+        let error = DesktopAppBridge::create_at(&leaf, prefs, prefs)
+            .err()
+            .expect("a junction at the app-bridge leaf must be rejected");
+        assert_eq!(error, "unsafe_update_reparse_point");
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        fs::remove_dir(&leaf).unwrap();
     }
 }

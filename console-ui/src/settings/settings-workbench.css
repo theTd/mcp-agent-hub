@@ -331,6 +331,9 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
+  /* A flex item defaults to `min-width: auto`, so one unbroken token inside a card would widen the
+     card past `.swb-scroll` and give the whole pane a horizontal scrollbar. */
+  min-width: 0;
   padding: var(--sp-4);
   border: 1px solid var(--line-1);
   border-radius: var(--r-3);
@@ -1175,8 +1178,67 @@
   padding: 0 var(--sp-4) var(--sp-4);
 }
 
+/* §4.5: the bands, the group cards and their heads/bodies are all flex items of an `overflow:
+   hidden` frame. Without an explicit `flex: none` a fold or a long sibling would shrink-clip them. */
+.swb-engine-body > * {
+  flex-shrink: 0;
+}
+
+/* Compact per-engine model filter: one line of `.swb` tokens, wrapping before it ever squeezes. */
+.swb-engine-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 220px;
+  min-width: 150px;
+  height: var(--ctl-sm);
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-1);
+  background: var(--bg-0);
+}
+
+.swb-engine-search:focus-within {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--focus-halo);
+}
+
+.swb-engine-search > .icon {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  flex: none;
+  color: var(--text-3);
+}
+
+.swb-engine-search input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: var(--fs-dense)/1 var(--font-ui);
+}
+
+/* The ring lives on the wrapper; the field itself only carries the text. */
+.swb-engine-search input:focus,
+.swb-engine-search input:focus-visible {
+  outline: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.swb-engine-search input::placeholder {
+  color: var(--text-3);
+}
+
 .swb-group {
   display: flex;
+  /* Never a shrinking flex subject: folding one group can neither clip it nor crush a sibling. */
+  flex: none;
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
@@ -1194,7 +1256,61 @@
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  flex: none;
   flex-wrap: wrap;
+}
+
+/* The collapse control: one borderless target holding the caret, the name and the count. It is a
+   sibling of the group switch, so neither click can ever land on the other. */
+.swb-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.swb-group-toggle:hover {
+  background: var(--bg-2);
+}
+
+.swb-group-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.swb-group-toggle > .icon {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  flex: none;
+  color: var(--text-3);
+}
+
+.swb-group-toggle .swb-group-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.swb-group-toggle .swb-group-count {
+  flex: none;
+}
+
+.swb-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: none;
 }
 
 .swb-group-name {
@@ -1452,14 +1568,20 @@
 
 /* ------------------------------------------------------------------------------ routing */
 
+/* The guide is machine output: a pasted URL can be one 400-character token. `min-width: 0` lets the
+   flex column card shrink below that token's width, and `pre-wrap` + `overflow-wrap: anywhere` then
+   wraps it, so the guide never widens `.swb-card` past `.swb-scroll`. */
 .swb-guide {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
 }
 
+/* Padding is symmetric: the copy affordance lives in the card header, not overlaid on this block. */
 .swb-guide pre {
   max-height: 360px;
   margin: 0;
-  padding: var(--sp-3) 40px var(--sp-3) 14px;
+  padding: var(--sp-3) 14px;
   overflow: auto;
   border: 1px solid var(--line-1);
   border-radius: var(--r-2);
@@ -1468,18 +1590,18 @@
   font: var(--fw-regular) var(--fs-mono)/var(--lh-prose) var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.swb-guide-copy {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  background: var(--bg-2);
-  border-color: var(--line-2);
+  word-break: break-word;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .swb-guide.is-stale pre {
   border-style: dashed;
+}
+
+/* 展开全部 means all of it: the 360px preview box would otherwise turn the button into a scroll trap. */
+.swb-guide.is-expanded pre {
+  max-height: none;
 }
 
 .swb-textarea {
@@ -1765,13 +1887,18 @@
   color: var(--success-text);
 }
 
+/* Snippets keep their own horizontal scroller: `pre` stays `white-space: pre` and scrolls inside
+   itself, while the wrapper is forbidden to grow, so neither the card nor the pane widens. */
 .swb-snippet {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
 }
 
+/* Symmetric padding: the copy button sits in `.swb-snippet-head`, never overlaid on the block. */
 .swb-snippet pre {
   margin: 0;
-  padding: var(--sp-3) 40px var(--sp-3) 14px;
+  padding: var(--sp-3) 14px;
   overflow: auto;
   border: 1px solid var(--line-1);
   border-radius: var(--r-2);
@@ -1779,14 +1906,8 @@
   color: var(--code-text);
   font: var(--fw-regular) var(--fs-mono)/var(--lh-mono) var(--font-mono);
   white-space: pre;
-}
-
-.swb-snippet-copy {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  background: var(--bg-2);
-  border-color: var(--line-2);
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .swb-tool-list {

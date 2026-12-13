@@ -80,6 +80,44 @@ describe('settings-workbench.css · flex stack guards', () => {
     expect(declarations(workbench, '.swb-engine-body')).toContain('flex-direction: column');
   });
 
+  it('keeps every model group, its head and its body non-shrinking, so a fold cannot crush a sibling', () => {
+    // Collapsing a 120-model group is the case that started this: the group card, its head and the
+    // body it hides are all flex items of an `overflow: hidden` frame, so each needs an explicit
+    // `flex: none` / `flex-shrink: 0` — otherwise the fold shrinks the neighbours instead of folding.
+    for (const selector of ['.swb-engine-body > *', '.swb-group', '.swb-group-head', '.swb-group-body']) {
+      expect(declarations(workbench, selector), selector).toMatch(/flex:\s*none|flex-shrink:\s*0/);
+    }
+    expect(declarations(workbench, '.swb-group')).toContain('flex-direction: column');
+    expect(declarations(workbench, '.swb-group-body')).toContain('flex-direction: column');
+    expect(declarations(workbench, '.swb-group-body')).toContain('gap: 4px');
+    expect(declarations(workbench, '.swb-group-body')).toContain('flex: none');
+    // The fold only works because the workbench hides `[hidden]` outright.
+    expect(declarations(workbench, '.swb [hidden]')).toContain('display: none !important');
+  });
+
+  it('gives the group fold control and the engine filter their own swb-token chrome', () => {
+    const toggle = declarations(workbench, '.swb-group-toggle');
+    expect(toggle).toContain('display: flex');
+    expect(toggle).toContain('min-width: 0');
+    expect(toggle).toContain('background: transparent');
+    expect(toggle).toContain('cursor: pointer');
+    expect(declarations(workbench, '.swb-group-toggle:hover')).toContain('background: var(--bg-2)');
+    expect(declarations(workbench, '.swb-group-toggle:focus-visible'))
+      .toContain('outline: 2px solid var(--focus-ring)');
+    // A long group name ellipsizes instead of pushing the count out of the head.
+    expect(declarations(workbench, '.swb-group-toggle .swb-group-name')).toContain('text-overflow: ellipsis');
+
+    const search = declarations(workbench, '.swb-engine-search');
+    expect(search).toContain('height: var(--ctl-sm)');
+    expect(search).toContain('border: 1px solid var(--line-2)');
+    expect(search).toContain('min-width: 150px');
+    expect(declarations(workbench, '.swb-engine-search:focus-within')).toContain('border-color: var(--focus-ring)');
+    // The ring is the wrapper's; the inner field must not paint a second one.
+    expect(declarations(workbench, '.swb-engine-search input:focus')).toContain('outline: none');
+    // Wrapping is the action bar's job, so the filter moves to its own line on a narrow pane.
+    expect(declarations(workbench, '.swb-engine-actions')).toContain('flex-wrap: wrap');
+  });
+
   it('leaves the scroll panes themselves free to absorb spare height', () => {
     // `flex: 1` + `min-height: 0` on the port is the legitimate half of the pattern; guarding the
     // children must not turn the pane into a fixed-height block.
@@ -109,6 +147,53 @@ describe('fleet-rail.css · flex stack guards', () => {
  * `scrollIntoView({ block: 'center' })` then scrolled the window itself and shoved the TopBar and
  * the page head off the top, with no way to scroll back.
  */
+describe('settings-workbench.css · code block wrapping', () => {
+  it('wraps the generated routing guide instead of letting it run off the card', () => {
+    // Playtest: one long unbroken URL in the guide pasted outside `.swb-guide` (a bare `.code-block`)
+    // and pushed `.swb-card` wider than `.swb-scroll`, so the guide has to wrap on its own.
+    const pre = declarations(workbench, '.swb-guide pre');
+    expect(pre).toContain('white-space: pre-wrap');
+    expect(pre).toContain('overflow-wrap: anywhere');
+    expect(pre).toContain('max-width: 100%');
+    expect(pre).toContain('box-sizing: border-box');
+  });
+
+  it('gives the guide pre symmetric padding, since the copy button lives in the card header', () => {
+    const pre = declarations(workbench, '.swb-guide pre');
+    expect(pre).toContain('padding: var(--sp-3) 14px');
+    expect(pre).not.toContain('40px');
+
+    const snippet = declarations(workbench, '.swb-snippet pre');
+    expect(snippet).toContain('padding: var(--sp-3) 14px');
+    expect(snippet).not.toContain('40px');
+    // Snippets stay `pre` — they scroll inside themselves rather than wrapping.
+    expect(snippet).toContain('white-space: pre');
+    expect(snippet).toMatch(/overflow:\s*auto/);
+  });
+
+  it('lifts the preview height once the guide is expanded', () => {
+    // Without this, 展开全部 only unlocks the text inside a 360px scroll box.
+    expect(declarations(workbench, '.swb-guide.is-expanded pre')).toContain('max-height: none');
+  });
+
+  it('keeps the guide, the snippet and every card from being widened by one long token', () => {
+    expect(declarations(workbench, '.swb-guide')).toContain('min-width: 0');
+    expect(declarations(workbench, '.swb-guide')).toContain('position: relative');
+    expect(declarations(workbench, '.swb-snippet')).toContain('min-width: 0');
+    expect(declarations(workbench, '.swb-snippet')).toContain('max-width: 100%');
+    // `.swb-card` is a flex column item of `.swb-scroll`; without `min-width: 0` it sizes to its
+    // widest unbreakable descendant.
+    expect(declarations(workbench, '.swb-card')).toContain('min-width: 0');
+  });
+
+  it('keeps the stale marker on the guide it belongs to', () => {
+    expect(declarations(workbench, '.swb-guide.is-stale pre')).toContain('border-style: dashed');
+    // The overlaid copy buttons are gone; their absolute rules would reintroduce the 40px gutter.
+    expect(declarations(workbench, '.swb-guide-copy')).toBe('');
+    expect(declarations(workbench, '.swb-snippet-copy')).toBe('');
+  });
+});
+
 describe('switch input containment', () => {
   it('positions `.switch` so its absolute input cannot escape', () => {
     expect(declarations(consoleCss, '.switch')).toContain('position: relative');

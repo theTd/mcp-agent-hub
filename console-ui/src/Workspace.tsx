@@ -6,8 +6,15 @@ import { deriveApprovalDeck, interactionKey } from './approval-deck';
 import type { ApprovalApi, ApprovalState, SettledResponse } from './approval-deck';
 import { engineCode, engineLabel, sessionLabel, statusLabel } from './fleet-derivations';
 import type { HubSnapshot, HubStore } from './hub-store';
-import { COMPLETED_STATUSES, mergeSteerDeliveries, normalizeSteerDeliveries } from './hub-types';
-import type { AttentionItem, HubSession, InspectorTab, SlotView } from './hub-types';
+import { COMPLETED_STATUSES, mergeSteerDeliveries, normalizeContextWindow, normalizeSteerDeliveries } from './hub-types';
+import type {
+  AttentionItem,
+  ContextWindowInfo,
+  ContextWindowPayload,
+  HubSession,
+  InspectorTab,
+  SlotView,
+} from './hub-types';
 import { isStartingSession } from './transcript-poller';
 import type { TranscriptData, TranscriptPoller } from './transcript-poller';
 import './transcript-diff.css';
@@ -255,6 +262,25 @@ function PaneMoreMenu({
     </div>
   );
 }
+
+/**
+ * The poll re-sends the whole reading on every update, and `normalizeContextWindow` builds a fresh
+ * object each time: without this the composer would re-render on every streamed token with nothing
+ * new to draw. Only the fields the gauge reads are compared.
+ */
+function sameContextWindow(a: ContextWindowInfo | null, b: ContextWindowInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.used_tokens === b.used_tokens
+    && a.window_tokens === b.window_tokens
+    && (a.compact_tokens ?? null) === (b.compact_tokens ?? null)
+    && Boolean(a.window_estimated) === Boolean(b.window_estimated)
+    && Boolean(a.awaiting_post_compact) === Boolean(b.awaiting_post_compact)
+    && Boolean(a.compacted) === Boolean(b.compacted)
+    && (a.model ?? '') === (b.model ?? '')
+    && (a.estimated_note ?? '') === (b.estimated_note ?? '');
+}
+
 function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
   const { snapshot, store, adapters, runtime, poller, approvals, api, queue, settled, onSettled } = props;
   const { id, session, archive, mode, key } = paneDescriptor(snapshot, slot, runtime.terminalId(slot));
@@ -263,11 +289,21 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
   const host = useRef<HTMLDivElement>(null);
   const transcript = useRef<TranscriptRenderer>();
   const [deliveries, setDeliveries] = useState<HubSession['steer_deliveries']>();
+  const [contextWindow, setContextWindow] = useState<ContextWindowInfo | null>(null);
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelError, setCancelError] = useState('');
   const cancelLock = useRef(false);
   const otherSlot: Slot = slot === 0 ? 1 : 0;
   const inOther = Boolean(id) && snapshot.splitSlots[otherSlot] === id;
+
+  // A different session in a slot that did not remount still owns none of the last one's readings.
+  const lastPaneId = useRef(id);
+  useEffect(() => {
+    if (lastPaneId.current === id) return;
+    lastPaneId.current = id;
+    setDeliveries(undefined);
+    setContextWindow(null);
+  }, [id]);
 
   useLayoutEffect(() => {
     if (!visible || !host.current || !id || !session) return;
@@ -280,7 +316,13 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
     const registration = poller.register(slot, session, (data) => {
       transcript.current?.update(data);
       if (data.steer_deliveries) setDeliveries(normalizeSteerDeliveries(data.steer_deliveries));
-      const page = data as TranscriptData & { has_more?: boolean; limit?: number };
+      const page = data as TranscriptData & ContextWindowPayload & { has_more?: boolean; limit?: number };
+      // The poll's gauge reading, not the row's: a turn moves it several times a second, and a
+      // freshly typed message must move the ring before the next `/api/sessions` refresh does.
+      setContextWindow((current) => {
+        const next = normalizeContextWindow(page.context_window);
+        return sameContextWindow(current, next) ? current : next;
+      });
       const more = Boolean(page.has_more) && (page.limit ?? 400) < 400;
       if (!page.error && !runtime.revealFile(id, !more)) registration?.loadMore();
       props.onTranscript(id, data);
@@ -457,6 +499,7 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
           archive={archive ?? null}
           ended={mode === 'archive'}
           deliveries={deliveries && mergeSteerDeliveries(deliveries, session?.steer_deliveries ?? [])}
+          contextWindow={contextWindow ?? session?.context_window ?? archive?.context_window ?? null}
           suspended={props.suspended}
           clearRequest={clearRequest}
           onSend={props.onSendMessage}

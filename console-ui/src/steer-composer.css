@@ -7,6 +7,12 @@
  *
  * The strip is a receipt, not a spinner show: pending, landed, acknowledged, failed and unconfirmed
  * each get their own glyph and word, and only 已读 fades (after the hub proved it).
+ *
+ * One number runs through the row: 26px. The box, the send button and the context gauge are all
+ * exactly that tall (the gauge's `height: 26px` is in static/css/transcript-view.css, which the page
+ * links), so on a single line every control shares one centreline — the row's 6px padding above and
+ * below. The pill is 20px and sits 3px up from the bottom, which puts its midpoint on that same
+ * 13px line.
  */
 
 .sc {
@@ -16,6 +22,11 @@
   width: min(900px, 100%);
   margin: 0 auto;
   padding: 0 var(--sp-4) var(--sp-3);
+  /* The gauge's details card opens upward over the transcript. `.pane-body` is a positioned sibling
+     painted under this composer, so lifting the composer above it keeps the card on top; 4 stays
+     below the drawer (`--z-drawer`) and the modals. */
+  position: relative;
+  z-index: 4;
 }
 
 /* ------------------------------------------------------------ the box */
@@ -24,6 +35,9 @@
   flex-direction: column;
   gap: 5px;
 }
+/* `flex-end` anchors the right cluster to the last line once the box grows (Shift+Enter); while the
+   box is one line tall every control is 26px, so "the last line" and "the whole row" are the same
+   band and both 6px paddings read as 6px. */
 .tx-compose-row {
   display: flex;
   align-items: flex-end;
@@ -41,10 +55,13 @@
 }
 .tx-compose-row:has(.tx-compose-input:disabled) { background: var(--bg-1); box-shadow: none; }
 
-/* The pill says which of the four things this message is, so the send button can stay short. */
+/* The pill says which of the four things this message is, so the send button can stay short.
+   20px tall (16px line + 1px padding + 1px border each side) and held 3px off the bottom: its
+   midpoint is 13px up, the midpoint of the 26px controls beside it, at every row height. */
 .sc-pill {
   flex: none;
-  align-self: center;
+  align-self: flex-end;
+  margin-bottom: 3px;
   padding: 1px 7px;
   border: 1px solid var(--line-2);
   border-radius: var(--r-round);
@@ -56,19 +73,23 @@
 .sc-pill[data-mode="resume"] { color: var(--text-1); }
 .sc-pill[data-mode="disabled"] { color: var(--text-3); }
 
-/* The row is the visible box: the console's textarea frame, minimum height and ring are off. */
+/* The row is the visible box: the console's textarea frame, minimum height and ring are off.
+   20px line + 3px padding each side = 26px for one line, the send button's and the gauge's height,
+   so the text sits on their centreline instead of hanging below it. 168px is the growth ceiling
+   (COMPOSE_MAX_PX in SteerComposer.tsx). */
 .tx-compose-input {
   flex: 1;
   min-width: 0;
-  min-height: 0;
+  box-sizing: border-box;
+  min-height: 26px;
   max-height: 168px;
-  padding: 5px 0;
+  padding: 3px 0;
   border: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
   color: var(--text-1);
-  font: var(--fw-regular) var(--fs-body) / var(--lh-prose) var(--font-ui);
+  font: var(--fw-regular) var(--fs-body) / 20px var(--font-ui);
   resize: none;
   overflow-y: auto;
 }
@@ -78,7 +99,19 @@
 .tx-compose-input[readonly] { color: var(--text-2); }
 .tx-compose-input:disabled { cursor: not-allowed; }
 
-.sc-send { flex: none; }
+/* `.btn-sm` is 24px. The row's one control height is 26px, which is what centres the label between
+   the row's two 6px paddings. */
+.sc-send { flex: none; height: 26px; }
+
+/* The gauge's card is 272px wide and opens above the chip. It used to live inside
+   `.transcript-slot` — a size container — where `100cqw`/`100cqh` measured the pane; the composer is
+   that slot's sibling, so with no container above it those units fall back to the viewport and the
+   card could open past the pane's top. Bound to the viewport instead, leaving room for the topbar,
+   the tabbar and the composer itself. */
+.sc .tx-ctx-pop {
+  max-width: min(272px, calc(100vw - 48px));
+  max-height: calc(100vh - 140px);
+}
 
 .sc-foot {
   display: flex;

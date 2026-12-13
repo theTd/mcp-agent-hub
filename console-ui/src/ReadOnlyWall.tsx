@@ -67,6 +67,20 @@ function projectChip(session: HubSession): string {
   return parts[parts.length - 1] ?? '';
 }
 
+/**
+ * The one-line model readout the legacy session cards printed, rebuilt from the snapshot row.
+ *
+ * `effective_model` is what the engine actually launched with, `model` is only the request; the
+ * thinking level rides along after a separator so `...-flash-261017 · max` reads as one fact.
+ * Empty on both halves collapses to `''`, and the card then renders no line at all.
+ */
+export function modelLine(session: HubSession): string {
+  return [session.effective_model || session.model, session.effective_thinking_level]
+    .map((value) => String(value ?? '').trim())
+    .filter(Boolean)
+    .join(' · ');
+}
+
 function previewText(session: HubSession): string {
   const candidate = session.final_response_preview
     || session.last_response
@@ -137,6 +151,7 @@ export function ReadOnlyWall({ snapshot, sections, actions, now }: ReadOnlyWallP
     const steps = session.step_count > 0 ? `${session.step_count} 步` : '';
     const tone = attention?.tier === 'escalated' ? 'escalated' : statusTone(session.status);
     const label = sessionLabel(session);
+    const model = modelLine(session);
     return (
       <button
         key={session.session_id}
@@ -145,7 +160,7 @@ export function ReadOnlyWall({ snapshot, sections, actions, now }: ReadOnlyWallP
         data-id={session.session_id}
         data-status={session.status}
         data-tone={tone}
-        aria-label={`${label}，${statusLabel(session.status)}${steps ? `，${steps}` : ''}`}
+        aria-label={`${label}，${statusLabel(session.status)}${steps ? `，${steps}` : ''}${model ? `，模型 ${model}` : ''}`}
         tabIndex={effectiveFocus === session.session_id ? 0 : -1}
         onClick={() => actions.openSession(session.session_id)}
         onFocus={() => setFocusId(session.session_id)}
@@ -157,6 +172,7 @@ export function ReadOnlyWall({ snapshot, sections, actions, now }: ReadOnlyWallP
           <span class="wc-title">{label}</span>
           <span class="wc-dur">{formatDuration(durationSeconds(session, clock))}</span>
         </span>
+        {model ? <span class="wc-model" title={model}>{model}</span> : null}
         {callout ? (
           <span class="wc-callout" data-tier={callout.tier}>
             <span class="wc-callout-kind">

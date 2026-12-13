@@ -127,6 +127,44 @@ export interface SteerDelivery {
   text?: string | null;
 }
 
+// -------------------------------------------------------------------- context window
+
+/**
+ * The context window reading behind the composer's ring gauge. `session_manager.py` puts it on every
+ * session row, the archive row carries it back (`context_window_json`), and the transcript poll ships
+ * it beside the entries so a live pane keeps the ring in step with the engine.
+ *
+ * Only `used_tokens` and a positive `window_tokens` are needed to draw anything: an engine that has
+ * not been measured yet (PowerShell, the desktop GUI) sends `window_tokens: null` and the gauge stays
+ * out of the way. `window_estimated` is AGY, whose window is its measured compaction point.
+ */
+export interface ContextWindowInfo {
+  /** The CLI family the reading came from (`codex`, `claude`, `agy`, …). */
+  engine?: string | null;
+  model?: string | null;
+  used_tokens: number;
+  /** The model's window; `null` when the hub does not know it (nothing to draw a ring against). */
+  window_tokens: number | null;
+  /** The auto-compaction threshold; `null` when the engine does not report one. */
+  compact_tokens?: number | null;
+  /** The hub's own ratio readings. The gauge recomputes them from the token counts instead. */
+  used_pct?: number | null;
+  compact_pct?: number | null;
+  window_estimated?: boolean;
+  /** A compaction just landed: the ring still holds the reading from before it. */
+  awaiting_post_compact?: boolean;
+  /** This session has compacted at least once. */
+  compacted?: boolean;
+  source?: string | null;
+  estimated_note?: string | null;
+  updated_at?: number | null;
+}
+
+/** What a transcript poll carries beside its entries: the same reading a session row holds. */
+export interface ContextWindowPayload {
+  context_window?: ContextWindowInfo | null;
+}
+
 /** A tool call's change, in one of the two shapes the feed emits. */
 export type ToolDiff =
   | { kind: 'unified'; text: string }
@@ -201,6 +239,8 @@ export interface HubSession {
   resume_block_reason?: string | null;
   approval_reviewer?: Record<string, unknown> | null;
   approval_reviewer_status?: ApprovalReviewerStatus | null;
+  /** How much of the model's window this session fills; `null` when unmeasured. */
+  context_window?: ContextWindowInfo | null;
 }
 
 /** The concurrency block `/api/sessions` already carries (saved caps + live counts). */
@@ -265,6 +305,8 @@ export interface ArchiveRecord {
   has_final_response?: boolean;
   /** Summary rows the sessions envelope still carries (older hubs) keep the raw caller record. */
   spawned_by_caller?: SpawnedBy | Record<string, unknown> | null;
+  /** The last context-window reading the session had; `null` when it was never measured. */
+  context_window?: ContextWindowInfo | null;
 }
 
 /** `/api/archive`: one page plus the filtered total. */
@@ -717,6 +759,34 @@ function normalizeReviewerStatus(raw: unknown): ApprovalReviewerStatus | null {
 }
 
 /**
+ * The context window reading, or `null` when there is nothing to draw. A positive `window_tokens` is
+ * the whole contract: without it the ring has no scale (see `ContextWindowChip`), so a payload that
+ * carries only a used count is dropped here rather than rendered as an empty dial.
+ */
+export function normalizeContextWindow(raw: unknown): ContextWindowInfo | null {
+  const row = record(raw);
+  if (!row) return null;
+  const windowTokens = num(row.window_tokens);
+  if (windowTokens === null || windowTokens <= 0) return null;
+  const compactTokens = num(row.compact_tokens);
+  return {
+    engine: str(row.engine),
+    model: str(row.model),
+    used_tokens: Math.max(0, Math.round(num(row.used_tokens) ?? 0)),
+    window_tokens: windowTokens,
+    compact_tokens: compactTokens !== null && compactTokens > 0 ? compactTokens : null,
+    used_pct: num(row.used_pct),
+    compact_pct: num(row.compact_pct),
+    window_estimated: bool(row.window_estimated),
+    awaiting_post_compact: bool(row.awaiting_post_compact),
+    compacted: bool(row.compacted),
+    source: str(row.source),
+    estimated_note: str(row.estimated_note),
+    updated_at: num(row.updated_at),
+  };
+}
+
+/**
  * One session row. `session_id` is the only field a reader may rely on: everything else degrades to
  * a neutral default (`status` becomes `unknown`) instead of `undefined` leaking into a component.
  */
@@ -770,6 +840,7 @@ export function normalizeSession(raw: unknown): HubSession | null {
     resume_block_reason: str(row.resume_block_reason),
     approval_reviewer: record(row.approval_reviewer),
     approval_reviewer_status: normalizeReviewerStatus(row.approval_reviewer_status),
+    context_window: normalizeContextWindow(row.context_window),
   };
 }
 
@@ -867,6 +938,7 @@ export function normalizeArchiveRecord(raw: unknown): ArchiveRecord | null {
     archived: bool(row.archived) || num(row.archived_at) !== null,
     has_final_response: bool(row.has_final_response),
     spawned_by_caller: normalizeSpawnedBy(row.spawned_by ?? row.spawned_by_caller),
+    context_window: normalizeContextWindow(row.context_window),
   };
 }
 

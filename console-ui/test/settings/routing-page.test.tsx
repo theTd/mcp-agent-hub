@@ -9,10 +9,16 @@ import { RoutingPage } from '../../src/settings/RoutingPage';
 import type { SettingsSnapshot } from '../../src/settings/types';
 import { baseSnapshot, harness, makeBridge } from './fixtures';
 import {
-  action, bodyText, button, click, fieldControl, flush, makeHost, mount, setValue, stubClipboard, text, unmount,
+  action, bodyText, button, click, fieldControl, flush, makeHost, mount, setValue, stubClipboard, text, unmount, within,
 } from './dom';
 
 let host: HTMLDivElement;
+
+/** A guide long enough that the page previews the first 24 lines and offers 展开全部. */
+const LONG_GUIDE = [
+  '# 路由指南',
+  ...Array.from({ length: 30 }, (_unused, index) => `- profile-${index + 1}：第 ${index + 1} 条路由规则`),
+].join('\n');
 
 beforeEach(() => {
   host = makeHost();
@@ -132,13 +138,52 @@ describe('RoutingPage · draft', () => {
 });
 
 describe('RoutingPage · generated guide', () => {
-  it('shows the hub-rendered guide as a read-only code block', async () => {
+  it('renders the hub-rendered guide inside `.swb-guide pre`, not a bare code block', async () => {
     mountRouting();
     await flush();
 
-    expect(text(host, '.code-block pre')).toContain('路由指南');
-    expect(text(host, '.code-block pre')).toContain('code-reviewer');
-    expect(host.querySelector('.code-block textarea')).toBeNull();
+    expect(text(host, '.swb-guide pre')).toContain('路由指南');
+    expect(text(host, '.swb-guide pre')).toContain('code-reviewer');
+    expect(host.querySelector('.swb-guide textarea')).toBeNull();
+    // `.code-block` carries no wrap rules; the guide must be wrapped by the styled `.swb-guide`.
+    expect(host.querySelector('.code-block')).toBeNull();
+    expect(within(host, '.swb-guide').classList.contains('is-expanded')).toBe(false);
+    expect(within(host, '.swb-guide').classList.contains('is-stale')).toBe(false);
+  });
+
+  it('expands the whole guide instead of trapping it in the 360px preview box', async () => {
+    mountRouting({ snapshot: { routing: { ...baseSnapshot().routing, routing_guide_markdown: LONG_GUIDE } } });
+    await flush();
+
+    // 31 lines: the heading plus the first 23 rules are previewed, the rest wait behind 展开全部.
+    expect(text(host, '.swb-guide pre')).toContain('profile-23');
+    expect(text(host, '.swb-guide pre')).not.toContain('profile-24');
+
+    click(button(host, '展开全部 31 行'));
+    await flush();
+
+    expect(within(host, '.swb-guide').classList.contains('is-expanded')).toBe(true);
+    expect(text(host, '.swb-guide pre')).toContain('profile-30');
+
+    click(button(host, '收起'));
+    await flush();
+
+    expect(within(host, '.swb-guide').classList.contains('is-expanded')).toBe(false);
+    expect(text(host, '.swb-guide pre')).not.toContain('profile-24');
+  });
+
+  it('marks the generated guide stale while the instructions above it are unsaved', async () => {
+    mountRouting();
+    await flush();
+    expect(within(host, '.swb-guide').classList.contains('is-stale')).toBe(false);
+
+    setValue(fieldControl(host, '全局路由指令'), '改了一半');
+    await flush();
+    expect(within(host, '.swb-guide').classList.contains('is-stale')).toBe(true);
+
+    click(button(host, '还原'));
+    await flush();
+    expect(within(host, '.swb-guide').classList.contains('is-stale')).toBe(false);
   });
 
   it('copies the guide and flips the button for a moment', async () => {
