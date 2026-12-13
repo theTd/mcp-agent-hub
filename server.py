@@ -350,10 +350,17 @@ def _spawned_by_view(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _decorate_model_label(item: Dict[str, Any]) -> None:
-    if "effective_model_label" not in item:
-        item["effective_model_label"] = hub.model_display_name(
-            item.get("engine"), item.get("effective_model") or item.get("model")
-        )
+    """Add the display label for whatever model a row names; leave rows that name none alone.
+
+    _decorate_sessions also receives non-session summaries: collect_and_terminate passes its
+    `collected + skipped` list, and a skipped ticket is just {session_id, status, reason}. Such a
+    row must not gain a null effective_model_label it never carried.
+    """
+    if "effective_model_label" in item or ("effective_model" not in item and "model" not in item):
+        return
+    item["effective_model_label"] = hub.model_display_name(
+        item.get("engine"), item.get("effective_model") or item.get("model")
+    )
 
 
 def _console_persisted_row(row: Dict[str, Any]) -> Dict[str, Any]:

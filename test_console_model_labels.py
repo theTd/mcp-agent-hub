@@ -71,3 +71,21 @@ class ModelLabelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(view["effective_model_label"], "Doubao 2.1 Pro")
             self.assertEqual(view["effective_model"], "5")
         self.assertNotIn("effective_model_label", self.row)
+
+    async def test_decorate_sessions_leaves_non_model_summaries_alone(self):
+        """collect_and_terminate merges skipped tickets into the same row list, so a summary that
+        names no model must come back byte-for-byte unchanged instead of gaining a null label."""
+        hub = Mock(global_seq=1, worker_events=[], model_display_name=self.manager.model_display_name)
+        hub.get_routing_review_projections_bulk = AsyncMock(return_value={})
+        skipped = {"session_id": "demo", "status": "queued", "reason": "queued"}
+        decorated, plain = dict(self.row), dict(skipped)
+        model_only = {"session_id": "demo", "engine": "doubao", "model": "9"}
+        with patch.dict(sys.modules), patch.dict(os.environ), patch("session_manager.HubSessionManager", return_value=hub):
+            import server
+            with patch.object(server, "hub", hub):
+                await server._decorate_sessions([decorated, plain], turns={})
+                await server._decorate_sessions([model_only], turns={})
+        self.assertNotIn("effective_model_label", plain)
+        self.assertEqual(plain, skipped)
+        self.assertEqual(decorated["effective_model_label"], "Doubao 2.1 Pro")
+        self.assertEqual(model_only["effective_model_label"], "豆包 2.1 Lite")
