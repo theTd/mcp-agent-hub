@@ -117,17 +117,35 @@ class TerminalSeamScanTests(unittest.TestCase):
             self.assertNotIn(name, Path(server.__file__).read_text(encoding="utf-8"))
 
     def test_the_console_asks_for_a_ticket_before_it_opens_a_socket(self):
-        """§6.4: the console's terminal URL comes from the hub's ticket route, never from itself."""
-        hub_api = (Path(__file__).parent / "static" / "js" / "hub-api.js").read_text(
-            encoding="utf-8")
-        workspace = (Path(__file__).parent / "static" / "js" / "session-workspace.js").read_text(
-            encoding="utf-8")
-        self.assertNotIn("ptySocketUrl", hub_api)
-        self.assertNotIn("ptySocketUrl", workspace)
+        """§6.4: the console's terminal URL comes from the hub's ticket route, never from itself.
+
+        Wave 2 moved the live socket into the bundled pane (`console-ui/src/pane-terminal.ts`,
+        built into `static/dist/wave0.mjs`); `session-workspace.js` now renders the archive replay
+        only. Neither the legacy scripts nor the pane may build a terminal URL of their own: the
+        pane asks for a single-use ticket and opens what the hub handed back.
+        """
+        root = Path(__file__).parent
+        hub_api = (root / "static" / "js" / "hub-api.js").read_text(encoding="utf-8")
+        workspace = (root / "static" / "js" / "session-workspace.js").read_text(encoding="utf-8")
+        pane = (root / "console-ui" / "src" / "pane-terminal.ts").read_text(encoding="utf-8")
+        wave1 = (root / "console-ui" / "src" / "wave1.tsx").read_text(encoding="utf-8")
+        for name, source in (("hub-api.js", hub_api), ("session-workspace.js", workspace),
+                             ("pane-terminal.ts", pane)):
+            self.assertNotIn("ptySocketUrl", source, name)
+        # The ticket route is the only source of a terminal URL, and nothing hardcodes one.
         self.assertIn("terminal-ticket", hub_api)
-        self.assertIn("hubApi.terminalTicket(", workspace)
+        self.assertIn("terminalTicket", hub_api)
         self.assertNotIn("/ws/pty/", hub_api)
-        self.assertIn("new WebSocket(url)", workspace)
+        self.assertNotIn("/ws/pty/", workspace)
+        # The pane awaits the ticket before it builds the socket, and the shell wires that call
+        # to hub-api's route.
+        self.assertIn("source.terminalTicket?.(", wave1)
+        self.assertIn("options.ticket(", pane)
+        self.assertEqual(pane.count("new WebSocket("), 1)
+        self.assertLess(pane.index("options.ticket("), pane.index("new WebSocket("))
+        # The archive modal is read-only history: it never opens a live socket or asks for one.
+        self.assertNotIn("new WebSocket", workspace)
+        self.assertNotIn("terminalTicket", workspace)
 
 
 if __name__ == "__main__":

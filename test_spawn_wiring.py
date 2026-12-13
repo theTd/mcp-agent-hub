@@ -225,8 +225,14 @@ class ParentInteractionViewTests(SpawnWiringCase):
             responded = await client.post(f"/api/sessions/{sess.session_id}/respond",
                                           json={"decision": "deny", "request_id": "int-omp-box"})
         listed = next(s for s in listing.json()["sessions"] if s["session_id"] == sess.session_id)
-        self.assertNotIn("selected_index", listed["pending_interaction"]["metadata"])
-        self.assertNotIn("selected_index", one.json()["pending_interaction"]["metadata"])
+        # Wave 1: the console's list and single-session views carry the structured card only, so
+        # the raw engine metadata — and the cursor inside it — is absent, not merely stripped.
+        for name, view in (("list", listed), ("one", one.json())):
+            self.assertTrue(view["pending_interaction"], name)
+            self.assertNotIn("metadata", view["pending_interaction"], name)
+            self.assertNotIn("selected_index", view["pending_interaction"].get("metadata", {}), name)
+        # The trace keeps the parent-shaped view: metadata survives, the omp cursor does not.
+        self.assertIn("metadata", trace.json()["pending_interaction"])
         self.assertNotIn("selected_index", trace.json()["pending_interaction"]["metadata"])
         self.assertNotIn("selected_index", json.dumps(listing.json()))
         self.assertNotIn("selected_index", json.dumps(history.json()))
