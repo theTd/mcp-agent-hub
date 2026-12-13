@@ -342,8 +342,8 @@ describe('FleetRail toolbar', () => {
 
 describe('FleetRail list', () => {
   const repoRows = [
-    row({ session_id: 'new', title: 'Newest', cwd: 'E:\\a', last_output_at: 300 }),
-    row({ session_id: 'old', title: 'Older', cwd: 'E:\\a', last_output_at: 200 }),
+    row({ session_id: 'new', title: 'Newest', cwd: 'E:\\a', created_at: 300 }),
+    row({ session_id: 'old', title: 'Older', cwd: 'E:\\a', created_at: 200 }),
   ];
 
   it('renders a collapsible group head with its count', async () => {

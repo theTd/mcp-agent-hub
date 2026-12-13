@@ -267,10 +267,10 @@ describe('deriveAttentionItem', () => {
     expect(item?.ask).toBe('done, but not delivered');
   });
 
-  it('falls back to the last output time when the onset is unknown', () => {
+  it('falls back to creation time when the onset is unknown', () => {
     const item = deriveAttentionItem(session({ undelivered_count: 1, last_output_at: 3_000 }));
     expect(item?.tier).toBe('undelivered');
-    expect(item?.timestamp).toBe(3_000);
+    expect(item?.timestamp).toBe(1_000);
   });
 
   it('reports a crash, and dates it from the end time', () => {
@@ -575,19 +575,48 @@ describe('deriveFleetSections grouping', () => {
     expect(sections.activeGroups[0]?.count).toBe(2);
   });
 
-  it('sorts rows newest activity first inside a group', () => {
+  it('keeps project sections and cards in place when only output timestamps change', () => {
+    const sessions = [
+      session({ session_id: 'old', cwd: '/a', created_at: 10, last_output_at: 11 }),
+      session({ session_id: 'mid', cwd: '/a', created_at: 20, last_output_at: 21 }),
+      session({ session_id: 'new', cwd: '/b', created_at: 30, last_output_at: 31 }),
+    ];
+    const refreshed = sessions.map((item) =>
+      item.session_id === 'old' ? { ...item, last_output_at: 40 } : item,
+    );
+    for (const snapshot of [sessions, refreshed]) {
+      const order = deriveFleetSections(snapshot).activeGroups.map((group) =>
+        group.sessions.map((item) => item.session_id),
+      );
+      expect(order).toEqual([['new'], ['mid', 'old']]);
+    }
+  });
+
+  it('orders completed rows by end, archive or creation time despite later output', () => {
+    const { sessions } = normalizeSessionsSnapshot({
+      sessions: [
+        session({ session_id: 'created', status: 'exited', created_at: 10, last_output_at: 90 }),
+        session({ session_id: 'archived', status: 'exited', archived_at: 20, created_at: 5 }),
+        session({ session_id: 'ended', status: 'exited', ended_at: 30, archived_at: 1 }),
+      ],
+    });
+    expect(deriveFleetSections(sessions).completed.map((item) => item.session_id))
+      .toEqual(['ended', 'archived', 'created']);
+  });
+
+  it('sorts rows newest creation first inside a group', () => {
     const sections = deriveFleetSections([
-      session({ session_id: 'old', last_output_at: 10 }),
-      session({ session_id: 'new', last_output_at: 30 }),
-      session({ session_id: 'mid', last_output_at: 20 }),
+      session({ session_id: 'old', created_at: 10 }),
+      session({ session_id: 'new', created_at: 30 }),
+      session({ session_id: 'mid', created_at: 20 }),
     ], { groupBy: 'none' });
     expect(sections.activeGroups[0]?.sessions.map((row) => row.session_id)).toEqual(['new', 'mid', 'old']);
   });
 
-  it('puts the most recently active group first', () => {
+  it('puts the group with the newest session first', () => {
     const sections = deriveFleetSections([
-      session({ session_id: 'a', cwd: 'E:\\a', last_output_at: 10 }),
-      session({ session_id: 'b', cwd: 'E:\\b', last_output_at: 99 }),
+      session({ session_id: 'a', cwd: 'E:\\a', created_at: 10 }),
+      session({ session_id: 'b', cwd: 'E:\\b', created_at: 99 }),
     ]);
     expect(sections.activeGroups.map((group) => group.label)).toEqual(['b', 'a']);
   });
@@ -744,9 +773,9 @@ describe('deriveFleetSections wall sections', () => {
 describe('flattenFleetOrder', () => {
   it('follows the visual order without repeats', () => {
     const sections = deriveFleetSections([
-      session({ session_id: 'esc', pending_interaction: pending({ escalated_by_reviewer: true }), last_output_at: 50 }),
-      session({ session_id: 'live-new', last_output_at: 40 }),
-      session({ session_id: 'live-old', last_output_at: 30 }),
+      session({ session_id: 'esc', pending_interaction: pending({ escalated_by_reviewer: true }), created_at: 50 }),
+      session({ session_id: 'live-new', created_at: 40 }),
+      session({ session_id: 'live-old', created_at: 30 }),
       session({ session_id: 'queued', status: 'queued' }),
       session({ session_id: 'done', status: 'completed' }),
     ]);

@@ -222,6 +222,24 @@ describe('ReadOnlyWall header', () => {
     expect(buttons[1]?.getAttribute('aria-pressed')).toBe('false');
   });
 
+  it('keeps project sections and cards in place when only output timestamps change', async () => {
+    const sessions = [
+      row({ session_id: 'old', cwd: '/a', created_at: 10, last_output_at: 11 }),
+      row({ session_id: 'mid', cwd: '/a', created_at: 20, last_output_at: 21 }),
+      row({ session_id: 'new', cwd: '/b', created_at: 30, last_output_at: 31 }),
+    ];
+    const refreshed = sessions.map((item) =>
+      item.session_id === 'old' ? { ...item, last_output_at: 40 } : item,
+    );
+    for (const snapshot of [sessions, refreshed]) {
+      await mount({ sessions: snapshot });
+      const order = Array.from(host.querySelectorAll('.wall-section'), (section) =>
+        Array.from(section.querySelectorAll<HTMLElement>('.wall-card'), (card) => card.dataset.id),
+      );
+      expect(order).toEqual([['new'], ['mid', 'old']]);
+    }
+  });
+
   it('narrows the body to one section per filter', async () => {
     await mount({ sessions: mixed() });
 

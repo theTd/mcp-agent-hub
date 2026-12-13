@@ -205,6 +205,7 @@ export interface HubSession {
   updated_at: number | null;
   last_output_at: number | null;
   ended_at: number | null;
+  archived_at?: number | null;
   pending_interaction: ConsolePendingInteraction | null;
   spawned_by?: SpawnedBy;
   git_root?: string | null;
@@ -823,6 +824,7 @@ export function normalizeSession(raw: unknown): HubSession | null {
     updated_at: num(row.updated_at),
     last_output_at: num(row.last_output_at),
     ended_at: num(row.ended_at),
+    archived_at: num(row.archived_at),
     pending_interaction: normalizePendingInteraction(row.pending_interaction),
     spawned_by: normalizeSpawnedBy(row.spawned_by ?? row.spawned_by_caller),
     git_root: str(row.git_root),

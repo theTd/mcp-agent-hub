@@ -971,10 +971,10 @@ describe('hub store selection', () => {
     const { store, api } = build();
     store.start();
     api.resolveSessions(envelope([
-      row({ session_id: 'a', last_output_at: 40 }),
-      row({ session_id: 'b', last_output_at: 30 }),
-      row({ session_id: 'c', last_output_at: 20 }),
-      row({ session_id: 'd', last_output_at: 10 }),
+      row({ session_id: 'a', created_at: 40 }),
+      row({ session_id: 'b', created_at: 30 }),
+      row({ session_id: 'c', created_at: 20 }),
+      row({ session_id: 'd', created_at: 10 }),
     ]));
     await flush();
 

@@ -280,7 +280,7 @@ export function deriveAttentionItem(session: HubSession): AttentionItem | null {
     return {
       ...base,
       tier: 'undelivered',
-      timestamp: firstStamp(session.undelivered_since, session.last_output_at, session.created_at),
+      timestamp: firstStamp(session.undelivered_since, session.ended_at, session.created_at),
       requestId: null,
       kind: null,
       label: TIER_LABELS.undelivered,
@@ -477,14 +477,22 @@ function groupOf(session: HubSession, groupBy: GroupByMode): GroupIdentity {
   return projectGroup(session);
 }
 
-function activityAt(session: HubSession): number {
-  return firstStamp(session.last_output_at, session.ended_at, session.created_at) ?? 0;
+function createdAt(session: HubSession): number {
+  return firstStamp(session.created_at) ?? 0;
 }
 
-function compareRecent(left: HubSession, right: HubSession): number {
-  const delta = activityAt(right) - activityAt(left);
+function compareCreated(left: HubSession, right: HubSession): number {
+  const delta = createdAt(right) - createdAt(left);
   if (delta) return delta;
   return left.session_id.localeCompare(right.session_id);
+}
+
+function completedAt(session: HubSession): number {
+  return firstStamp(session.ended_at, session.archived_at, session.created_at) ?? 0;
+}
+
+function compareCompleted(left: HubSession, right: HubSession): number {
+  return completedAt(right) - completedAt(left) || left.session_id.localeCompare(right.session_id);
 }
 
 function compareQueued(left: HubSession, right: HubSession): number {
@@ -560,13 +568,13 @@ function groupActive(
       }
     }
   }
-  for (const group of groups) group.sessions.sort(compareRecent);
+  for (const group of groups) group.sessions.sort(compareCreated);
   groups.sort((left, right) => {
     const leftRank = groupBy === 'status' ? (STATUS_BUCKET_RANK[left.label] ?? 9) : 0;
     const rightRank = groupBy === 'status' ? (STATUS_BUCKET_RANK[right.label] ?? 9) : 0;
     if (leftRank !== rightRank) return leftRank - rightRank;
-    const leftAt = Math.max(...left.sessions.map(activityAt), 0);
-    const rightAt = Math.max(...right.sessions.map(activityAt), 0);
+    const leftAt = Math.max(...left.sessions.map(createdAt), 0);
+    const rightAt = Math.max(...right.sessions.map(createdAt), 0);
     if (leftAt !== rightAt) return rightAt - leftAt;
     return left.label.localeCompare(right.label, 'zh-CN');
   });
@@ -595,10 +603,10 @@ export function deriveFleetSections(
   const filtered = all.filter((session) => matchesQuery(session, needle));
 
   const queued = filtered.filter(isQueued).sort(compareQueued);
-  const completed = filtered.filter((session) => !isQueued(session) && isCompleted(session)).sort(compareRecent);
+  const completed = filtered.filter((session) => !isQueued(session) && isCompleted(session)).sort(compareCompleted);
   const active = filtered
     .filter((session) => !isQueued(session) && !isCompleted(session))
-    .sort(compareRecent);
+    .sort(compareCreated);
 
   const activeGroups = groupActive(active, groupBy);
   const completedGroup: FleetGroup = {
