@@ -191,6 +191,13 @@ class WaitInbox:
             item["result"] = self._load(item.pop("result_json"), None)
             return item
 
+    def turn_ids_for(self, handle: str) -> Dict[str, str]:
+        """Return turn bindings in original membership order without consuming events."""
+        row = self._row(str(handle or "").rstrip("/").rsplit("/", 1)[-1])
+        if not row:
+            raise WaitHandleError("unknown wait handle")
+        return {sid: row["turn_ids"].get(sid, "") for sid in row["session_ids"]}
+
     def session_ids_for(self, handle: str) -> List[str]:
         """Return the sessions bound to a handle or wait URL."""
         key = str(handle or "").rstrip("/").rsplit("/", 1)[-1]
@@ -440,10 +447,13 @@ class WaitInbox:
             row = conn.execute("SELECT turn_ids_json FROM wait_handles WHERE handle=?", (handle,)).fetchone()
         return row["turn_ids_json"] if row else None
 
-    async def _snapshot(self, handle: str) -> Dict[str, Any]:
+    async def _snapshot(self, handle: str, snapshot_turns: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         row = self._row(handle)
         if not row:
             raise WaitHandleError("unknown wait handle")
+        if snapshot_turns is not None:
+            snapshot_turns.clear()
+            snapshot_turns.update((sid, row["turn_ids"].get(sid, "")) for sid in row["session_ids"])
         # A re-arm (rearm_session_turn, update_turn) that lands while this snapshot is awaiting
         # the state provider must win: a "done" computed from the old turn map describes a turn the
         # handle no longer waits on, and writing it would overwrite the waiting state the re-arm
@@ -619,7 +629,8 @@ class WaitInbox:
                 asks.append(self._ask_entry(item))
         return asks
 
-    async def wait(self, handle: str, timeout: float = 25.0, ask_coalesce_ms: int = 0) -> Dict[str, Any]:
+    async def wait(self, handle: str, timeout: float = 25.0, ask_coalesce_ms: int = 0,
+                   *, snapshot_turns: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         timeout = max(0.1, min(float(timeout), 300.0))
         ask_coalesce_ms = max(0, min(int(ask_coalesce_ms), 5000))
         async with self._lock:
@@ -636,7 +647,7 @@ class WaitInbox:
         coalesced = False
         try:
             while True:
-                current = await self._snapshot(handle)
+                current = await self._snapshot(handle, snapshot_turns)
                 if current.get("state") != "waiting":
                     if current.get("state") == "ask" and ask_coalesce_ms and not coalesced:
                         coalesced = True

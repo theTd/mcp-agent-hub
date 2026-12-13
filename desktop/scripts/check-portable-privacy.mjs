@@ -157,7 +157,7 @@ export function assertPayloadMemberAllowed(name) {
     throw new Error('Forbidden payload member');
   }
   // A DPAPI ciphertext is still the reviewer credential: it must never ship, even as a fixture.
-  if (/(?:^|\/)approval_reviewer_secret\.json(?:\.tmp[^/]*)?(?:\/|$)/i.test(name)) {
+  if (/(?:^|\/)(?:approval_reviewer|routing_critic)_secret\.json(?:\.tmp[^/]*)?(?:\/|$)/i.test(name)) {
     throw new Error('Forbidden payload member');
   }
 }

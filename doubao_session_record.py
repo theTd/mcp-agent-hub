@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from routing_critic_env import scrub_env
 from engine_errors import classify_engine_error
 
 DOUBAO_APP_DIR_NAME = "doubao_cli"
@@ -579,7 +580,7 @@ def export_doubao_session(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=env,
+            env=scrub_env(env),
         )
     except Exception:
         return None

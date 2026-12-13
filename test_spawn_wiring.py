@@ -187,7 +187,8 @@ class SpawnParameterTests(SpawnWiringCase):
 
     async def test_both_parameters_are_in_the_mcp_tool_schema(self):
         async with Client(self.server.mcp) as client:
-            schema = next(t for t in await client.list_tools() if t.name == "spawn_subagent").inputSchema
+            tool = next(t for t in await client.list_tools() if t.name == "spawn_subagent")
+            schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
         self.assertIn("auto_approve_once_prefixes", schema["properties"])
         self.assertIn("brief_markdown", schema["properties"])
 

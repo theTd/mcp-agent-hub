@@ -109,6 +109,9 @@ ROUTING_RULES = (
     "invalid.",
     "delivered=true = sent, not accepted; native records are authoritative; intermediate text is not "
     "completion, wait for done.",
+    "Optional routing_reason explains your choice. user_directive relays explicit user preferences only. "
+    "Routing reviews are advisory. For HIGH_RISK, record_routing_review_disposition records your decision "
+    "without changing the worker.",
 )
 
 SERVER_INSTRUCTIONS = (

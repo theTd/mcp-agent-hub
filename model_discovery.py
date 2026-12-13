@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from routing_critic_env import child_env, scrub_env
 from doubao_session_record import NO_UPDATE_CHECK_ENV, resolve_doubao_binary
 
 logger = logging.getLogger(__name__)
@@ -339,6 +340,7 @@ class AgentModelDiscovery:
             try:
                 r = subprocess.run(
                     [str(omp_bin), "models"],
+                    env=child_env(),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -533,6 +535,7 @@ class AgentModelDiscovery:
             try:
                 r = subprocess.run(
                     [str(agy_bin), "models"],
+                    env=child_env(),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -637,7 +640,7 @@ class AgentModelDiscovery:
                     encoding="utf-8",
                     errors="replace",
                     timeout=12.0,
-                    env=env,
+                    env=scrub_env(env),
                 )
                 payload = None
                 for line in reversed(str(result.stdout or "").splitlines()):
