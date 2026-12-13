@@ -190,10 +190,16 @@ class RoutingIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied.status_code, 403)
         saved = (await self.client.put(path, json=self.config)).json()
         self.assertTrue(saved["ok"] and saved["configured"] and saved["credential_available"])
+        self.assertEqual(self.hub.routing_critic.config.max_output_tokens, 2048)
+        for tokens in (128, 8192):
+            body = {**self.config, "reasoning_effort": "none", "max_output_tokens": tokens}
+            self.assertTrue((await self.client.put(path, json=body)).json()["ok"])
+            self.assertEqual(self.hub.routing_critic.config.reasoning_effort, "none")
+            self.assertEqual(self.hub.routing_critic.config.max_output_tokens, tokens)
         before = self.profiles.read_bytes()
         for body in (b'{"enabled":true,"enabled":false}', b'[]', b'{"api_key":" bad"}', b'{"api_key":null}',
                      b'{"api_key":"bad","base_url":""}', b'{"api_key":"bad","clear_saved_key":true}',
-                     b'{"unknown":false}',
+                     b'{"unknown":false}', b'{"max_output_tokens":8193}',
                      b'{"clear_saved_key":1}', b'{"api_key_env":"HUB_REVIEWER_API_KEY"}'):
             self.assertEqual((await self.client.put(path, content=body)).status_code, 400)
         self.assertEqual(self.profiles.read_bytes(), before)

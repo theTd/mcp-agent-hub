@@ -59,6 +59,7 @@ from routing_critic_context import (
     InputTooLargeError,
     RoutingPrompt,
     RoutingRequest,
+    _shrink_context,
     bound_queue_text,
     build_prompt,
     build_routing_context,
@@ -102,7 +103,7 @@ def make_config(**overrides):
         "timeout_sec": 2.0,
         "max_concurrency": 4,
         "max_input_chars": 24000,
-        "max_output_tokens": 384,
+        "max_output_tokens": 2048,
     }
     raw.update(overrides)
     return validate_config(raw)
@@ -316,7 +317,7 @@ class RoutingCriticCoreTests(unittest.TestCase):
         assert config.timeout_sec == 8.0 and isinstance(config.timeout_sec, float)
         assert config.max_concurrency == 2
         assert config.max_input_chars == 24000
-        assert config.max_output_tokens == 384
+        assert config.max_output_tokens == 2048
         assert config.protected_env_names == frozenset({DEFAULT_API_KEY_ENV})
         assert is_configured(config) is False
 
@@ -426,7 +427,6 @@ class RoutingCriticCoreTests(unittest.TestCase):
         {"api_key_env": "TEMP"},
         {"api_key_env": "HTTP_PROXY"},
         {"extra_headers": {"X-Key": {"env": "LD_PRELOAD"}}},
-        {"reasoning_effort": "none"},
         {"reasoning_effort": "xhigh"},
         {"reasoning_effort": 1},
         {"use_env_proxy": 1},
@@ -443,7 +443,7 @@ class RoutingCriticCoreTests(unittest.TestCase):
         {"max_input_chars": 65537},
         {"max_input_chars": True},
         {"max_output_tokens": 127},
-        {"max_output_tokens": 1025},
+        {"max_output_tokens": 8193},
         {"max_output_tokens": True},
         {"enabled": True},
         {"enabled": True, "model": "m"},
@@ -520,7 +520,7 @@ class RoutingCriticCoreTests(unittest.TestCase):
 
     def test_constants_match_the_locked_contract(self):
         assert PROTOCOL_PATHS == {"chat_completions": "/chat/completions", "responses": "/responses"}
-        assert ALLOWED_REASONING_EFFORTS == frozenset({"minimal", "low", "medium", "high"})
+        assert ALLOWED_REASONING_EFFORTS == frozenset({"none", "minimal", "low", "medium", "high"})
         assert ALLOWED_VERDICTS == frozenset(
             {"MATCH", "OVERRIDE", "UNCERTAIN", "WARNING", "HIGH_RISK"})
         assert ALLOWED_BASIS == frozenset({"", "parent_relayed", "reasonable_exception"})
@@ -627,6 +627,30 @@ class RoutingCriticCoreTests(unittest.TestCase):
         assert first.prompt_version == PROMPT_VERSION
         assert PROMPT_VERSION == hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
 
+
+    def test_live_context_fits_default_and_shrinks_at_minimum(self):
+        context = build_routing_context(
+            global_routing_instructions="G" * (15000 - len(empty_context().canonical_json)),
+            enabled_profiles={}, active_engines={})
+        assert len(context.canonical_json) == 15000
+        full = build_prompt(context, make_request(), max_input_chars=24000)
+        assert full.truncated_fields == ()
+        assert context.canonical_json in full.system
+        small = build_prompt(context, make_request(), max_input_chars=4096)
+        assert "routing_context" in small.truncated_fields
+        assert len(small.system) + len(small.user) <= 4096
+
+    def test_shrink_prioritizes_instructions_over_catalog(self):
+        budget = 4000
+        profiles = [{"id": str(i), "when_to_use": "W" * budget} for i in range(10)]
+        raw = json.dumps({"global_routing_instructions": "G" * budget,
+                          "profiles": profiles, "engines": []})
+        bounded = _shrink_context(raw, budget)
+        assert len(bounded) <= budget
+        data = json.loads(bounded)
+        assert data["global_routing_instructions"].count("G") >= budget // 2
+        assert 0 < len(data["profiles"]) < len(profiles)
+        assert all(len(p["when_to_use"]) <= budget // 8 for p in data["profiles"])
 
     def test_prompt_system_is_byte_identical_across_dispatches(self):
         context = make_context()
@@ -784,7 +808,7 @@ class RoutingCriticCoreTests(unittest.TestCase):
                 {"role": "user", "content": "user-message"},
             ],
             "response_format": {"type": "json_object"},
-            "max_completion_tokens": 384,
+            "max_completion_tokens": 2048,
         }
         assert "local-secret-key" not in request.content.decode("utf-8")
         assert client.call_args.kwargs["follow_redirects"] is False
@@ -835,7 +859,7 @@ class RoutingCriticCoreTests(unittest.TestCase):
             {"role": "user", "content": "user-message"},
         ]
         assert body["text"] == {"format": {"type": "json_object"}}
-        assert body["max_output_tokens"] == 384
+        assert body["max_output_tokens"] == 2048
         assert body["store"] is False
         assert body["reasoning"] == {"effort": "low"}
         assert "max_completion_tokens" not in body
@@ -845,6 +869,7 @@ class RoutingCriticCoreTests(unittest.TestCase):
         "payload,directive_present",
         [
             (decision_payload("MATCH"), False),
+            (decision_payload("HIGH_RISK", "a" * 480, "b" * 360), False),
             (decision_payload("OVERRIDE", "The parent asked for this tier.", "", "parent_relayed"), True),
             (decision_payload("OVERRIDE", "A specific exception applies.", "", "reasonable_exception"), False),
             (decision_payload("UNCERTAIN", "Two tiers are equally plausible."), False),

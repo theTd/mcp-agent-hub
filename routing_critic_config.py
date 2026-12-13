@@ -14,7 +14,7 @@ PROTOCOL_PATHS: dict[str, str] = {
     "chat_completions": "/chat/completions",
     "responses": "/responses",
 }
-ALLOWED_REASONING_EFFORTS: frozenset[str] = frozenset({"minimal", "low", "medium", "high"})
+ALLOWED_REASONING_EFFORTS: frozenset[str] = frozenset({"none", "minimal", "low", "medium", "high"})
 
 FIELD_NAMES: tuple[str, ...] = (
     "enabled",
@@ -139,7 +139,7 @@ class RoutingCriticConfig:
     timeout_sec: float = 8.0
     max_concurrency: int = 2
     max_input_chars: int = 24000
-    max_output_tokens: int = 384
+    max_output_tokens: int = 2048
 
     def __post_init__(self) -> None:
         # A frozen dataclass is only shallowly immutable: the header map would still be
@@ -315,9 +315,9 @@ def validate_config(
     if not _is_plain_int(max_input_chars) or not 4096 <= max_input_chars <= 65536:
         raise ValueError("routing_critic.max_input_chars must be an integer between 4096 and 65536")
 
-    max_output_tokens = raw.get("max_output_tokens", 384)
-    if not _is_plain_int(max_output_tokens) or not 128 <= max_output_tokens <= 1024:
-        raise ValueError("routing_critic.max_output_tokens must be an integer between 128 and 1024")
+    max_output_tokens = raw.get("max_output_tokens", 2048)
+    if not _is_plain_int(max_output_tokens) or not 128 <= max_output_tokens <= 8192:
+        raise ValueError("routing_critic.max_output_tokens must be an integer between 128 and 8192")
 
     blocked = _forbidden_envs(forbidden_env_names)
     if api_key_env.upper() in blocked:

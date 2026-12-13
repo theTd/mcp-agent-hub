@@ -177,7 +177,7 @@ export function routingCriticPayload(): RoutingCriticPayload {
       enabled: true, protocol: 'chat_completions', base_url: 'https://api.example.com/v1', model: 'gpt-5.1',
       api_key_env: 'HUB_ROUTING_CRITIC_API_KEY', extra_headers: { 'X-Org': { env: 'ORG_ID' } },
       reasoning_effort: null, use_env_proxy: false, timeout_sec: 8, max_concurrency: 2,
-      max_input_chars: 24000, max_output_tokens: 384,
+      max_input_chars: 24000, max_output_tokens: 2048,
     },
     configured: true,
     credential_available: true,

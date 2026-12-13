@@ -1280,7 +1280,7 @@ export function reviewerTestLabel(result: ReviewerTestResult | null | undefined)
 
 // ----------------------------------------------------------------------------- routing critic
 
-export const ROUTING_CRITIC_EFFORTS = ['', 'minimal', 'low', 'medium', 'high'] as const;
+export const ROUTING_CRITIC_EFFORTS = ['', 'none', 'minimal', 'low', 'medium', 'high'] as const;
 export const ROUTING_CRITIC_TEST_LABELS: Readonly<Record<string, string>> = {
   ...REVIEWER_TEST_LABELS, missing_header: '缺少请求头环境变量', quota_exhausted: '额度不足或请求过多',
 };
@@ -1368,7 +1368,7 @@ export const ROUTING_CRITIC_LIMITS = [
   ['timeoutSec', '单次超时（秒）', 'timeout_sec', 0.5, 30],
   ['maxConcurrency', '最大并发', 'max_concurrency', 1, 8],
   ['maxInputChars', '最大输入字符数', 'max_input_chars', 4096, 65536],
-  ['maxOutputTokens', '最大输出 Token 数', 'max_output_tokens', 128, 1024],
+  ['maxOutputTokens', '最大输出 Token 数', 'max_output_tokens', 128, 8192],
 ] as const;
 
 export function validateRoutingCriticDraft(

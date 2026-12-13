@@ -22,8 +22,8 @@ ALLOWED_VERDICTS: frozenset[str] = frozenset({
 })
 ALLOWED_BASIS: frozenset[str] = frozenset({"", "parent_relayed", "reasonable_exception"})
 MAX_RESPONSE_BYTES = 512 * 1024  # 512 KiB
-MAX_REASON_CHARS = 240
-MAX_RECOMMENDATION_CHARS = 200
+MAX_REASON_CHARS = 480
+MAX_RECOMMENDATION_CHARS = 360
 _STREAM_CHUNK_BYTES = 8192
 
 _FORBIDDEN_FINISH_REASONS = frozenset({"length", "content_filter", "tool_calls"})

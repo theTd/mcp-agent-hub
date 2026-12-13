@@ -378,7 +378,8 @@ export function RoutingCriticPage({
         <Card title="限额与超时" sub="限制单次请求的耗时、输入长度和输出量。">
           <div class="form-grid">
             {ROUTING_CRITIC_LIMITS.map(([field, label, code, min, max]) => (
-              <Field key={field} label={label} code={code} error={errors[field]}>
+              <Field key={field} label={label} code={code} error={errors[field]}
+                hint={field === 'maxOutputTokens' ? '推理模型的思考过程也会消耗输出 Token，请为最终回答预留额度。' : undefined}>
                 <input type="number" min={min} max={max} step={field === 'timeoutSec' ? 'any' : 1}
                   value={draft[field]} onInput={(event) => update({ [field]: event.currentTarget.value })} />
               </Field>

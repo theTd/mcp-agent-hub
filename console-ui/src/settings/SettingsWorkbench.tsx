@@ -144,7 +144,7 @@ const EMPTY_ROUTING_CRITIC: RoutingCriticPayload = {
   routing_critic: {
     enabled: false, protocol: 'chat_completions', base_url: '', model: '',
     api_key_env: 'HUB_ROUTING_CRITIC_API_KEY', extra_headers: {}, reasoning_effort: null,
-    use_env_proxy: false, timeout_sec: 8, max_concurrency: 2, max_input_chars: 24000, max_output_tokens: 384,
+    use_env_proxy: false, timeout_sec: 8, max_concurrency: 2, max_input_chars: 24000, max_output_tokens: 2048,
   },
   configured: false,
   credential_available: false,

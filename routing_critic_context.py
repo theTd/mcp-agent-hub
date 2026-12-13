@@ -45,6 +45,7 @@ SYSTEM_PROMPT: str = (
     "recommendation and basis. No Markdown, reasoning trace, additional keys,\n"
     "quoted task text, user instructions, credentials, file paths or commands.\n"
     "Use concise original wording. Use empty strings for inapplicable fields.\n"
+    "Keep reason concise (under 240 characters) and recommendation concise (under 200 characters).\n"
     "verdict must be MATCH, OVERRIDE, UNCERTAIN, WARNING or HIGH_RISK.\n"
     "basis must be empty, parent_relayed or reasonable_exception.\n"
     "For MATCH all explanatory fields must be empty.\n"
@@ -65,7 +66,7 @@ _DYNAMIC_WEIGHTS = {
     "user_directive": 0.05,
 }
 _CONTEXT_RESERVE = 256
-_CONTEXT_SHARE = 0.45
+_CONTEXT_SHARE = 0.72
 
 
 class InputTooLargeError(ValueError):
@@ -329,12 +330,13 @@ def _shrink_context(canonical_json: str, budget: int) -> str:
     if not isinstance(payload.get("global_routing_instructions"), str):
         payload["global_routing_instructions"] = ""
 
-    text_cap = max(64, budget // 6)
+    instructions_cap = max(128, int(budget * 0.65))
+    profile_cap = max(64, budget // 8)
     payload["global_routing_instructions"] = bound_queue_text(
-        payload["global_routing_instructions"], text_cap)
+        payload["global_routing_instructions"], instructions_cap)
     for profile in payload["profiles"]:
         if isinstance(profile, dict) and isinstance(profile.get("when_to_use"), str):
-            profile["when_to_use"] = bound_queue_text(profile["when_to_use"], text_cap)
+            profile["when_to_use"] = bound_queue_text(profile["when_to_use"], profile_cap)
 
     if len(_dump_context(payload)) <= budget:
         return _dump_context(payload)

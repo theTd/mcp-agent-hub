@@ -278,10 +278,17 @@ describe('Routing critic limits and isolation', () => {
 
   it('enforces credential isolation, loopback HTTP and numeric bounds', () => {
     const draft = routingCriticDraftFromPayload(routingCriticPayload());
+    expect(draft.maxOutputTokens).toBe('2048');
+    for (const tokens of [128, 8192]) {
+      expect(validateRoutingCriticDraft({
+        ...draft, maxOutputTokens: String(tokens), reasoningEffort: 'none',
+      }, null, '').payload).toMatchObject({ max_output_tokens: tokens, reasoning_effort: 'none' });
+    }
     for (const patch of [
       { apiKeyEnv: 'hub_reviewer_api_key' }, { baseUrl: 'http://remote.example' },
       { timeoutSec: '0.4' }, { maxConcurrency: '1.2' }, { maxInputChars: '4095' },
-      { maxOutputTokens: '1025' }, { model: 'x'.repeat(161) },
+      { maxOutputTokens: '127' }, { maxOutputTokens: '128.5' },
+      { maxOutputTokens: '8193' }, { model: 'x'.repeat(161) },
     ]) {
       expect(validateRoutingCriticDraft({ ...draft, ...patch }, null, '').payload).toBeNull();
     }
