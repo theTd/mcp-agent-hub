@@ -11827,10 +11827,19 @@ class HubSessionManager:
             "exited": "exited", "crashed": "crashed", "terminated": "terminated",
             "completed": "exited", "interrupted": "interrupted",
         }
-        for sid in await self.db.list_session_ids():
+        # N+1 guard: an already-normalised archived row (archived_at set, resumable decided) needs
+        # no work, yet reading it costs a connection, `SELECT *` and six json.loads. On the live
+        # 5.27 GB state that was 8,899 roundtrips (21-65 s) inside `/api/hub/info`'s 60 s budget at
+        # replace-exe. Ask the database for the unnormalised rows only; a test double without the
+        # narrowed reader still works through list_session_ids().
+        list_ids = getattr(self.db, "list_unnormalized_session_ids", None)
+        session_ids = await list_ids() if callable(list_ids) else await self.db.list_session_ids()
+        for sid in session_ids:
             rec = await self.db.get_session_record(sid)
             if not rec:
                 continue
+            # Defense in depth: the narrowed query can only drift (a stub, a hand-fed id), so the
+            # original skip stays and keeps this loop idempotent for every caller.
             if rec.get("archived_at") and rec.get("resumable") is not None:
                 continue
             fields: Dict[str, Any] = {}

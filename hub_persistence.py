@@ -81,6 +81,7 @@ class HubPersistence:
         "get_recent_intermediate_messages", "get_recent_worker_events",
         "list_persisted_sessions", "list_queued_session_ids",
         "list_archived", "count_archived", "get_scrollback_blob", "list_session_ids",
+        "list_unnormalized_session_ids",
         "list_approval_reviews", "approval_review_usage",
     })
     WRITES = frozenset({

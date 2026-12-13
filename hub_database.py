@@ -402,6 +402,13 @@ class HubDatabase:
                 # list_queued_session_ids(): a covering scan of the handful of queued placeholders.
                 "CREATE INDEX IF NOT EXISTS idx_sessions_queued "
                 "ON sessions(session_id) WHERE status = 'queued'",
+                # list_unnormalized_session_ids(): the start-up archive normalisation used to read
+                # every row (8,899 open/close roundtrips on the live 5.27 GB state, 21-65 s) just to
+                # skip the rows it had already normalised. This covering partial index holds only the
+                # rows that still need work, so that loop is normally empty.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_unnormalized "
+                "ON sessions(session_id) "
+                "WHERE archived_at IS NULL OR archived_at = 0 OR archived_at = '' OR resumable IS NULL",
             ):
                 conn.execute(index_ddl)
             # Every worker_events read filters by session. Without this index each one scanned the
@@ -1259,3 +1266,17 @@ class HubDatabase:
     def list_session_ids(self) -> List[str]:
         with self._conn() as conn:
             return [str(r["session_id"]) for r in conn.execute("SELECT session_id FROM sessions").fetchall()]
+
+    def list_unnormalized_session_ids(self) -> List[str]:
+        """The rows the start-up archive normalisation still has to touch (spec §1.5/§5).
+
+        Answered by the partial index `idx_sessions_unnormalized`, so a store whose rows are all
+        archived + resumable costs one empty index walk instead of one connection and one
+        `SELECT *` + six `json.loads` per historical session.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM sessions "
+                "WHERE archived_at IS NULL OR archived_at = 0 OR archived_at = '' OR resumable IS NULL"
+            ).fetchall()
+            return [str(r["session_id"]) for r in rows]
