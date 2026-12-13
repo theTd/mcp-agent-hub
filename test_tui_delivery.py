@@ -4,6 +4,7 @@ import importlib
 import json
 from pathlib import Path
 import tempfile
+import textwrap
 import time
 import unittest
 from types import SimpleNamespace
@@ -23,6 +24,46 @@ git status
 Run this command?
 > 1. Yes, allow
   2. No, deny"""
+
+# K8: the 80x24 screens Codex 0.172+/0.175+ draw -- a rule, the "› " prompt row, the wrapped rows
+# indented two columns, a closing rule, then its status rows (live: codex-a37e1676, codex-e397dd09).
+CODEX_RULE = "─" * 80
+CODEX_STATUS = [
+    "  GPT-6.2-Sol high · E:\\work\\demo · composer",
+    "  ← for agents · ? for shortcuts",
+]
+CODEX_ABOVE = [
+    "  Read the parser tests before changing the reader.",
+    "  Worked for 12s • 09:41",
+]
+
+
+def codex_draft(text, width=78):
+    """The composer rows Codex draws for `text`: "› first line", then 2-space wrapped rows."""
+    rows = textwrap.wrap(text, width=width, break_long_words=True, break_on_hyphens=False)
+    return ["› " + rows[0]] + ["  " + row for row in rows[1:]]
+
+
+def codex_framed(draft_rows, *, above=CODEX_ABOVE, footer=CODEX_STATUS, top_rule=True):
+    """An 80-col framed Codex screen: transcript above, rule, draft, rule, status rows."""
+    rows = list(above)
+    if top_rule:
+        rows.append(CODEX_RULE)
+    rows.extend(draft_rows)
+    rows.append(CODEX_RULE)
+    rows.extend(footer)
+    return "\n".join(rows)
+
+
+def codex_50_row_screen(continuation=42, above=3):
+    """A 50-row framed screen whose draft runs past 40 rows on a 50-row terminal.
+
+    Returns (screen, draft rows): the draft reads "› …", then `continuation` 2-space rows.
+    """
+    draft = ["› Read every row of the draft before you submit it."] + [
+        f"  continuation row {n} of the paste" for n in range(continuation)]
+    head = [f"  earlier answer row {n}" for n in range(above)]
+    return "\n".join([*head, CODEX_RULE, *draft, CODEX_RULE, *CODEX_STATUS]), draft
 
 
 class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -457,6 +498,582 @@ class TuiComposerAndDialogTests(unittest.TestCase):
         self.assertTrue(holds("agy", "[Pasted text #1 1320 chars]", 1336))
         self.assertFalse(holds("agy", "[Pasted text #1 1320 chars]", 1337))
         self.assertTrue(holds("agy", "[Pasted text #1 +20 lines]", 1320))
+
+
+class CodexRuleFramedComposerTests(unittest.TestCase):
+    """K8: Codex 0.172+/0.175+ draw the composer between two rules (live: codex-a37e1676)."""
+
+    STEER = ("Read the failing composer test before touching the parser, then make the rule framed "
+             "screen yield the whole draft with its wrapped rows instead of a single prompt row.")
+    TALL = (
+        "Keep this checkpoint on one page, and read every row of the composer frame before you "
+        "answer. 1) Write down which row is the prompt, which rows are the wrapped draft and which "
+        "row closes the frame, then name the exact text the parser returned. 2) Confirm that a blank "
+        "row inside the draft never ends the frame, because a paste with paragraphs has to survive "
+        "the round trip unchanged and a truncated draft would be submitted too early. 3) Confirm "
+        "that a two space bullet inside the draft is draft text, while a column zero bullet ends "
+        "the scan at once and marks the prompt row above it as submitted history. 4) Report the row "
+        "numbers you used, the closing rule you matched and the number of wrapped rows the span "
+        "counted. 5) Say plainly what makes the parser give up, and name the fallback it uses then, "
+        "so the parent can tell a misread composer from a composer that was never drawn at all."
+    )
+
+    def span(self, screen, engine="codex"):
+        return HubSessionManager._tui_composer_span(screen.splitlines(), engine)
+
+    def test_a_multi_line_draft_is_read_whole(self):
+        draft = codex_draft(self.STEER)
+        self.assertGreaterEqual(len(draft), 3)
+        span = self.span(codex_framed(draft))
+        self.assertIsNotNone(span)
+        text, first, last, wrapped = span
+        prompt = len(CODEX_ABOVE) + 1  # the rule sits between the transcript and the prompt row
+        self.assertEqual((first, last, wrapped), (prompt, prompt + len(draft) - 1, len(draft) - 1))
+        self.assertEqual(text, self.STEER)
+        self.assertTrue(HubSessionManager._codex_composer_shows_whole(text, self.STEER))
+
+    def test_a_draft_above_the_bottom_scan_window_is_not_a_single_row(self):
+        # codex-f6f78d94/codex-e397dd09: the prompt row sits ABOVE the bottom ten rows, so only a
+        # span closed by the bottom rule inside them can be the composer.
+        draft = codex_draft(self.TALL)
+        self.assertGreaterEqual(len(draft), 12)
+        above = [f"  earlier answer row {n}" for n in range(8)]
+        lines = codex_framed(draft, above=above).splitlines()
+        self.assertGreaterEqual(len(lines), 20)
+        window = len(lines) - 10
+        prompt = len(above) + 1
+        self.assertLess(prompt, window, "the live shape needs the prompt above the scan window")
+        self.assertGreaterEqual(prompt + len(draft), window)
+        self.assertEqual(HubSessionManager._tui_composer_span(lines, "codex"),
+                         (self.TALL, prompt, prompt + len(draft) - 1, len(draft) - 1))
+
+    def test_a_draft_that_pushed_the_status_rows_off_the_screen_still_reads_whole(self):
+        # codex-e397dd09: twelve draft rows, the closing rule is the LAST row, status rows gone.
+        draft = codex_draft(self.TALL)
+        self.assertEqual(len(draft), 12)
+        above = [f"  earlier answer row {n}" for n in range(6)]
+        lines = codex_framed(draft, above=above, footer=[]).splitlines()
+        self.assertEqual(lines[-1], CODEX_RULE)
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertEqual(span[1:], (7, 7 + len(draft) - 1, len(draft) - 1))
+
+    def test_internal_blank_rows_and_a_flush_scroll_mark_do_not_truncate(self):
+        # A multi-paragraph paste (codex-e397dd09 drew blank rows inside the frame) with the
+        # scrolled-composer arrow flush against a full top row.
+        first = ("› Here is the checklist, and the next word is exactly multi-open").ljust(79) + "↑"
+        self.assertEqual(len(first), 80)
+        rows = [first, "  - open the frame and count its rows", "", "  - keep the blank rows", "",
+                "  Proceed!"]
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows, CODEX_RULE, *CODEX_STATUS]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        text, first_row, last_row, wrapped = span
+        self.assertEqual((first_row, last_row, wrapped), (3, 3 + len(rows) - 1, len(rows) - 1))
+        self.assertTrue(text.endswith("Proceed!"), text)
+        expected = ("Here is the checklist, and the next word is exactly multi-open "
+                    "- open the frame and count its rows - keep the blank rows Proceed!")
+        self.assertTrue(HubSessionManager._codex_composer_shows_whole(text, expected))
+
+    def test_two_space_bullets_inside_the_frame_are_draft_text(self):
+        rows = ["› Fix the two findings below, in order.",
+                "  • first: the frame reader stops at a blank row",
+                "  • second: a two space bullet ends the scan",
+                "  Then report back in one line."]
+        span = self.span(codex_framed(rows))
+        self.assertEqual(span, (" ".join(["Fix the two findings below, in order.",
+                                          "• first: the frame reader stops at a blank row",
+                                          "• second: a two space bullet ends the scan",
+                                          "Then report back in one line."]), 3, 6, 3))
+
+    def test_a_column_zero_answer_row_ends_the_frame_as_submitted_history(self):
+        # An answer's markdown rule, the submitted "› …" it introduced, and the "• …" answer.
+        above = [f"  answer row {n}" for n in range(9)]
+        lines = [*above, CODEX_RULE, "› Which function reads the composer?",
+                 "• `_tui_wrapped_glyph_composer`, in session_manager.py.",
+                 "  It scans upward from the bottom of the screen.",
+                 "  Worked for 4s • 09:52", ""]
+        # The prompt row is inside the bottom scan window, where a lone "›" row would otherwise
+        # be taken for the composer.
+        self.assertGreaterEqual(10, len(lines) - 10)
+        self.assertIsNone(HubSessionManager._tui_composer_span(lines, "codex"))
+
+    def test_a_numbered_selector_with_a_footer_is_still_not_a_composer(self):
+        screen = ("Allow Codex to run this command?\n"
+                  "› 1. Yes, proceed\n"
+                  "  2. No, and tell Codex what to do differently\n"
+                  "enter to submit | esc to cancel")
+        self.assertIsNone(HubSessionManager._tui_input_line(screen, "codex"))
+
+    def test_the_pre_0172_blank_terminated_layout_still_reads_whole(self):
+        # c1l_screens.txt / live-codex-scrolled-paste: no rules, a blank row under the draft.
+        lines = ["  earlier answer row", "", "› " + self.STEER, "  " + self.STEER[:40], "",
+                 "  ? for shortcuts"]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertEqual(span[:2], (" ".join([self.STEER, self.STEER[:40]]), 2))
+        self.assertTrue(HubSessionManager._codex_composer_shows_whole(
+            span[0], self.STEER + " " + self.STEER[:40]))
+
+    def test_a_growing_draft_missing_its_last_chars_is_never_whole(self):
+        rows = codex_draft(self.STEER)
+        truncated = [*rows[:-1], rows[-1][:-2]]
+        span = self.span(codex_framed(truncated))
+        self.assertIsNotNone(span)
+        self.assertFalse(HubSessionManager._codex_composer_shows_whole(span[0], self.STEER))
+        self.assertFalse(HubSessionManager._codex_composer_shows_whole(span[0], self.STEER + " tail"))
+
+    def test_the_idle_framed_composer_keeps_its_placeholder_and_cursor_rule(self):
+        screen = codex_framed(["› Ask Codex to do anything"], above=[])
+        self.assertEqual(HubSessionManager._tui_input_line(screen, "codex"), "Ask Codex to do anything")
+
+        def session(cursor_x):
+            return SimpleNamespace(read_screen=lambda **kw: ScreenRead(screen, cursor_x, 0, 80, 24, 0))
+
+        self.assertTrue(HubSessionManager._codex_composer_empty(
+            session(2), "Ask Codex to do anything"))
+        self.assertFalse(HubSessionManager._codex_composer_empty(
+            session(26), "Ask Codex to do anything"))
+
+    def test_chrome_rows_skip_a_tall_draft_that_quotes_the_busy_phrases(self):
+        draft = codex_draft(self.TALL, width=70)
+        draft.append("  Keep going while the status row says Working, and stop when esc to interrupt clears.")
+        above = [f"  answer row {n}" for n in range(8)] + ["• Working through the open questions"]
+        screen = codex_framed(draft, above=above, footer=["  GPT-6.2-Sol high · E:\\work\\demo"])
+        lines = screen.splitlines()
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertEqual(span[1:], (len(above) + 1, len(above) + len(draft), len(draft) - 1))
+        rows = [ln.strip() for ln in HubSessionManager._tui_chrome_rows(screen, "codex")]
+        self.assertIn("• Working through the open questions", rows)
+        # The draft quotes codex's own busy phrase: on the composer's rows it is typed text, so the
+        # indicator must not report the engine as busy (readiness/steering would wait forever).
+        self.assertIn("esc to interrupt", draft[-1])
+        self.assertEqual(HubSessionManager._tui_busy_indicator(screen, "codex"), "")
+
+    def test_a_framed_draft_with_no_closing_rule_never_swallows_the_footer(self):
+        # The closing rule never came and a blank row separates the draft's two paragraphs: the span
+        # may stop short -- the caller then never sees the whole text and presses no Enter -- but it
+        # may not read the rows below the draft as typed text.
+        lines = [*CODEX_ABOVE, CODEX_RULE, "› Fix the composer reader today.", "",
+                 "  Keep the selector untouched.", "  ? for shortcuts", "  GPT-6.2-Sol high"]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertEqual(span[0], "Fix the composer reader today.")
+        self.assertNotIn("untouched", span[0])
+        self.assertNotIn("for shortcuts", span[0])
+        self.assertLess(span[2], len(lines) - 1)
+        self.assertFalse(HubSessionManager._codex_composer_shows_whole(
+            span[0], "Fix the composer reader today. Keep the selector untouched."))
+
+    def test_a_framed_draft_that_fills_the_screen_reads_to_the_last_row(self):
+        # The closing rule itself scrolled below the last row: every row down to the bottom is
+        # wrapped draft text, so the span covers them all.
+        rows = ["› Fix the composer reader today."] + [
+            f"  wrapped draft row {n} with words" for n in range(4)]
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertEqual(span[1:], (3, 3 + len(rows) - 1, len(rows) - 1))
+
+    def test_a_draft_of_42_continuation_rows_reads_whole_on_a_50_row_viewport(self):
+        # F3: the scan runs to the end of the viewport, not to an arbitrary 40-row cap, so a long
+        # paste on a 50-row terminal (42 continuation rows) still finds its closing rule.
+        screen, rows = codex_50_row_screen()
+        lines = screen.splitlines()
+        self.assertEqual(len(lines), 50)
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertEqual(span[1:], (4, 4 + len(rows) - 1, len(rows) - 1))
+        self.assertTrue(span[0].startswith("Read every row of the draft before you submit it."))
+        self.assertTrue(span[0].endswith("continuation row 41 of the paste"))
+        self.assertTrue(HubSessionManager._codex_composer_shows_whole(
+            span[0], " ".join(row[2:] if row.startswith("› ") else row.strip() for row in rows)))
+
+    def test_a_history_block_under_its_closing_rule_is_never_the_composer(self):
+        # F1: "rule / › Previous question / rows / rule / • Answer / Worked for 4s" is a submitted
+        # turn. Taking its prompt row for the composer would let clear_input send that turn Ctrl+C.
+        lines = [*CODEX_ABOVE, CODEX_RULE, "› Where does the frame reader start?",
+                 "  It walks up from the bottom of the screen and stops",
+                 "  at the closing rule of the frame, then joins the",
+                 "  wrapped rows of the text into one line.",
+                 CODEX_RULE, "• `_tui_wrapped_glyph_composer` reads it.",
+                 "  Worked for 4s • 09:41"]
+        self.assertIsNone(HubSessionManager._tui_composer_span(lines, "codex"))
+        self.assertIsNone(HubSessionManager._tui_input_line("\n".join(lines), "codex"))
+
+    def test_an_unindented_row_inside_the_frame_is_not_a_draft(self):
+        # F1: a row closer to column 0 than the draft's text means this is no codex draft frame, so
+        # the frame never closes on it. Under an opening rule that row is the answer of a turn the
+        # rule framed, and at row 0 the layout is one this parser does not know: neither may fall back
+        # to the single prompt row, because _clear_tui_draft would take that submitted "› …" for a
+        # live draft and send it Ctrl+C. Only the legacy shapes keep their old single-row reading.
+        for rule_above in (True, False):
+            with self.subTest(rule_above=rule_above):
+                body = ["› Fix the reader today.", "a column zero row", CODEX_RULE, *CODEX_STATUS]
+                lines = ([*CODEX_ABOVE, CODEX_RULE] if rule_above else []) + body
+                self.assertIsNone(HubSessionManager._tui_composer_span(lines, "codex"))
+                self.assertIsNone(HubSessionManager._tui_input_line("\n".join(lines), "codex"))
+
+    def test_a_numbered_selector_rule_between_options_and_footer_is_not_a_composer(self):
+        # F1: codex draws a rule (and sometimes a blank row) between the selector's options and its
+        # footer, so the option block must be read through them ("› 1. Yes" is not a composer).
+        for tail in (["esc to cancel"],
+                     ["enter to submit | esc to cancel"],
+                     ["", CODEX_RULE, "esc to cancel"]):
+            with self.subTest(tail=tail):
+                screen = "\n".join([
+                    "Allow Codex to run this command?",
+                    CODEX_RULE,
+                    "› 1. Yes, proceed",
+                    "  2. No, and tell Codex what to do differently",
+                    CODEX_RULE,
+                    *tail,
+                ])
+                self.assertIsNone(HubSessionManager._tui_input_line(screen, "codex"))
+
+    def test_a_pasted_divider_inside_the_draft_does_not_close_the_frame(self):
+        # F2: "  ──────── divider label" is a divider the paste carried (indented, text after the
+        # glyphs). Only a column-0 row of nothing but rule glyphs is the frame's own border.
+        rows = ["› Check this before you answer.",
+                "  ──────── divider label",
+                "  next line"]
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows, CODEX_RULE, *CODEX_STATUS]
+        self.assertTrue(HubSessionManager._tui_codex_rule_row(CODEX_RULE))
+        self.assertFalse(HubSessionManager._tui_codex_rule_row("  " + CODEX_RULE))
+        self.assertFalse(HubSessionManager._tui_codex_rule_row(rows[1]))
+        self.assertEqual(HubSessionManager._tui_composer_span(lines, "codex"),
+                         ("Check this before you answer. ──────── divider label next line", 3, 5, 2))
+
+    def test_an_unclosed_overflow_keeps_both_paragraphs(self):
+        # F3: the closing rule scrolled below the last row and the paste carries a real paragraph
+        # break: its blank row is text, and the legacy "blank" terminator would cut the draft there.
+        rows = ["› Draft the reply in two paragraphs.",
+                "", "  First paragraph row, then its break.", "",
+                "  Second paragraph row down to the last line."]
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertEqual(span[0], "Draft the reply in two paragraphs. First paragraph row, then its "
+                                  "break. Second paragraph row down to the last line.")
+        self.assertEqual(span[1:], (3, 3 + len(rows) - 1, len(rows) - 1))
+
+    def test_an_unclosed_frame_never_absorbs_the_status_rows(self):
+        # F3: the closing rule never came and the rows under the draft are codex's own status rows.
+        # Reading them as typed text would submit the draft plus the status bar.
+        lines = [*CODEX_ABOVE, CODEX_RULE, "› Draft one line.",
+                 "  second paragraph row", "  third row of the draft",
+                 "  GPT-6.2-Sol high", "  ? for shortcuts"]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertEqual(span[0], "Draft one line.")
+        for chrome in ("GPT-", "for shortcuts"):
+            self.assertNotIn(chrome, span[0])
+        self.assertFalse(HubSessionManager._codex_composer_shows_whole(
+            span[0], "Draft one line. second paragraph row third row of the draft"))
+
+
+class CodexRuleFramedDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    """K8: a framed Codex composer settles and submits the whole draft, or never presses Enter."""
+
+    asyncTearDown = CodexDeliveryTests.asyncTearDown
+    append_user = CodexDeliveryTests.append_user
+    STEER = CodexRuleFramedComposerTests.STEER
+    TALL = CodexRuleFramedComposerTests.TALL
+    HIDDEN = ("Hidden opening behind the arrow: read the two paragraphs below as one message and "
+              "keep their break.\n\n")
+    SCROLLED = HIDDEN + (
+        "Visible paragraph one says the frame reader returns every row of the draft even though "
+        "the head of the paste scrolled out of the composer.\n\n"
+        "Visible paragraph two ends with the exact words the parser sees before it presses Enter.")
+
+    @staticmethod
+    def settle():
+        return patch.multiple("session_manager", TUI_TYPE_SETTLE_SEC=.02, TUI_TYPE_SETTLE_POLL_SEC=.01)
+
+    async def asyncSetUp(self):
+        await CodexDeliveryTests.asyncSetUp(self)
+
+    async def submit_with(self, screen, text, *, expect_ok=True):
+        def write(data):
+            self.pty_inputs.append(data)
+            if data == "\r":
+                if expect_ok:
+                    self.append_user(text)
+            else:
+                self.screen = screen
+            return True
+
+        with patch.object(self.sess, "write_input", write), self.settle():
+            return await self.hub._submit_codex_text(self.sess, text, "\r")
+
+    async def test_a_multi_line_framed_draft_settles_and_submits_once(self):
+        result = await self.submit_with(codex_framed(codex_draft(self.STEER)), self.STEER)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["reason"], "transcript_user_message")
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{self.STEER}\x1b[201~", "\r"])
+
+    async def test_a_tall_framed_draft_above_the_scan_window_settles(self):
+        # 80x24: rule row 8, prompt row 9, twelve wrapped rows, rule row 22, status row 23.
+        above = [f"  earlier answer row {n}" for n in range(8)]
+        screen = codex_framed(codex_draft(self.TALL), above=above)
+        self.assertEqual(len(screen.splitlines()), 24)
+        result = await self.submit_with(screen, self.TALL)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{self.TALL}\x1b[201~", "\r"])
+
+    @staticmethod
+    def scrolled_screen(text, hidden_len, clip=77):
+        """The framed screen of a scrolled paste: nothing before `hidden_len` ever reached the screen.
+
+        `clip` fills the prompt row (80 columns), so the arrow sits flush against its last character
+        as in the live capture live-codex-scrolled-paste.
+        """
+        first, second = text[hidden_len:].split("\n\n")
+        rows = ["› " + first[:clip] + "↑", "  " + first[clip:], "", "  " + second]
+        return "\n".join([*CODEX_ABOVE, CODEX_RULE, *rows, CODEX_RULE, *CODEX_STATUS])
+
+    async def test_a_scrolled_multi_paragraph_paste_settles_and_presses_enter(self):
+        # F5: a longer multi-paragraph message whose head is hidden above the arrow, with real "\n\n"
+        # breaks. Only the clipped suffix is on screen, so the exact echo never holds and Enter must
+        # come from _codex_composer_shows_whole's arrow path.
+        self.assertIn("\n\n", self.SCROLLED)
+        screen = self.scrolled_screen(self.SCROLLED, len(self.HIDDEN))
+        self.assertEqual(len(screen.splitlines()[3]), 80)
+        self.assertTrue(screen.splitlines()[3].endswith("↑"))
+        span = HubSessionManager._tui_composer_span(screen.splitlines(), "codex")
+        self.assertNotIn("Hidden opening", span[0])
+        self.assertNotEqual(span[0], self.SCROLLED)
+        self.assertFalse(HubSessionManager._codex_composer_shows_whole(span[0], self.HIDDEN))
+        self.assertTrue(HubSessionManager._codex_composer_shows_whole(span[0], self.SCROLLED))
+        result = await self.submit_with(screen, self.SCROLLED)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["reason"], "transcript_user_message")
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{self.SCROLLED}\x1b[201~", "\r"])
+
+    async def test_a_scrolled_draft_missing_its_suffix_never_gets_an_enter(self):
+        # F5 companion: the same scrolled shape, still growing -- its last words have not arrived, so
+        # the visible rows are not the text's end and no Enter may be pressed.
+        screen = self.scrolled_screen(self.SCROLLED, len(self.HIDDEN))
+        growing = screen.replace("before it presses Enter.", "before it presses")
+        self.assertNotEqual(growing, screen)
+        with patch("session_manager.TUI_TYPE_SETTLE_POLL_SEC", .005), \
+             patch("session_manager.TUI_TYPE_SETTLE_CAP_SEC", .05), \
+             patch("session_manager.TUI_TYPE_STALL_SEC", .1), \
+             patch("session_manager.TUI_TYPE_SETTLE_HARD_CAP_SEC", 5):
+            result = await self.submit_with(growing, self.SCROLLED, expect_ok=False)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "typed_text_not_settled")
+        self.assertEqual(result["attempts"], 0)
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{self.SCROLLED}\x1b[201~"])
+
+    async def test_a_draft_holding_a_pasted_divider_settles(self):
+        rows = ["› Check this before you answer.",
+                "  ──────── divider label",
+                "  next line"]
+        expected = "Check this before you answer. ──────── divider label next line"
+        result = await self.submit_with(codex_framed(rows), expected)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+
+    async def test_a_history_block_is_never_the_clear_target(self):
+        # F1: the "› …" row of a submitted turn is not a composer, so clear_input must refuse to send
+        # Ctrl+C into it instead of wiping a question the worker already answered.
+        lines = [*CODEX_ABOVE, CODEX_RULE, "› Where does the frame reader start?",
+                 "  It walks up from the bottom of the screen and stops",
+                 "  at the closing rule of the frame, then joins the",
+                 "  wrapped rows of the text into one line.",
+                 CODEX_RULE, "• `_tui_wrapped_glyph_composer` reads it.",
+                 "  Worked for 4s • 09:41"]
+        self.screen = "\n".join(lines)
+        with self.assertRaises(ValueError):
+            await self.hub._clear_tui_draft(self.sess)
+        self.assertEqual(self.pty_inputs, [])
+
+    async def test_a_scrolled_draft_beyond_the_bottom_rows_settles(self):
+        # F3: a 50-row terminal keeps the whole frame; the prompt row sits above the bottom ten rows.
+        screen, rows = codex_50_row_screen()
+        self.assertEqual(len(screen.splitlines()), 50)
+        expected = " ".join(row[2:] if row.startswith("› ") else row.strip() for row in rows)
+        result = await self.submit_with(screen, expected)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{expected}\x1b[201~", "\r"])
+
+    async def test_two_space_bullets_inside_the_frame_settle(self):
+        rows = ["› Fix the two findings below, in order.",
+                "  • first: the frame reader stops at a blank row",
+                "  • second: a two space bullet ends the scan",
+                "  Then report back in one line."]
+        expected = " ".join(row[2:] if row.startswith("› ") else row.strip() for row in rows)
+        result = await self.submit_with(codex_framed(rows), expected)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+
+    async def test_a_partial_framed_draft_never_gets_an_enter(self):
+        rows = codex_draft(self.STEER)
+        self.screen = "› \n\n  ? for shortcuts"
+        with patch("session_manager.TUI_TYPE_SETTLE_POLL_SEC", .005), \
+             patch("session_manager.TUI_TYPE_SETTLE_CAP_SEC", .05), \
+             patch("session_manager.TUI_TYPE_STALL_SEC", .1), \
+             patch("session_manager.TUI_TYPE_SETTLE_HARD_CAP_SEC", 5):
+            result = await self.submit_with(codex_framed([*rows[:-1], rows[-1][:-2]]), self.STEER,
+                                            expect_ok=False)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "typed_text_not_settled")
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{self.STEER}\x1b[201~"])
+
+    async def test_a_framed_draft_already_in_the_composer_requires_recovery(self):
+        self.screen = codex_framed(codex_draft(self.STEER))
+        result = await self.hub._submit_codex_text(self.sess, "another message", "\r")
+        self.assertEqual(result["reason"], "input_recovery_required")
+        self.assertEqual(self.pty_inputs, [])
+
+    async def test_a_missing_composer_keeps_the_screen_as_evidence(self):
+        self.screen = "plain output\nnothing else here"
+        result = await self.hub._submit_codex_text(self.sess, "hello", "\r")
+        self.assertEqual(result["reason"], "composer_unavailable")
+        self.assertTrue(Path(result["diagnostic_path"]).exists())
+        self.assertEqual(self.pty_inputs, [])
+        # A session object too bare to draw loses only the file, never the send.
+        self.assertIsNone(self.hub._capture_submit_diagnostic(
+            SimpleNamespace(session_id="bare-fake"), "composer_unavailable"))
+
+    async def test_a_failing_diagnostic_never_turns_into_a_submit_error(self):
+        # F4: the capture is best-effort. A core that already closed (read_raw_tail raising) may cost
+        # the evidence file, never the reason the caller already knows.
+        def tail(_chars):
+            raise RuntimeError("core is gone")
+        self.sess.read_raw_tail = tail
+        self.screen = "plain output\nnothing else here"
+        result = await self.hub._submit_codex_text(self.sess, "hello", "\r")
+        self.assertEqual(result["reason"], "composer_unavailable")
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["diagnostic_path"])
+        self.assertEqual(self.pty_inputs, [])
+
+    async def test_a_short_divider_below_the_selector_options_is_never_the_composer(self):
+        # F1 (R2): the divider between the numbered options and "esc to cancel" may be the short one
+        # ("────", four glyphs, under TUI_RULE_ROW_RE's eight). It must be read as part of the
+        # selector: otherwise the option block ends on it, no 1..N block is found and the selector's
+        # own "› 1. Yes" row becomes the composer that clear_input sends Ctrl+C to.
+        for tail in (["esc to cancel"],
+                     ["enter to submit | esc to cancel"],
+                     ["", "────", "", "esc to cancel"]):
+            with self.subTest(tail=tail):
+                self.screen = "\n".join([
+                    "Allow Codex to run this command?",
+                    "› 1. Yes, proceed",
+                    "  2. No, and tell Codex what to do differently",
+                    "────",
+                    *tail,
+                ])
+                self.assertIsNone(
+                    HubSessionManager._tui_composer_span(self.screen.splitlines(), "codex"))
+                self.assertIsNone(HubSessionManager._tui_input_line(self.screen, "codex"))
+                with self.assertRaises(ValueError):
+                    await self.hub._clear_tui_draft(self.sess)
+                self.assertEqual(self.pty_inputs, [])
+                self.assertNotIn("\x03", self.pty_inputs)
+
+    async def test_an_unindented_row_inside_a_frame_is_never_the_clear_target(self):
+        # F1 (R2): the frame scan stops at a column-0 row that is neither a border nor indented like
+        # the draft. When that failed the frame, execution fell through to the single-row fallback and
+        # returned the prompt row as a live composer -- under an opening rule, and at viewport row 0
+        # (no rule above, no blank terminator below).
+        for rule_above in (True, False):
+            with self.subTest(rule_above=rule_above):
+                body = ["› Fix the reader today.", "a column zero row", CODEX_RULE, *CODEX_STATUS]
+                lines = ([*CODEX_ABOVE, CODEX_RULE] if rule_above else []) + body
+                self.screen = "\n".join(lines)
+                self.assertIsNone(HubSessionManager._tui_composer_span(lines, "codex"))
+                with self.assertRaises(ValueError):
+                    await self.hub._clear_tui_draft(self.sess)
+                self.assertEqual(self.pty_inputs, [])
+                self.assertNotIn("\x03", self.pty_inputs)
+
+    async def test_a_draft_line_naming_a_product_is_not_status_chrome(self):
+        # F3 (R2): "  Codex should explain this…" is ordinary draft prose. Reading it as codex's model
+        # status row rejected the whole unclosed overflow draft, dropping every continuation row.
+        rows = ["› Draft the reply in three paragraphs.",
+                "  Codex should explain this before it answers.",
+                "  Then keep every continuation row of the paste.",
+                "  And end with the exact words of this line."]
+        expected = " ".join(row[2:] if row.startswith("› ") else row.strip() for row in rows)
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertEqual(span[0], expected)
+        self.assertEqual(span[1:], (3, 3 + len(rows) - 1, len(rows) - 1))
+        result = await self.submit_with("\n".join(lines), expected)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{expected}\x1b[201~", "\r"])
+
+    async def test_a_flush_arrow_on_the_prompt_row_still_proves_the_overflow(self):
+        # F3 (R2): codex marks the scrolled-away head with "↑" on its top visible row, which is the
+        # prompt row itself, and the mark sits flush when that row is full. The overflow test read
+        # only the rows below the prompt row and only took a mark followed by whitespace, so a draft
+        # padded with trailing blank rows was rejected and never settled.
+        hidden = "Hidden opening behind the arrow, scrolled above the composer.\n\n"
+        visible = ("Visible paragraph one says the frame reader keeps every row of the draft even "
+                   "though the head of the paste scrolled out of the composer.\n\n"
+                   "Visible paragraph two ends with the exact words the parser sees before Enter.")
+        first, second = visible.split("\n\n")
+        prompt = "› " + first[:77] + "↑"          # 80 columns: the arrow sits flush on the prompt row
+        rows = [prompt, "  " + first[77:], "", "  " + second]
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows, ""]
+        self.assertEqual(len(prompt), 80)
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertNotIn("Hidden opening", span[0])
+        self.assertEqual(span[1:], (3, 3 + len(rows) - 1, len(rows) - 1))
+        self.assertTrue(HubSessionManager._codex_composer_shows_whole(span[0], hidden + visible))
+        result = await self.submit_with("\n".join(lines), hidden + visible)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{hidden + visible}\x1b[201~", "\r"])
+
+    async def test_a_gpt_prose_row_is_not_status_chrome(self):
+        # F3 (R3): "  GPT-6.2 should explain why the error rate is high" opens with a model name but is
+        # prose, not codex's model line: reading it as chrome dropped the whole unclosed overflow.
+        rows = ["› Draft the reply in three paragraphs.",
+                "  GPT-6.2 should explain why the error rate is high",
+                "  Then keep every continuation row of the paste.",
+                "  And end with the exact words of this line."]
+        expected = " ".join(row[2:] if row.startswith("› ") else row.strip() for row in rows)
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows]
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertEqual(span[0], expected)
+        self.assertEqual(span[1:], (3, 3 + len(rows) - 1, len(rows) - 1))
+        result = await self.submit_with("\n".join(lines), expected)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(self.pty_inputs, [f"\x1b[200~{expected}\x1b[201~", "\r"])
+
+    async def test_a_flush_arrow_with_two_continuation_rows_still_proves_the_overflow(self):
+        # F3 (R3): the arrow already says the head scrolled away, so one or two continuation rows are
+        # a real overflow; the blank rows below them are padding, not text.
+        hidden = "Hidden opening behind the arrow, scrolled above the composer.\n\n"
+        first = ("Visible paragraph one keeps every row of the draft even though the head of the "
+                 "paste scrolled out of the composer.")
+        second = "Visible paragraph two ends with the exact words before Enter."
+        prompt = "› " + first[:77] + "↑"          # 80 columns: the arrow sits flush on the prompt row
+        rows = [prompt, "  " + first[77:], "  " + second]
+        lines = [*CODEX_ABOVE, CODEX_RULE, *rows, "", ""]
+        self.assertEqual(len(prompt), 80)
+        span = HubSessionManager._tui_composer_span(lines, "codex")
+        self.assertIsNotNone(span)
+        self.assertNotIn("Hidden opening", span[0])
+        self.assertEqual(span[1:], (3, 3 + len(rows) - 1, len(rows) - 1))
+        self.assertTrue(HubSessionManager._codex_composer_shows_whole(span[0], hidden + first + second))
+        result = await self.submit_with("\n".join(lines), hidden + first + " " + second)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["echo_settled"])
+        self.assertEqual(self.pty_inputs,
+                         [f"\x1b[200~{hidden + first + ' ' + second}\x1b[201~", "\r"])
 
 
 class AgyDeliveryTests(unittest.IsolatedAsyncioTestCase):
