@@ -11770,7 +11770,7 @@ class HubSessionManager:
             summary.update(turn_id=rec.get("turn_id") or None,
                            files_changed=normalized_changed_paths(rec.get("files_changed")),
                            spawned_by=console_spawned_by(caller),
-                           **{key: rec[key] for key in ("git_root", "worktree_name", "git_repo_label")
+                           **{key: rec[key] for key in ("git_root", "worktree_name", "git_repo_label", "git_project_root")
                               if rec.get(key)})
         return summary
 

@@ -2472,8 +2472,15 @@ async def api_toggle_engine(engine: str, req: Request):
 
 
 def _with_git_identity(view: Dict[str, Any]) -> Dict[str, Any]:
-    root, worktree, label = git_identity_cache.lookup(view.get("cwd"))
-    for key, value in zip(("git_root", "worktree_name", "git_repo_label"), (root, worktree, label)):
+    identity = git_identity_cache.lookup(view.get("cwd"))
+    root, worktree, label = identity
+    project_root = getattr(identity, "project_root", None)
+    if project_root is None and root and not worktree:
+        project_root = root
+    for key, value in zip(
+        ("git_root", "worktree_name", "git_repo_label", "git_project_root"),
+        (root, worktree, label, project_root),
+    ):
         view.setdefault(key, value)
     return view
 

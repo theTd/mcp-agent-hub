@@ -399,18 +399,32 @@ function spawnedByLabel(session: HubSession): string {
   return '';
 }
 
-/** The project group's key and label; the worktree suffix only appears for a linked worktree. */
-function projectGroup(session: HubSession): { key: string; label: string } {
-  const root = text(session.git_root) || text(session.cwd);
+type GroupIdentity = { key: string; label: string; disambiguator?: string };
+
+function normalizePathKey(path: string): string {
+  const value = path.trim().replace(/\\/g, '/').toLowerCase();
+  const base = value.replace(/\/+$/, '');
+  if (!base) return '/';
+  return /^[a-z]:$/.test(base) && value.endsWith('/') ? base + '/' : base;
+}
+
+function parentFolderBase(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 2] ?? '';
+}
+
+function projectGroup(session: HubSession): GroupIdentity {
+  const project = text(session.git_project_root);
   const repo = text(session.git_repo_label);
-  const worktree = text(session.worktree_name);
-  let label = '';
-  if (repo) {
-    label = worktree && worktree !== repo ? `${repo} (${worktree})` : repo;
-  } else if (root) {
-    label = folderBase(root);
-  }
-  return { key: root || '__other__', label: label || '未分组' };
+  // Older hubs only share a repository label across linked checkouts.
+  if (!project && repo) return { key: 'repo:' + repo.toLowerCase(), label: repo };
+  const root = project || text(session.git_root) || text(session.cwd);
+  if (!root) return { key: '__other__', label: '未分组' };
+  return {
+    key: (project ? 'git:' : 'path:') + normalizePathKey(root),
+    label: repo || folderBase(root) || '未分组',
+    disambiguator: parentFolderBase(root),
+  };
 }
 
 function parentGroup(session: HubSession): { key: string; label: string } {
@@ -449,7 +463,7 @@ const STATUS_BUCKET_RANK: Readonly<Record<string, number>> = {
   启动中: 2,
 };
 
-function groupOf(session: HubSession, groupBy: GroupByMode): { key: string; label: string } {
+function groupOf(session: HubSession, groupBy: GroupByMode): GroupIdentity {
   if (groupBy === 'none') return { key: '__all__', label: '全部会话' };
   if (groupBy === 'parent') return parentGroup(session);
   if (groupBy === 'engine') {
@@ -492,6 +506,7 @@ function matchesQuery(session: HubSession, needle: string): boolean {
     session.effective_model,
     session.effective_thinking_level,
     session.cwd,
+    session.git_project_root,
     session.git_repo_label,
     session.worktree_name,
     session.status,
@@ -523,18 +538,28 @@ function groupActive(
   sessions: readonly HubSession[],
   groupBy: GroupByMode,
 ): FleetGroup[] {
-  const buckets = new Map<string, FleetGroup>();
+  const buckets = new Map<string, FleetGroup & GroupIdentity>();
   for (const session of sessions) {
-    const { key, label } = groupOf(session, groupBy);
+    const identity = groupOf(session, groupBy);
+    const { key } = identity;
     let group = buckets.get(key);
     if (!group) {
-      group = { key, label, sessions: [], count: 0, defaultCollapsed: false };
+      group = { ...identity, sessions: [], count: 0, defaultCollapsed: false };
       buckets.set(key, group);
     }
     group.sessions.push(session);
     group.count += 1;
   }
   const groups = [...buckets.values()];
+  if (groupBy === 'project') {
+    const counts = new Map<string, number>();
+    for (const { label } of groups) counts.set(label, (counts.get(label) ?? 0) + 1);
+    for (const group of groups) {
+      if (group.disambiguator && (counts.get(group.label) ?? 0) > 1) {
+        group.label += ` (${group.disambiguator})`;
+      }
+    }
+  }
   for (const group of groups) group.sessions.sort(compareRecent);
   groups.sort((left, right) => {
     const leftRank = groupBy === 'status' ? (STATUS_BUCKET_RANK[left.label] ?? 9) : 0;

@@ -192,6 +192,12 @@ function rowFor(sessionId: string): HTMLElement | null {
   return host.querySelector<HTMLElement>(`.fl-list .fl-row[data-id="${sessionId}"]`);
 }
 
+it('keeps worktree details in the row tooltip', async () => {
+  await mount({ sessions: [row({ session_id: 'wt', git_repo_label: 'repo', worktree_name: 'feat-a' })] });
+  expect(rowFor('wt')?.title).toContain(' · feat-a');
+  expect(rowFor('wt')?.textContent).not.toContain('feat-a');
+});
+
 describe('FleetRail pinned zone', () => {
   const pins: HubSession[] = [
     row({
@@ -350,10 +356,10 @@ describe('FleetRail list', () => {
     expect(head?.querySelector('.fl-group-toggle')?.getAttribute('aria-expanded')).toBe('true');
 
     click(head?.querySelector('.fl-group-toggle'));
-    expect(actions.toggleGroupCollapsed).toHaveBeenCalledWith('E:\\a');
+    expect(actions.toggleGroupCollapsed).toHaveBeenCalledWith('path:e:/a');
 
     render(null, host);
-    await mount({ sessions: repoRows, collapsedGroups: { 'E:\\a': true } });
+    await mount({ sessions: repoRows, collapsedGroups: { 'path:e:/a': true } });
     expect(host.querySelector('.fl-group-head .fl-caret')?.textContent).toBe('▶');
     expect(host.querySelectorAll('.fl-row')).toHaveLength(0);
   });

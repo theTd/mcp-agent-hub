@@ -333,6 +333,7 @@ export function FleetRail({
   const renderRow = (session: HubSession): JSX.Element => {
     const sessionId = session.session_id;
     const label = sessionLabel(session);
+    const worktree = session.worktree_name !== session.git_repo_label ? session.worktree_name : null;
     const attention = attentionBySession.get(sessionId);
     const glyph = glyphFor(session, attention);
     const tone = rowTone(session);
@@ -354,7 +355,7 @@ export function FleetRail({
         data-failed={failure ? 'true' : undefined}
         aria-selected={selected.has(sessionId)}
         tabIndex={effectiveFocus === sessionId ? 0 : -1}
-        title={`${label} · ${statusLabel(session.status)}${failure ? ` · ${failure.message}` : ''}`}
+        title={`${label} · ${statusLabel(session.status)}${failure ? ` · ${failure.message}` : ''}${worktree ? ` · ${worktree}` : ''}`}
         onClick={(event) => {
           if (event.shiftKey) {
             actions.toggleSelection(sessionId, { range: true });

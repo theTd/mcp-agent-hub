@@ -58,6 +58,8 @@ class GitIdentityTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             primary, linked = root / "primary", root / "feature-checkout"
+            nested = primary / ".worktrees" / "feat-a"
+            bare_checkout = root / "bare-checkout"
             external, external_git = root / "external-checkout", root / "external-name.git"
             bare = root / "bare.git"
 
@@ -69,17 +71,24 @@ class GitIdentityTests(unittest.IsolatedAsyncioTestCase):
                 "commit", "--allow-empty", "--no-gpg-sign", "-m", "Initial")
             git("-C", primary, "worktree", "add", "--detach", linked)
             git("init", "--separate-git-dir", external_git, external)
-            git("init", "--bare", bare)
+            git("-C", primary, "worktree", "add", "--detach", nested)
+            git("clone", "--bare", primary, bare)
+            git("-C", bare, "worktree", "add", "--detach", bare_checkout)
             subdir = primary / "nested"
             subdir.mkdir()
             with patch.dict(os.environ, {key: str(bare) for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}):
-                for cwd, checkout, worktree, label in (
-                    (subdir, primary, None, "primary"),
-                    (linked, linked, "feature-checkout", "primary"),
-                    (external, external, None, "external-name"),
+                for cwd, checkout, worktree, label, project in (
+                    (subdir, primary, None, "primary", primary),
+                    (nested, nested, "feat-a", "primary", primary),
+                    (linked, linked, "feature-checkout", "primary", primary),
+                    (bare_checkout, bare_checkout, "bare-checkout", "bare", bare),
+                    (external, external, None, "external-name", external_git),
                 ):
                     with self.subTest(cwd=cwd):
-                        git_root, name, repo = await cwd_git_status._git_identity(str(cwd))
+                        identity = await cwd_git_status._git_identity(str(cwd))
+                        git_root, name, repo = identity
+                        self.assertEqual(identity, (git_root, worktree, label))
+                        self.assertEqual(identity.project_root, str(project))
                         self.assertEqual(Path(git_root), checkout)
                         self.assertEqual((name, repo), (worktree, label))
                 for cwd in (root, bare, root / "missing"):

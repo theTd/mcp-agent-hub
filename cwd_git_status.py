@@ -67,10 +67,23 @@ async def _run_git(path: str, *args: str, timeout: float = 10, identity: bool = 
 
 
 GitIdentity = Tuple[str | None, str | None, str | None]
-NO_GIT_IDENTITY: GitIdentity = (None, None, None)
 
 
-async def _git_identity(cwd: str) -> GitIdentity:
+class GitIdentityRecord(tuple):
+    """Keep the three checkout fields positional for existing consumers."""
+
+    project_root: str | None
+
+    def __new__(cls, root: str | None, worktree: str | None, label: str | None, project_root: str | None):
+        record = super().__new__(cls, (root, worktree, label))
+        record.project_root = project_root
+        return record
+
+
+NO_GIT_IDENTITY = GitIdentityRecord(None, None, None, None)
+
+
+async def _git_identity(cwd: str) -> GitIdentityRecord:
     try:
         code, output = await _run_git(
             cwd, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir",
@@ -87,13 +100,15 @@ async def _git_identity(cwd: str) -> GitIdentity:
     checkout_name = os.path.basename(root) or None
     linked = os.path.normcase(git_dir) != os.path.normcase(common_dir)
     common_name = os.path.basename(common_dir)
+    project_root = common_dir
     if os.path.normcase(common_name) == ".git":
-        label = os.path.basename(os.path.dirname(common_dir))
+        project_root = os.path.dirname(common_dir)
+        label = os.path.basename(project_root)
     elif os.path.normcase(common_name).endswith(".git"):
         label = common_name[:-4]
     else:
         label = checkout_name
-    return root, checkout_name if linked else None, label or checkout_name
+    return GitIdentityRecord(root, checkout_name if linked else None, label or checkout_name, project_root)
 
 
 class GitIdentityCache:

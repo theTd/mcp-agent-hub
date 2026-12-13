@@ -209,6 +209,7 @@ export interface HubSession {
   spawned_by?: SpawnedBy;
   git_root?: string | null;
   worktree_name?: string | null;
+  git_project_root?: string | null;
   git_repo_label?: string | null;
   undelivered_count?: number;
   undelivered_since?: number | null;
@@ -826,6 +827,7 @@ export function normalizeSession(raw: unknown): HubSession | null {
     spawned_by: normalizeSpawnedBy(row.spawned_by ?? row.spawned_by_caller),
     git_root: str(row.git_root),
     worktree_name: str(row.worktree_name),
+    git_project_root: str(row.git_project_root),
     git_repo_label: str(row.git_repo_label),
     undelivered_count: count(row.undelivered_count),
     undelivered_since: num(row.undelivered_since),

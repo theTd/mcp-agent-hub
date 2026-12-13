@@ -485,10 +485,38 @@ describe('deriveFleetSections grouping', () => {
     worktree_name: 'feat-uiux-wave1',
   };
 
-  it('labels a linked worktree as "repo (worktree)"', () => {
-    const sections = deriveFleetSections([session({ ...repo })]);
-    expect(sections.activeGroups[0]?.label).toBe('mcp-agent-hub (feat-uiux-wave1)');
-    expect(sections.activeGroups[0]?.key).toBe('E:\\misc\\mcp-agent-hub');
+  it('merges nested and sibling worktrees with the main checkout', () => {
+    const main = { git_repo_label: 'repo', git_project_root: 'E:\\repo' };
+    const { activeGroups } = deriveFleetSections([
+      session({ ...main, session_id: 'main', git_root: 'E:\\repo' }),
+      session({ ...main, session_id: 'a', git_root: 'E:/repo/.worktrees/feat-a', worktree_name: 'feat-a' }),
+      session({ ...main, session_id: 'b', git_project_root: ' e:/repo/', git_root: 'E:/_repo-wt-b', worktree_name: '_repo-wt-b' }),
+    ]);
+    expect(activeGroups).toMatchObject([{ key: 'git:e:/repo', label: 'repo', count: 3 }]);
+  });
+
+  it('adds parent names only to distinct projects sharing a label', () => {
+    const { activeGroups } = deriveFleetSections([
+      session({ session_id: 'a', git_project_root: 'E:\\work\\app', git_repo_label: 'app' }),
+      session({ session_id: 'b', git_project_root: 'D:/personal/app/', git_repo_label: 'app' }),
+      session({ session_id: 'c', git_project_root: 'D:/personal/trek' }),
+    ]);
+    expect(activeGroups.map(group => group.label).sort()).toEqual(['app (personal)', 'app (work)', 'trek']);
+  });
+
+  it('uses the shared repo label on older hubs', () => {
+    const { activeGroups } = deriveFleetSections([
+      session({ ...repo, session_id: 'main', worktree_name: null }),
+      session({ ...repo, session_id: 'linked', git_root: 'E:/other' }),
+    ]);
+    expect(activeGroups).toMatchObject([{ key: 'repo:mcp-agent-hub', label: 'mcp-agent-hub', count: 2 }]);
+  });
+
+  it('normalizes non-git folders and preserves filesystem roots', () => {
+    const { activeGroups } = deriveFleetSections(['E:\\Work\\App', 'e:/work/app/', 'C:/', '/'].map(
+      (cwd, i) => session({ session_id: String(i), cwd }),
+    ));
+    expect(activeGroups.map(group => group.key).sort()).toEqual(['path:/', 'path:c:/', 'path:e:/work/app']);
   });
 
   it('falls back to the folder name, then to 未分组', () => {
@@ -575,6 +603,7 @@ describe('deriveFleetSections search and buckets', () => {
         engine: 'codex',
         cwd: 'E:\\three',
         git_repo_label: 'mcp-agent-hub',
+        git_project_root: 'E:/canonical/project',
         worktree_name: 'feat-uiux-wave1',
         spawned_by: { process: 'node', pid: 7 },
       }),
@@ -585,6 +614,7 @@ describe('deriveFleetSections search and buckets', () => {
     expect(deriveFleetSections(rows, { query: 's-gamma' }).filteredCount).toBe(1);
     expect(deriveFleetSections(rows, { query: 'claude' }).filteredCount).toBe(1);
     expect(deriveFleetSections(rows, { query: 'E:\\three' }).filteredCount).toBe(1);
+    expect(deriveFleetSections(rows, { query: 'canonical' }).filteredCount).toBe(1);
     expect(deriveFleetSections(rows, { query: 'feat-uiux-wave1' }).filteredCount).toBe(1);
     expect(deriveFleetSections(rows, { query: 'node (7)' }).filteredCount).toBe(1);
     expect(deriveFleetSections(rows, { query: 'nothing here' }).filteredCount).toBe(0);

@@ -331,6 +331,17 @@ class SessionSurfacesTests(_ApiCase):
         self.assertIsNone(detail["queue"])
         self.assertFalse(detail["launch_pending"])
 
+    def test_project_root_for_current_and_legacy_git_identities(self):
+        from cwd_git_status import GitIdentityRecord
+
+        for identity, expected in (
+            (GitIdentityRecord("checkout", "feature", "repo", "main"), "main"),
+            (("main", None, "repo"), "main"),
+            (("checkout", "feature", "repo"), None),
+        ):
+            with patch.object(self.server.git_identity_cache, "lookup", return_value=identity):
+                self.assertEqual(self.server._with_git_identity({})["git_project_root"], expected)
+
     async def test_create_message_and_resume_return_the_console_session_view(self):
         identity = (str(self.root), "checkout", "repository")
         with patch.object(self.server.git_identity_cache, "lookup", return_value=identity):
