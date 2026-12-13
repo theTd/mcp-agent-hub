@@ -59,6 +59,76 @@ ARCHIVE_COLUMNS = (
 )
 
 
+_ROUTING_REVIEWS_DDL = """
+CREATE TABLE IF NOT EXISTS {table} (
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    agent_type TEXT NOT NULL,
+
+    engine TEXT NOT NULL,
+    effective_model TEXT NOT NULL,
+    effective_thinking_level TEXT NOT NULL,
+
+    critic_model TEXT NOT NULL,
+    routing_context_digest TEXT,
+    prompt_version TEXT NOT NULL,
+    directive_source TEXT,
+
+    status TEXT NOT NULL,
+    verdict TEXT,
+    reason_code TEXT,
+    reason TEXT,
+    recommendation TEXT,
+    basis TEXT,
+    truncated_fields_json TEXT NOT NULL DEFAULT '[]',
+
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    updated_at REAL NOT NULL,
+
+    disposition TEXT,
+    disposition_reason TEXT,
+    disposition_at REAL,
+
+    PRIMARY KEY (session_id, turn_id),
+
+    CHECK (length(session_id) > 0),
+    CHECK (length(turn_id) > 0),
+    CHECK (status IN ('pending', 'complete', 'unreviewed')),
+    CHECK (verdict IS NULL OR verdict IN ('MATCH', 'OVERRIDE', 'UNCERTAIN', 'WARNING', 'HIGH_RISK')),
+    CHECK (directive_source IS NULL OR directive_source = 'parent_relayed'),
+    CHECK (basis IS NULL OR basis IN ('parent_relayed', 'reasonable_exception')),
+    CHECK (
+        (status = 'pending' AND verdict IS NULL AND reason_code IS NULL AND finished_at IS NULL)
+        OR (status = 'complete' AND verdict IS NOT NULL AND reason_code IS NULL AND finished_at IS NOT NULL)
+        OR (status = 'unreviewed' AND verdict IS NULL AND reason_code IS NOT NULL AND finished_at IS NOT NULL)
+    ),
+    CHECK (disposition IS NULL OR disposition IN ('adopted', 'kept_with_reason', 'extra_verification')),
+    CHECK (
+        (disposition IS NULL AND disposition_at IS NULL AND disposition_reason IS NULL)
+        OR (disposition IS NOT NULL AND status = 'complete' AND verdict = 'HIGH_RISK' AND disposition_at IS NOT NULL)
+    ),
+    CHECK (
+        disposition IS NULL
+        OR disposition <> 'kept_with_reason'
+        OR length(trim(coalesce(disposition_reason, ''))) > 0
+    ),
+    CHECK (reason IS NULL OR length(reason) <= 480),
+    CHECK (recommendation IS NULL OR length(recommendation) <= 360),
+    CHECK (disposition_reason IS NULL OR length(disposition_reason) <= 300)
+);
+"""
+
+_ROUTING_REVIEW_COLUMNS = """
+    session_id, turn_id, agent_type, engine, effective_model,
+    effective_thinking_level, critic_model, routing_context_digest, prompt_version, directive_source,
+    status, verdict, reason_code, reason, recommendation,
+    basis, truncated_fields_json, created_at, started_at, finished_at,
+    updated_at, disposition, disposition_reason, disposition_at
+"""
+
+
 class HubDatabase:
     """SQLite persistence layer ensuring Sub-Agent trace, intermediate messages, and final_response survive process exit & hub restarts."""
 
@@ -190,72 +260,6 @@ class HubDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_msgs_session ON intermediate_messages(session_id, id);
 
-                CREATE TABLE IF NOT EXISTS routing_reviews (
-                    session_id TEXT NOT NULL,
-                    turn_id TEXT NOT NULL,
-                    agent_type TEXT NOT NULL,
-
-                    engine TEXT NOT NULL,
-                    effective_model TEXT NOT NULL,
-                    effective_thinking_level TEXT NOT NULL,
-
-                    critic_model TEXT NOT NULL,
-                    routing_context_digest TEXT,
-                    prompt_version TEXT NOT NULL,
-                    directive_source TEXT,
-
-                    status TEXT NOT NULL,
-                    verdict TEXT,
-                    reason_code TEXT,
-                    reason TEXT,
-                    recommendation TEXT,
-                    basis TEXT,
-                    truncated_fields_json TEXT NOT NULL DEFAULT '[]',
-
-                    created_at REAL NOT NULL,
-                    started_at REAL,
-                    finished_at REAL,
-                    updated_at REAL NOT NULL,
-
-                    disposition TEXT,
-                    disposition_reason TEXT,
-                    disposition_at REAL,
-
-                    PRIMARY KEY (session_id, turn_id),
-
-                    CHECK (length(session_id) > 0),
-                    CHECK (length(turn_id) > 0),
-                    CHECK (status IN ('pending', 'complete', 'unreviewed')),
-                    CHECK (verdict IS NULL OR verdict IN ('MATCH', 'OVERRIDE', 'UNCERTAIN', 'WARNING', 'HIGH_RISK')),
-                    CHECK (directive_source IS NULL OR directive_source = 'parent_relayed'),
-                    CHECK (basis IS NULL OR basis IN ('parent_relayed', 'reasonable_exception')),
-                    CHECK (
-                        (status = 'pending' AND verdict IS NULL AND reason_code IS NULL AND finished_at IS NULL)
-                        OR (status = 'complete' AND verdict IS NOT NULL AND reason_code IS NULL AND finished_at IS NOT NULL)
-                        OR (status = 'unreviewed' AND verdict IS NULL AND reason_code IS NOT NULL AND finished_at IS NOT NULL)
-                    ),
-                    CHECK (disposition IS NULL OR disposition IN ('adopted', 'kept_with_reason', 'extra_verification')),
-                    CHECK (
-                        (disposition IS NULL AND disposition_at IS NULL AND disposition_reason IS NULL)
-                        OR (disposition IS NOT NULL AND status = 'complete' AND verdict = 'HIGH_RISK' AND disposition_at IS NOT NULL)
-                    ),
-                    CHECK (
-                        disposition IS NULL
-                        OR disposition <> 'kept_with_reason'
-                        OR length(trim(coalesce(disposition_reason, ''))) > 0
-                    ),
-                    CHECK (reason IS NULL OR length(reason) <= 240),
-                    CHECK (recommendation IS NULL OR length(recommendation) <= 200),
-                    CHECK (disposition_reason IS NULL OR length(disposition_reason) <= 300)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_routing_reviews_session_created
-                    ON routing_reviews(session_id, created_at DESC, turn_id DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_routing_reviews_pending
-                    ON routing_reviews(updated_at)
-                    WHERE status = 'pending';
-
                 CREATE TABLE IF NOT EXISTS approval_reviews (
                     review_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
@@ -330,6 +334,28 @@ class HubDatabase:
                 );
                 """
             )
+            # Serialize the schema check and keep the rebuild and indexes atomic.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(_ROUTING_REVIEWS_DDL.format(table="routing_reviews"))
+                schema = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='routing_reviews'"
+                ).fetchone()[0]
+                if "length(reason) <= 240" in schema or "length(recommendation) <= 200" in schema:
+                    conn.execute("DROP TABLE IF EXISTS routing_reviews_new")
+                    conn.execute(_ROUTING_REVIEWS_DDL.format(table="routing_reviews_new"))
+                    columns = _ROUTING_REVIEW_COLUMNS
+                    conn.execute(f"INSERT INTO routing_reviews_new ({columns}) SELECT {columns} FROM routing_reviews")
+                    conn.execute("DROP TABLE routing_reviews")
+                    conn.execute("ALTER TABLE routing_reviews_new RENAME TO routing_reviews")
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_routing_reviews_session_created
+                    ON routing_reviews(session_id, created_at DESC, turn_id DESC)
+                """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_routing_reviews_pending
+                    ON routing_reviews(updated_at) WHERE status = 'pending'
+                """)
             # B9: persisted history must say which engine/model really ran, and which process status ended.
             # Archive spec §3: an ended session keeps everything needed to view and revive it. Old rows
             # get NULLs; every ALTER that already ran fails harmlessly, so a second start is a no-op.

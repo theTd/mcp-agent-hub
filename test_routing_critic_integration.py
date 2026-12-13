@@ -20,6 +20,7 @@ import httpx
 import approval_reviewer_config
 import mcp_session_pool
 from fake_terminal_core import FakeTerminal
+from hub_database import HubDatabase
 from routing_critic_backend import MAX_RESPONSE_BYTES
 from session_manager import HubSessionManager
 from test_engine_concurrency import DISCOVERY, PROFILES, _test_schedule
@@ -74,6 +75,46 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(reply.data)
         except OSError:
             pass  # client timed out or cancelled
+
+
+class RoutingMigration(unittest.TestCase):
+    def test_legacy_review_limits(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db = HubDatabase(root / "legacy.db")
+        with db._conn() as conn:
+            schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='routing_reviews'").fetchone()[0]
+            legacy = schema.replace("length(reason) <= 480", "length(reason) <= 240").replace(
+                "length(recommendation) <= 360", "length(recommendation) <= 200")
+            self.assertIn("length(reason) <= 240", legacy)
+            self.assertIn("length(recommendation) <= 200", legacy)
+            conn.execute("DROP TABLE routing_reviews")
+            conn.execute(legacy)
+            conn.execute("""
+                INSERT INTO routing_reviews (
+                    session_id, turn_id, agent_type, engine, effective_model, effective_thinking_level,
+                    critic_model, prompt_version, status, verdict, reason, recommendation,
+                    created_at, finished_at, updated_at, disposition, disposition_at
+                ) VALUES ('s','t','agent','engine','model','high','critic','v1','complete','HIGH_RISK',
+                          'reason','advice',1,2,3,'adopted',3)
+            """)
+            original = tuple(conn.execute("SELECT * FROM routing_reviews").fetchone())
+
+        db._init_db()
+        with db._conn() as conn:
+            self.assertEqual([tuple(row) for row in conn.execute("SELECT * FROM routing_reviews")], [original])
+            indexes = {row["name"] for row in conn.execute("PRAGMA index_list(routing_reviews)")}
+            self.assertTrue({"idx_routing_reviews_session_created", "idx_routing_reviews_pending"} <= indexes)
+            values = ("r" * 300, "a" * 250)
+            conn.execute("UPDATE routing_reviews SET reason=?, recommendation=?", values)
+            for field, size in (("reason", 481), ("recommendation", 361)):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
+                    conn.execute(f"UPDATE routing_reviews SET {field}=?", ("x" * size,))
+            version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        db._init_db()
+        with db._conn() as conn:
+            self.assertEqual(conn.execute("PRAGMA schema_version").fetchone()[0], version)
+            row = conn.execute("SELECT reason, recommendation FROM routing_reviews").fetchone()
+            self.assertEqual(tuple(row), values)
 
 
 class RoutingIntegration(unittest.IsolatedAsyncioTestCase):
@@ -367,6 +408,23 @@ class RoutingIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIs(context, self.hub._routing_critic_context())
         self.limit()
         self.assertIsNot(context, self.hub._routing_critic_context())
+
+    async def test_long_high_risk_disposition(self):
+        self.enable()
+        decision = dict(MATCH, verdict="HIGH_RISK", reason="r" * 300, recommendation="a" * 250)
+        self.reply(raw=json.dumps({"choices": [{"message": {"content": json.dumps(decision)}}]}).encode())
+        spawn = await self.spawn()
+        sid, turn = spawn["session_id"], spawn["turn_id"]
+        self.assertEqual((await self.terminal(spawn))["verdict"], "HIGH_RISK")
+        await self.hub.db.flush()
+        review = await self.hub.db.get_routing_review(sid, turn)
+        for field in ("verdict", "reason", "recommendation"):
+            self.assertEqual(review[field], decision[field])
+        response = await self.client.post(f"/api/sessions/{sid}/routing-review/disposition",
+                                          json={"turn_id": turn, "disposition": "adopted"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((await self.hub.db.get_routing_review(sid, turn))["disposition"], "adopted")
+        await self.finish(spawn)
 
     async def test_verdicts_and_dispositions(self):
         self.enable()
