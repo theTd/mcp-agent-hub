@@ -11,6 +11,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Iterable, Tuple
 
+from routing_critic_env import scrub_env
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,7 +45,7 @@ async def _run_git(path: str, *args: str, timeout: float = 10, identity: bool = 
         "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", path, *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL if identity else asyncio.subprocess.STDOUT,
-        env=env, creationflags=_creationflags(),
+        env=scrub_env(env), creationflags=_creationflags(),
     ))
     # Keep ownership of the child if shutdown arrives while its pipes are being set up.
     communication = None

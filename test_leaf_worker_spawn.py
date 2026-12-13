@@ -76,7 +76,8 @@ class LeafWorkerSpawnTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_schema_requires_leaf_worker(self):
         async with Client(self.server.mcp) as client:
-            schema = next(t for t in await client.list_tools() if t.name == "spawn_subagent").inputSchema
+            tool = next(t for t in await client.list_tools() if t.name == "spawn_subagent")
+            schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
         self.assertIn("leaf_worker", schema["required"])
         self.assertEqual(schema["properties"]["leaf_worker"]["type"], "boolean")
         self.assertIn("leaf_worker", SERVER_INSTRUCTIONS)

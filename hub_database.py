@@ -1,5 +1,6 @@
 """SQLite storage and transactions. Called only off the asyncio event loop."""
 import json
+import logging
 import os
 import pickle
 import sqlite3
@@ -102,13 +103,24 @@ class HubDatabase:
     def apply_batch(self, units):
         """One transaction; rollback retains every logical unit for an ordered retry."""
         conn = self._writer
+        retry_reviews = []
         try:
             conn.execute("BEGIN IMMEDIATE")
             for operations in units:
                 for operation in operations:
                     name, args, kwargs = pickle.loads(operation)
-                    getattr(self, name)(*args, **kwargs)
+                    if name == "save_routing_review":
+                        try:
+                            with self._review_savepoint(conn):
+                                self.save_routing_review(*args, **kwargs)
+                        except Exception as exc:
+                            if isinstance(exc, sqlite3.OperationalError):
+                                retry_reviews.append(args[0] if args else kwargs.get("record"))
+                            logging.getLogger(__name__).warning("Routing review write failed")
+                    else:
+                        getattr(self, name)(*args, **kwargs)
             conn.commit()
+            return retry_reviews
         except BaseException:
             conn.rollback()
             raise
@@ -177,6 +189,72 @@ class HubDatabase:
                     source TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_msgs_session ON intermediate_messages(session_id, id);
+
+                CREATE TABLE IF NOT EXISTS routing_reviews (
+                    session_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    agent_type TEXT NOT NULL,
+
+                    engine TEXT NOT NULL,
+                    effective_model TEXT NOT NULL,
+                    effective_thinking_level TEXT NOT NULL,
+
+                    critic_model TEXT NOT NULL,
+                    routing_context_digest TEXT,
+                    prompt_version TEXT NOT NULL,
+                    directive_source TEXT,
+
+                    status TEXT NOT NULL,
+                    verdict TEXT,
+                    reason_code TEXT,
+                    reason TEXT,
+                    recommendation TEXT,
+                    basis TEXT,
+                    truncated_fields_json TEXT NOT NULL DEFAULT '[]',
+
+                    created_at REAL NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    updated_at REAL NOT NULL,
+
+                    disposition TEXT,
+                    disposition_reason TEXT,
+                    disposition_at REAL,
+
+                    PRIMARY KEY (session_id, turn_id),
+
+                    CHECK (length(session_id) > 0),
+                    CHECK (length(turn_id) > 0),
+                    CHECK (status IN ('pending', 'complete', 'unreviewed')),
+                    CHECK (verdict IS NULL OR verdict IN ('MATCH', 'OVERRIDE', 'UNCERTAIN', 'WARNING', 'HIGH_RISK')),
+                    CHECK (directive_source IS NULL OR directive_source = 'parent_relayed'),
+                    CHECK (basis IS NULL OR basis IN ('parent_relayed', 'reasonable_exception')),
+                    CHECK (
+                        (status = 'pending' AND verdict IS NULL AND reason_code IS NULL AND finished_at IS NULL)
+                        OR (status = 'complete' AND verdict IS NOT NULL AND reason_code IS NULL AND finished_at IS NOT NULL)
+                        OR (status = 'unreviewed' AND verdict IS NULL AND reason_code IS NOT NULL AND finished_at IS NOT NULL)
+                    ),
+                    CHECK (disposition IS NULL OR disposition IN ('adopted', 'kept_with_reason', 'extra_verification')),
+                    CHECK (
+                        (disposition IS NULL AND disposition_at IS NULL AND disposition_reason IS NULL)
+                        OR (disposition IS NOT NULL AND status = 'complete' AND verdict = 'HIGH_RISK' AND disposition_at IS NOT NULL)
+                    ),
+                    CHECK (
+                        disposition IS NULL
+                        OR disposition <> 'kept_with_reason'
+                        OR length(trim(coalesce(disposition_reason, ''))) > 0
+                    ),
+                    CHECK (reason IS NULL OR length(reason) <= 240),
+                    CHECK (recommendation IS NULL OR length(recommendation) <= 200),
+                    CHECK (disposition_reason IS NULL OR length(disposition_reason) <= 300)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_routing_reviews_session_created
+                    ON routing_reviews(session_id, created_at DESC, turn_id DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_routing_reviews_pending
+                    ON routing_reviews(updated_at)
+                    WHERE status = 'pending';
 
                 CREATE TABLE IF NOT EXISTS approval_reviews (
                     review_id TEXT PRIMARY KEY,
@@ -306,6 +384,92 @@ class HubDatabase:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_worker_events_session ON worker_events(session_id, seq)"
             )
+
+    @staticmethod
+    @contextmanager
+    def _review_savepoint(conn):
+        conn.execute("SAVEPOINT routing_write")
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK TO routing_write")
+            raise
+        finally:
+            conn.execute("RELEASE routing_write")
+
+    _ROUTING_FIELDS = (
+        "session_id", "turn_id", "agent_type", "engine", "effective_model",
+        "effective_thinking_level", "critic_model", "routing_context_digest",
+        "prompt_version", "directive_source", "status", "verdict", "reason_code",
+        "reason", "recommendation", "basis", "truncated_fields_json", "created_at",
+        "started_at", "finished_at", "updated_at",
+    )
+
+    def save_routing_review(self, record: dict[str, Any]) -> None:
+        fields = self._ROUTING_FIELDS
+        updates = ", ".join(f"{key}=excluded.{key}" for key in fields[2:])
+        values = dict.fromkeys(fields)
+        values["truncated_fields_json"] = "[]"
+        values.update(record)
+        with self._conn() as conn, self._review_savepoint(conn):
+            conn.execute(
+                f"INSERT INTO routing_reviews ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)}) "
+                f"ON CONFLICT(session_id, turn_id) DO UPDATE SET {updates} "
+                "WHERE routing_reviews.status='pending' AND "
+                "(excluded.status <> 'pending' OR excluded.updated_at >= routing_reviews.updated_at)",
+                tuple(values[k] for k in fields),
+            )
+
+    def abandon_routing_reviews(self, reason_code: str, timestamp: float) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE routing_reviews SET status='unreviewed', verdict=NULL, reason_code=?, "
+                "finished_at=?, updated_at=? WHERE status='pending'", (reason_code, timestamp, timestamp))
+
+    def record_routing_review_disposition(self, session_id: str, turn_id: str, disposition: str,
+                                          reason: str | None, timestamp: float) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE routing_reviews SET disposition=?, disposition_reason=?, disposition_at=?, updated_at=? "
+                "WHERE session_id=? AND turn_id=? AND status='complete' AND verdict='HIGH_RISK' "
+                "AND disposition IS NULL", (disposition, reason, timestamp, timestamp, session_id, turn_id))
+
+    def get_routing_review(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
+        rows = self.get_routing_reviews([(session_id, turn_id)])
+        return rows[0] if rows else None
+
+    def has_routing_reviews(self) -> bool:
+        with self._conn() as conn:
+            return conn.execute("SELECT 1 FROM routing_reviews LIMIT 1").fetchone() is not None
+
+    def get_latest_routing_review(self, session_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM routing_reviews WHERE session_id=? ORDER BY created_at DESC, turn_id DESC LIMIT 1",
+                (session_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_routing_reviews(self, keys: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        result = []
+        with self._conn() as conn:
+            for index in range(0, len(keys), 400):
+                chunk = keys[index:index + 400]
+                markers = ",".join("(?,?)" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM routing_reviews WHERE (session_id,turn_id) IN (VALUES {markers})",
+                    tuple(value for pair in chunk for value in pair)).fetchall()
+                result.extend(map(dict, rows))
+        return result
+
+    def get_session_turn_ids(self, session_ids: list[str]) -> dict[str, str]:
+        result = {}
+        with self._conn() as conn:
+            for index in range(0, len(session_ids), 800):
+                chunk = session_ids[index:index + 800]
+                markers = ",".join("?" for _ in chunk)
+                result.update(conn.execute(
+                    f"SELECT session_id,turn_id FROM sessions WHERE session_id IN ({markers})", chunk).fetchall())
+        return result
 
     _REVIEW_FIELDS = (
         "review_id", "session_id", "turn_id", "request_id", "subject_hash", "state",

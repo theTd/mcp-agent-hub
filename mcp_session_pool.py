@@ -45,6 +45,8 @@ from fastmcp.exceptions import ToolError
 from mcp.client.stdio import get_default_environment
 from mcp.shared.exceptions import MCPError
 
+from routing_critic_env import child_env, scrub_env
+
 __all__ = [
     "DEFAULT_MAX_INLINE_CHARS",
     "PoolRegistry",
@@ -340,7 +342,7 @@ def install_spawn_hook() -> None:
         _SPAWN_ORIGINAL = original
 
         async def _recorded_spawn(command, args, env=None, errlog=sys.stderr, cwd=None):
-            process = await original(command, args, env, errlog, cwd)
+            process = await original(command, args, scrub_env(env or {}), errlog, cwd)
             recorder = _SPAWN_RECORDER.get()
             if recorder is not None:
                 recorder.record(getattr(process, "pid", None))
@@ -403,6 +405,7 @@ def kill_pid_tree(pid: Any, timeout_sec: float = 10.0) -> bool:
         try:
             completed = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
+                env=child_env(),
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
@@ -443,6 +446,7 @@ def query_command_lines(pids: Iterable[Any]) -> Dict[int, str]:
     try:
         completed = subprocess.run(
             ["ps", "-o", "pid=,command=", "-p", ",".join(str(p) for p in wanted)],
+            env=child_env(),
             capture_output=True,
             text=True,
             timeout=20,
@@ -475,6 +479,7 @@ def _windows_command_lines(pids: Sequence[int]) -> Dict[int, str]:
         try:
             completed = subprocess.run(
                 [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                env=child_env(),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1042,7 +1047,7 @@ class ServerActor:
         return StdioTransport(
             command=command,
             args=args,
-            env=env,
+            env=scrub_env(env),
             cwd=self.cwd,
             keep_alive=False,
         )

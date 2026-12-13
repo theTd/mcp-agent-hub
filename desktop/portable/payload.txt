@@ -12,6 +12,11 @@ approval_subject.py
 approval_review_policy.py
 approval_review_payload.py
 approval_reviewer_backend.py
+routing_critic_config.py
+routing_critic_context.py
+routing_critic_backend.py
+routing_critic.py
+routing_critic_env.py
 approval_review_coordinator.py
 approval_review_host.py
 terminal_core.py

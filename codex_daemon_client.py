@@ -46,6 +46,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from routing_critic_env import child_env
 from session_mcp_config import omit_codex_config_nulls
 
 _LOG = logging.getLogger(__name__)
@@ -306,12 +307,8 @@ class DaemonEndpointInfo:
         }
 
 
-def _merged_env(env: Optional[Mapping[str, str]]) -> Optional[Dict[str, str]]:
-    if not env:
-        return None
-    merged = dict(os.environ)
-    merged.update({str(key): str(value) for key, value in env.items()})
-    return merged
+def _merged_env(env: Optional[Mapping[str, str]]) -> Dict[str, str]:
+    return child_env({str(key): str(value) for key, value in (env or {}).items()})
 
 
 def _subprocess_kwargs() -> Dict[str, Any]:

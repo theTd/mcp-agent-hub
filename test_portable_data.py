@@ -242,6 +242,11 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(imported - payload_entries()), [],
                          "the portable payload leaves out modules server.py imports")
 
+    def test_payload_includes_routing_critic(self):
+        payload = payload_entries()
+        for suffix in ("", "_config", "_context", "_backend", "_env"):
+            self.assertIn(f"routing_critic{suffix}.py", payload)
+
     def test_payload_includes_desktop_update_modules(self):
         payload = payload_entries()
         for name in ("desktop_update_bridge.py", "desktop_theme_bridge.py"):

@@ -43,10 +43,16 @@ test('rejects reviewer secret files and atomic temp files even with fake ciphert
     'approval_reviewer_secret.json',
     'data/approval_reviewer_secret.json.tmp1a2b',
     'APPROVAL_REVIEWER_SECRET.JSON',
+    'routing_critic_secret.json',
+    'data/routing_critic_secret.json.tmp1234',
+    'nested/DATA/ROUTING_CRITIC_SECRET.JSON.TMP1',
+    'ROUTING_CRITIC_SECRET.JSON',
   ]) {
     assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);
   }
   assert.doesNotThrow(() => assertPayloadMemberAllowed('approval_reviewer_secrets.py'));
+  assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic_config.py'));
+  assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic.py'));
 });
 
 test('rejects private paths in UTF-8 and either UTF-16 alignment', () => {

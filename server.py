@@ -37,7 +37,11 @@ from desktop_update_bridge import (
     DesktopUpdateBridge,
     _origin_key as _parse_http_origin,
 )
+from routing_critic import project_review
+from routing_critic_context import normalize_optional_text
 from session_manager import (
+    RoutingDispositionConflictError,
+    RoutingStorageUnavailableError,
     ApprovalPrincipleRequired,
     HubSessionManager,
     LiveSessionCountChanged,
@@ -548,6 +552,35 @@ async def discover_agent_models_and_thinking_levels(refresh: bool = False) -> Di
     }
 
 
+def _spawn_review(session):
+    review = hub.peek_routing_review_projection(session.session_id, session.turn_id)
+    return {"routing_review": review} if review else {}
+
+
+async def _persisted_turns(ids):
+    if not ids or not hub.may_have_routing_reviews:
+        return {}
+    try:
+        return await hub.db.get_session_turn_ids(ids, consistent=False)
+    except Exception:
+        return {}
+
+
+async def _decorate_sessions(items, *, turns=None, compact=False):
+    if turns is None:
+        turns = await _persisted_turns([item["session_id"] for item in items if not item.get("turn_id")])
+    keys = [(item["session_id"], item.get("turn_id") or turns.get(item["session_id"])) for item in items]
+    reviews = await hub.get_routing_review_projections_bulk(keys)
+    for item, key in zip(items, keys):
+        if review := reviews.get(key):
+            if compact:
+                item["routing_review_status"] = review["status"]
+                if review["status"] == "complete":
+                    item["routing_review_verdict"] = review["verdict"]
+            else:
+                item["routing_review"] = review
+
+
 @mcp.tool()
 async def spawn_subagent(
     agent_type: str,
@@ -571,6 +604,8 @@ async def spawn_subagent(
     approval_mode: Optional[str] = None,
     compaction_threshold: Optional[Union[int, str]] = None,
     extra_roots: Optional[List[str]] = None,
+    routing_reason: Optional[str] = None,
+    user_directive: Optional[str] = None,
     ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
     """Start a subagent and return an opaque wait handle immediately.
@@ -637,6 +672,8 @@ async def spawn_subagent(
     try:
         session = await hub.create_session(
             profile_id=agent_type,
+            routing_reason=routing_reason,
+            user_directive=user_directive,
             launch_source="agent",
             spawned_by=await _spawn_caller(),
             bypass_approvals=bypass_approvals,
@@ -670,6 +707,7 @@ async def spawn_subagent(
         hub.set_queued_wait_handle(session.session_id, wait["wait_handle"])
         return {
             **_queued_control_status(session),
+            **_spawn_review(session),
             **wait,
             "delivery": {"accepted": False, "state": "not_started"},
             "title": session.title,
@@ -684,7 +722,7 @@ async def spawn_subagent(
     current = hub.sessions.get(session.session_id) or session
     current.wait_handle = wait["wait_handle"]
     await hub.persist_session(current)
-    return {**_control_status(current), **wait, "title": current.title,
+    return {**_control_status(current), **wait, **_spawn_review(current), "title": current.title,
             "agent_type": current.profile_id,
             "engine": current.engine, "effective_model": current.effective_model,
             "effective_thinking_level": current.effective_thinking_level,
@@ -713,6 +751,10 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
     if not specs:
         raise ValueError("specs must contain at least one subagent")
     for spec in specs:
+        if any(key.startswith("_") for key in spec):
+            raise ValueError("Private launch fields are not allowed")
+        for field in ("routing_reason", "user_directive"):
+            normalize_optional_text(spec.get(field), field_name=field)
         if type(spec.get("leaf_worker")) is not bool:
             raise ValueError(
                 "each spec requires leaf_worker (true or false): true tells the worker to do the task "
@@ -770,6 +812,10 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
         payload["partial"] = True
         payload["rejected"] = rejected
         payload["queue_depth"] = len(hub.queued_launches)
+    for entry in entries:
+        review = hub.peek_routing_review_projection(entry["session_id"], entry["turn_id"])
+        if review:
+            entry["routing_review"] = review
     return payload
 
 
@@ -842,8 +888,20 @@ async def get_subagent_status_and_trace(
     session_id: str,
     recent_tools_limit: int = 15,
     recent_messages_limit: int = 10,
+    routing_turn_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Read a compact status snapshot when diagnosis is explicitly needed."""
+    result = await _compact_trace(session_id)
+    if routing_turn_id is None:
+        await _decorate_sessions([result])
+    else:
+        reviews = await hub.get_routing_review_projections_bulk([(session_id, routing_turn_id)])
+        if reviews:
+            result["routing_review"] = reviews[session_id, routing_turn_id]
+    return result
+
+
+async def _compact_trace(session_id):
     queued = hub.queued_launches.get(session_id)
     if queued is not None:
         # A queued launch has no process and no transcript: its ticket IS the status, so nothing
@@ -1156,7 +1214,7 @@ async def wait_for_hub(
         raise ValueError("timeout_seconds must be between 1 and 300")
     if not 0 <= int(ask_coalesce_ms) <= 5000:
         raise ValueError("ask_coalesce_ms must be between 0 and 5000")
-    return await hub.wait_inbox.wait(handle, timeout_seconds, ask_coalesce_ms=ask_coalesce_ms)
+    return await hub.wait_with_routing_reviews(handle, timeout_seconds, ask_coalesce_ms=ask_coalesce_ms)
 
 
 async def _respond_to_subagent_impl(
@@ -1462,6 +1520,9 @@ async def list_active_sessions(
             if pending:
                 entry["open_request"] = {"request_id": pending.get("request_id"), "kind": pending.get("kind"), "prompt": str(prompt)[:120]}
             entry.update(parent_turn_outcome_fields(s))
+            for key in ("routing_review_status", "routing_review_verdict"):
+                if key in s:
+                    entry[key] = s[key]
             return entry
     if view == "compact":
         historical = []
@@ -1475,6 +1536,7 @@ async def list_active_sessions(
                 historical = [s for s in historical if s.get("status") in allowed]
             if mine:
                 historical = [s for s in historical if same_caller(caller, _recorded_caller(s))]
+        await _decorate_sessions(active + historical, compact=True)
         return {"global_seq": hub.global_seq, "active_count": len(active), "queued_count": queued_count, "active_sessions": [compact(s) for s in active], "historical_sessions": [compact(s) for s in historical]}
     result: Dict[str, Any] = {
         "global_seq": hub.global_seq,
@@ -1490,6 +1552,7 @@ async def list_active_sessions(
         if mine:
             persisted = [s for s in persisted if same_caller(caller, _recorded_caller(s))]
         result["persisted_sessions"] = persisted
+    await _decorate_sessions(active + result.get("persisted_sessions", []))
     return result
 
 
@@ -1520,6 +1583,17 @@ async def collect_and_terminate(
         ids = hub.wait_inbox.session_ids_for(handle)
     else:
         ids = list(dict.fromkeys(str(x) for x in session_ids or []))
+    turns = {}
+    if wait_handle:
+        try:
+            turns = hub.wait_inbox.turn_ids_for(handle)
+        except Exception:
+            pass
+    for sid in ids:
+        member = hub.sessions.get(sid) or hub.queued_launches.get(sid) or hub._launching_queued.get(sid)
+        if member and not turns.get(sid):
+            turns[sid] = getattr(member, "turn_id", None)
+    turns.update(await _persisted_turns([sid for sid in ids if sid not in turns]))
     collected, skipped, cwd_dirs = [], [], set()
     # `cancelled` is a done state: a queue ticket this call cancelled (or that expired) ends its
     # turn without an answer, and `only_completed` must treat it as finished rather than as a member
@@ -1579,7 +1653,9 @@ async def collect_and_terminate(
         except Exception as exc:
             collected.append({"session_id": sid, "error": str(exc)})
     from cwd_git_status import collect_git_status
-    return {"collected": collected, "skipped": skipped, "git_status": await collect_git_status(sorted(cwd_dirs))}
+    git_status = await collect_git_status(sorted(cwd_dirs))
+    await _decorate_sessions(collected + skipped, turns=turns)
+    return {"collected": collected, "skipped": skipped, "git_status": git_status}
 
 
 # A session in one of these is in the middle of a turn: its newest text is progress, not an answer.
@@ -1832,7 +1908,7 @@ class LoopbackRequestGuard(BaseLoopbackRequestGuard):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path")
         if scope["type"] == "http" and (
-            path in {"/api/approval-reviewer", "/api/approval-reviewer/test", "/api/hub/restart-result/ack"}
+            path in {"/api/routing-critic", "/api/approval-reviewer", "/api/approval-reviewer/test", "/api/hub/restart-result/ack"}
             or (path == "/api/telemetry/events"
                 and QueryParams(scope["query_string"]).get("view") == "desktop")
         ):
@@ -1856,7 +1932,15 @@ app.add_middleware(LoopbackRequestGuard)
 @app.get("/api/sessions/{session_id}/trace")
 async def api_get_session_trace(session_id: str):
     try:
-        return await hub.get_subagent_status_and_trace(session_id, console=True)
+        ticket = hub.queued_launches.get(session_id) or hub._launching_queued.get(session_id)
+        if ticket:
+            result = hub._console_ticket_view(ticket, launching=session_id in hub._launching_queued)
+        else:
+            result = await hub.get_subagent_status_and_trace(session_id, console=True)
+        live = hub.sessions.get(session_id)
+        turns = {session_id: live.turn_id} if live else None
+        await _decorate_sessions([result], turns=turns)
+        return result
     except ValueError as e:
         return not_found(f"找不到会话 {session_id}")
 
@@ -1864,6 +1948,84 @@ async def api_get_session_trace(session_id: str):
 @app.get("/api/sessions/{session_id}/approval-reviews")
 async def api_approval_reviews(session_id: str, limit: int = Query(50, ge=1, le=200)):
     return {"session_id": session_id, "reviews": await hub.db.list_approval_reviews(session_id, limit)}
+
+
+@app.get("/api/routing-critic")
+async def api_get_routing_critic():
+    return hub.get_routing_critic_settings()
+
+
+@app.put("/api/routing-critic")
+async def api_put_routing_critic(req: Request):
+    if not _is_direct_local_request(req):
+        return JSONResponse({"detail": "Direct local request required"}, status_code=403)
+    body = await _json_object_body(req, allow_empty=False, reject_duplicates=True)
+    if body is None:
+        return bad_request("Expected a JSON object with unique fields")
+    try:
+        return {**hub.save_routing_critic_config(body), "ok": True}
+    except ValueError as exc:
+        return bad_request(str(exc))
+    except OSError:
+        return JSONResponse({"detail": "Could not save routing critic settings"}, status_code=503)
+
+
+@app.get("/api/sessions/{session_id}/routing-review")
+async def api_get_routing_review(session_id: str, turn_id: Optional[str] = None):
+    try:
+        row = await hub.get_routing_review_record(session_id, turn_id, explicit=True)
+        if row is None:
+            if turn_id is not None or not (
+                session_id in hub.sessions or session_id in hub.queued_launches
+                or session_id in hub._launching_queued or await hub.db.get_session_record(session_id)
+            ):
+                return not_found("Routing review not found")
+            return {"session_id": session_id, "turn_id": None, "audit": None,
+                    "routing_review": {"status": "disabled", "verdict": None,
+                                       "reason_code": None, "directive_source": None}}
+    except PersistenceUnavailable as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "1"})
+    audit = {k: row[k] for k in (
+        "agent_type", "engine", "effective_model", "effective_thinking_level", "critic_model",
+        "routing_context_digest", "prompt_version", "created_at", "started_at", "finished_at")}
+    try:
+        fields = json.loads(row.get("truncated_fields_json"))
+    except (TypeError, ValueError, RecursionError):
+        fields = []
+    audit["truncated_fields"] = fields if isinstance(fields, list) else []
+    return {"session_id": session_id, "turn_id": row["turn_id"],
+            "routing_review": project_review(row), "audit": audit}
+
+
+@app.post("/api/sessions/{session_id}/routing-review/disposition")
+async def api_routing_review_disposition(session_id: str, req: Request):
+    if not _is_direct_local_request(req):
+        return JSONResponse({"detail": "Direct local request required"}, status_code=403)
+    body = await _json_object_body(req, allow_empty=False, reject_duplicates=True)
+    if (body is None or not {"turn_id", "disposition"} <= body.keys()
+            or body.keys() - {"turn_id", "disposition", "reason"}):
+        return bad_request("Expected turn_id, disposition and optional reason")
+    try:
+        return await hub.record_routing_review_disposition(session_id, **body)
+    except ValueError as exc:
+        return bad_request(str(exc))
+    except KeyError:
+        return not_found("Routing review not found")
+    except RoutingDispositionConflictError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+    except RoutingStorageUnavailableError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
+@mcp.tool()
+async def record_routing_review_disposition(
+    session_id: str, turn_id: str, disposition: str, reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Record adopted, kept_with_reason (reason required), or extra_verification for HIGH_RISK."""
+    try:
+        return await hub.record_routing_review_disposition(session_id, turn_id, disposition, reason)
+    except (ValueError, KeyError, RoutingDispositionConflictError, RoutingStorageUnavailableError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @app.get("/api/approval-reviewer")
@@ -1956,7 +2118,7 @@ async def api_list_historical_sessions(limit: int = Query(30)):
 async def api_wait(wait_handle: str, timeout: float = Query(25.0, ge=0.1, le=300.0), ask_coalesce_ms: int = Query(800, ge=0, le=5000)):
     """Long-poll one opaque handle.  Repeating this URL is the complete parent protocol."""
     try:
-        return await hub.wait_inbox.wait(wait_handle, timeout, ask_coalesce_ms=ask_coalesce_ms)
+        return await hub.wait_with_routing_reviews(wait_handle, timeout, ask_coalesce_ms=ask_coalesce_ms)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -2548,15 +2710,17 @@ async def api_create_session(req: Request):
             leaf_worker=body.get("leaf_worker", False),
             extra_roots=body.get("extra_roots"),
             queue_if_full=queue_if_full,
+            routing_reason=body.get("routing_reason"),
+            user_directive=body.get("user_directive"),
         )
     except CapacityError as e:
         return JSONResponse(e.to_dict(), status_code=409)
     except ValueError as e:
         return bad_request(str(e))
     if isinstance(sess, QueuedLaunch):
-        return JSONResponse({"session": _with_git_identity(hub._console_ticket_view(sess))},
+        return JSONResponse({"session": {**_with_git_identity(hub._console_ticket_view(sess)), **_spawn_review(sess)}},
                             status_code=202)
-    return {"session": _with_git_identity(hub.console_session_view(sess))}
+    return {"session": {**_with_git_identity(hub.console_session_view(sess)), **_spawn_review(sess)}}
 
 
 @app.post("/api/sessions/{session_id}/input")
