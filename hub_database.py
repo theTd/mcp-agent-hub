@@ -300,6 +300,32 @@ class HubDatabase:
                 except sqlite3.OperationalError as exc:
                     if 'duplicate column name' not in str(exc).lower():
                         raise
+            # The console polls `/api/sessions` every 2 s, and each poll reads the newest rows plus the
+            # archive count. On the live 5.01 GB state (8,874 session rows) the two reads scanned the
+            # whole table (911 ms + 736 ms) and routinely blew the 2.0 s persistence read budget,
+            # answering 503. These are additive partial indexes on the exact orderings those queries
+            # use, so each one becomes an index walk that stops after `LIMIT` rows.
+            #
+            # They must come AFTER the ALTERs above: `archived_at` only exists on an old database
+            # once that migration has run, and an index naming a missing column would fail.
+            for index_ddl in (
+                # list_persisted_sessions(include_archived=True): newest rows, queued placeholders out.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_recent_nonqueued "
+                "ON sessions(COALESCE(ended_at, updated_at, created_at) DESC) "
+                "WHERE status <> 'queued'",
+                # list_persisted_sessions(include_archived=False): the same walk over unarchived rows.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_unarchived_recent "
+                "ON sessions(COALESCE(ended_at, updated_at, created_at) DESC) "
+                "WHERE archived_at IS NULL AND status <> 'queued'",
+                # list_archived() / count_archived(): archive order, and a covering count.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_archived_order "
+                "ON sessions(COALESCE(ended_at, archived_at, updated_at) DESC, archived_at DESC) "
+                "WHERE archived_at IS NOT NULL",
+                # list_queued_session_ids(): a covering scan of the handful of queued placeholders.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_queued "
+                "ON sessions(session_id) WHERE status = 'queued'",
+            ):
+                conn.execute(index_ddl)
             # Every worker_events read filters by session. Without this index each one scanned the
             # whole table (66k rows, ~65 ms on the live data of 2026-11-12, three scans per mailbox
             # history); with it a lookup takes well under a millisecond.

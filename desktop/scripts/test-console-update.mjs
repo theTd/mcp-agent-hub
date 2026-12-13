@@ -167,6 +167,7 @@ test('the built bundle imports with no DOM and exposes the console surface', () 
     'createHubTransport',
     'mountWave0',
     'mountWave1',
+    'hubConnectionState',
     'banner',
     'snackbar',
     'morph',

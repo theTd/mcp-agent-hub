@@ -18,6 +18,7 @@ import './steer-composer.css';
 import './inspector-drawer.css';
 
 export { createGetBudget, mountWave1 } from './wave1';
+export { hubConnectionState } from './hub-store';
 export { withResumeGap } from './pane-terminal';
 
 import { h, render } from 'preact';

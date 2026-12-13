@@ -27,7 +27,7 @@ import { readTerminalTheme } from './terminal-theme';
 import { createApprovalState, interactionKey, SETTLE_HOLD_MS } from './approval-deck';
 import type { ApprovalApi, SettledResponse } from './approval-deck';
 import { deriveFleetSections } from './fleet-derivations';
-import { createHubStore } from './hub-store';
+import { createHubStore, hubConnectionState } from './hub-store';
 import type { HubApi, HubSnapshot, StoreStorage } from './hub-store';
 import { normalizePendingInteraction, normalizeSession } from './hub-types';
 import type { ArchiveRecord, InspectorTab } from './hub-types';
@@ -444,7 +444,7 @@ export function mountWave1(options: Wave1Options) {
     const ports: SettingsPorts = {
       ...settingsPorts,
       mcp: {
-        state: snapshot.error ? 'disconnected' : snapshot.fetchedAt === null ? 'connecting' : 'connected',
+        state: hubConnectionState(snapshot),
         endpointUrl: new URL('/mcp', doc.URL).href,
         retry: () => { void store.refreshSessions(); },
       },

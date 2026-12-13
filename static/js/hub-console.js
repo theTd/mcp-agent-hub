@@ -5,7 +5,7 @@ import {
   bindSessionStore, syncLegacySessions, emit,
 } from './console-state.js';
 import { $, $$, initModalSystem } from './ui-kit.js';
-import { createGetBudget, createHttpThemeMirror, createThemeController, mountWave0, mountWave1, setConsoleTheme } from '../dist/wave0.mjs';
+import { createGetBudget, createHttpThemeMirror, createThemeController, hubConnectionState, mountWave0, mountWave1, setConsoleTheme } from '../dist/wave0.mjs';
 import {
   initSessionWorkspace, createTranscriptUiState, mountTranscript, openArchive, closeArchive,
   sendSteerMessage, clearSessionDraft,
@@ -57,8 +57,11 @@ function syncShell(snapshot) {
   for (const button of $$('.tb-view [data-view]')) {
     button.setAttribute('aria-pressed', String(button.dataset.view === snapshot.viewMode));
   }
-  if (snapshot.error) setConnected(false);
-  else if (snapshot.fetchedAt !== null) setConnected(true);
+  // One shared rule with the settings' MCP block: a single 503 on the 2 s poll is a hiccup, not a
+  // disconnect, so the dot and the banner only change when that rule really changes its answer.
+  const connection = hubConnectionState(snapshot);
+  const next = connection === 'connected' ? true : connection === 'disconnected' ? false : null;
+  if (next !== state.hubConnected) setConnected(next);
   emit('layout:resized');
 }
 

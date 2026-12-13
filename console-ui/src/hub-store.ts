@@ -115,6 +115,12 @@ export type BatchFailure = { sessionId: string; message: string };
 export interface HubSnapshot {
   status: 'idle' | 'loading' | 'ready' | 'error';
   error: string | null;
+  /**
+   * Failed `/api/sessions` polls since the last good one, `0` after every applied envelope. A single
+   * 503 is a hiccup on a busy hub (the 2 s poll competes with a multi-GB archive read), not a
+   * disconnect: the shell keeps reading "connected" until a second one lands in a row.
+   */
+  consecutiveErrors: number;
   globalSeq: number;
   restartResult: RestartResult | null;
   /** Live views first, then persisted rows — the one list Fleet and the wall both render. */
@@ -168,6 +174,25 @@ export interface HubSnapshot {
   paneMenu?: { slot: 0 | 1; sessionId: string } | null;
   /** The last 清空终端草稿 request; `seq` makes asking twice for one session two separate asks. */
   draftClear?: { sessionId: string; seq: number } | null;
+}
+
+/** How many failed `/api/sessions` polls in a row the shell tolerates before it says "断开". */
+export const DISCONNECT_AFTER_FAILURES = 2;
+
+export type HubConnectionState = 'connecting' | 'connected' | 'disconnected';
+
+/**
+ * The one connection rule the shell, the settings' MCP block and the legacy banner share.
+ *
+ * - Before the first envelope (`fetchedAt === null`): "connecting", or "disconnected" as soon as the
+ *   very first load failed — there is no earlier reading to keep showing.
+ * - Afterwards: one transient failure stays "connected", because the hub answers a 503 while a
+ *   multi-GB read is in flight and the next 2 s poll usually succeeds. `DISCONNECT_AFTER_FAILURES`
+ *   failures in a row mean it really is gone; any applied envelope resets the count to 0.
+ */
+export function hubConnectionState(snapshot: HubSnapshot): HubConnectionState {
+  if (snapshot.fetchedAt === null) return snapshot.error ? 'disconnected' : 'connecting';
+  return snapshot.consecutiveErrors >= DISCONNECT_AFTER_FAILURES ? 'disconnected' : 'connected';
 }
 
 /** The actions every component is allowed to call; `createHubStore` returns this plus the store. */
@@ -510,6 +535,7 @@ export function createHubStore(options: HubStoreOptions): HubStore {
   let snapshot: HubSnapshot = freezePublished({
     status: 'idle',
     error: null,
+    consecutiveErrors: 0,
     globalSeq: 0,
     restartResult: null,
     sessions: [],
@@ -683,9 +709,12 @@ export function createHubStore(options: HubStoreOptions): HubStore {
         applyEnvelope(raw);
       } catch (error) {
         if (!running || run !== runId) return;
+        // `error` stays set for every failure (the wall's 快照 line and the archive read it), while
+        // `consecutiveErrors` is what the shell's connection dot debounces on.
         commit({
           status: snapshot.status === 'ready' ? 'ready' : 'error',
           error: errorText(error),
+          consecutiveErrors: snapshot.consecutiveErrors + 1,
         });
       } finally {
         if (inFlightToken === token) {
@@ -737,6 +766,7 @@ export function createHubStore(options: HubStoreOptions): HubStore {
     commit({
       status: 'ready',
       error: null,
+      consecutiveErrors: 0,
       globalSeq: envelope.global_seq,
       sessions,
       persistedSessions: envelope.persisted_sessions,

@@ -21,6 +21,7 @@ import type {
   ConsolePendingInteraction,
   HubSession,
 } from '../src/hub-types';
+import { normalizeSessionsSnapshot } from '../src/hub-types';
 
 let counter = 0;
 
@@ -307,6 +308,131 @@ describe('deriveAttentionItem', () => {
     });
     const items = deriveAttentionItems([duplicated, duplicated]);
     expect(items).toHaveLength(1);
+  });
+});
+
+describe('closed sessions never stay in 需要处理', () => {
+  /** The `/api/sessions` shape `hub-store.applyEnvelope` folds into `snapshot.sessions`. */
+  function envelope(live: Array<Record<string, unknown>>, persisted: Array<Record<string, unknown>>) {
+    return normalizeSessionsSnapshot({ sessions: live, persisted_sessions: persisted });
+  }
+
+  const failedTurn = {
+    last_turn_outcome: 'error',
+    last_turn_error: { kind: 'network', message: 'socket hang up' },
+  };
+
+  it('drops a persisted terminated row whose last turn failed', () => {
+    const snapshot = envelope([], [{
+      session_id: 'old-terminated',
+      engine: 'codex',
+      status: 'terminated',
+      process_alive: false,
+      ended_at: 4_000,
+      ...failedTurn,
+    }]);
+
+    const [row] = snapshot.persisted_sessions;
+    expect(row?.archived).toBe(true);
+    expect(deriveAttentionItem(row!)).toBeNull();
+
+    const sections = deriveFleetSections([...snapshot.sessions, ...snapshot.persisted_sessions]);
+    expect(sections.attention).toEqual([]);
+    expect(sections.counts.attention).toBe(0);
+    expect(sections.wallSections.some((section) => section.kind === 'attention')).toBe(false);
+  });
+
+  it('drops a persisted crashed row that the archive already holds', () => {
+    const snapshot = envelope([], [{
+      session_id: 'old-crashed',
+      engine: 'claude',
+      status: 'crashed',
+      end_reason: 'crashed',
+      process_alive: false,
+      ended_at: 4_000,
+      last_turn_outcome: 'error',
+    }]);
+
+    const [row] = snapshot.persisted_sessions;
+    expect(row?.archived).toBe(true);
+    expect(deriveAttentionItem(row!)).toBeNull();
+    expect(deriveFleetSections(snapshot.persisted_sessions).attention).toEqual([]);
+  });
+
+  it('drops a live terminated or exited row that carries an older error', () => {
+    expect(deriveAttentionItem(session({
+      session_id: 'live-terminated',
+      status: 'terminated',
+      end_reason: 'terminated',
+      ended_at: 4_000,
+      ...failedTurn,
+    }))).toBeNull();
+
+    expect(deriveAttentionItem(session({
+      session_id: 'live-exited',
+      status: 'exited',
+      end_reason: 'user_closed',
+      ended_at: 4_000,
+      last_turn_outcome: 'error',
+    }))).toBeNull();
+
+    // The same row still refuses a stale request and stale undelivered output, not just the crash.
+    expect(deriveAttentionItem(session({
+      session_id: 'live-terminated-pending',
+      status: 'terminated',
+      ended_at: 4_000,
+      pending_interaction: pending(),
+      undelivered_count: 2,
+    }))).toBeNull();
+  });
+
+  it('keeps a live crashed row in 需要处理 until it is archived', () => {
+    const live = session({
+      session_id: 'live-crash',
+      status: 'crashed',
+      end_reason: 'crashed',
+      process_alive: false,
+      ended_at: 4_000,
+      last_turn_outcome: 'error',
+    });
+
+    expect(deriveAttentionItem(live)?.tier).toBe('error');
+    const before = deriveFleetSections([live]);
+    expect(before.counts.attention).toBe(1);
+    expect(before.attention[0]?.sessionId).toBe('live-crash');
+
+    // Once the hub has archived it, the same row is history and leaves the pinned zone.
+    const archived = envelope([], [{ ...live, archived_at: 5_000 }]).persisted_sessions;
+    expect(archived[0]?.archived).toBe(true);
+    expect(deriveAttentionItem(archived[0]!)).toBeNull();
+    expect(deriveFleetSections(archived).counts.attention).toBe(0);
+  });
+
+  it('keeps a live completed row with a failed turn in 需要处理', () => {
+    const [live] = envelope([
+      { session_id: 'live-completed', engine: 'codex', status: 'completed', ended_at: null, ...failedTurn },
+    ], []).sessions;
+    expect(live?.archived).toBe(false);
+    expect(deriveAttentionItem(live!)?.tier).toBe('error');
+  });
+
+  it('leaves live sessions unarchived even when the envelope also lists them as persisted', () => {
+    const snapshot = envelope(
+      [{ session_id: 'both', engine: 'codex', status: 'running' }],
+      [{ session_id: 'both', engine: 'codex', status: 'terminated', ended_at: 4_000 }],
+    );
+    expect(snapshot.sessions.map((row) => row.session_id)).toEqual(['both']);
+    expect(snapshot.sessions[0]?.archived).toBe(false);
+    expect(snapshot.persisted_sessions).toEqual([]);
+  });
+
+  it('reads archived_at 0 as "not reported" and a real stamp as archived', () => {
+    const snapshot = envelope([
+      { session_id: 'no-stamp', status: 'running', archived_at: 0 },
+      { session_id: 'stamped', status: 'running', archived_at: 1_500 },
+      { session_id: 'flag', status: 'running', archived: true },
+    ], []);
+    expect(snapshot.sessions.map((row) => row.archived)).toEqual([false, true, true]);
   });
 });
 

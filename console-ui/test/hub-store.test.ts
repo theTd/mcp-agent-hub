@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { createHubStore, FLEET_WIDTH } from '../src/hub-store';
+import { createHubStore, FLEET_WIDTH, hubConnectionState } from '../src/hub-store';
+import { deriveFleetSections } from '../src/fleet-derivations';
 import type {
   HubApi,
   HubSnapshot,
@@ -440,6 +441,100 @@ describe('hub store polling', () => {
 
     store.stop();
     expect(doc.listeners.size).toBe(0);
+  });
+});
+
+describe('hub store connection indicator', () => {
+  it('boots as connecting and reports a first-load failure immediately', async () => {
+    const { store, api } = build();
+    expect(hubConnectionState(store.getSnapshot())).toBe('connecting');
+
+    store.start();
+    api.rejectSessions(Object.assign(new Error('503 Service Unavailable'), { status: 503 }));
+    await flush();
+
+    const snapshot = store.getSnapshot();
+    expect(snapshot.fetchedAt).toBeNull();
+    expect(snapshot.error).toBe('503 Service Unavailable');
+    expect(snapshot.consecutiveErrors).toBe(1);
+    // Nothing was ever read, so there is no earlier view to keep showing.
+    expect(snapshot.status).toBe('error');
+    expect(hubConnectionState(snapshot)).toBe('disconnected');
+  });
+
+  it('absorbs one transient poll failure and only disconnects on the second in a row', async () => {
+    const { store, api } = build();
+    store.start();
+    api.resolveSessions(envelope([row()]));
+    await flush();
+    expect(hubConnectionState(store.getSnapshot())).toBe('connected');
+
+    void store.refreshSessions();
+    api.rejectSessions(Object.assign(new Error('503 Service Unavailable'), { status: 503 }));
+    await flush();
+
+    let snapshot = store.getSnapshot();
+    expect(snapshot.consecutiveErrors).toBe(1);
+    // Backward compatible: the error text is still published for the rail's empty state.
+    expect(snapshot.error).toBe('503 Service Unavailable');
+    expect(snapshot.status).toBe('ready');
+    expect(snapshot.sessions).toHaveLength(1);
+    // …but the connection stays up: one 503 while a multi-GB read is in flight is a hiccup.
+    expect(hubConnectionState(snapshot)).toBe('connected');
+
+    void store.refreshSessions();
+    api.rejectSessions(Object.assign(new Error('503 Service Unavailable'), { status: 503 }));
+    await flush();
+
+    snapshot = store.getSnapshot();
+    expect(snapshot.consecutiveErrors).toBe(2);
+    expect(hubConnectionState(snapshot)).toBe('disconnected');
+    // The ready snapshot is still not discarded while the shell says "reconnecting".
+    expect(snapshot.status).toBe('ready');
+    expect(snapshot.sessions).toHaveLength(1);
+  });
+
+  it('clears back to connected on the next good poll', async () => {
+    const { store, api } = build();
+    store.start();
+    api.resolveSessions(envelope([row()]));
+    await flush();
+
+    void store.refreshSessions();
+    api.rejectSessions(new Error('hub down'));
+    await flush();
+    void store.refreshSessions();
+    api.rejectSessions(new Error('hub down'));
+    await flush();
+    expect(hubConnectionState(store.getSnapshot())).toBe('disconnected');
+
+    void store.refreshSessions();
+    api.resolveSessions(envelope([row()]));
+    await flush();
+
+    const snapshot = store.getSnapshot();
+    expect(snapshot.consecutiveErrors).toBe(0);
+    expect(snapshot.error).toBeNull();
+    expect(hubConnectionState(snapshot)).toBe('connected');
+  });
+
+  it('counts only consecutive failures, not a cumulative tally', async () => {
+    const { store, api } = build();
+    store.start();
+    api.resolveSessions(envelope([row()]));
+    await flush();
+
+    for (let i = 0; i < 3; i += 1) {
+      void store.refreshSessions();
+      api.rejectSessions(new Error('hub down'));
+      await flush();
+      void store.refreshSessions();
+      api.resolveSessions(envelope([row()]));
+      await flush();
+      // A good poll in between always resets the streak, so the shell never disconnects.
+      expect(store.getSnapshot().consecutiveErrors).toBe(0);
+      expect(hubConnectionState(store.getSnapshot())).toBe('connected');
+    }
   });
 });
 
@@ -943,6 +1038,47 @@ describe('hub store attention', () => {
     await flush();
     expect(store.jumpAttention(99)).toBe('one');
     expect(store.jumpAttention(-5)).toBe('one');
+  });
+
+  it('keeps an archived error session out of the attention list and queue', async () => {
+    const { store, api } = build();
+    store.start();
+    api.resolveSessions(envelope(
+      [row({
+        session_id: 'live-error',
+        status: 'running',
+        last_turn_outcome: 'error',
+        last_turn_error: { kind: 'network', message: 'socket hang up' },
+        last_turn_error_at: 2_000,
+      })],
+      {
+        // Closed history straight out of SQLite: the hub cannot retry or close it again, so an
+        // earlier failed turn on it must never ask for a person again.
+        persisted_sessions: [row({
+          session_id: 'old-terminated',
+          status: 'terminated',
+          process_alive: false,
+          ended_at: 4_000,
+          last_turn_outcome: 'error',
+          last_turn_error: { kind: 'network', message: 'socket hang up' },
+        })],
+      },
+    ));
+    await flush();
+
+    const snapshot = store.getSnapshot();
+    expect(snapshot.persistedSessions.map((session) => session.session_id)).toEqual(['old-terminated']);
+    expect(snapshot.persistedSessions[0]?.archived).toBe(true);
+    expect(sessionOf(store, 'live-error')?.archived).toBe(false);
+
+    const sections = deriveFleetSections(snapshot.sessions);
+    expect(sections.attention.map((item) => item.sessionId)).toEqual(['live-error']);
+    expect(sections.counts.attention).toBe(1);
+
+    // `[` / `]`, the Deck's `k / N` and the rail all read that one list.
+    expect(store.jumpAttention(0)).toBe('live-error');
+    // The stepping queue only holds answerable requests, so an error row is reached by index only.
+    expect(store.jumpAttention('next')).toBeNull();
   });
 });
 

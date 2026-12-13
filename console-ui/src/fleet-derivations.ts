@@ -183,10 +183,38 @@ function firstStamp(...values: Array<number | null | undefined>): number | null 
 }
 
 /**
+ * Statuses and end reasons that mean the session is over for good. Once a row is here, nothing on it
+ * can still be answered or retried from the console, so an earlier failed turn is history, not work.
+ */
+const ENDED_STATUSES: ReadonlySet<string> = new Set(['terminated', 'exited']);
+
+const ENDED_END_REASONS: ReadonlySet<string> = new Set([
+  'terminated',
+  'aborted',
+  'user_closed',
+  'auto_cleanup',
+]);
+
+/**
+ * `true` once the session can no longer change: an archived history row (`persisted_sessions`, or a
+ * live row carrying `archived_at`), or a row the hub reports as terminated/exited. Such a row must
+ * never sit in 需要处理 — a crash from an hour ago on a closed session is not something to act on.
+ */
+export function isClosedSession(session: HubSession): boolean {
+  if (session.archived === true) return true;
+  if (ENDED_STATUSES.has(text(session.status))) return true;
+  return ENDED_END_REASONS.has(text(session.end_reason));
+}
+
+/**
  * The tier a session qualifies for, if any. One session, one row: the highest tier wins so a session
  * with an escalated approval never also shows as a generic "undelivered".
  */
 export function deriveAttentionItem(session: HubSession): AttentionItem | null {
+  // A closed session has no one left to answer: no stale error, no stale undelivered output, no
+  // request the hub can no longer accept an answer for. Live, open rows keep every existing rule.
+  if (isClosedSession(session)) return null;
+
   const pending = session.pending_interaction;
   const base = {
     sessionId: session.session_id,

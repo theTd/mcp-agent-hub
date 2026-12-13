@@ -241,6 +241,12 @@ export interface HubSession {
   approval_reviewer_status?: ApprovalReviewerStatus | null;
   /** How much of the model's window this session fills; `null` when unmeasured. */
   context_window?: ContextWindowInfo | null;
+  /**
+   * `true` for a row that is already closed history: every `persisted_sessions` row, plus any live
+   * row the hub reports with `archived_at`. It changes nothing about the row's own reading — it only
+   * tells the attention zone that the session is over, so an old failure stops asking for a person.
+   */
+  archived?: boolean;
 }
 
 /** The concurrency block `/api/sessions` already carries (saved caps + live counts). */
@@ -841,6 +847,8 @@ export function normalizeSession(raw: unknown): HubSession | null {
     approval_reviewer: record(row.approval_reviewer),
     approval_reviewer_status: normalizeReviewerStatus(row.approval_reviewer_status),
     context_window: normalizeContextWindow(row.context_window),
+    // `archived_at: 0` is an older payload's "unknown", not the epoch, so only a positive stamp counts.
+    archived: bool(row.archived) || (num(row.archived_at) ?? 0) > 0,
   };
 }
 
@@ -854,10 +862,6 @@ function sessionList(raw: unknown): HubSession[] {
   return out;
 }
 
-/**
- * `/api/sessions`. Live views come first, then persisted rows that are not already in the list (a
- * persisted row for a running session would otherwise shadow it and hide its live status).
- */
 function normalizeRestartResult(raw: unknown): RestartResult | null {
   const row = record(raw);
   const restartId = str(row?.restart_id);
@@ -880,6 +884,14 @@ function normalizeRestartResult(raw: unknown): RestartResult | null {
   };
 }
 
+/**
+ * `/api/sessions`. Live views come first, then persisted rows that are not already in the list (a
+ * persisted row for a running session would otherwise shadow it and hide its live status).
+ *
+ * Every row that only exists in `persisted_sessions` is closed history — the hub cannot close it
+ * again — so it is stamped `archived: true` here, once, where the two lists are split. A row that
+ * appears in both lists keeps its live reading (`archived: false`) because live wins the dedupe.
+ */
 export function normalizeSessionsSnapshot(raw: unknown): SessionsSnapshotEnvelope {
   const row = record(raw) ?? {};
   const live = sessionList(row.sessions);
@@ -888,7 +900,7 @@ export function normalizeSessionsSnapshot(raw: unknown): SessionsSnapshotEnvelop
   for (const session of sessionList(row.persisted_sessions)) {
     if (seen.has(session.session_id)) continue;
     seen.add(session.session_id);
-    persisted.push(session);
+    persisted.push({ ...session, archived: true });
   }
   return {
     global_seq: Math.max(0, Math.floor(num(row.global_seq) ?? 0)),
