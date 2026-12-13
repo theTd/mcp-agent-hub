@@ -1,8 +1,11 @@
 // REST / WebSocket client for the hub's console API (server.py, section 4).
 
-async function request(method, url, body, { timeoutMs } = {}) {
+async function request(method, url, body, { timeoutMs, signal } = {}) {
   const init = { method, headers: {} };
-  if (timeoutMs) init.signal = AbortSignal.timeout(timeoutMs);
+  if (timeoutMs) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    init.signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  } else if (signal) init.signal = signal;
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -18,6 +21,8 @@ async function request(method, url, body, { timeoutMs } = {}) {
     const detail = data?.detail ?? data?.error ?? `${res.status} ${res.statusText}`;
     const err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
     err.status = res.status;
+    err.code = data?.code ?? data?.error;
+    err.detail = data?.detail;
     // The payload rides along: a 409's `capacity` block has to reach whoever explains the refusal.
     err.data = data ?? null;
     // Desktop-update throttling answers 429 with Retry-After; the caller has to say how long.
@@ -82,7 +87,8 @@ export function errorText(err) {
 
 export const hubApi = {
   listProfiles: (refresh = false) => request('GET', refresh ? '/api/profiles?refresh=true' : '/api/profiles'),
-  saveProfile: (profile) => request('POST', '/api/profiles', profile),
+  saveProfile: (profile, { createOnly } = {}) =>
+    request('POST', '/api/profiles', createOnly ? { ...profile, create_only: true } : profile),
   deleteProfile: (id) => request('DELETE', `/api/profiles/${enc(id)}`),
   toggleEngine: (engine, enabled) =>
     request('POST', `/api/engines/${enc(engine)}/toggle`, { enabled }),
@@ -97,32 +103,39 @@ export const hubApi = {
   // Engine and per-channel concurrency caps, counted in active turns; `null` means unlimited.
   setEngineConcurrency: (engine, payload) =>
     request('POST', `/api/engines/${enc(engine)}/concurrency`, payload),
-  setModelNote: (engine, model, enabled, note) =>
-    request('POST', `/api/engines/${enc(engine)}/models/toggle`, { model, enabled, note }),
-  saveRoutingGuide: (text, timeoutMinutes) => request('POST', '/api/routing-guide', {
-    global_routing_instructions: text,
-    subagent_idle_timeout_minutes: timeoutMinutes,
-  }),
+  setModelNote: (engine, model, note, enabled) =>
+    request('POST', `/api/engines/${enc(engine)}/models/toggle`,
+      { model, note, ...(enabled === undefined ? {} : { enabled }) }),
+  saveGlobalConcurrency: (body) => request('PATCH', '/api/concurrency', body),
+  saveRoutingGuide: (body) => request('POST', '/api/routing-guide', body),
+
+  requestDesktopApp: (body) => request('POST', '/api/hub/desktop-update/app-request', body),
 
   // Hub approval reviewer: the saved document, key status and the fixed-error probe.
+  getRoutingCriticConfig: () => request('GET', '/api/routing-critic'),
+  saveRoutingCriticConfig: (payload) => request('PUT', '/api/routing-critic', payload),
+  testRoutingCriticConfig: () => request('POST', '/api/routing-critic/test', {}),
   getApprovalReviewerConfig: () => request('GET', '/api/approval-reviewer'),
   saveApprovalReviewerConfig: (payload) => request('PUT', '/api/approval-reviewer', payload),
   testApprovalReviewerConfig: () => request('POST', '/api/approval-reviewer/test', {}),
   setSessionApprovalReviewer: (id, payload) =>
     request('PUT', `/api/sessions/${enc(id)}/approval-reviewer`, payload),
-  getSessionApprovalReviews: (id, limit = 50) =>
-    request('GET', `/api/sessions/${enc(id)}/approval-reviews?limit=${encodeURIComponent(limit)}`),
+  getSessionApprovalReviews: (id, limit = 50, signal) =>
+    request('GET', `/api/sessions/${enc(id)}/approval-reviews?limit=${encodeURIComponent(limit)}`, undefined, { signal }),
+  getSessionDetail: (id, signal) => request('GET', `/api/sessions/${enc(id)}`, undefined, { signal }),
 
+  ackRestartResult: (restartId) => request('POST', '/api/hub/restart-result/ack', { restart_id: restartId }),
   listSessions: () => request('GET', '/api/sessions', undefined, { timeoutMs: 10000 }),
-  // Archive spec §6: the 归档 list, one record, its raw scrollback, revive and delete.
-  listArchive: ({ limit = 50, offset = 0, q = '' } = {}) => {
+  // Archive spec §6: the 归档 list, one record, its raw scrollback, revive and delete. `signal` lets
+  // a superseded search abort the request it replaced instead of leaving two answers racing.
+  listArchive: ({ limit = 50, offset = 0, q = '' } = {}, { signal } = {}) => {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     if (q) params.set('q', q);
-    return request('GET', `/api/archive?${params.toString()}`);
+    return request('GET', `/api/archive?${params.toString()}`, undefined, { signal });
   },
-  archiveRecord: (id) => request('GET', `/api/archive/${enc(id)}`),
-  archiveScrollback: async (id) => {
-    const res = await fetch(`/api/archive/${enc(id)}/scrollback`, { headers: { Accept: 'text/plain' } });
+  archiveRecord: (id, signal) => request('GET', `/api/archive/${enc(id)}`, undefined, { signal }),
+  archiveScrollback: async (id, signal) => {
+    const res = await fetch(`/api/archive/${enc(id)}/scrollback`, { headers: { Accept: 'text/plain' }, signal });
     const text = await res.text();
     if (!res.ok) {
       let detail = `${res.status} ${res.statusText}`;
@@ -135,31 +148,36 @@ export const hubApi = {
     request('POST', `/api/sessions/${enc(id)}/resume`, text === undefined ? {} : { text }),
   deleteArchive: (id) => request('DELETE', `/api/archive/${enc(id)}`),
   createSession: (body) => request('POST', '/api/sessions', body),
-  launchPreview: (body) => request('POST', '/api/launch-preview', body),
+  launchPreview: (body, signal) => request('POST', '/api/launch-preview', body, { signal }),
   sendInput: (id, text) => request('POST', `/api/sessions/${enc(id)}/input`, { text }),
   // The transcript's message box: delivered to a live session, or resumes an ended one with it.
-  sendMessage: (id, text) => request('POST', `/api/sessions/${enc(id)}/message`, { text }),
-  respondInteraction: (id, body) => request('POST', `/api/sessions/${enc(id)}/respond`, body),
-  terminateSession: (id) => request('DELETE', `/api/sessions/${enc(id)}`),
-  sessionFinal: (id) => request('GET', `/api/sessions/${enc(id)}/final`),
+  sendMessage: (id, text, { intent } = {}) => request('POST', `/api/sessions/${enc(id)}/message`, { text, intent }),
+  clearSessionDraft: (id) => request('POST', `/api/sessions/${enc(id)}/input`, { text: '', clear_input: true }),
+  respondInteraction: (id, {
+    request_id, decision, option_index, custom_input, approval_principle,
+    principle_one_off, principle_group_scope,
+  }) => request('POST', `/api/sessions/${enc(id)}/respond`, {
+    request_id, decision, option_index, custom_input, approval_principle,
+    principle_one_off, principle_group_scope,
+  }),
+  listApprovalPrinciples: (id, signal) =>
+    request('GET', `/api/sessions/${enc(id)}/approval-principles`, undefined, { signal }),
+  revokeApprovalPrinciple: (id, principleId) =>
+    request('DELETE', `/api/sessions/${enc(id)}/approval-principles/${enc(principleId)}`),
+  // `archiveOnly` files a finished session away without killing anything: the hub answers 409 if the
+  // session started running again, so an archive can never take a live process down by accident.
+  terminateSession: (id, { archiveOnly = false } = {}) =>
+    request('DELETE', `/api/sessions/${enc(id)}${archiveOnly ? '?archive_only=true' : ''}`),
+  archiveSession: (id) => request('DELETE', `/api/sessions/${enc(id)}?archive_only=true`),
+  sessionFinal: (id, signal) => request('GET', `/api/sessions/${enc(id)}/final`, undefined, { signal }),
   // Bounded like listSessions: a hung request would otherwise stop this pane's refresh for good.
   // `since` (the last full answer's version) turns an unchanged transcript into { unchanged: true }.
-  transcript: (id, limit = 80, since = '') => request('GET', `/api/sessions/${enc(id)}/transcript?limit=${encodeURIComponent(limit)}${since ? `&since=${encodeURIComponent(since)}` : ''}`, undefined, { timeoutMs: 10000 }),
+  transcript: (id, limit = 80, since = '', signal) => request('GET', `/api/sessions/${enc(id)}/transcript?limit=${encodeURIComponent(limit)}${since ? `&since=${encodeURIComponent(since)}` : ''}`, undefined, { timeoutMs: 10000, signal }),
 
 
   // The console's terminal socket is served by the terminal core, not by the hub, so the hub only
   // hands out a one-use ticket (§6.4). Bounded like listSessions: a hung ticket must reach the
   // pane's reconnect path instead of stalling the pane forever.
-  terminalTicket: (id) => request('GET', `/api/sessions/${enc(id)}/terminal-ticket`, undefined, { timeoutMs: 5000 }),
+  terminalTicket: (id, signal) => request('GET', `/api/sessions/${enc(id)}/terminal-ticket`, undefined, { timeoutMs: 5000, signal }),
   mcpEndpointUrl: () => `${location.origin}/mcp`,
-
-  // Desktop update bridge (desktop_update_bridge.py): read the cached status, then queue one
-  // console request. The console never restarts anything itself — `prompt` only asks the desktop
-  // shell to show its own native confirmation dialog for that exact staged (stage_id, version).
-  fetchDesktopUpdateStatus: () => request('GET', '/api/hub/desktop-update', undefined, { timeoutMs: 5000 }),
-  requestDesktopUpdateCheck: () =>
-    request('POST', '/api/hub/desktop-update/request', { action: 'check' }, { timeoutMs: 5000 }),
-  requestDesktopUpdatePrompt: (stageId, version) =>
-    request('POST', '/api/hub/desktop-update/request',
-      { action: 'prompt', stage_id: stageId, version }, { timeoutMs: 5000 }),
 };

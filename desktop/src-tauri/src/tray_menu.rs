@@ -1,4 +1,4 @@
-//! The tray icon: dynamic badge with the active agent count, tooltip with session counts, left
+//! The tray icon: dynamic badge with the waiting or live session count, tooltip with session counts, left
 //! click shows the window, and the menu 打开总控台 · 重启 Hub · 开机启动 · 打开日志目录 · (external only:
 //! 接管 Hub) · 退出.
 
@@ -23,14 +23,14 @@ const BASE_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeState {
     None,
-    Active { live: usize, waiting: bool },
+    Active { count: usize, waiting: bool },
     Failed,
 }
 
 pub fn badge_state(mode: HubMode, counts: &SessionCounts) -> BadgeState {
     match mode {
         HubMode::Owned | HubMode::External => BadgeState::Active {
-            live: counts.live,
+            count: if counts.waiting > 0 { counts.waiting } else { counts.live },
             waiting: counts.waiting > 0,
         },
         HubMode::Failed => BadgeState::Failed,
@@ -62,11 +62,11 @@ pub fn badge_label(state: BadgeState) -> Option<String> {
     match state {
         BadgeState::None => None,
         BadgeState::Failed => Some("!".to_string()),
-        BadgeState::Active { live, .. } => {
-            if live > 99 {
-                Some("99".to_string())
+        BadgeState::Active { count, .. } => {
+            if count > 99 {
+                Some("99+".to_string())
             } else {
-                Some(live.to_string())
+                Some(count.to_string())
             }
         }
     }
@@ -76,12 +76,8 @@ fn badge_fill(state: BadgeState) -> [u8; 4] {
     match state {
         BadgeState::None => [0, 0, 0, 0],
         BadgeState::Failed => [220, 38, 38, 255],
-        BadgeState::Active { waiting: true, .. } => [217, 119, 6, 255],
-        BadgeState::Active {
-            live: 0,
-            waiting: false,
-        } => [51, 65, 85, 255],
-        BadgeState::Active { waiting: false, .. } => [5, 150, 105, 255],
+        BadgeState::Active { waiting: true, .. } => [245, 158, 11, 255],
+        BadgeState::Active { waiting: false, .. } => [51, 65, 85, 255],
     }
 }
 
@@ -105,9 +101,8 @@ pub fn render_badge_rgba(base_rgba: &[u8], width: u32, height: u32, state: Badge
     if width < 32 || height < 32 || out.len() < (width * height * 4) as usize {
         return out;
     }
-    let chars: Vec<char> = label.chars().take(2).collect();
-    let two_chars = chars.len() == 2;
-    let pill_w: i32 = if two_chars { 24 } else { 16 };
+    let chars: Vec<char> = label.chars().collect();
+    let pill_w = 8 + 8 * chars.len() as i32;
     let pill_h: i32 = 18;
     let x0: i32 = width as i32 - pill_w;
     let y0: i32 = height as i32 - pill_h;
@@ -144,7 +139,11 @@ pub fn render_badge_rgba(base_rgba: &[u8], width: u32, height: u32, state: Badge
     let text_w = chars.len() as i32 * 8 + (chars.len().saturating_sub(1) as i32) * 2;
     let start_x = x0 + (pill_w - text_w) / 2;
     let start_y = y0 + (pill_h - 14) / 2;
-    let fg = [255u8, 255, 255, 255];
+    let fg = if matches!(state, BadgeState::Active { waiting: true, .. }) {
+        [28, 21, 12, 255]
+    } else {
+        [255, 255, 255, 255]
+    };
 
     for (ci, &ch) in chars.iter().enumerate() {
         let rows = glyph_4x7(ch);
@@ -197,41 +196,212 @@ fn shell(app: &AppHandle) -> Option<Arc<HubShell>> {
     app.try_state::<Arc<HubShell>>().map(|s| s.inner().clone())
 }
 
-fn restart_label(staged_version: Option<&str>) -> String {
-    staged_version.map_or_else(
-        || "优雅重启 Hub（保留会话）".into(),
-        |version| format!("优雅重启并升级到 v{version}…"),
-    )
+use crate::update_store::{CheckResult, UpdateActivity};
+
+#[derive(serde::Deserialize)]
+pub(crate) struct UpdateMenuState {
+    pub activity: UpdateActivity,
+    pub current_version: String,
+    pub staged_version: Option<String>,
+    pub stage_id: Option<String>,
+    pub available_version: Option<String>,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub auto_apply_eligible: bool,
+    pub busy: bool,
+    #[serde(default)]
+    pub native_confirmation: bool,
+    #[serde(default)]
+    pub backoff_blocked: bool,
+    pub enabled_actions: Vec<String>,
+    pub checked_at: Option<String>,
+    pub last_check_result: Option<CheckResult>,
 }
 
-fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
-    let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
-    let external = mode == HubMode::External;
-    // A restart (in-place or an EXE swap) is in flight: offer neither, so a second click cannot
-    // re-enter the same stop/start path.
-    let can_restart = mode == HubMode::Owned;
-    #[cfg(feature = "portable")]
-    let updater = crate::update_controller::controller(app).map(|updater| updater.menu_state());
-    #[cfg(feature = "portable")]
-    let can_restart = can_restart && updater.as_ref().is_none_or(|update| !update.busy);
-    #[cfg(feature = "portable")]
-    let stage = updater
-        .as_ref()
-        .and_then(|update| update.restart_stage.as_ref());
-    #[cfg(feature = "portable")]
-    let (restart_id, label) = stage.map_or_else(
-        || ("restart".to_string(), restart_label(None)),
-        |stage| {
-            (
-                format!("restart-update={}:{}", stage.stage_id, stage.version),
-                restart_label(Some(&stage.version)),
-            )
-        },
-    );
-    #[cfg(not(feature = "portable"))]
-    let (restart_id, label) = ("restart", restart_label(None));
+impl UpdateMenuState {
+    pub(crate) fn up_to_date_expiry(&self, now_ms: i64) -> Option<i64> {
+        if self.last_check_result != Some(CheckResult::UpToDate) {
+            return None;
+        }
+        let checked_at = crate::update_store::timestamp_millis(self.checked_at.as_deref()?)?;
+        let expires_at = checked_at.checked_add(30_000)?;
+        (checked_at..expires_at)
+            .contains(&now_ms)
+            .then_some(expires_at)
+    }
+}
+
+pub(crate) fn now_millis() -> i64 {
+    (crate::update_helper::now_secs() * 1000.0) as i64
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+struct MenuRow {
+    label: String,
+    enabled: bool,
+    action: Option<String>,
+}
+
+impl MenuRow {
+    fn new(label: impl Into<String>, enabled: bool, action: Option<String>) -> Self {
+        Self {
+            label: label.into(),
+            enabled,
+            action,
+        }
+    }
+
+    fn disabled(label: impl Into<String>) -> Self {
+        Self::new(label, false, None)
+    }
+}
+
+fn derive_update_row(status: Option<&UpdateMenuState>, now_ms: i64) -> Option<MenuRow> {
+    let status = status?;
+    let enabled = |name: &str| status.enabled_actions.iter().any(|action| action == name);
+    let check = |label: String| {
+        let can_check = enabled("check");
+        MenuRow::new(label, can_check, can_check.then(|| "check-update".into()))
+    };
+    let row = match status.activity {
+        UpdateActivity::Applying => MenuRow::disabled("正在重启并升级…"),
+        UpdateActivity::RecoveryRequired => MenuRow::disabled("更新需要恢复"),
+        UpdateActivity::Verifying => MenuRow::disabled("正在校验…"),
+        UpdateActivity::Downloading => {
+            if status.total_bytes == 0 {
+                MenuRow::disabled("下载中…")
+            } else {
+                let received = u128::from(status.received_bytes.min(status.total_bytes));
+                let bucket = 10 * (received * 10 / u128::from(status.total_bytes));
+                MenuRow::disabled(format!("下载中 {bucket}%"))
+            }
+        }
+        UpdateActivity::Checking => MenuRow::disabled("正在检查…"),
+        _ if status.busy => MenuRow::disabled(if status.native_confirmation {
+            "等待升级确认…"
+        } else {
+            "更新操作进行中…"
+        }),
+        _ => {
+            if let (Some(id), Some(version)) = (&status.stage_id, &status.staged_version) {
+                let can_apply = enabled("apply");
+                return Some(MenuRow::new(
+                    format!("重启并升级到 v{version}…"),
+                    can_apply,
+                    can_apply.then(|| format!("restart-update={id}:{version}")),
+                ));
+            }
+            if let Some(version) = &status.available_version {
+                let can_download = enabled("download");
+                return Some(MenuRow::new(
+                    format!("下载 v{version}"),
+                    can_download,
+                    can_download.then(|| format!("download-update={version}")),
+                ));
+            }
+            if status.up_to_date_expiry(now_ms).is_some() {
+                return Some(check(format!("已是最新（v{}）", status.current_version)));
+            }
+            match status.activity {
+                UpdateActivity::Backoff if status.backoff_blocked => {
+                    MenuRow::disabled("稍后重试检查更新")
+                }
+                UpdateActivity::Backoff | UpdateActivity::Failed | UpdateActivity::RolledBack => {
+                    check("重试检查更新".into())
+                }
+                _ => check("检查更新".into()),
+            }
+        }
+    };
+    Some(row)
+}
+
+const SUMMARY_ID: &str = "hub-summary";
+
+fn summary_row(mode: HubMode, counts: SessionCounts) -> MenuRow {
+    MenuRow::disabled(match mode {
+        HubMode::Owned | HubMode::External => {
+            let mut label = format!("{} 个等待 · {} 个运行", counts.waiting, counts.running);
+            if counts.starting > 0 {
+                label.push_str(&format!(" · {} 个启动中", counts.starting));
+            }
+            label
+        }
+        HubMode::Starting => "正在启动 Hub…".into(),
+        HubMode::Stopping => "正在停止 Hub…".into(),
+        HubMode::Restarting => "正在重启 Hub…".into(),
+        HubMode::Failed => "Hub 未运行".into(),
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct MenuPresentation {
+    summary: MenuRow,
+    external: bool,
+    autostart_on: bool,
+    restart: MenuRow,
+    update: Option<MenuRow>,
+    upgrade_enabled: Option<bool>,
+}
+
+fn menu_presentation(
+    mode: HubMode,
+    counts: SessionCounts,
+    autostart_on: bool,
+    status: Option<&UpdateMenuState>,
+) -> MenuPresentation {
+    let mut presentation = MenuPresentation {
+        summary: summary_row(mode, counts),
+        external: mode == HubMode::External,
+        autostart_on,
+        restart: MenuRow::new(
+            "优雅重启 Hub（保留会话）",
+            mode == HubMode::Owned,
+            Some("restart".into()),
+        ),
+        update: None,
+        upgrade_enabled: None,
+    };
+    if matches!(mode, HubMode::Owned | HubMode::Restarting) {
+        if let Some(status) = status {
+            if mode == HubMode::Owned || status.activity == UpdateActivity::Applying {
+                let row = derive_update_row(Some(status), now_millis());
+                presentation.restart.enabled &= !status.busy;
+                presentation.upgrade_enabled = Some(
+                    presentation.restart.enabled
+                        && status.activity != UpdateActivity::RecoveryRequired,
+                );
+                if status.auto_apply_eligible
+                    && row
+                        .as_ref()
+                        .and_then(|row| row.action.as_deref())
+                        .is_some_and(|action| action.starts_with("restart-update="))
+                {
+                    presentation.restart = row.expect("ready restart row");
+                } else {
+                    presentation.update = row;
+                }
+            }
+        }
+    }
+    presentation
+}
+
+fn menu_cache() -> &'static Mutex<Option<MenuPresentation>> {
+    static CACHE: OnceLock<Mutex<Option<MenuPresentation>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn build_menu(app: &AppHandle, presentation: &MenuPresentation) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
-    if external {
+    menu.append(&MenuItem::with_id(
+        app,
+        SUMMARY_ID,
+        &presentation.summary.label,
+        presentation.summary.enabled,
+        None::<&str>,
+    )?)?;
+    if presentation.external {
         menu.append(&MenuItem::with_id(
             app,
             "external",
@@ -258,36 +428,24 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
         true,
         None::<&str>,
     )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        restart_id,
-        label,
-        can_restart,
-        None::<&str>,
-    )?)?;
-    #[cfg(feature = "portable")]
-    if let Some(updater) = updater {
+    for (id, row) in [("restart", &presentation.restart)]
+        .into_iter()
+        .chain(presentation.update.iter().map(|row| ("update-status", row)))
+    {
         menu.append(&MenuItem::with_id(
             app,
-            "check-update",
-            "检查更新",
-            can_restart && updater.can_check,
+            row.action.as_deref().unwrap_or(id),
+            &row.label,
+            row.enabled,
             None::<&str>,
         )?)?;
-        if let Some(version) = updater.available {
-            menu.append(&MenuItem::with_id(
-                app,
-                "download-update",
-                format!("下载 v{version}"),
-                can_restart && updater.can_check,
-                None::<&str>,
-            )?)?;
-        }
+    }
+    if let Some(enabled) = presentation.upgrade_enabled {
         menu.append(&MenuItem::with_id(
             app,
             "upgrade",
             "手动选择 EXE 升级…",
-            can_restart,
+            enabled,
             None::<&str>,
         )?)?;
     }
@@ -296,7 +454,7 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
         "autostart",
         "开机启动",
         true,
-        autostart_on,
+        presentation.autostart_on,
         None::<&str>,
     )?)?;
     menu.append(&MenuItem::with_id(
@@ -306,7 +464,7 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
         true,
         None::<&str>,
     )?)?;
-    if external {
+    if presentation.external {
         menu.append(&MenuItem::with_id(
             app,
             "takeover",
@@ -327,7 +485,13 @@ fn build_menu(app: &AppHandle, mode: HubMode) -> tauri::Result<Menu<Wry>> {
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let menu = build_menu(app, HubMode::Starting)?;
+    let presentation = menu_presentation(
+        HubMode::Starting,
+        SessionCounts::default(),
+        app.autolaunch().is_enabled().unwrap_or(false),
+        None,
+    );
+    let menu = build_menu(app, &presentation)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(tooltip_text(HubMode::Starting, &SessionCounts::default()))
         .menu(&menu)
@@ -347,52 +511,92 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
         });
-    if let Some(icon) =
-        build_tray_image(BadgeState::None).or_else(|| app.default_window_icon().cloned())
-    {
+    let base_icon = build_tray_image(BadgeState::None);
+    let has_base_icon = base_icon.is_some();
+    if let Some(icon) = base_icon.or_else(|| app.default_window_icon().cloned()) {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
+    *menu_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(presentation);
+    if has_base_icon {
+        *last_badge_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(BadgeState::None);
+    }
     Ok(())
 }
 
-/// Rebuild the menu for the current mode and refresh the tooltip + icon badge.
+pub fn refresh_menu(app: &AppHandle) {
+    queue_current_menu(app, true);
+}
+
+fn queue_current_menu(app: &AppHandle, poll_autostart: bool) {
+    #[cfg(feature = "portable")]
+    let status = crate::update_controller::controller(app).map(|updater| updater.menu_state());
+    #[cfg(not(feature = "portable"))]
+    let status = None;
+    queue_menu_refresh(app, status, poll_autostart);
+}
+
+#[cfg(feature = "portable")]
+pub(crate) fn refresh_update_menu(app: &AppHandle, status: UpdateMenuState, poll_autostart: bool) {
+    queue_menu_refresh(app, Some(status), poll_autostart);
+}
+
+/// Compare the visible menu, including action bindings, before rebuilding it.
+fn queue_menu_refresh(app: &AppHandle, status: Option<UpdateMenuState>, poll_autostart: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let (Some(shell), Some(tray)) = (shell(&handle), handle.tray_by_id(TRAY_ID)) else {
+            return;
+        };
+        let cached_autostart = menu_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|menu| menu.autostart_on);
+        let autostart_on = cached_autostart
+            .filter(|_| !poll_autostart)
+            .unwrap_or_else(|| handle.autolaunch().is_enabled().unwrap_or(false));
+        let (mode, counts) = shell.tray_state();
+        let presentation = menu_presentation(mode, counts, autostart_on, status.as_ref());
+        apply_changed(menu_cache(), presentation, |presentation| {
+            build_menu(&handle, presentation)
+                .and_then(|menu| tray.set_menu(Some(menu)))
+                .is_ok()
+        });
+    });
+}
+
 pub fn refresh(app: &AppHandle) {
-    let Some(shell) = shell(app) else {
-        return;
-    };
-    let mode = shell.mode();
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(menu) = build_menu(app, mode) {
-            let _ = tray.set_menu(Some(menu));
-        }
-    }
+    refresh_menu(app);
+    refresh_tooltip(app);
+}
+
+pub fn refresh_counts(app: &AppHandle) {
+    queue_current_menu(app, false);
     refresh_tooltip(app);
 }
 
 pub fn refresh_tooltip(app: &AppHandle) {
-    let Some(shell) = shell(app) else {
-        return;
-    };
-    let mode = shell.mode();
-    let counts = shell.counts();
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(tooltip_text(mode, &counts)));
-        let next_badge = badge_state(mode, &counts);
-        let changed = {
-            let mut cache = last_badge_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if *cache != Some(next_badge) {
-                *cache = Some(next_badge);
-                true
-            } else {
-                false
-            }
+    static TOOLTIP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let (Some(shell), Some(tray)) = (shell(&handle), handle.tray_by_id(TRAY_ID)) else {
+            return;
         };
-        if changed {
-            if let Some(icon) = build_tray_image(next_badge) {
-                let _ = tray.set_icon(Some(icon));
-            }
-        }
+        let (mode, counts) = shell.tray_state();
+        apply_changed(TOOLTIP.get_or_init(|| Mutex::new(None)), tooltip_text(mode, &counts), |text| {
+            tray.set_tooltip(Some(text.as_str())).is_ok()
+        });
+        apply_changed(last_badge_cache(), badge_state(mode, &counts), |state| {
+            build_tray_image(*state).is_some_and(|icon| tray.set_icon(Some(icon)).is_ok())
+        });
+    });
+}
+
+fn apply_changed<T: PartialEq>(cache: &Mutex<Option<T>>, next: T, apply: impl FnOnce(&T) -> bool) {
+    let mut current = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if current.as_ref() != Some(&next) && apply(&next) {
+        *current = Some(next);
     }
 }
 
@@ -405,25 +609,20 @@ fn on_menu(app: &AppHandle, id: &str) {
         use crate::update_controller::StageRef;
         use crate::update_helper::UpdateSource;
         match id {
-            "check-update" | "download-update" => {
-                updater.check(app, &shell, id == "download-update");
+            "check-update" => {
+                updater.check(app, &shell);
                 return;
             }
             "upgrade" => {
                 pick_new_exe(app, &shell);
                 return;
             }
-            "restart" => {
-                let menu = updater.menu_state();
-                if menu.busy {
-                    return;
-                }
-                if let Some(stage) = menu.restart_stage {
-                    updater.prompt_stage(app, &shell, stage, UpdateSource::Tray);
-                    return;
-                }
-            }
+            "restart" if updater.menu_state().busy => return,
             _ => {
+                if let Some(version) = id.strip_prefix("download-update=") {
+                    updater.download(app, &shell, version.into());
+                    return;
+                }
                 if let Some(stage) = id.strip_prefix("restart-update=").and_then(StageRef::parse) {
                     updater.prompt_stage(app, &shell, stage, UpdateSource::Tray);
                     return;
@@ -448,10 +647,8 @@ fn on_menu(app: &AppHandle, id: &str) {
         }
         "autostart" => toggle_autostart(app, &shell),
         "logs" => {
-            let dir = shell.log_dir().to_path_buf();
-            let _ = std::fs::create_dir_all(&dir);
-            if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
-                shell.log(&format!("open log dir failed: {e}"));
+            if let Err(error) = crate::desktop_app_bridge::open_logs(shell.log_dir()) {
+                shell.log(&format!("open logs: {error}"));
             }
         }
         _ => {}
@@ -498,9 +695,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restart_label_names_the_exact_stage_version() {
-        assert_eq!(restart_label(None), "优雅重启 Hub（保留会话）");
-        assert_eq!(restart_label(Some("2.1.0")), "优雅重启并升级到 v2.1.0…");
+    fn shared_update_ui_states_match_tray_rows() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../update-ui-states.json")).unwrap();
+        assert_eq!(fixture["schema_version"], 1);
+        let defaults = fixture["defaults"].as_object().unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 23);
+        for case in cases {
+            let mut status = defaults.clone();
+            status.extend(case["status"].as_object().unwrap().clone());
+            let supported = status["supported"].as_bool().unwrap();
+            assert_eq!(supported, case["mode"] == "portable", "{}", case["id"]);
+            let status: Option<UpdateMenuState> = supported
+                .then(|| serde_json::from_value(serde_json::Value::Object(status)).unwrap());
+            let expected: Option<MenuRow> =
+                serde_json::from_value(case["expected"]["tray"].clone()).unwrap();
+            assert_eq!(
+                derive_update_row(status.as_ref(), case["now_ms"].as_i64().unwrap()),
+                expected,
+                "{}",
+                case["id"]
+            );
+        }
     }
 
     #[test]
@@ -508,6 +725,8 @@ mod tests {
         let counts = SessionCounts {
             live: 3,
             waiting: 1,
+            running: 2,
+            starting: 0,
         };
         assert_eq!(
             tooltip_text(HubMode::Owned, &counts),
@@ -525,75 +744,63 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_in_flight_is_not_an_error_badge() {
-        let counts = SessionCounts {
-            live: 2,
-            waiting: 0,
-        };
-        assert_eq!(badge_state(HubMode::Restarting, &counts), BadgeState::None);
-        assert_eq!(badge_state(HubMode::Stopping, &counts), BadgeState::None);
-        assert_eq!(badge_state(HubMode::Failed, &counts), BadgeState::Failed);
-        assert_eq!(
-            badge_state(HubMode::Owned, &counts),
-            BadgeState::Active {
-                live: 2,
-                waiting: false
-            }
-        );
+    fn waiting_count_controls_amber_badge_and_live_count_controls_slate() {
+        let counts = SessionCounts { live: 8, waiting: 3, running: 4, starting: 1 };
+        for mode in [HubMode::Owned, HubMode::External] {
+            let badge = badge_state(mode, &counts);
+            assert_eq!(badge, BadgeState::Active { count: 3, waiting: true });
+            assert_eq!(badge_label(badge).as_deref(), Some("3"));
+            assert_eq!(badge_fill(badge), [245, 158, 11, 255]);
+        }
+        let live = SessionCounts { live: 5, running: 5, ..Default::default() };
+        let badge = badge_state(HubMode::Owned, &live);
+        assert_eq!(badge_label(badge).as_deref(), Some("5"));
+        assert_eq!(badge_fill(badge), [51, 65, 85, 255]);
+        assert_eq!(badge_label(badge_state(HubMode::Owned, &SessionCounts::default())).as_deref(), Some("0"));
+        for mode in [HubMode::Starting, HubMode::Stopping, HubMode::Restarting] {
+            assert_eq!(badge_state(mode, &counts), BadgeState::None);
+        }
+        let failed = badge_state(HubMode::Failed, &counts);
+        assert_eq!(badge_label(failed).as_deref(), Some("!"));
+        assert_eq!(badge_fill(failed), [220, 38, 38, 255]);
     }
 
     #[test]
-    fn badge_renders_distinct_icons_for_agent_counts() {
-        let base = Image::from_bytes(BASE_ICON_PNG).unwrap();
-        assert_eq!((base.width(), base.height()), (32, 32));
-        let none = render_badge_rgba(base.rgba(), 32, 32, BadgeState::None);
-        let zero = render_badge_rgba(
-            base.rgba(),
-            32,
-            32,
-            BadgeState::Active {
-                live: 0,
-                waiting: false,
-            },
-        );
-        let one = render_badge_rgba(
-            base.rgba(),
-            32,
-            32,
-            BadgeState::Active {
-                live: 1,
-                waiting: false,
-            },
-        );
-        let waiting = render_badge_rgba(
-            base.rgba(),
-            32,
-            32,
-            BadgeState::Active {
-                live: 1,
-                waiting: true,
-            },
-        );
-        let twelve = render_badge_rgba(
-            base.rgba(),
-            32,
-            32,
-            BadgeState::Active {
-                live: 12,
-                waiting: false,
-            },
-        );
-        assert_eq!(none, base.rgba());
-        assert_ne!(zero, none);
-        assert_ne!(one, zero);
-        assert_ne!(waiting, one);
-        assert_ne!(twelve, one);
-        assert_eq!(
-            badge_label(BadgeState::Active {
-                live: 120,
-                waiting: false
-            }),
-            Some("99".to_string())
-        );
+    fn all_three_overflow_glyphs_fit_the_native_canvas() {
+        let badge = BadgeState::Active { count: 120, waiting: true };
+        assert_eq!(badge_label(badge).as_deref(), Some("99+"));
+        let pixels = render_badge_rgba(&[0; 4096], 32, 32, badge);
+        let pixel = |x: usize, y: usize| -> &[u8] {
+            let at = (y * 32 + x) * 4;
+            &pixels[at..at+4]
+        };
+        assert_eq!(pixel(5, 16), &[28, 21, 12, 255]);
+        assert_eq!(pixel(15, 16), &[28, 21, 12, 255]);
+        assert_eq!(pixel(25, 18), &[28, 21, 12, 255]);
+        assert_eq!(pixel(0, 20), &[245, 158, 11, 255]);
+        let failed = render_badge_rgba(&[0; 4096], 32, 32, BadgeState::Failed);
+        assert_eq!(&failed[(16*32+22)*4..(16*32+22)*4+4], &[255,255,255,255]);
+    }
+
+    #[test]
+    fn summary_is_disabled_and_unchanged_presentations_retry_only_failed_updates() {
+        use std::cell::Cell;
+        let counts = SessionCounts { live: 6, waiting: 2, running: 3, starting: 1 };
+        let presentation = || menu_presentation(HubMode::Owned, counts, false, None);
+        assert_eq!(SUMMARY_ID, "hub-summary");
+        assert_eq!(presentation().summary, MenuRow::disabled("2 个等待 · 3 个运行 · 1 个启动中"));
+        for (mode, label) in [(HubMode::Starting, "正在启动 Hub…"), (HubMode::Stopping, "正在停止 Hub…"),
+            (HubMode::Restarting, "正在重启 Hub…"), (HubMode::Failed, "Hub 未运行")] {
+            assert_eq!(summary_row(mode, counts), MenuRow::disabled(label));
+        }
+        let cache = Mutex::new(None);
+        let calls = Cell::new(0);
+        for success in [false, true, true] {
+            apply_changed(&cache, presentation(), |_| {
+                calls.set(calls.get() + 1);
+                success
+            });
+        }
+        assert_eq!(calls.get(), 2);
     }
 }

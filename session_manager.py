@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import ntpath
 import os
 import re
 import secrets
@@ -43,6 +44,7 @@ from concurrency_policy import (
     apply_engine_concurrency_to_raw,
     concurrency_limit,
     normalize_concurrency_config,
+    patch_global_concurrency,
     validate_engine_concurrency_update,
 )
 
@@ -56,8 +58,9 @@ from codex_daemon_client import (
 
 from transcript_tail import TranscriptTail, read_complete_lines, read_complete_records
 from transcript_feed import (
-    FEED_DEFAULT_LIMIT, FEED_MAX_LIMIT, build_transcript_feed, json_valued_arguments, tool_output_text,
-    tool_title, interaction_view as transcript_interaction_view,
+    APPROVAL_ANSWERED_STATES, FEED_DEFAULT_LIMIT, FEED_MAX_LIMIT, build_transcript_feed,
+    console_pending_interaction, json_valued_arguments, tool_output_text,
+    normalized_changed_paths, tool_evidence, tool_title, interaction_view as transcript_interaction_view,
 )
 from restart_resume_request import (REQUEST_NAME as RESTART_REQUEST_NAME,
                                     RestartResumeGate, RestartResumeRequest, wait_for_port)
@@ -84,6 +87,14 @@ from session_mcp_bridge import (
 )
 from agent_guidance import PROFILE_DESCRIPTIONS, ROUTING_RULES, with_leaf_worker_note
 from parent_waiting import session_targets
+import routing_critic_config as critic_config
+import routing_critic_secrets as critic_secrets
+from routing_critic_backend import RoutingCriticBackend
+from routing_critic import RoutingAdmission, RoutingCritic, project_review, validate_disposition
+from routing_critic_context import (
+    RoutingContext, RoutingRequest, bound_queue_text, build_routing_context, normalize_optional_text,
+)
+from routing_critic_env import register_protected_env_names, scrub_env
 from hub_database import HubDatabase, END_REASON_LABELS, ARCHIVE_COLUMNS
 from hub_persistence import HubPersistence, PersistenceRecordTooLarge, PersistenceUnavailable, logical_write
 from retired_engine_purge import purge_retired_engine_data
@@ -203,7 +214,13 @@ def _stored_telemetry(data: Dict[str, Any]) -> Dict[str, Any]:
         # The stored arguments are clipped and may lose the describing one (a long Bash command
         # ahead of its description): name the call from the whole text now.
         full_title = tool_title(str(data.get("tool_name") or ""), input_detail)[:300]
-    stored = {key: value for key, value in data.items() if key not in ("tool_input", "tool_response")}
+    evidence = tool_evidence(str(data.get("tool_name") or ""), tool_input, tool_response, data,
+                             data.get("tool_metadata"),
+                             is_result=hook_event == "PostToolUse")
+    stored = {key: value for key, value in data.items() if key not in (
+        "tool_input", "tool_response", "tool_metadata", "metadata", "files_changed", "changed_paths",
+        "changed_files", "filesChanged", "diff", "patch", "unified_diff",
+    )}
     stored["_tool"] = {
         "has_response": tool_response is not None,
         "input_str": input_str,
@@ -214,6 +231,10 @@ def _stored_telemetry(data: Dict[str, Any]) -> Dict[str, Any]:
             else ""
         ),
         "full_title": full_title,
+        "evidence": evidence,
+        "patch_applied": (
+            isinstance(tool_response, str) and tool_response.startswith("Success. Updated the following files:")
+        ),
     }
     if data.get("reasoning") is not None:
         stored["reasoning"] = _clip_detail(str(data["reasoning"]).strip())
@@ -690,6 +711,12 @@ TERMINATED_MESSAGES = {
     "mcp": "主 Agent 终止了会话",
     "auto_cleanup": "Sub Agent 完成后闲置超时，Hub 自动关闭了会话",
 }
+# F1: an archive-only close (`DELETE /api/sessions/<id>?archive_only=true`) must never kill work
+# that went live between the console's last poll and the click. A status in this list still owns a
+# turn (or a queued/starting ticket owns a slot), so it refuses the archive with `session_live`.
+# `completed` is deliberately absent: it is a live status too, but an ended row waiting to be
+# archived carries it with a dead process, and that row must archive cleanly.
+ARCHIVE_BLOCKED_STATUSES = ("starting", "recovering", "running", "waiting_parent", "resumed", "queued")
 DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES = 60
 SUBAGENT_CLEANUP_INTERVAL_SEC = 30.0
 INACTIVE_SESSION_STATUSES = frozenset({"completed", *END_REASONS})
@@ -862,12 +889,17 @@ TUI_LIVE_SUBMIT_CHECKED = frozenset({"kimi", "codex", "claude", "omp", "agy", "d
 # rows end at the engine's own closing row (real screens of the 22b0573 live check):
 #   omp    rule, "❯ …", wrapped rows indented two columns, rule, status line   (o1l2_screens.txt)
 #   agy    rule, "> …", wrapped rows indented two columns, rule, status line   (a1l_screens.txt)
-#   codex  "› …", wrapped rows indented two columns, a blank row, status lines (c1l_screens.txt)
+#   codex  rule, "› …", wrapped rows indented two columns, rule, status lines  (0.172+/0.175+:
+#          codex-a37e1676, codex-e397dd09, codex-f6f78d94); codex before 0.172 drew no rules:
+#          "› …", wrapped rows indented two columns, blank row, status lines (c1l_screens.txt)
 # "top" is the row that must sit right above the prompt row, "bottom" the row that must follow the
 # wrapped rows ("rule" = a run of ─, "blank" = an empty row, "" = not checked). The wrapped rows are
 # read only when that closing row follows them; a prompt row above the bottom TUI_PROMPT_SCAN_ROWS
 # rows is accepted only when its whole frame is there and the closing row lies in those rows, so a
 # history row higher up (agy draws its submitted messages as "> …" rows too) is never the composer.
+# codex lists "blank" because the unframed layout it had before 0.172 ends that way; a rule right
+# above the prompt row means the framed layout instead, which _tui_wrapped_glyph_composer reads
+# with _tui_codex_framed_rows (blank rows and 2-space bullets inside the draft are its text).
 TUI_GLYPH_COMPOSER_FRAMES = {
     "omp": {"top": "rule", "bottom": "rule"},
     "agy": {"top": "rule", "bottom": "rule"},
@@ -875,6 +907,32 @@ TUI_GLYPH_COMPOSER_FRAMES = {
     "claude": {"top": "rule", "bottom": "rule", "require_frame": True},
 }
 TUI_RULE_ROW_RE = re.compile(r"^\s*[─━═]{8,}")
+# K8/F1: the divider a selector may draw between its numbered options and its footer ("────" /
+# "esc to cancel"). It is shorter than TUI_RULE_ROW_RE's 8 glyphs and holds nothing but glyphs, so
+# the option block is read through it; otherwise the scan stops on the divider, finds no 1..N block
+# and hands the selector's own "› 1. Yes" row to _clear_tui_draft, which would send it Ctrl+C.
+TUI_SHORT_RULE_ROW_RE = re.compile(r"^\s*[─━═]{3,}\s*$")
+# K8: the rules that frame codex's composer are drawn at column 0 and hold nothing but rule glyphs.
+# TUI_RULE_ROW_RE alone also accepts "  ──────── divider label" -- a divider a paste carried into the
+# draft -- and that row closed the frame early, truncating the draft to the rows above it.
+TUI_CODEX_RULE_ROW_RE = re.compile(r"[─━═]{8,}")
+# K8: codex's own status rows under a framed composer. A draft never holds them, so a frame whose
+# "closing rule" never came and whose rows run into one of these has NOT filled the screen: those
+# rows are chrome, and reading them as typed text would submit the draft's text plus the status bar.
+TUI_CODEX_HINT_ROW_RE = re.compile(
+    r"^(?:\?\s*for shortcuts|←\s*for agents|tab to queue message|f2 to view\b|esc to interrupt)",
+    re.IGNORECASE,
+)
+# K8/F3: the model row names a real model AND its effort level ("GPT-6.2-Sol high",
+# "GPT-6.1 Terra high · E:\repo", "o3 high · …", "codex-mini low"); a bare product name is not one,
+# because ordinary draft prose ("  Codex should explain this", "Claude can help", "GPT is useful")
+# also starts with it and an unclosed overflow draft holding such a line was dropped whole.
+TUI_CODEX_MODEL_ROW_RE = re.compile(
+    r"^(?:GPT-\d[\w.-]*|o[1-9](?:[-.][\w.-]*)?|(?:codex|claude|gemini)-[\w.-]+)"
+    r"(?:(?:[ \t]+[A-Za-z0-9._-]+)?[ \t]+(?:minimal|low|medium|high|xhigh|max|ultra)(?:[ \t]+·|[ \t]*$)"
+    r"|(?:[ \t]+[A-Za-z0-9._-]+){0,2}[ \t]+·[ \t]+)",
+    re.IGNORECASE,
+)
 # K7 (fix 9d): a row under a glyph composer's closing row that starts an answer or a tool line
 # means the "composer" above it is submitted history, not the input row.
 TUI_GLYPH_HISTORY_BELOW_RE = re.compile(r"^\s*[•●✗⏺]")
@@ -901,6 +959,7 @@ TUI_BOX_BOTTOM_RE = re.compile(r"^\s*╰─.*╯\s*$")
 TUI_BOX_SIDE_RE = re.compile(r"^\s*[│┃]")
 TUI_SUBMIT_CONFIRM_SEC = 3.0
 TUI_SUBMIT_CONFIRM_POLL_SEC = 0.25
+TUI_CLEAR_VERIFY_SEC = 3.0
 TUI_SUBMIT_MAX_TRIES = 3
 TUI_SUBMIT_RETRY_STEP_SEC = 1.0
 # K5 (fix 9b): after typing, Enter waits until the typed text has SETTLED on the composer: the
@@ -1297,9 +1356,6 @@ def doubao_cancel_content(result: Dict[str, Any]) -> str:
 
 class DoubaoRecoveryAborted(Exception):
     """The recovery loop must stop without spawning (terminate, close, shutdown, planned restart)."""
-# The states in which a prompt already has an answer in flight: a second respond call must not
-# write another keystroke, and the parent must not be asked again.
-APPROVAL_ANSWERED_STATES = ("sending", "sent", "unconfirmed", "confirmed")
 # K1 (fix 9): a banner that never shows (a kimi update that changes the text) must not hang the
 # spawn: this long after the trust dialog was answered (or after spawn without one) the gate falls
 # back to composer + busy + stable, with a warning in the log. The fallback always leaves the
@@ -2249,6 +2305,9 @@ SCREEN_ADOPT_WINDOW_SEC = 20.0
 # After an interaction is answered or resolved, the screen detector waits this long before it
 # reads prompts again, so the closing prompt still on screen is not registered a second time.
 TUI_PROMPT_REDETECT_QUIET_SEC = 2.5
+# The approval subject normaliser reads the session's cwd, which may be an SMB share that never
+# answers. It runs off-loop, but a hung read still holds the caller's write lock, so it is capped.
+REVIEW_SUBJECT_TIMEOUT = 2.0
 _OPTION_LINE_RE = re.compile(r"^\s*[>❯›▶]?\s*(\d+)\.\s+(.*\S)\s*$")
 
 
@@ -4144,6 +4203,56 @@ class TuiWriterQueue:
         return any(mode is None or c.mode == mode for c in self._open)
 
 
+# P2: "no floor was captured for this steer" -- distinct from a captured floor of None (the native
+# transcript was simply not known yet), so arming never silently re-stats after the Enter.
+_FLOOR_UNCAPTURED: Any = object()
+
+
+class SteerInteractionPending(ValueError):
+    def __init__(self, session_id: str, request_id: Optional[str]):
+        super().__init__("会话有待处理的交互，请先通过审批面板回答")
+        self.session_id = session_id
+        self.request_id = request_id
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"error": "interaction_pending", "message": str(self),
+                "session_id": self.session_id, "request_id": self.request_id}
+
+
+@dataclass
+class SteerDelivery:
+    """Console receipt and its private retry text. Neither belongs on a persisted session row."""
+
+    text: str
+    submit_id: str = field(default_factory=lambda: f"inj-{uuid.uuid4().hex[:8]}")
+    state: str = "pending"
+    at: float = field(default_factory=lambda: round(time.time(), 3))
+    reason: Optional[str] = None
+    retryable: bool = False
+    recovery_required: bool = False
+    expected_text: Optional[str] = None
+    native_floor: Optional[Tuple[Path, int]] = None
+    native_ack: Optional[Tuple[Path, int]] = None
+    armed_at: Optional[float] = None
+
+    def update(self, state: str, reason: str, *, retryable: bool = False,
+               recovery_required: bool = False) -> None:
+        if self.state == "acknowledged":
+            return
+        self.state = state
+        self.reason = reason
+        self.at = round(time.time(), 3)
+        self.retryable = retryable
+        self.recovery_required = recovery_required
+
+    def view(self, *, include_text: bool = False) -> Dict[str, Any]:
+        row = {key: getattr(self, key) for key in
+               ("submit_id", "state", "at", "reason", "retryable", "recovery_required")}
+        if include_text and self.state in ("failed", "unconfirmed"):
+            row["text"] = self.text
+        return row
+
+
 class CoreCallRefused(KeyError):
     """A queued request's worker refused to enter the core: the hub no longer owns the id (r4 #5).
 
@@ -4240,8 +4349,11 @@ class AgentSession:
         # a resume and on a follow-up). The next turn's first source overwrites it whatever its rank.
         self.final_response_from_previous_turn: bool = False
         self.files_changed: List[str] = []
+        self._mutation_calls: Deque[tuple] = deque(maxlen=128)
+        self.steer_deliveries: Deque[SteerDelivery] = deque(maxlen=5)
         self.pending_question_id: Optional[str] = None
         self.pending_interaction: Optional[Dict[str, Any]] = None
+        self._console_approval_subject = (None, None)
         self._responded_request_ids: Dict[str, Dict[str, Any]] = {}
         self.engine: str = "generic"
         self.transcript_path: Optional[Path] = None
@@ -4285,6 +4397,7 @@ class AgentSession:
         # begin_new_turn clears it). `last_turn_error` is {kind, retryable, message}.
         self.last_turn_outcome: Optional[str] = None
         self.last_turn_error: Optional[Dict[str, Any]] = None
+        self.last_turn_error_at: Optional[float] = None
         # This turn's live messages the worker never read (the wait_inbox undelivered_entry shape),
         # listed in the turn's done result; begin_new_turn clears it. Kept in memory only: the
         # undelivered wake itself is durable in the wait inbox.
@@ -4317,6 +4430,7 @@ class AgentSession:
         self.tui_writer = TuiWriterQueue()
         # A failed/unchecked draft must be explicitly cleared before another message is typed.
         self._tui_draft_pending: Optional[Dict[str, Any]] = None
+        self._tui_recovery_required = False
         self._scrollback_written_at: float = 0.0
         self._scrollback_rev_written: int = -1
         self._seen_tui_tool_lines: Set[str] = set()
@@ -4495,8 +4609,10 @@ class AgentSession:
         env["COLORTERM"] = "truecolor"
         if env_overrides:
             env.update(env_overrides)
-        blocked = getattr(self, "_reviewer_env_names", BackendConfig().protected_env_names)
-        env = {key: value for key, value in env.items() if key.upper() not in blocked}
+        blocked = getattr(self, "_reviewer_env_names", BackendConfig().protected_env_names) | {
+            "HUB_DESKTOP_APP_DIR", "HUB_DESKTOP_APP_BRIDGE_ID",
+        }
+        env = scrub_env(env, additional=blocked)
 
         # `cmd-shim-stays-python`: argv preparation is the hub's, once per spawn, off the output path.
         cmd_list = unwrap_windows_cmd_shim(self.command, list(self.args), env=env)
@@ -5187,6 +5303,42 @@ QUEUE_CANCEL_REASONS = {
 }
 
 
+def console_spawned_by(caller: Any) -> Optional[Dict[str, Any]]:
+    """The recorded parent or process fields that are safe to show in the console."""
+    if not isinstance(caller, dict):
+        return None
+    parent = caller.get("hub_session_id")
+    if isinstance(parent, str) and parent:
+        title = caller.get("hub_session_title")
+        return {"session_id": parent, "title": title if isinstance(title, str) else None}
+    process = caller.get("process")
+    process = ntpath.basename(process.strip()) if isinstance(process, str) else ""
+    pid = caller.get("pid")
+    pid = pid if type(pid) is int else None
+    return {"process": process or None, "pid": pid} if process or pid is not None else None
+
+
+def console_conversation_ref(engine: str, ref: Any) -> Optional[Dict[str, str]]:
+    if not isinstance(ref, dict):
+        return None
+    keys = {
+        "codex": ("session_id", "thread_id"),
+        "agy": ("conversation_id",),
+        "claude": ("session_id",),
+        "kimi": ("session_id",),
+        "omp": ("session_id",),
+        "doubao": ("session_id", "conversation_id"),
+    }.get(engine, ())
+    view = {key: ref[key] for key in keys if isinstance(ref.get(key), str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ref[key])}
+    if engine == "omp" and "session_id" not in view and isinstance(ref.get("session_file"), str):
+        # Older OMP records only kept the native session filename. Extract its UUID.
+        if match := re.search(r"[_-]([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})\.jsonl$",
+                              ntpath.basename(ref["session_file"])):
+            view["session_id"] = match[1]
+    return view or None
+
+
 @dataclass
 class QueuedLaunch:
     """A spawn held back by an engine/model-group limit: never a member of `sessions`.
@@ -5313,9 +5465,13 @@ class QueuedLaunch:
             "group": self.group,
             "turn_open": False,
             "queue": view,
-            "spawned_by": self.spawned_by,
+            "spawned_by": console_spawned_by(self.profile_snapshot.get("spawned_by")),
             "text": "",
         }
+
+
+class ProfileExistsError(ValueError):
+    """A create-only profile write collided with an existing ID."""
 
 
 def _serialize_profile_write(method):
@@ -5331,6 +5487,14 @@ class LiveSessionCountChanged(RuntimeError):
         super().__init__("预览后运行中的会话数量已变化")
         self.expected = expected
         self.actual = actual
+
+
+class RoutingDispositionConflictError(RuntimeError):
+    pass
+
+
+class RoutingStorageUnavailableError(RuntimeError):
+    pass
 
 
 class HubSessionManager:
@@ -5378,6 +5542,19 @@ class HubSessionManager:
             self.review_host, secrets=self.reviewer_secrets,
             resolve_approval=self._reviewer_approval_mode,
         )
+        self._has_routing_reviews = False
+        self.routing_critic_secrets = critic_secrets.RoutingCriticSecretStore(self.data_dir)
+        self.routing_critic = RoutingCritic(
+            backend=RoutingCriticBackend(secrets=self.routing_critic_secrets),
+            persist=self._persist_routing_review,
+            on_review_activity=self._mark_routing_activity,
+            forbidden_env_names_provider=self._routing_critic_forbidden_env_names)
+        self.db.on_review_retry = self.routing_critic.retry_failed_save
+        self._desired_critic_config = self.routing_critic.config
+        self._critic_generation = 0
+        self._routing_context = None
+        self._routing_disposition_lock = asyncio.Lock()
+        self._routing_turns: Dict[str, str] = {}
         self.wait_inbox = WaitInbox(self.data_dir / "wait_inbox.db")
         self._loop = None
         # §5.3/§6.6: one Core for the hub's lifetime, created by `start()`.
@@ -5445,6 +5622,7 @@ class HubSessionManager:
         self._restart_skipped_count: int = 0
         self._restart_failed_count: int = 0
         self._restart_result: Optional[Dict[str, Any]] = None
+        self._restart_result_acknowledged = False
         self.summarizer_registry = TranscriptSummarizerRegistry()
         self.model_discovery = AgentModelDiscovery()
         self.context_window_catalog = ContextWindowCatalog(discovery=self.model_discovery)
@@ -5573,7 +5751,9 @@ class HubSessionManager:
         # a terminal (and every test that injects a fake) never loads the extension (F14).
         try:
             await self.db.start()
+            self._has_routing_reviews = await self.db.has_routing_reviews() or self._has_routing_reviews
             await self.db.abandon_approval_reviews()
+            await self.db.abandon_routing_reviews("hub_restarted", time.time())
             await self.db.flush(timeout=2.0)
             self.global_seq = await self.db.get_max_seq()
             # Owner decision 2026-11-15 (`dsh-purge-at-start`): the dropped engine's old data goes,
@@ -5890,6 +6070,7 @@ class HubSessionManager:
             "sessions": results,
             "skipped": skipped,
         }
+        self._restart_result_acknowledged = False
         self._restart_phase = "ready" if finished and self._restart_failed_count == 0 else "failed"
 
     def _request_awaits_parent(self, session_id: str, request_id: str) -> bool:
@@ -5915,6 +6096,42 @@ class HubSessionManager:
         if inter and self._request_awaits_parent(session.session_id, inter.get("request_id")):
             return parent_interaction_view(inter)
         return None
+
+    async def wait_with_routing_reviews(self, handle, timeout, *, ask_coalesce_ms=0):
+        turns = {}
+        receipt = await self.wait_inbox.wait(
+            handle, timeout, ask_coalesce_ms=ask_coalesce_ms, snapshot_turns=turns)
+        if receipt.get("state") == "superseded" or receipt.get("hub_restarting"):
+            return receipt
+        try:
+            # A rearm may have won while the provider or timeout was awaited. Never
+            # decorate that ambiguous receipt with a previous turn's pending verdict.
+            if turns and self.wait_inbox.turn_ids_for(handle) != turns:
+                return receipt
+            results = receipt.get("results") or []
+            for item in results:
+                sid = item.get("session_id")
+                if sid in turns and item.get("turn_id"):
+                    turns[sid] = item["turn_id"]
+            reviews = await self.get_routing_review_projections_bulk(list(turns.items()))
+            ordered = [reviews[key] for key in turns.items() if key in reviews]
+            if not ordered:
+                return receipt
+            decorated = dict(receipt)
+            if len(turns) == 1:
+                decorated["routing_review"] = ordered[0]
+            else:
+                decorated["routing_reviews"] = ordered
+            if results:
+                decorated["results"] = []
+                for item in results:
+                    sid = item.get("session_id")
+                    review = reviews.get((sid, item.get("turn_id") or turns.get(sid)))
+                    decorated["results"].append(dict(item, routing_review=review) if review else item)
+            return decorated
+        except Exception:
+            logger.debug("Routing reviews unavailable for wait")
+            return receipt
 
     async def _wait_state_snapshot(self, session_ids: List[str]) -> Dict[str, Any]:
         """Compact state provider used by WaitInbox after a restart or a quiet turn."""
@@ -6015,7 +6232,7 @@ class HubSessionManager:
             ]
             for result in results:
                 live = self.sessions.get(result["session_id"])
-                undelivered = self._undelivered_view(live) if live is not None else []
+                undelivered = self._undelivered_view(live, reconcile=False) if live is not None else []
                 if undelivered:
                     result["undelivered_messages"] = undelivered
             rid = "group:" + ":".join(f"{r['session_id']}:{r.get('turn_id') or 'current'}" for r in results)
@@ -7750,6 +7967,13 @@ class HubSessionManager:
 
     def _apply_profile_data(self, data: Dict[str, Any], discovery: Dict[str, Any]):
         """Rebuilds the in-memory catalog and profiles from one file document and one discovery snapshot."""
+        reviewer_config = load_approval_reviewer_config(data)
+        register_protected_env_names(critic_config.referenced_env_names(data))
+        register_protected_env_names(reviewer_config.backend.protected_env_names)
+        register_protected_env_names(self.approval_reviews.config.backend.protected_env_names)
+        register_protected_env_names(self.routing_critic.config.protected_env_names)
+        self._publish_critic_config(critic_config.load_config(
+            data, forbidden_env_names=reviewer_config.backend.protected_env_names))
         raw_engines = dict((discovery or {}).get("engines", {}) or {})
         file_profiles = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
         named_claude = file_profiles.get("claude") if isinstance(file_profiles.get("claude"), dict) else None
@@ -7859,7 +8083,6 @@ class HubSessionManager:
         # Concurrency limits live in the same file. A broken section costs only the limits: the
         # normalizer never raises, it drops what it cannot read and keeps the rest.
         self.concurrency_config = normalize_concurrency_config(data.get("concurrency"))
-        reviewer_config = load_approval_reviewer_config(data)
         if reviewer_config != self._desired_reviewer_config:
             self._desired_reviewer_config = reviewer_config
             if self._loop is not None:
@@ -7968,6 +8191,7 @@ class HubSessionManager:
             logger.info("Profiles: skipped %d DSH profile(s); DSH is no longer supported",
                         skipped_dsh_profiles)
         self.profiles = enriched
+        self._routing_context = self._build_routing_context()
 
     def _reload_after_write(self, data: Dict[str, Any]) -> None:
         """Q5: the mutation already holds the document it just wrote — apply it with the cached discovery.
@@ -8764,7 +8988,8 @@ class HubSessionManager:
         """One (engine, group) pair's limits, live usage and queue, in one snapshot."""
         eng = str(engine or "").strip().lower()
         grp = str(group or "").strip()
-        limit = concurrency_limit(self.concurrency_config, eng, grp)
+        config = self.concurrency_config
+        limit = concurrency_limit(config, eng, grp)
         engine_active, group_actives = self._live_group_counts(eng, counts)
         engine_queued, group_queues = self._queued_counts(eng, counts)
         group_active = group_actives.get(grp, 0) if grp else 0
@@ -8785,7 +9010,7 @@ class HubSessionManager:
             "at_capacity": at_capacity,
             "queue_depth": int(counts["queue_depth"]) if counts is not None
             else len(self.queued_launches),
-            "max_queue": int(self.concurrency_config.max_queue or 0),
+            "max_queue": config.max_queue,
         }
 
 
@@ -8890,6 +9115,13 @@ class HubSessionManager:
             raise
         self._reload_after_write(raw_data)
         return self.concurrency_payload()
+
+    @_serialize_profile_write
+    def set_global_concurrency(self, updates: Dict[str, Any]) -> None:
+        raw_data = self._read_profiles_file()
+        patch_global_concurrency(raw_data, updates)
+        self._write_profiles_file(raw_data)
+        self._reload_after_write(raw_data)
 
     # ---- The queue itself ----------------------------------------------------------------
 
@@ -9116,6 +9348,7 @@ class HubSessionManager:
                 _skip_admission=True, **entry.launch_kwargs,
             )
         except asyncio.CancelledError:
+            self._abandon_routing_review(entry)
             self._launching_queued.pop(entry.session_id, None)
             self._release_reservation(reservation_id)
             raise
@@ -9129,6 +9362,7 @@ class HubSessionManager:
             # P1-1: from here on the id is a live session or a terminal row, never "in flight".
             self._launching_queued.pop(entry.session_id, None)
         if session is not None and getattr(entry, "cancelled_while_launching", False):
+            self._abandon_routing_review(entry)
             # P1-1: a close/terminate that landed inside the launch window never saw this object.
             # The launch it cancelled is closed now, so the slot and the child process are
             # released instead of leaking behind a card nobody asked for any more.
@@ -9152,6 +9386,7 @@ class HubSessionManager:
 
     async def _fail_queued_launch(self, entry: QueuedLaunch, exc: BaseException) -> None:
         """A dequeued launch that never started: a terminal record and a wake, never a ghost."""
+        self._abandon_routing_review(entry, "launch_failed")
         logger.exception("[%s] the queued launch failed to start", entry.session_id)
         now = time.time()
         try:
@@ -9193,6 +9428,7 @@ class HubSessionManager:
     async def _finish_cancelled(self, entry: QueuedLaunch, *, reason: str,
                                 activity: Optional[str] = None) -> None:
         """The DB row and the wake event of a queued launch cancelled out of the queue."""
+        self._abandon_routing_review(entry, reason)
         now = time.time()
         human = activity or QUEUE_CANCEL_REASONS.get(reason, "排队启动已取消")
         try:
@@ -9323,6 +9559,7 @@ class HubSessionManager:
             if got is not None:
                 taken.append(got)
         for entry in taken:
+            self._abandon_routing_review(entry, reason)
             task = self._schedule(self._finish_cancelled(entry, reason=reason, activity=activity))
             if task is not None:
                 self._queue_tasks.add(task)
@@ -9348,6 +9585,7 @@ class HubSessionManager:
         now = time.time()
         backend = getattr(self.db, "_backend", None)
         for entry in taken:
+            self._abandon_routing_review(entry, reason, sync=True)
             human = activity or QUEUE_CANCEL_REASONS.get(reason, "排队启动已取消")
             if backend is not None:
                 try:
@@ -9474,26 +9712,93 @@ class HubSessionManager:
         console never shows it vanishing between "queued" and "starting". P2: the counts each
         ticket needs come from one snapshot, not one scan of every session per ticket.
         """
-        views = [sess.to_dict() for sess in list(self.sessions.values())]
+        views = [self.console_session_view(sess) for sess in list(self.sessions.values())]
         if not self.queued_launches and not self._launching_queued:
             return views
         counts = self._concurrency_counts()
-        views.extend(self._launching_view(entry, counts) for entry in list(self._launching_queued.values()))
-        views.extend(entry.to_dict(self, counts) for entry in list(self.queued_launches.values()))
+        views.extend(self._console_ticket_view(entry, counts, launching=True) for entry in self._launching_queued.values())
+        views.extend(self._console_ticket_view(entry, counts) for entry in self.queued_launches.values())
         return views
 
     def get_session_view(self, session_id: str) -> Optional[Dict[str, Any]]:
         sid = str(session_id or "")
         sess = self.sessions.get(sid)
         if sess is not None:
-            return sess.to_dict()
+            return self.console_session_view(sess)
         entry = self._launching_queued.get(sid)
         if entry is not None:
-            return self._launching_view(entry)
+            return self._console_ticket_view(entry, launching=True)
         entry = self.queued_launches.get(sid)
         if entry is not None:
-            return entry.to_dict(self)
+            return self._console_ticket_view(entry)
         return None
+
+    @staticmethod
+    def _console_pending_view(session) -> Optional[Dict[str, Any]]:
+        pending = getattr(session, "pending_interaction", None)
+        if not pending:
+            return None
+        cached, subject = getattr(session, "_console_approval_subject", (None, None))
+        return console_pending_interaction(
+            pending, session_id=session.session_id, engine=getattr(session, "engine", None),
+            live=True, subject=subject if cached is pending else None,
+        )
+
+    def model_display_name(self, engine: Optional[str], model_id: Optional[str]) -> Optional[str]:
+        """Resolve a console label without substituting it for the engine's model ID."""
+        if not engine or not model_id:
+            return None
+        info = self.engines_catalog.get(engine.strip().lower()) or {}
+        for source in ("model_details", "models"):
+            for entry in info.get(source) or ():
+                if not isinstance(entry, dict) or entry.get("id") != model_id:
+                    continue
+                for field in ("display_name", "label"):
+                    name = entry.get(field)
+                    if isinstance(name, str) and name.strip():
+                        return name.strip()
+        return None
+
+    def console_session_view(self, session: AgentSession) -> Dict[str, Any]:
+        view = session.to_dict()
+        undelivered = self._undelivered_view(session, reconcile=False)
+        oldest = None
+        for item in undelivered:
+            try:
+                stamp = float(item.get("at"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(stamp) and (oldest is None or stamp < oldest):
+                oldest = stamp
+        view.update(
+            spawned_by=console_spawned_by((getattr(session, "profile_snapshot", None) or {}).get("spawned_by")),
+            effective_model_label=self.model_display_name(
+                session.engine, session.effective_model or getattr(session, "model", None)
+            ),
+            pending_interaction=self._console_pending_view(session),
+            last_turn_error_at=getattr(session, "last_turn_error_at", None),
+            undelivered_count=len(undelivered), undelivered_since=oldest, queue=None, launch_pending=False,
+            approval_principle_group=self._session_group_name(session),
+            steer_deliveries=[item.view() for item in getattr(session, "steer_deliveries", ())],
+            tui_draft_pending=(
+                self._codex_draft_needs_recovery(session)
+                if getattr(session, "engine", None) == "codex" and view.get("process_alive") else None
+            ),
+            conversation_ref=console_conversation_ref(
+                getattr(session, "engine", ""), getattr(session, "conversation_ref", None)
+            ),
+        )
+        return view
+
+    def _console_ticket_view(self, entry: QueuedLaunch, counts=None, *, launching=False) -> Dict[str, Any]:
+        view = self._launching_view(entry, counts) if launching else entry.to_dict(self, counts)
+        view.update(
+            effective_model_label=self.model_display_name(entry.engine, entry.effective_model),
+            last_turn_error_at=None, undelivered_count=0,
+            undelivered_since=None, launch_pending=launching, approval_principle_group=self._session_group_name(entry),
+            steer_deliveries=[], tui_draft_pending=None, conversation_ref=None,
+        )
+        return view
 
     def _queued_row(self, entry: QueuedLaunch) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         record = entry.to_dict(self)
@@ -9522,7 +9827,6 @@ class HubSessionManager:
         engine: str,
         group: str,
         queue_factory: Optional[Callable[[], QueuedLaunch]] = None,
-        blocked_reason: str = "capacity_full",
     ) -> Tuple[bool, Optional[QueuedLaunch]]:
         """Reserves a slot, or queues the launch, or raises: the one admission decision.
 
@@ -9537,13 +9841,14 @@ class HubSessionManager:
             if not state["at_capacity"]:
                 self._launch_reservations[session_id] = (engine, group)
                 return True, None
-            max_queue = int(self.concurrency_config.max_queue or 0)
-            if queue_factory is not None and max_queue > 0 and len(self.queued_launches) < max_queue:
+            can_queue = queue_factory is not None and state["max_queue"] > 0
+            if can_queue and state["queue_depth"] < state["max_queue"]:
                 entry = queue_factory()
                 self._register_queued(entry)
+                self._admit_routing_review(entry, entry.launch_kwargs.get("user_directive"), queued=True)
                 return False, entry
             detail = dict(state)
-            detail["reason"] = blocked_reason
+            detail["reason"] = "queue_full" if can_queue else "capacity_full"
             raise CapacityError(
                 f"{engine} 并发已满{'（分组 ' + group + '）' if group else ''}："
                 f"引擎 {state['engine_active']}/{state['engine_limit']}"
@@ -9574,6 +9879,8 @@ class HubSessionManager:
         leaf_worker: bool,
         spawned_by: Optional[Dict[str, Any]],
         extra_roots: Any,
+        routing_reason: str,
+        user_directive: str,
     ) -> Dict[str, Any]:
         """The complete original launch call, replayed verbatim when the ticket is dequeued.
 
@@ -9599,6 +9906,8 @@ class HubSessionManager:
             "auto_approve_once_prefixes": auto_approve_once_prefixes,
             "approval_reviewer": approval_reviewer,
             "brief_markdown": brief_markdown,
+            "routing_reason": bound_queue_text(routing_reason),
+            "user_directive": bound_queue_text(user_directive),
             "approval_mode": approval_mode,
             "compaction_threshold": compaction_threshold,
             "leaf_worker": bool(leaf_worker),
@@ -9725,6 +10034,11 @@ class HubSessionManager:
     @_serialize_profile_write
     def save_or_update_profile(self, profile_data: Dict[str, Any]) -> Dict[str, Any]:
         """B5: persists one Profile as a launch recipe, dropping every enrichment key."""
+        if not isinstance(profile_data, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        create_only = profile_data.get("create_only", False)
+        if type(create_only) is not bool:
+            raise ValueError("create_only 必须是布尔值。")
         pid = str(profile_data.get("id") or "").strip()
         if not pid:
             raise ValueError("Profile 的 id 不能为空。")
@@ -9732,10 +10046,13 @@ class HubSessionManager:
         raw_data = self._read_profiles_file()
         profiles_map = raw_data.setdefault("profiles", {})
         builtins = self._builtin_profiles()
+        deleted_ids = [str(x) for x in (raw_data.get("deleted_profiles") or [])]
+        if create_only and (pid in profiles_map or (pid in builtins and pid not in deleted_ids)):
+            raise ProfileExistsError(f"Profile「{pid}」已存在。")
         existing = dict(builtins.get(pid) or {})
         if isinstance(profiles_map.get(pid), dict):
             existing.update(profiles_map[pid])
-        deleted_list = [str(x) for x in (raw_data.get("deleted_profiles") or []) if str(x) != pid]
+        deleted_list = [sid for sid in deleted_ids if sid != pid]
         if deleted_list:
             raw_data["deleted_profiles"] = deleted_list
         else:
@@ -9926,6 +10243,8 @@ class HubSessionManager:
         """The mailbox thread in both directions, as the archive record stores it (spec §3, A11)."""
         thread: List[Dict[str, Any]] = []
         for msg in self.parent_messages.get(session_id, []):
+            if msg.get("_console_steer"):
+                continue
             thread.append({
                 "direction": "parent",
                 "timestamp": msg.get("timestamp"),
@@ -10269,6 +10588,32 @@ class HubSessionManager:
             # The saved argv has the old merged approval overlay. Rebuild settings from the
             # saved user/MCP settings before the current approval policy is applied.
             base_args = replace_claude_settings(base_args, snapshot["mcp_settings_base"])
+        if engine == "claude":
+            # Legacy snapshots also carry inline JSON, sometimes as a separate argument.
+            for i, arg in enumerate(base_args):
+                if arg.startswith("--mcp-config="):
+                    prefix, payload = "--mcp-config=", arg.split("=", 1)[1]
+                elif i and base_args[i - 1] == "--mcp-config":
+                    prefix, payload = "", arg
+                else:
+                    continue
+                if not payload.lstrip().startswith("{"):
+                    # Only materialize Hub-owned runtime files. Never copy a user
+                    # config from an arbitrary archived path into process argv.
+                    path = Path(payload)
+                    if not path.is_absolute() or not path.resolve().is_relative_to(self.runtime_configs_dir.resolve()):
+                        continue
+                    payload = path.read_text(encoding="utf-8-sig")
+                try:
+                    config = json.loads(payload)
+                except ValueError:
+                    continue
+                if not isinstance(config, dict) or not isinstance(config.get("mcpServers"), dict):
+                    continue
+                for server in config["mcpServers"].values():
+                    if isinstance(server, dict) and isinstance(server.get("env"), dict):
+                        server["env"] = scrub_env(server["env"])
+                base_args[i] = prefix + json.dumps(config, ensure_ascii=False, separators=(",", ":"))
         profile_id = str(snapshot.get("profile_id") or record.get("profile_id") or "")
         prof_cur = self.profiles.get(profile_id) or {}
         env = normalize_env_map(prof_cur.get("env"))
@@ -10347,6 +10692,7 @@ class HubSessionManager:
             built["message_mode"] = "pty_input"
         else:
             raise ValueError(ENGINE_RESUME_BLOCK_REASONS.get(engine, DEFAULT_RESUME_BLOCK_REASON))
+        built["env"] = scrub_env(built["env"])
         return built
 
     @staticmethod
@@ -10481,6 +10827,7 @@ class HubSessionManager:
         sess.effective_model = snapshot.get("model") or record.get("effective_model")
         sess.effective_thinking_level = snapshot.get("thinking_level") or record.get("effective_thinking_level")
         sess.last_task = str(record.get("last_task") or "")
+        sess.files_changed = normalized_changed_paths(record.get("files_changed"))
         sess.step_count = int(record.get("step_count") or 0)
         sess.created_at = float(record.get("created_at") or time.time())
         sess.profile_snapshot = dict(snapshot)
@@ -10583,6 +10930,7 @@ class HubSessionManager:
         source: str = "parent",
         *,
         over_capacity: bool = False,
+        steer: Optional[SteerDelivery] = None,
     ) -> Dict[str, Any]:
         """Revive an ended session under the same id (spec §5).
 
@@ -10597,6 +10945,8 @@ class HubSessionManager:
         sid = (session_id or "").strip()
         if not sid:
             raise ValueError("找不到会话 ")
+        if steer and (conflict := self._steer_interaction(self.sessions.get(sid))):
+            raise conflict
         normalized_rules = None if auto_approval_rules is None else normalize_auto_approval_rules(auto_approval_rules)
         # Doubao auto-recovery: a manual resume overrides it, so the recovery task is cancelled
         # BEFORE this takes the resume lock -- a recovery holding that lock (or waiting for the
@@ -10614,7 +10964,8 @@ class HubSessionManager:
                 existing.ended_at = existing.ended_at or time.time()
             try:
                 result = await self._resume_locked(sid, text, normalized_rules, source,
-                                                   over_capacity=over_capacity)
+                                                   over_capacity=over_capacity,
+                                                   **({"steer": steer} if steer else {}))
                 if result.get("resumed") and text and str(text).strip():
                     # The resume hands the text over at startup, so it never passes
                     # deliver_parent_message; record who sent it for the transcript.
@@ -10622,6 +10973,7 @@ class HubSessionManager:
                         "id": f"pmsg-{uuid.uuid4().hex[:8]}", "session_id": sid,
                         "timestamp": round(time.time(), 3), "content": str(text),
                         "resolved_question_id": None, "read_by_worker": True, "source": source,
+                        **({"_console_steer": True} if steer else {}),
                     })
                 return result
             except ValueError:
@@ -10644,12 +10996,15 @@ class HubSessionManager:
         source: str = "parent",
         *,
         over_capacity: bool = False,
+        steer: Optional[SteerDelivery] = None,
     ) -> Dict[str, Any]:
         if sid in self._launching_queued:
             # P1-1: the id is a launch in flight, not an ended row. Reviving it here would spawn a
             # second process for a session that is already starting.
             raise ValueError(f"会话 {sid} 正在启动中，暂不能恢复")
         existing = self.sessions.get(sid)
+        if steer and (conflict := self._steer_interaction(existing)):
+            raise conflict
         if existing is not None and existing.is_process_alive():
             if auto_approval_rules is not None:
                 existing.profile_snapshot["auto_approval_rules"] = auto_approval_rules
@@ -10658,7 +11013,10 @@ class HubSessionManager:
             # delivered — through the ordinary parent→child path, not the resume injection.
             delivery = None
             if text and str(text).strip():
-                delivery = await self.deliver_parent_message(sid, str(text), also_write_pty=True, source=source)
+                delivery = await self.deliver_parent_message(
+                    sid, str(text), also_write_pty=True, source=source,
+                    **({"steer": steer} if steer else {}),
+                )
             return {
                 "session": existing,
                 "resumed": False,
@@ -10678,7 +11036,8 @@ class HubSessionManager:
         if auto_approval_rules is not None:
             record["profile_snapshot"] = dict(record.get("profile_snapshot") or {})
             record["profile_snapshot"]["auto_approval_rules"] = auto_approval_rules
-        return await self._resume_process_session(sid, record, text, over_capacity=over_capacity)
+        return await self._resume_process_session(sid, record, text, over_capacity=over_capacity,
+                                                  **({"steer": steer} if steer else {}))
 
     @staticmethod
     def _task_with_session_marker(session_id: str, task: str) -> str:
@@ -10984,6 +11343,7 @@ class HubSessionManager:
         reuse_bridge: bool = False,
         raw_text: bool = False,
         over_capacity: bool = False,
+        steer: Optional[SteerDelivery] = None,
     ) -> AgentSession:
         """Spawn the revived process for `session_id` and install it as the live session.
 
@@ -11085,7 +11445,7 @@ class HubSessionManager:
             # A DB/scrollback read with its own awaits: a slow or broken store fails here, and the
             # bridge above must already be undoable.
             sess = await self._make_resumed_session(session_id, record, snapshot, ref, built)
-            if first_text:
+            if first_text and not steer:
                 # Doubao auto-recovery reads this to replay the text a crash happened before; it is
                 # therefore THIS incarnation's first text (the note included), never the archived
                 # spawn's, so a second crash before submission cannot type the old task twice.
@@ -11101,6 +11461,7 @@ class HubSessionManager:
                     "attempts": 1,
                     "mode": "resume_task",
                     "label": "成功",
+                    **({"submit_id": steer.submit_id} if steer else {}),
                 }
             startup_delay = 2.5
             try:
@@ -11126,6 +11487,9 @@ class HubSessionManager:
             # its own exit (the callback carries the object), never the old dead object's.
             if old is not None:
                 self.approval_reviews.retire(session_id, id(old))
+                sess.steer_deliveries.extend(getattr(old, "steer_deliveries", ()))
+            if steer:
+                sess.steer_deliveries.append(steer)
             self.sessions[session_id] = sess
             sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
             resume_env = dict(built.get("env") or {})
@@ -11154,6 +11518,8 @@ class HubSessionManager:
                     sess, codex_resume_args, resume_env, prompt=first_text, resume_ref=ref)
             if self._session_input_frozen():
                 raise ValueError("Hub 正在关闭或重启")
+            if steer and injection == "argv":
+                self._arm_steer_proof(sess, steer, first_text)
             # A9: a failed spawn (bad command, missing binary) must leave the archived record exactly
             # as it was — no zombie row, and the old ended object back in the live list.
             await self._start_with_claim_retry(
@@ -11162,6 +11528,8 @@ class HubSessionManager:
                 env_overrides=resume_env or None,
                 ws_prefix=resume_banner(sess.resume_count) if old is not None else None,
             )
+            if steer and injection == "argv":
+                steer.update("landed", "argv_launch")
         except BaseException as e:
             if sess is not None and engine == "codex":
                 await self._detach_codex_daemon(sess)
@@ -11261,6 +11629,7 @@ class HubSessionManager:
                     task_to_inject=prompt_for_tui,
                     startup_delay=startup_delay,
                     submit_key=submit_key,
+                    **({"steer": steer} if steer and prompt_for_tui else {}),
                 )
             )
 
@@ -11285,6 +11654,7 @@ class HubSessionManager:
             "pty_written": False,
             "injection": injection,
             "note": "文本将在 TUI 就绪后输入，结果见 last_injection" if injection == "pending" else "",
+            **({"submit_id": steer.submit_id} if steer else {}),
         }
         return {
             "session": sess,
@@ -11375,7 +11745,8 @@ class HubSessionManager:
         return ref if isinstance(ref, dict) else {}
 
     def _archive_summary(self, rec: Dict[str, Any]) -> Dict[str, Any]:
-        model = " · ".join([x for x in (rec.get("effective_model"), rec.get("effective_thinking_level")) if x])
+        label = self.model_display_name(rec.get("engine"), rec.get("effective_model"))
+        model = " · ".join(x for x in (label or rec.get("effective_model"), rec.get("effective_thinking_level")) if x)
         status = rec.get("status")
         end_reason = rec.get("end_reason")
         # V5: an archived record must never report a live status; its end state is what happened.
@@ -11394,6 +11765,7 @@ class HubSessionManager:
             "task_first_line": self._first_line_text(rec.get("last_task")),
             "effective_model": rec.get("effective_model"),
             "effective_thinking_level": rec.get("effective_thinking_level"),
+            "effective_model_label": label,
             "model_line": model,
             "status": status,
             "end_reason": end_reason,
@@ -11412,11 +11784,20 @@ class HubSessionManager:
             "has_final_response": bool(rec.get("has_final_response") or rec.get("final_response")),
         }
 
-    async def get_archive_record(self, session_id: str) -> Optional[Dict[str, Any]]:
+    async def get_archive_record(self, session_id: str, *, inspector: bool = False) -> Optional[Dict[str, Any]]:
         rec = await self.db.get_session_record(session_id)
         if not rec:
             return None
-        return self._archive_summary(await self._refresh_resumable(rec))
+        summary = self._archive_summary(await self._refresh_resumable(rec))
+        if inspector:
+            snapshot = rec.get("profile_snapshot")
+            caller = snapshot.get("spawned_by") if isinstance(snapshot, dict) else None
+            summary.update(turn_id=rec.get("turn_id") or None,
+                           files_changed=normalized_changed_paths(rec.get("files_changed")),
+                           spawned_by=console_spawned_by(caller),
+                           **{key: rec[key] for key in ("git_root", "worktree_name", "git_repo_label", "git_project_root")
+                              if rec.get(key)})
+        return summary
 
     async def get_archive_scrollback(self, session_id: str) -> Optional[str]:
         rec = await self.db.get_session_record(session_id)
@@ -11467,10 +11848,19 @@ class HubSessionManager:
             "exited": "exited", "crashed": "crashed", "terminated": "terminated",
             "completed": "exited", "interrupted": "interrupted",
         }
-        for sid in await self.db.list_session_ids():
+        # N+1 guard: an already-normalised archived row (archived_at set, resumable decided) needs
+        # no work, yet reading it costs a connection, `SELECT *` and six json.loads. On the live
+        # 5.27 GB state that was 8,899 roundtrips (21-65 s) inside `/api/hub/info`'s 60 s budget at
+        # replace-exe. Ask the database for the unnormalised rows only; a test double without the
+        # narrowed reader still works through list_session_ids().
+        list_ids = getattr(self.db, "list_unnormalized_session_ids", None)
+        session_ids = await list_ids() if callable(list_ids) else await self.db.list_session_ids()
+        for sid in session_ids:
             rec = await self.db.get_session_record(sid)
             if not rec:
                 continue
+            # Defense in depth: the narrowed query can only drift (a stub, a hand-fed id), so the
+            # original skip stays and keeps this loop idempotent for every caller.
             if rec.get("archived_at") and rec.get("resumable") is not None:
                 continue
             fields: Dict[str, Any] = {}
@@ -11501,7 +11891,46 @@ class HubSessionManager:
             await self.db.update_archive_fields(sid, **fields)
         return live_at_stop
 
-    async def close_session(self, session_id: str, source: str = "console") -> Dict[str, Any]:
+    def _archive_blocked(self, session_id: str) -> bool:
+        """F1: True while the id still owns work an archive-only close must not take down.
+
+        A queued or starting ticket has no process yet, but it is admitted work holding a slot; a
+        registered session is live while its process answers or while its status still says a turn
+        is open. Nothing here is async: the caller holds the session's lifecycle (resume) lock, so
+        this is the atomic check the terminate path queues behind.
+        """
+        if session_id in self.queued_launches or session_id in self._launching_queued:
+            return True
+        sess = self.sessions.get(session_id)
+        if sess is None:
+            return False
+        if str(sess.status or "") in ARCHIVE_BLOCKED_STATUSES:
+            return True
+        return bool(sess.is_process_alive())
+
+    def _archive_conflict(self, session_id: str) -> Dict[str, Any]:
+        """The structured refusal `server.py` answers with HTTP 409 `session_live`.
+
+        No side effect has run: the ticket, the process and the persisted row are all untouched.
+        """
+        sess = self.sessions.get(session_id)
+        if sess is not None:
+            status = str(sess.status or "") or None
+        elif session_id in self.queued_launches:
+            status = "queued"
+        else:
+            status = "starting"
+        return {
+            "found": True,
+            "error": "session_live",
+            "session_id": session_id,
+            "status": status,
+            "was_alive": bool(sess is not None and sess.is_process_alive()),
+            "archived": False,
+        }
+
+    async def close_session(self, session_id: str, source: str = "console", *,
+                            archive_only: bool = False) -> Dict[str, Any]:
         """Close a session, never hanging behind a Doubao recovery that holds the resume lock.
 
         P0-2: `_recover_doubao_once` holds `_resume_lock(session_id)` across its spawn, which may
@@ -11510,10 +11939,19 @@ class HubSessionManager:
         spawn blocks. The recovery is therefore cancelled and awaited OUTSIDE the lock: it unwinds
         at its next await, and its `async with` releases the lock. Only then is the lock taken (bounded,
         a backstop only) and `_close_session` run against whatever live object the id now lists.
+
+        F1: `archive_only=True` is the console archiving an ended row, not terminating anything. It
+        answers `{"found": True, "error": "session_live", ...}` instead of closing when the id is a
+        queued/starting ticket or still has a live process, and it is checked before the recovery
+        is cancelled so a refused archive leaves the session exactly as it was found. The same
+        refusal answers a lifecycle lock that could not be taken: an archive never runs its cleanup
+        while a resume owns the id, because the two would overlap on the same row.
         """
         if session_id in self.queued_launches:
             # Concurrency: a queued spawn has no process and no turn, so there is nothing to kill
             # and no resume lock to take. Cancel its ticket instead: one terminal row, one wake.
+            if archive_only:
+                return self._archive_conflict(session_id)
             await self.cancel_queued_launch(session_id, reason="cancelled", activity="排队启动已取消")
             return {
                 "ok": True,
@@ -11528,7 +11966,10 @@ class HubSessionManager:
             # still no process to kill here, so the launch is flagged instead; `_launch_queued`
             # closes the session it registered as soon as the spawn returns, and the slot goes
             # back with it.
+            if archive_only:
+                return self._archive_conflict(session_id)
             self._launching_queued[session_id].cancelled_while_launching = True
+            self._abandon_routing_review(self._launching_queued[session_id])
             return {
                 "ok": True,
                 "found": True,
@@ -11537,6 +11978,8 @@ class HubSessionManager:
                 "cancelled": True,
                 "session_id": session_id,
             }
+        if archive_only and self._archive_blocked(session_id):
+            return self._archive_conflict(session_id)
         await self._cancel_doubao_recovery(session_id)
         lock = self._resume_lock(session_id)
         acquired = False
@@ -11544,6 +11987,17 @@ class HubSessionManager:
             await asyncio.wait_for(lock.acquire(), CLOSE_RESUME_LOCK_WAIT_SEC)
             acquired = True
         except asyncio.TimeoutError:
+            if archive_only:
+                # P1: an archive must never run its cleanup behind a resume that still owns the id.
+                # The lifecycle lock is the only place that ownership is observable, so a lock that
+                # could not be taken in time is a refusal (the same 409 `session_live` the liveness
+                # pre-check answers), never a reason to fall through into archive cleanup: a slow
+                # resume would then overlap the archiving of the very row it is bringing back.
+                logger.warning(
+                    "[%s] archive refused: the resume lock was still held %.1f s after cancelling "
+                    "the recovery", session_id, CLOSE_RESUME_LOCK_WAIT_SEC,
+                )
+                return self._archive_conflict(session_id)
             logger.warning(
                 "[%s] close: the resume lock was still held %.1f s after cancelling the recovery; "
                 "closing anyway", session_id, CLOSE_RESUME_LOCK_WAIT_SEC,
@@ -11552,7 +12006,7 @@ class HubSessionManager:
             # A death that landed while the close was cancelling may have scheduled the recovery
             # again; it is stopped here too, before the object is closed.
             await self._cancel_doubao_recovery(session_id)
-            return await self._close_session(session_id, source)
+            return await self._close_session(session_id, source, archive_only=archive_only)
         finally:
             if acquired:
                 lock.release()
@@ -11658,7 +12112,8 @@ class HubSessionManager:
             "data": {"state": state, "evidence": result.get("evidence")},
         })
 
-    async def _close_session(self, session_id: str, source: str) -> Dict[str, Any]:
+    async def _close_session(self, session_id: str, source: str, *,
+                             archive_only: bool = False) -> Dict[str, Any]:
         """B9: removes a session from the live list without rewriting the status an ended process already earned.
 
         A session whose process was alive is terminated and emits a `terminated` worker event; one
@@ -11667,9 +12122,15 @@ class HubSessionManager:
         K5: `source` says who did it -- "console" (the 总控台 pane) or "mcp" (the parent agent through
         terminate_subagent), because the event text used to claim the user did it even when the parent
         had. "auto_cleanup" identifies the Hub's completed-session timeout.
+        F1: `archive_only=True` repeats the liveness check here, under the caller's resume lock, so a
+        resume that landed since the first check is still caught: it answers `session_live` before a
+        single field is retired, a turn is cancelled or a row is archived.
         Returns {"found": bool, "was_alive": bool, "status": str}, plus an additive "doubao_cancel"
-        diagnostic for a Doubao session (the pre-kill cloud cancel's outcome).
+        diagnostic for a Doubao session (the pre-kill cloud cancel's outcome), or the structured
+        `{"error": "session_live"}` refusal for an archive-only close of live work.
         """
+        if archive_only and self._archive_blocked(session_id):
+            return self._archive_conflict(session_id)
         # Doubao auto-recovery runs in its own task; a close must end it first, or the recovery would
         # spawn a CLI for a session the user is closing. Not a terminate message: the close writes
         # its own one lifecycle event below.
@@ -11931,7 +12392,45 @@ class HubSessionManager:
             "skipped_count": self._restart_skipped_count,
             "failed_count": self._restart_failed_count,
             "result": self._restart_result,
+            "console_result": self.restart_console_result(),
         }
+
+    def restart_console_result(self, *, unacknowledged_only: bool = False) -> Optional[Dict[str, Any]]:
+        result = self._restart_result
+        if (self._restart_phase not in ("ready", "failed") or not result
+                or result["mode"] != "hub" or not result["finished"]
+                or (unacknowledged_only and self._restart_result_acknowledged)):
+            return None
+        restart_id = result["restart_id"] or ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", restart_id):
+            restart_id = hashlib.sha256(restart_id.encode("utf-8", "surrogatepass")).hexdigest()
+        failed_sessions = []
+        for session_id, outcome in result["sessions"].items():
+            if not outcome.get("ok"):
+                # Older/custom profile IDs can contain a path or other free-form text.
+                if not re.fullmatch(r"[\w.-]{1,64}", session_id):
+                    session_id = hashlib.sha256(session_id.encode("utf-8", "surrogatepass")).hexdigest()
+                failed_sessions.append({"session_id": session_id, "code": "resume_failed"})
+                if len(failed_sessions) == 50:
+                    break
+        return {
+            "restart_id": restart_id,
+            "finished_at": datetime.datetime.fromtimestamp(
+                result["finished_at"], datetime.timezone.utc
+            ).isoformat().replace("+00:00", "Z"),
+            "target_count": result["target_count"],
+            "restored_count": result["resumed_count"],
+            "failed_count": result["failed_count"],
+            "skipped_count": result["skipped_count"],
+            "failed_sessions": failed_sessions,
+        }
+
+    def acknowledge_restart_result(self, restart_id: str) -> bool:
+        result = self.restart_console_result()
+        if result is None or result["restart_id"] != restart_id:
+            return False
+        self._restart_result_acknowledged = True
+        return True
 
     async def archive_all_sessions_on_shutdown(self, *, planned: Optional[bool] = None) -> int:
         """Share one shutdown operation between the HTTP stop and lifespan exit.
@@ -12068,6 +12567,7 @@ class HubSessionManager:
             await asyncio.wait_for(self.approval_reviews.close(), timeout=0.3)
         except asyncio.TimeoutError:
             pass
+        await self.routing_critic.close(timeout_sec=min(0.25, max(0, deadline - time.monotonic())))
         self.db.stop_accepting()
         launches = list(self._codex_launch_controls)
         for task in launches:
@@ -12472,9 +12972,12 @@ class HubSessionManager:
         sess = self.sessions.get(session_id)
         if sess is None:
             return None
+        return self._transcript_version(sess, limit, self._console_pending_view(sess))
+
+    def _transcript_version(self, sess: AgentSession, limit: int, pending: Optional[Dict[str, Any]]) -> str:
+        session_id = sess.session_id
         box = self.parent_messages.get(session_id) or []
         last = box[-1] if box and isinstance(box[-1], dict) else {}
-        pending = sess.pending_interaction if isinstance(sess.pending_interaction, dict) else {}
         parts = (
             self._transcript_boot, limit,
             self._transcript_event_seq.get(session_id, 0),
@@ -12482,9 +12985,9 @@ class HubSessionManager:
             len(box), str(last.get("id") or ""),
             str(sess.status or ""), bool(sess.final_response_from_previous_turn),
             str(sess.final_response or ""), str(sess.last_task or ""),
-            str(pending.get("request_id") or ""), str(pending.get("prompt") or ""),
-            pending.get("waiting_on"), (pending.get("review") or {}).get("review_id"),
+            pending,
             context_window_signature(sess.context_window_snapshot()),
+            [item.view() for item in getattr(sess, "steer_deliveries", ())],
         )
         return hashlib.sha1(repr(parts).encode("utf-8", "replace")).hexdigest()[:16]
 
@@ -12501,7 +13004,9 @@ class HubSessionManager:
                     "source": source, "hook_event": "AssistantReasoning", "reasoning": text,
                 })
 
-    async def note_native_user_prompt(self, session: "AgentSession", text: str, shown: bool = True) -> None:
+    async def note_native_user_prompt(self, session: "AgentSession", text: str, shown: bool = True,
+                                      *, native_position: Optional[Tuple[Path, int]] = None,
+                                      native_timestamp: Any = None) -> None:
         """A user message read from the engine's own record.
 
         The typed-submit check cites it, and the transcript shows it: a prompt typed straight into
@@ -12511,11 +13016,69 @@ class HubSessionManager:
         """
         text = str(text or "").strip()
         session.note_transcript_user_message(text)
+        if shown and text and self._note_native_steer(session, text, native_position, native_timestamp):
+            # The console mailbox already holds this message for the transcript. Keeping the
+            # native echo out of worker events also keeps the prompt off the session poll.
+            return
         if text and shown and not ENGINE_INJECTED_PROMPT.match(text):
             await self.record_worker_event(session.session_id, {
                 "type": "user_message", "category": "input", "status": "info",
                 "content": _clip_detail(text),
             })
+
+    def _note_native_steer(self, session: AgentSession, text: str,
+                           position: Optional[Tuple[Path, int]], native_timestamp: Any) -> bool:
+        receipts = getattr(session, "steer_deliveries", ())
+        if position and any(steer.native_ack == position for steer in receipts):
+            return True
+        matched = False
+        # Newest first: when two identical steers are open (A left unconfirmed, identical B delivered
+        # after it), the native record can only be the newest one. Oldest-first handed it to A and left
+        # B unconfirmed forever.
+        for steer in reversed(receipts):
+            expected = steer.expected_text
+            if expected is None:
+                # _arm_steer_proof is the only writer and it runs only after an Enter really reached
+                # the PTY (P2): a receipt whose Enter the engine refused was never armed, so an
+                # identical native user record -- the user typing it themselves -- cannot promote it.
+                continue
+            same_text = text.replace("\r\n", "\n") == expected.replace("\r\n", "\n").strip()
+            if not same_text and session.engine == "agy":
+                key = screen_echo_key(text)
+                same_text = bool(key) and key == screen_echo_key(expected)
+            if not same_text:
+                continue
+            matched = True
+            if steer.state in ("acknowledged", "failed"):
+                continue
+            if position and steer.native_floor:
+                path, floor = steer.native_floor
+                if path == position[0] and position[1] < floor:
+                    continue
+                if path != position[0]:
+                    # Codex may move the same conversation to a new rollout. Its byte offsets
+                    # are unrelated, so require a native timestamp newer than our Enter.
+                    if session.engine != "codex" or not isinstance(native_timestamp, str):
+                        continue
+                    try:
+                        native_time = datetime.datetime.fromisoformat(native_timestamp)
+                    except ValueError:
+                        continue
+                    if (not steer.armed_at or native_time.tzinfo is None
+                            or native_time.timestamp() < steer.armed_at):
+                        continue
+            steer.update("acknowledged", "transcript_user_message")
+            steer.native_ack = position
+            if session.engine == "codex":
+                draft = getattr(session, "_tui_draft_pending", None)
+                if not draft or draft.get("steer") is steer:
+                    self._clear_codex_recovery(session)
+            session.undelivered_messages = [
+                item for item in session.undelivered_messages if item.get("message_id") != steer.submit_id
+            ]
+            session._agy_late_submit_proofs.pop(steer.submit_id, None)
+            break
+        return matched
 
     async def record_telemetry(self, session_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Processes telemetry from Claude Hooks, Codex JSONL Tailer, native engine events, or TUI Heuristic Parser.
@@ -12544,6 +13107,7 @@ class HubSessionManager:
         # The transcript feed shows a tool's arguments and output (clipped details).
         call_id = str(data.get("call_id") or "").strip()
         tool_data: Dict[str, Any] = {"tool": tool_name or "", "call_id": call_id}
+        tool_data.update(tool_fields["evidence"])
         if hook_event == "PostToolUse":
             tool_data["output"] = tool_fields["output_detail"]
             if isinstance(data.get("tool_ok"), bool):
@@ -12591,8 +13155,11 @@ class HubSessionManager:
                 await self._add_transcript_message(session_id, step_num, str(msg).strip(), source=source)
 
         if (tool_name and hook_event in ("PreToolUse", "ToolCall", "ReportStep", "TuiToolDetected")) or (
-            hook_event == "PostToolUse" and (tool_name or tool_fields["has_response"])
+            hook_event == "PostToolUse" and (tool_name or call_id or tool_fields["has_response"] or
+                                            tool_fields["evidence"])
         ):
+            if sess:
+                self._record_mutation_evidence(sess, hook_event, tool_data, tool_fields["patch_applied"])
             # A result without a tool name (Claude, Kimi, AGY records) still closes its call in the
             # transcript; the feed pairs it by call id or call order.
             body = resp_str if hook_event == "PostToolUse" else input_str
@@ -12645,6 +13212,30 @@ class HubSessionManager:
             await self.persist_session(sess)
 
         return {"ok": True, "session_id": session_id, "step_count": step_num}
+
+    @staticmethod
+    def _record_mutation_evidence(session: AgentSession, hook_event: str, tool: Dict[str, Any],
+                                  patch_applied: bool) -> None:
+        calls = session._mutation_calls
+        call_id, name = tool["call_id"], tool["tool"]
+        if hook_event != "PostToolUse":
+            if hook_event in ("PreToolUse", "ToolCall"):
+                calls.append((call_id, name, tool.get("files_changed", [])))
+            return
+        matches = [call for call in calls if (call[0] == call_id if call_id
+                                              else not call[0] and (not name or call[1] == name))]
+        matched = matches[0] if len(matches) == 1 else None
+        if matched:
+            calls.remove(matched)
+        code = tool.get("exit_code")
+        if tool.get("ok") is False or (code is not None and code != 0):
+            return
+        explicit_paths = tool.get("files_changed")
+        if (explicit_paths or tool.get("ok") is True or code == 0
+                or (patch_applied and matched and matched[1] == "apply_patch")):
+            session.files_changed = normalized_changed_paths(
+                session.files_changed, explicit_paths, matched[2] if matched else None,
+            )
 
     async def _on_tui_tool_detected(self, session_id: str, tool_name: str, tool_arg: str):
         await self.record_telemetry(
@@ -12712,6 +13303,10 @@ class HubSessionManager:
                         }
                         if outcome == "error" else None
                     )
+                    if outcome == "aborted":
+                        sess.last_turn_error_at = None
+                    elif sess.last_turn_error_at is None:
+                        sess.last_turn_error_at = time.time()
 
         record = {
             "session_id": session_id,
@@ -12764,7 +13359,7 @@ class HubSessionManager:
         self.db.on_accept(publish)
         return record
 
-    async def summarize_transcript(self, session_id: str) -> Dict[str, Any]:
+    async def summarize_transcript(self, session_id: str, *, console: bool = False) -> Dict[str, Any]:
         """
         Produces a structured, CLI-specific transcript summary (for omp, kimi, codex, agy, claude)
         so the Parent Agent never needs to read noisy raw TUI screen dumps.
@@ -12774,7 +13369,7 @@ class HubSessionManager:
         if sess:
             meta = sess.to_dict()
             t_path = sess.transcript_path
-            raw_fallback = sess.read_screen(max_lines=30).text
+            raw_fallback = (sess.last_screen or "") if console else sess.read_screen(max_lines=30).text
         else:
             persisted = await self.db.get_session_record(session_id)
             if not persisted:
@@ -12822,7 +13417,7 @@ class HubSessionManager:
         """Queries full live OR post-lifecycle telemetry, tool execution trace, intermediate messages, and CLI-specific transcript summary."""
         sess = self.sessions.get(session_id)
         if sess:
-            if sess.kind == "tui" and sess.status in LIVE_STATUSES:
+            if not console and sess.kind == "tui" and sess.status in LIVE_STATUSES:
                 await self.poll_tui_screen_interactions_once(sess)
             await self.persist_session(sess)
             meta = sess.to_dict()
@@ -12835,7 +13430,7 @@ class HubSessionManager:
 
         tools = await self.db.get_recent_tool_calls(session_id, limit=recent_tools_limit)
         inter_msgs = await self.db.get_recent_intermediate_messages(session_id, limit=recent_messages_limit)
-        transcript_summary = await self.summarize_transcript(session_id)
+        transcript_summary = await self.summarize_transcript(session_id, **({"console": True} if console else {}))
 
         final_resp = meta.get("final_response")
         final_src = meta.get("final_response_source")
@@ -12908,9 +13503,9 @@ class HubSessionManager:
             rec.get("engine") or snap.get("engine"), snap.get(BYPASS_APPROVALS_KEY) is True
         )
 
-    async def get_subagent_final_response(self, session_id: str) -> Dict[str, Any]:
+    async def get_subagent_final_response(self, session_id: str, *, console: bool = False) -> Dict[str, Any]:
         """Retrieves the Sub-Agent's clean final response and transcript summary both during and after its lifecycle."""
-        transcript_summary = await self.summarize_transcript(session_id)
+        transcript_summary = await self.summarize_transcript(session_id, **({"console": True} if console else {}))
         sess = self.sessions.get(session_id)
         if sess:
             if not sess.final_response and sess.status not in ("starting", "running", "waiting_parent") and transcript_summary.get("latest_conclusion"):
@@ -13287,6 +13882,237 @@ class HubSessionManager:
                 preserved[name] = old
         return preserved
 
+    def _publish_critic_config(self, config):
+        register_protected_env_names(config.protected_env_names)
+        if config == self._desired_critic_config and config == self.routing_critic.config:
+            return
+        self._desired_critic_config = config
+        self._critic_generation += 1
+        generation = self._critic_generation
+
+        def apply():
+            if generation == self._critic_generation:
+                self.routing_critic.configure(config)
+
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if self._loop and self._loop.is_running() and self._loop is not current:
+            self._loop.call_soon_threadsafe(apply)
+        else:
+            apply()
+
+    def get_routing_critic_settings(self):
+        cfg = self._desired_critic_config
+        return {"routing_critic": critic_config.serialize_config(cfg),
+                "configured": critic_config.is_configured(cfg),
+                "secret_status": self.routing_critic_secrets.status(cfg),
+                "credential_available": critic_config.credentials_available(cfg, secrets=self.routing_critic_secrets)}
+
+    async def test_routing_critic_config(self) -> Dict[str, Any]:
+        return await self.routing_critic.probe()
+
+    @_serialize_profile_write
+    def save_routing_critic_config(self, raw_payload):
+        if not isinstance(raw_payload, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        raw = copy.deepcopy(raw_payload)
+        key_supplied = "api_key" in raw
+        api_key = raw.pop("api_key", None)
+        clear = raw.pop("clear_saved_key", False)
+        if type(clear) is not bool:
+            raise ValueError("clear_saved_key 必须是布尔值。")
+        if key_supplied and (
+            not isinstance(api_key, str) or not api_key or api_key != api_key.strip()
+            or len(api_key) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+        ):
+            raise ValueError("api_key 格式无效。")
+        if api_key is not None and clear:
+            raise ValueError("不能同时保存和清除已存密钥。")
+
+        current = self._desired_critic_config
+        forbidden = self._routing_critic_forbidden_env_names()
+        data = self._read_profiles_file()
+        key_only = not raw and (key_supplied or "clear_saved_key" in raw_payload)
+        if key_only:
+            raw = data.get("routing_critic", critic_config.serialize_config(current))
+        try:
+            cfg = critic_config.validate_config(raw, forbidden_env_names=forbidden)
+        except ValueError:
+            if key_only:
+                raise ValueError("路由审查配置无效，请先修正后再修改密钥。") from None
+            raise
+        store = self.routing_critic_secrets
+        base = critic_config.canonical_base_url(cfg.base_url)
+        if key_supplied and not base:
+            raise ValueError("保存密钥需要填写 base_url。")
+        changed = key_supplied or clear
+        if (not changed and base != critic_config.canonical_base_url(current.base_url)
+                and store.status(current)["has_saved_key"]):
+            raise ValueError("修改 base_url 时，请重新录入或清除已保存的密钥。")
+        data["routing_critic"] = critic_config.serialize_config(cfg)
+        try:
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except (UnicodeError, ValueError):
+            raise ValueError("Invalid routing critic configuration encoding") from None
+        register_protected_env_names(cfg.protected_env_names)
+        try:
+            if changed:
+                snapshot = store.snapshot()
+                if clear:
+                    store.clear_key()
+                else:
+                    store.save_key(base, api_key)
+            try:
+                self._write_profiles_file(data)
+            except Exception:
+                if changed:
+                    store.restore(snapshot)
+                raise
+        except critic_secrets.SecretStorageUnsupported as exc:
+            raise ValueError(str(exc)) from None
+        except critic_secrets.SecretStorageError as exc:
+            raise OSError("Could not persist routing critic settings") from exc
+        self._publish_critic_config(cfg)
+        return self.get_routing_critic_settings()
+
+    @property
+    def may_have_routing_reviews(self) -> bool:
+        return self._has_routing_reviews or self.routing_critic.config.enabled
+
+    def _mark_routing_activity(self):
+        self._has_routing_reviews = True
+
+    def _routing_critic_forbidden_env_names(self) -> frozenset[str]:
+        names = self.approval_reviews.config.backend.protected_env_names
+        desired = self._desired_reviewer_config
+        return names | desired.backend.protected_env_names if desired else names
+
+    def _routing_critic_context(self) -> RoutingContext:
+        # Profile writers publish a complete snapshot under _profiles_lock.
+        ctx = getattr(self, "_routing_context", None)
+        return ctx if ctx is not None else self._build_routing_context()
+
+    def _build_routing_context(self) -> RoutingContext:
+        engines = {}
+        for eng in self._active_engine_ids():
+            models = self.engines_catalog.get(eng, {}).get("models") or []
+            engines[eng] = {
+                "max_concurrency": concurrency_limit(self.concurrency_config, eng).engine,
+                "model_group_limits": self.concurrency_config.model_groups.get(eng, {}),
+                "models": [dict(m, group=extract_model_group(m.get("id") or ""))
+                           for m in models if m.get("enabled")],
+            }
+        # The context builder whitelists the profile and model fields.
+        return build_routing_context(
+            global_routing_instructions=self.global_routing_instructions,
+            enabled_profiles=self.get_enabled_profiles(), active_engines=engines)
+
+    async def _persist_routing_review(self, row):
+        if not await self.db.enqueue_routing_review_save(row):
+            raise RoutingStorageUnavailableError("Routing review persistence busy")
+
+    def _admit_routing_review(self, session, directive, *, queued):
+        if not self.routing_critic.config.enabled:
+            return
+        try:
+            self.routing_critic.admit(RoutingAdmission(
+                session.session_id, session.turn_id, session.profile_id, session.engine,
+                session.effective_model or "", session.effective_thinking_level or "",
+                "parent_relayed" if directive else None, time.time()), queued=queued)
+            # Index recent admissions for latest-by-session reads before the outbox commits.
+            self._routing_turns[session.session_id] = session.turn_id
+            if len(self._routing_turns) > 2048:
+                self._routing_turns.pop(next(iter(self._routing_turns)))
+        except Exception:
+            logger.warning("Routing review admission failed")
+
+    def _abandon_routing_review(self, entry, reason="cancelled", *, sync=False):
+        try:
+            code = {"queue_timeout": "queue_expired", "launch_failed": "launch_failed",
+                    "internal_error": "internal_error"}.get(reason, "cancelled")
+            key = entry.session_id, entry.turn_id
+            self.routing_critic.abandon(*key, reason_code=code)
+            if sync:
+                row = self.routing_critic.peek(*key)
+                if row:
+                    backend = self.db._backend or HubDatabase(self.db.db_path)
+                    backend.save_routing_review(row)
+        except Exception:
+            logger.warning("Routing review cleanup failed")
+
+    def peek_routing_review_projection(self, session_id, turn_id):
+        row = self.routing_critic.peek(session_id, turn_id)
+        return project_review(row) if row else None
+
+    async def get_routing_review_record(self, session_id, turn_id=None, *, explicit=False):
+        lookup = self._routing_turns.get(session_id) if turn_id is None else turn_id
+        row = self.routing_critic.peek(session_id, lookup)
+        if row:
+            return row
+        if not explicit and not self.may_have_routing_reviews:
+            return None
+        if turn_id is None:
+            row = await self.db.get_latest_routing_review(session_id)
+        else:
+            row = await self.db.get_routing_review(session_id, turn_id)
+        if row:
+            self.routing_critic.remember(row)
+            return self.routing_critic.peek(session_id, row["turn_id"]) or row
+        return None
+
+    async def get_routing_review_projections_bulk(self, keys):
+        result, missing = {}, []
+        for key in dict.fromkeys(keys):
+            if not all(key):
+                continue
+            projection = self.peek_routing_review_projection(*key)
+            if projection:
+                result[key] = projection
+            else:
+                missing.append(key)
+        if missing and self.may_have_routing_reviews:
+            try:
+                for row in await self.db.get_routing_reviews(missing, consistent=False):
+                    key = row["session_id"], row["turn_id"]
+                    self.routing_critic.remember(row)
+                    result[key] = self.peek_routing_review_projection(*key) or project_review(row)
+            except Exception:
+                logger.debug("Routing review history unavailable")
+        return result
+
+    async def record_routing_review_disposition(self, session_id, turn_id, disposition, reason=None):
+        if not all(isinstance(v, str) and v.strip() and "\0" not in v for v in (session_id, turn_id)):
+            raise ValueError("session_id and turn_id are required")
+        choice, reason = validate_disposition(disposition, reason)
+        key = session_id, turn_id
+        async with self._routing_disposition_lock:
+            try:
+                row = await self.get_routing_review_record(*key)
+                if not row:
+                    raise KeyError("Routing review not found")
+                if row["status"] != "complete" or row["verdict"] != "HIGH_RISK":
+                    raise RoutingDispositionConflictError("Only HIGH_RISK reviews accept a disposition")
+                existing = row["disposition"] is not None
+                if not existing:
+                    # A fast verdict may still be in the outbox. Queue it before the conditional update.
+                    await self.db.save_routing_review(row)
+                    await self.db.record_routing_review_disposition(*key, choice, reason, time.time())
+                    await self.db.flush()
+                    row = await self.db.get_routing_review(*key)
+                    if not row or not row["disposition"]:
+                        raise RoutingStorageUnavailableError()
+                    self.routing_critic.remember(row)
+            except (KeyError, RoutingDispositionConflictError):
+                raise
+            except Exception:
+                raise RoutingStorageUnavailableError("Routing review storage unavailable") from None
+            if (row["disposition"], row["disposition_reason"]) != (choice, reason):
+                raise RoutingDispositionConflictError("A different disposition is already recorded")
+            return {"ok": True, "idempotent": existing, "session_id": session_id, "turn_id": turn_id,
+                    "verdict": "HIGH_RISK", "disposition": project_review(row)["disposition"]}
+
     @_serialize_profile_write
     def save_approval_reviewer_config(self, payload: Dict[str, Any]):
         """Validate everything first, then commit the key and the profiles document.
@@ -13312,11 +14138,16 @@ class HubSessionManager:
         current = self.approval_reviews.config
         if not raw and (key_supplied or clear):
             raw = serialize_config(current)
+        for field in ("gate_mode", "require_parent_principle", "max_low_risk_auto_per_session"):
+            raw.setdefault(field, getattr(current, field))
         preserved = self._preserve_redacted_headers(raw, current)
         new_config = validate_config(raw, strict_headers=True)
         if preserved:
             raw["backend"]["extra_headers"].update(preserved)
             new_config = validate_config(raw)
+        protected = new_config.backend.protected_env_names
+        if protected & (self._desired_critic_config.protected_env_names | self.routing_critic.config.protected_env_names):
+            raise ValueError("Approval reviewer and routing critic credentials must be separate")
         if api_key is not None and not new_config.backend.base_url:
             raise ValueError("保存密钥需要填写 base_url。")
         old_base = canonical_base_url(current.backend.base_url)
@@ -13352,6 +14183,7 @@ class HubSessionManager:
         except SecretStorageUnsupported as exc:
             raise ValueError(str(exc)) from None
 
+        register_protected_env_names(protected)
         self._desired_reviewer_config = new_config
         self.approval_reviews.config = new_config
         return self.approval_reviews.invalidate()
@@ -13438,6 +14270,9 @@ class HubSessionManager:
             # D7: remembered until a machine record adopts it (also after it has been answered).
             session._unadopted_screen_interaction = interaction
         await self.review_host.abandon_input(session)
+        if kind == "approval_request":
+            subject = await self._review_subject_view(session, interaction)
+            session._console_approval_subject = (interaction, subject)
         self.approval_reviews.cancel(session.session_id)
         session.pending_interaction = interaction
         session.pending_question_id = req_id
@@ -13514,6 +14349,10 @@ class HubSessionManager:
         req_id = interaction["request_id"]
         kind, title = interaction["kind"], interaction["title"]
         prompt, source, options = interaction["prompt"], interaction["source"], interaction["options"]
+        if kind == "approval_request" and session._console_approval_subject[0] is not interaction:
+            subject = await self._review_subject_view(session, interaction)
+            if session.pending_interaction is interaction:
+                session._console_approval_subject = (interaction, subject)
         opts_lines = "\n".join(f"  [{i + 1}] {opt}" for i, opt in enumerate(options)) if options else "  (free-text reply)"
         ev_type = "approval_request" if kind == "approval_request" else "question"
         cap_note = ""
@@ -13588,7 +14427,7 @@ class HubSessionManager:
         )
 
     @staticmethod
-    def _session_group_name(session: Optional[AgentSession]) -> Optional[str]:
+    def _session_group_name(session: Optional[AgentSession | QueuedLaunch]) -> Optional[str]:
         """The group a launch shares a standing principle with (a project's sibling sessions)."""
         snapshot = getattr(session, "profile_snapshot", None)
         if not isinstance(snapshot, dict):
@@ -13637,21 +14476,33 @@ class HubSessionManager:
         return {"count": max(int(total or 0), len(items)), "items": items[:5]}
 
     async def _review_subject_view(self, session: AgentSession, interaction: Dict[str, Any]):
-        """(kind, family, summary) of the subject an escalation is about, or None.
+        """Display fields of the subject an approval is about, or None.
 
         The reviewer's row names the stage and the reason; the subject summary is what a parent's
         principle would have to vouch for, so the parent can read it in one sentence. A subject
         that cannot be normalised yields None and the reviewer's detail stands in for it.
+
+        The normaliser reads the session's cwd, which can sit on an SMB share: it runs on a worker
+        and is capped so an unresponsive share cannot hold `@logical_write` / `db.unit` open.
         """
         try:
             from approval_subject import subject_from_interaction
-            subject = await asyncio.to_thread(
-                subject_from_interaction, interaction.get("engine"), interaction,
-                str(getattr(session, "cwd", "") or ""), (),
-                (),
-                None,
-                (str(self.data_dir),),
+            subject = await asyncio.wait_for(
+                asyncio.to_thread(
+                    subject_from_interaction, interaction.get("engine"), interaction,
+                    str(getattr(session, "cwd", "") or ""), (),
+                    (),
+                    None,
+                    (str(self.data_dir),),
+                ),
+                REVIEW_SUBJECT_TIMEOUT,
             )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[%s] subject normalisation timed out after %.1fs; the reviewer's detail stands in",
+                session.session_id, REVIEW_SUBJECT_TIMEOUT,
+            )
+            return None
         except Exception:
             return None
         return {"kind": subject.kind, "family": subject.family, "summary": subject.summary}
@@ -13672,7 +14523,9 @@ class HubSessionManager:
         if not view:
             return ""
         meta = interaction.setdefault("metadata", {})
-        subject = await self._review_subject_view(session, interaction)
+        cached, subject = session._console_approval_subject
+        if cached is not interaction:
+            subject = await self._review_subject_view(session, interaction)
         if subject:
             meta["review_subject"] = subject
             view["subject_summary"] = view.get("subject_summary") or subject.get("summary")
@@ -13763,6 +14616,15 @@ class HubSessionManager:
                 entry["interaction"] = cand
                 self.pending_questions[request_id] = entry
             session._unadopted_screen_interaction = None
+            if kind == "approval_request":
+                subject = await self._review_subject_view(session, cand)
+                if session.pending_interaction is not cand:
+                    # The remap above already rewrote request_id / pending_question_id /
+                    # pending_questions; answering it landed while the subject was normalising, so
+                    # write the row now instead of returning with the remap only in memory.
+                    await self.persist_session(session)
+                    return cand
+                session._console_approval_subject = (cand, subject)
             if cand.get("waiting_on") == "reviewer":
                 self.approval_reviews.cancel(session.session_id)
                 if not self.approval_reviews.start(session, cand, self._interaction_ids(cand)):
@@ -13810,6 +14672,7 @@ class HubSessionManager:
             resolved.pop(next(iter(resolved)))
         session._resolved_interactions = resolved
         session.pending_interaction = None
+        session._console_approval_subject = (None, None)
         if session.pending_question_id in ids:
             session.pending_question_id = None
         for qid in ids:
@@ -15461,6 +16324,7 @@ class HubSessionManager:
         session.completion_reported = False
         session.last_turn_outcome = None
         session.last_turn_error = None
+        session.last_turn_error_at = None
         session.undelivered_messages = []
         session._agy_late_submit_proofs.clear()
         session._pending_engine_error = None
@@ -15507,6 +16371,7 @@ class HubSessionManager:
         session.completion_reported = False
         session.last_turn_outcome = ""
         session.last_turn_error = None
+        session.last_turn_error_at = None
         session.undelivered_messages = []
         session._agy_late_submit_proofs.clear()
         session._pending_engine_error = None
@@ -15552,6 +16417,79 @@ class HubSessionManager:
         engine = str(getattr(session, "engine", "") or "").strip().lower()
         return engine in TUI_LIVE_SUBMIT_CHECKED and self._tui_composer_located(session)
 
+    def _steer_interaction(self, session: Optional[AgentSession]) -> Optional[SteerInteractionPending]:
+        if session is None:
+            return None
+        if pending := session.pending_interaction:
+            return SteerInteractionPending(session.session_id, pending.get("request_id"))
+        request_id = session.pending_question_id
+        legacy = self.pending_questions.get(request_id) if request_id else None
+        if legacy and not legacy.get("answered"):
+            return SteerInteractionPending(session.session_id, request_id)
+        return None
+
+    def _steer_guard_result(self, session: AgentSession, steer: Optional[SteerDelivery],
+                            *, pasted: bool = False) -> Optional[Dict[str, Any]]:
+        if steer is None or not self._steer_interaction(session):
+            return None
+        return {"ok": False, "reason": "interaction_pending", "recovery_required": pasted,
+                "attempts": 0, "label": "失败"}
+
+    @staticmethod
+    def _settle_steer(steer: SteerDelivery, result: Dict[str, Any]) -> None:
+        reason = str(result.get("reason") or "unconfirmed")
+        recovery = (bool(result.get("recovery_required")) or reason == "input_recovery_required"
+                    # The text already reached the composer before the submit raised: the receipt must
+                    # say so, whatever the exception path (a resend would type it twice).
+                    or (reason == "submit_error" and steer.state == "landed"))
+        if result.get("ok") is True:
+            state = "acknowledged" if reason == "transcript_user_message" else "landed"
+        elif reason == "live_write_unchecked":
+            state = "landed"
+        elif result.get("ok") is False:
+            state = "failed"
+        else:
+            state = "unconfirmed"
+        if state == "failed" and steer.state == "landed" and reason in (
+                "session_superseded", "session_terminated"):
+            # The text reached the composer before the session was replaced or closed: nothing is
+            # proved and nothing may be retried (a resend would type it twice), so the receipt owes
+            # a composer cleanup instead of a clean failure. Only the cancel/close that lands
+            # BEFORE the paste is the retryable `failed` above.
+            state, recovery = "unconfirmed", True
+        retryable = state == "failed" and not recovery and reason in {
+            "interaction_pending", "process_gone", "write_failed", "rejected_by_engine",
+            "waiting_for_interaction", "blocked_by_dialog", "composer_unavailable",
+            "native_transcript_unavailable", "startup_not_ready",
+            # A replaced or closed session took nothing (nothing was typed): resending is safe.
+            # Pasted text keeps recovery_required, so these stay non-retryable once it landed.
+            "session_superseded", "session_terminated",
+        }
+        steer.update(state, reason, retryable=retryable, recovery_required=recovery)
+
+    @staticmethod
+    def _steer_native_floor(session: AgentSession) -> Optional[Tuple[Path, int]]:
+        if session.transcript_path:
+            path = Path(session.transcript_path)
+            try:
+                return path, path.stat().st_size
+            except OSError:
+                pass
+        return None
+
+    def _arm_steer_proof(self, session: AgentSession, steer: SteerDelivery, text: str,
+                         floor: Any = _FLOOR_UNCAPTURED) -> None:
+        """Arm the native proof of one steer: its exact text and the transcript position before Enter.
+
+        P2: called only once the Enter write really reached the PTY. An Enter the engine refused
+        submitted nothing, so an identical native user record (the user typing it themselves) can
+        never promote that receipt. `floor` is the position captured just before that write (None
+        when the native transcript was not known then, exactly as a fresh look would answer).
+        """
+        steer.expected_text = text
+        steer.native_floor = self._steer_native_floor(session) if floor is _FLOOR_UNCAPTURED else floor
+        steer.armed_at = time.time()
+
     async def _deliver_live_text_to_tui(
         self,
         sess: AgentSession,
@@ -15559,6 +16497,7 @@ class HubSessionManager:
         turn_before: Optional[Dict[str, Any]],
         pending_note: Optional[str] = None,
         steering_activity: str = "",
+        steer: Optional[SteerDelivery] = None,
     ) -> Dict[str, Any]:
         """K6 (fix 9c): a live message with Enter to a TUI session; {pty_written, injection, queued}.
 
@@ -15585,7 +16524,7 @@ class HubSessionManager:
                     "queued": False}
         claim = self._tui_writer_queue(sess).claim("parent_message")
         eng = str(getattr(sess, "engine", "") or "").strip().lower()
-        if claim.first and eng not in TUI_LIVE_SUBMIT_CHECKED and not self._live_submit_checked(sess):
+        if steer is None and claim.first and eng not in TUI_LIVE_SUBMIT_CHECKED and not self._live_submit_checked(sess):
             written = sess.write_input(text)
             if not written:
                 claim.release()
@@ -15598,11 +16537,11 @@ class HubSessionManager:
         submit_key = str((getattr(sess, "profile_snapshot", None) or {}).get("submit_key") or "\r")
         # K8 (fix 9d): one id for this message's "submitting" record and its outcome, so the outcome
         # replaces that entry in recent_injections instead of adding a second one.
-        submit_id = f"inj-{uuid.uuid4().hex[:8]}"
+        submit_id = steer.submit_id if steer else f"inj-{uuid.uuid4().hex[:8]}"
         sess.last_injection = self._live_submitting_record(submit_id)
         self._schedule(
             self._submit_queued_live_text(
-                sess, text, submit_key, claim, turn_before, submit_id, pending_note, steering_activity
+                sess, text, submit_key, claim, turn_before, submit_id, pending_note, steering_activity, steer
             )
         )
         return {"pty_written": False, "injection": "pending", "queued": True,
@@ -15643,6 +16582,7 @@ class HubSessionManager:
         submit_id: str = "",
         pending_note: Optional[str] = None,
         steering_activity: str = "",
+        steer: Optional[SteerDelivery] = None,
     ) -> None:
         """K6 (fix 9c): type one live message once its turn in the writer queue comes, and record it.
 
@@ -15654,6 +16594,7 @@ class HubSessionManager:
         """
         result: Dict[str, Any]
         activity_before = None
+        submit_options = {"steer": steer} if steer else {}
         try:
             await claim.wait_turn()
             if steering_activity:
@@ -15671,10 +16612,12 @@ class HubSessionManager:
                     size_before = Path(sess.transcript_path).stat().st_size
                 except OSError:
                     pass
-            if not sess.is_process_alive():
+            if guard := self._steer_guard_result(sess, steer):
+                result = guard
+            elif not sess.is_process_alive():
                 result = {"ok": False, "reason": "process_gone", "attempts": 0, "label": "失败"}
             elif sess.engine in ("codex", "agy") or self._live_submit_checked(sess):
-                result = await self._submit_text_to_tui(sess, text, submit_key)
+                result = await self._submit_text_to_tui(sess, text, submit_key, **submit_options)
                 retypes = 0
                 while result.pop("retype", False) and sess.is_process_alive():
                     retypes += 1
@@ -15684,7 +16627,7 @@ class HubSessionManager:
                     )
                     await asyncio.sleep(TUI_LIVE_RETYPE_PAUSE_SEC)
                     result = await self._submit_text_to_tui(
-                        sess, text, submit_key, prior=dict(result, retyped=retypes)
+                        sess, text, submit_key, prior=dict(result, retyped=retypes), **submit_options
                     )
             elif sess.write_input(
                 f"\x1b[200~{str(text).replace(chr(13), ' ').replace(chr(10), ' ').strip()}\x1b[201~"
@@ -15695,11 +16638,31 @@ class HubSessionManager:
                 probe = clean[:30].strip()
                 tail = clean[-30:].strip()
                 eng = str(getattr(sess, "engine", "") or "").strip().lower()
-                marks = self._tui_submit_marks(sess, sess.read_screen(max_lines=40).text, eng, probe)
-                marks["expected_text"] = clean
-                await asyncio.sleep(TUI_UNCHECKED_ENTER_DELAY_SEC)
-                sess.write_input(submit_key or "\r")
+                if steer:
+                    steer.update("landed", "live_write_unchecked")
                 if eng in TUI_LIVE_SUBMIT_CHECKED and clean:
+                    marks = self._tui_submit_marks(sess, sess.read_screen(max_lines=40).text, eng, probe)
+                    marks["expected_text"] = clean
+                    if steer:
+                        marks["steer"] = steer
+                await asyncio.sleep(TUI_UNCHECKED_ENTER_DELAY_SEC)
+                if guard := self._steer_guard_result(sess, steer, pasted=True):
+                    result = guard
+                elif steer and not self._tui_startup_session_current(sess):
+                    result = {"ok": False, "reason": "process_gone", "recovery_required": True}
+                else:
+                    floor = self._steer_native_floor(sess) if steer else None
+                    if floor:
+                        size_before = floor[1]
+                    written = sess.write_input(submit_key or "\r")
+                    if steer and written:
+                        # P2: the proof is armed only by an Enter that really reached the PTY.
+                        self._arm_steer_proof(sess, steer, clean if eng == "claude" else text, floor)
+                    result = self._unchecked_live_result()
+                    if steer and not written:
+                        result = {"ok": None, "reason": "submit_write_failed", "recovery_required": True}
+                if (result.get("reason") == "live_write_unchecked"
+                        and eng in TUI_LIVE_SUBMIT_CHECKED and clean):
                     state, reason = await self._confirm_tui_submit(
                         sess,
                         probe,
@@ -15714,7 +16677,7 @@ class HubSessionManager:
                     if state == "aborted":
                         # The session is being closed: this message is not typed again (no extra
                         # Enter), and the claim it holds goes back for the pre-kill cancel.
-                        result = {"ok": False, "reason": "session_terminated", "attempts": 1,
+                        result = {"ok": None if steer else False, "reason": "session_terminated", "attempts": 1,
                                   "label": "失败"}
                     elif state == "confirmed":
                         result = {
@@ -15725,19 +16688,32 @@ class HubSessionManager:
                             "label": "成功",
                         }
                     else:
-                        result = self._unchecked_live_result()
-                else:
-                    result = self._unchecked_live_result()
+                        result = ({"ok": None, "reason": "unconfirmed"} if steer
+                                  else self._unchecked_live_result())
             else:
                 result = {"ok": False, "reason": "write_failed", "attempts": 0, "label": "失败"}
         except asyncio.CancelledError:
+            if steer:
+                # P2: a cancel while this message still waited for the writer claim took nothing --
+                # nothing was typed, so the receipt goes through the one settle rule and stays
+                # retryable. After the paste it owes a cleanup (unconfirmed + recovery_required).
+                pasted = steer.state == "landed"
+                self._settle_steer(steer, {"ok": None if pasted else False,
+                                           "reason": "session_terminated",
+                                           "recovery_required": pasted})
+                if pasted and sess.engine == "codex":
+                    sess._tui_recovery_required = True
             claim.release()
             raise
         except PersistenceUnavailable:
+            claim.release()
             raise
         except Exception as e:
             logger.exception("[%s] live message submit failed", getattr(sess, "session_id", "?"))
-            result = {"ok": False, "reason": "submit_error", "detail": str(e)[:200], "attempts": 0,
+            draft = getattr(sess, "_tui_draft_pending", None) or {}
+            recovery = bool(steer and (steer.state == "landed" or draft.get("steer") is steer))
+            result = {"ok": None if steer else False, "reason": "submit_error",
+                      **({"recovery_required": recovery} if steer else {"detail": str(e)[:200]}), "attempts": 0,
                       "label": "失败"}
         try:
             result["mode"] = "parent_message"
@@ -15757,7 +16733,7 @@ class HubSessionManager:
                 # submit could not be proved -- the text may be sitting in the composer, so re-adding
                 # the block would duplicate it.
                 self._restore_pending_mcp_bridge_note(sess, pending_note)
-            await self._record_tui_injection(sess, result)
+            await self._record_tui_injection(sess, result, **submit_options)
         finally:
             claim.release()
 
@@ -15789,6 +16765,7 @@ class HubSessionManager:
         sess.completion_reported = bool(turn_before["completion_reported"])
         sess.last_turn_outcome = turn_before.get("last_turn_outcome")
         sess.last_turn_error = turn_before.get("last_turn_error")
+        sess.last_turn_error_at = turn_before.get("last_turn_error_at")
         sess._turn_completion_emitted = bool(turn_before["turn_completion_emitted"])
         sess.final_response_from_previous_turn = bool(turn_before["from_previous_turn"])
         # Concurrency: the turn this message opened never started, so the slot goes back to the
@@ -15812,6 +16789,7 @@ class HubSessionManager:
         principle_one_off: bool = False,
         principle_group_scope: bool = False,
         require_principle: bool = False,
+        steer: Optional[SteerDelivery] = None,
     ) -> Dict[str, Any]:
         """`source` names the sender for the transcript: "parent" (an agent over MCP) or "console".
 
@@ -15830,8 +16808,16 @@ class HubSessionManager:
         if not str(text).strip():
             return {"delivered": False, "reason": "empty_text", "session_id": session_id,
                     "pty_written": False, "injection": "none"}
-        if sess and sess.engine == "codex" and getattr(sess, "_tui_draft_pending", None):
+        if steer:
+            if conflict := self._steer_interaction(sess):
+                raise conflict
+            if sess is not None and steer not in sess.steer_deliveries:
+                sess.steer_deliveries.append(steer)
+        if sess and sess.engine == "codex" and (
+                self._codex_draft_needs_recovery(sess) if steer else getattr(sess, "_tui_draft_pending", None)):
             if not self._reconcile_codex_submit(sess):
+                if steer:
+                    steer.update("failed", "input_recovery_required", recovery_required=True)
                 # codex-624fde89 (2026-11-16): mid-turn the old hint pointed at clear_input, which
                 # _clear_tui_draft refuses during a turn, so the parent was left with no way forward.
                 mid_turn = sess.status not in ("completed", "idle")
@@ -15859,6 +16845,7 @@ class HubSessionManager:
                 "completion_reported": sess.completion_reported,
                 "last_turn_outcome": sess.last_turn_outcome,
                 "last_turn_error": sess.last_turn_error,
+                "last_turn_error_at": sess.last_turn_error_at,
                 "turn_completion_emitted": getattr(sess, "_turn_completion_emitted", False),
                 "from_previous_turn": sess.final_response_from_previous_turn,
                 "turn_open": bool(getattr(sess, "turn_open", False)),
@@ -15867,7 +16854,7 @@ class HubSessionManager:
         )
         # If there is an active structured approval/question interaction on this session,
         # route through our engine-aware responder automatically!
-        if sess and sess.pending_interaction:
+        if steer is None and sess and sess.pending_interaction:
             t_clean = text.strip()
             opt_idx: Optional[int] = None
             dec: Optional[str] = None
@@ -15917,7 +16904,7 @@ class HubSessionManager:
         resolved_question_id = None
 
         target_qid = request_id or (sess.pending_question_id if sess else None)
-        if target_qid and target_qid in self.pending_questions:
+        if steer is None and target_qid and target_qid in self.pending_questions:
             q_entry = self.pending_questions[target_qid]
             if not q_entry["answered"]:
                 q_entry["answered"] = True
@@ -15938,8 +16925,14 @@ class HubSessionManager:
             eng = str(sess.engine or "").strip().lower()
             grp = extract_model_group(sess.effective_model or "")
             async with self._admission_lock:
+                if steer and (conflict := self._steer_interaction(sess)):
+                    if steer in sess.steer_deliveries:
+                        sess.steer_deliveries.remove(steer)
+                    raise conflict
                 state = self._concurrency_state(eng, grp)
                 if state["at_capacity"]:
+                    if steer:
+                        steer.update("failed", "capacity_full", retryable=True)
                     detail = dict(state)
                     detail["reason"] = "capacity_full"
                     return {
@@ -15968,6 +16961,8 @@ class HubSessionManager:
             "read_by_worker": bool(resolved_question_id),
             "source": source,
         }
+        if steer:
+            msg_rec["_console_steer"] = True
         box.append(msg_rec)
 
         # Scheme B: a bridged session created without an initial task carries the [Hub MCP] block
@@ -15984,6 +16979,7 @@ class HubSessionManager:
         pty_written = False
         # K6 (fix 9c): a live message handed to the background submit (typed and proved there).
         steering_activity = (
+            "Message from the console" if steer else
             f"Message from the console: {text[:80]}" if source == "console" else
             f"Steering message from parent: {text[:80]}"
         )
@@ -15993,19 +16989,20 @@ class HubSessionManager:
         turn_opened = False
         try:
             if sess and also_write_pty and not resolved_question_id:
-                if (press_enter and sess.kind == "tui" and pty_text.rstrip("\r\n").strip()
+                if (press_enter and (steer or sess.kind == "tui") and pty_text.rstrip("\r\n").strip()
                       and sess.is_process_alive()):
                     # K6 (fix 9c): a live message with Enter goes through the same checked submit as
                     # the startup text when the composer can be located, one writer at a time.
                     live = await self._deliver_live_text_to_tui(
                         sess, pty_text.rstrip("\r\n"), turn_before, pending_note=pending_note,
                         steering_activity=steering_activity,
+                        **({"steer": steer} if steer else {}),
                     )
                     pty_written = live["pty_written"]
                     live_injection = live["injection"]
                     live_queued = live["queued"]
                     live_submit_id = live.get("submit_id")
-                else:
+                elif steer is None:
                     clean_txt = pty_text.rstrip("\r\n") if press_enter else pty_text
                     if sess.engine == "codex":
                         claim = self._tui_writer_queue(sess).claim("draft_input")
@@ -16075,8 +17072,10 @@ class HubSessionManager:
         if sess:
             await self.persist_session(sess, final=True)
 
+        if steer and not live_queued and not pty_written:
+            steer.update("failed", "process_gone", retryable=True)
         return {
-            "delivered": None if live_queued else True,
+            "delivered": None if live_queued else (pty_written if steer else True),
             "session_id": session_id,
             "resolved_question_id": resolved_question_id,
             "pty_written": pty_written,
@@ -16085,6 +17084,7 @@ class HubSessionManager:
             "injection": live_injection or ("live_write" if pty_written else "none"),
             "mailbox_message_id": msg_rec["id"],
             **({"submit_id": live_submit_id} if live_submit_id else {}),
+            **({"reason": steer.reason} if steer and not live_queued and not pty_written else {}),
             # codex-624fde89 (2026-11-16): delivered=null alone read as "sent"; say plainly that a
             # queued message has not reached the worker yet.
             **({"state": "queued", "note": LIVE_QUEUED_NOTE} if live_queued else {}),
@@ -16101,6 +17101,63 @@ class HubSessionManager:
                 continue
             results.append(ev)
         return results
+
+    async def desktop_telemetry(self, after_seq: int) -> Dict[str, Any]:
+        statuses = {"waiting_parent": 0, "running": 0, "starting": 0}
+        for session in self.sessions.values():
+            if session.status in statuses:
+                statuses[session.status] += 1
+        statuses["starting"] += len(self._launching_queued.keys() - self.sessions.keys())
+
+        global_seq = self.global_seq
+        waits = []
+        session_sources: Dict[str, Optional[str]] = {}
+        for event in self.get_worker_events(after_seq=after_seq):
+            session_id = event.get("session_id")
+            if event.get("launch_source") == "agent" or not isinstance(session_id, str) or not session_id:
+                continue
+            category = event["category"]
+            if category in ("approval", "approval_request", "approval_waiting_reply"):
+                escalation = (event.get("data") or {}).get("escalation")
+                interaction = event.get("interaction")
+                kind = "principle_required" if (
+                    isinstance(escalation, dict) and escalation.get("principle_required") is True
+                    or isinstance(interaction, dict) and interaction.get("principle_required") is True
+                ) else "approval"
+            elif category in ("question", "question_waiting_reply"):
+                kind = "question"
+            elif category == "principle_required":
+                kind = category
+            else:
+                continue
+            launch_source = event.get("launch_source")
+            if launch_source is None:
+                if session_id not in session_sources:
+                    session = self.sessions.get(session_id)
+                    if session is not None:
+                        session_sources[session_id] = session.launch_source
+                    else:
+                        record = await self.db.get_session_record(session_id, consistent=False)
+                        snapshot = (record or {}).get("profile_snapshot")
+                        session_sources[session_id] = snapshot.get("launch_source") if isinstance(snapshot, dict) else None
+                launch_source = session_sources[session_id]
+            if launch_source != "user":
+                continue
+            request_id = event.get("request_id")
+            waits.append({
+                "seq": event["seq"], "session_id": session_id,
+                "request_id": request_id if isinstance(request_id, str) and request_id else None,
+                "timestamp": float(event["timestamp"]), "kind": kind,
+            })
+        return {
+            "schema_version": 1,
+            "global_seq": global_seq,
+            "counts": {"live": sum(statuses.values()), "waiting": statuses["waiting_parent"],
+                       "running": statuses["running"], "starting": statuses["starting"]},
+            "waits": waits,
+            # The desktop shell's shared telemetry decoder still reads `events`.
+            "events": waits,
+        }
 
     async def get_transcript_view(
         self, session_id: str, limit: int = FEED_DEFAULT_LIMIT, since: Optional[str] = None,
@@ -16119,9 +17176,12 @@ class HubSessionManager:
             limit = FEED_DEFAULT_LIMIT
         # Taken before anything is read: a change that lands during the build gets a new version.
         sess = self.sessions.get(session_id)
+        pending = None
+        version = None
         if sess is not None:
             self._ensure_session_context_tracker(sess)
-        version = self.transcript_version(session_id, limit)
+            pending = self._console_pending_view(sess)
+            version = self._transcript_version(sess, limit, pending)
         if since and version and since == version:
             return {"session_id": session_id, "unchanged": True, "version": version}
         if sess is not None:
@@ -16130,6 +17190,8 @@ class HubSessionManager:
             meta = await self.db.get_session_record(session_id)
             if not meta:
                 raise ValueError(f"找不到会话 {session_id}")
+            pending = console_pending_interaction(meta.get("pending_interaction"), session_id=session_id,
+                                                  engine=meta.get("engine"))
             if meta.get("context_window") is None:
                 eng = str(meta.get("engine") or "").strip().lower()
                 if eng in SUPPORTED_CONTEXT_ENGINES:
@@ -16169,11 +17231,13 @@ class HubSessionManager:
             events=events,
             messages=messages,
             parent_messages=parent_messages,
-            pending_interaction=sess.pending_interaction if sess else meta.get("pending_interaction"),
+            pending_interaction=pending,
             limit=limit,
             window_saturated=len(persisted_events) >= window,
         )
         feed["version"] = version
+        feed["steer_deliveries"] = [item.view(include_text=True)
+                                     for item in getattr(sess, "steer_deliveries", ())]
         return feed
 
     async def get_pending_interactions(self, session_id: str = "all") -> List[Dict[str, Any]]:
@@ -16405,8 +17469,8 @@ class HubSessionManager:
                     session._review_tool_log = {"path": target_file, "offset": offset, "calls": {}}
                 if self.approval_reviews.supports(session):
                     self._review_tool_call(session)
-                lines, offset = read_complete_lines(target_file, offset)
-                for line in lines:
+                records, offset = read_complete_records(target_file, offset)
+                for record_start, _, line in records:
                     line = line.strip()
                     if not line:
                         continue
@@ -16481,6 +17545,7 @@ class HubSessionManager:
                                     "hook_event": "PostToolUse",
                                     "tool_name": payload.get("name") or payload.get("call_id") or ptype,
                                     "tool_response": out_val,
+                                    "tool_metadata": payload,
                                     "call_id": payload.get("call_id"),
                                 },
                             )
@@ -16512,7 +17577,10 @@ class HubSessionManager:
                                 and "<environment_context>" not in str(p.get("text"))
                             ]
                             if user_txts:
-                                await self.note_native_user_prompt(session, " ".join(user_txts).strip())
+                                await self.note_native_user_prompt(
+                                    session, " ".join(user_txts).strip(), native_position=(target_file, record_start),
+                                    native_timestamp=obj.get("timestamp"),
+                                )
                                 if session.pending_interaction:
                                     await self.clear_pending_interaction(session)
                                 turn_has_step = False
@@ -16972,7 +18040,9 @@ class HubSessionManager:
                             elif isinstance(content, str) and content.strip():
                                 user_txts.append(content.strip())
                             if user_txts:
-                                await self.note_native_user_prompt(session, " ".join(user_txts).strip())
+                                await self.note_native_user_prompt(
+                                    session, " ".join(user_txts).strip(), native_position=(target_file, record_start),
+                                )
                             session._inflight_transcript_tool = None
                             session._open_transcript_tools.clear()
                             if session.pending_interaction:
@@ -16999,6 +18069,7 @@ class HubSessionManager:
                                 "hook_event": "PostToolUse",
                                 "tool_name": msg.get("toolName"),
                                 "tool_response": content,
+                                "tool_metadata": msg,
                                 "call_id": result_call_id,
                             }
                             if "isError" in msg:
@@ -17501,8 +18572,8 @@ class HubSessionManager:
         while self._transcript_watch_alive(session):
             try:
                 await self._drain_kimi_wire_interactions_once(session)
-                lines, offset = read_complete_lines(target_file, offset)
-                for line in lines:
+                records, offset = read_complete_records(target_file, offset)
+                for record_start, _, line in records:
                     line = line.strip()
                     if not line:
                         continue
@@ -17521,7 +18592,7 @@ class HubSessionManager:
                         parts = obj.get("input") or []
                         await self.note_native_user_prompt(session, " ".join(
                             str(p.get("text") or "") for p in parts if isinstance(p, dict)
-                        ))
+                        ), native_position=(target_file, record_start))
                         turn_has_step = False
                         latest_assistant_text = None
                         step_texts = []
@@ -17648,6 +18719,8 @@ class HubSessionManager:
                                     "hook_event": "PostToolUse",
                                     "tool_name": ev.get("name"),
                                     "tool_response": ev.get("output") or ev.get("result") or "",
+                                    "tool_metadata": ev,
+                                    "call_id": ev.get("call_id") or ev.get("tool_call_id"),
                                 },
                             )
                         continue
@@ -17817,8 +18890,8 @@ class HubSessionManager:
                         await self._mark_agy_resume_failed(session)
                         return
             try:
-                lines, offset = read_complete_lines(target_file, offset)
-                for line in lines:
+                records, offset = read_complete_records(target_file, offset)
+                for record_start, _, line in records:
                     line = line.strip()
                     if not line:
                         continue
@@ -17848,7 +18921,9 @@ class HubSessionManager:
                     if obj.get("type") == "USER_INPUT":
                         user_txt = agy_user_request(obj.get("content"))
                         if user_txt:
-                            await self.note_native_user_prompt(session, user_txt)
+                            await self.note_native_user_prompt(
+                                session, user_txt, native_position=(target_file, record_start),
+                            )
                         session._inflight_transcript_tool = None
                         session._agy_response_tools = []
                         session._agy_open_results = None
@@ -18086,6 +19161,8 @@ class HubSessionManager:
         # already emitted by another observer returns before the event data is applied).
         session.last_turn_outcome = "error"
         session.last_turn_error = {"kind": kind, "retryable": retryable, "message": message}
+        if session.last_turn_error_at is None:
+            session.last_turn_error_at = time.time()
         session.set_final_response(summary, "engine_error")
         await self.record_worker_event(
             session.session_id,
@@ -18347,8 +19424,8 @@ class HubSessionManager:
                 if self.approval_reviews.supports(session):
                     self._review_tool_call(session)
                 await self._drain_claude_hook_events(session)
-                lines, offset = read_complete_lines(target_file, offset)
-                for line in lines:
+                records, offset = read_complete_records(target_file, offset)
+                for record_start, _, line in records:
                     line = line.strip()
                     if not line:
                         continue
@@ -18371,7 +19448,10 @@ class HubSessionManager:
                             if session.status == "completed":
                                 self.begin_new_turn(session, status="running")
                                 await self.persist_session(session)
-                            await self.note_native_user_prompt(session, content.strip(), shown=not obj.get("isMeta"))
+                            await self.note_native_user_prompt(
+                                session, content.strip(), shown=not obj.get("isMeta"),
+                                native_position=(target_file, record_start),
+                            )
                         elif isinstance(content, list):
                             user_texts = [
                                 str(b.get("text") or "")
@@ -18388,7 +19468,10 @@ class HubSessionManager:
                                 if session.status == "completed":
                                     self.begin_new_turn(session, status="running")
                                     await self.persist_session(session)
-                                await self.note_native_user_prompt(session, " ".join(user_texts), shown=not obj.get("isMeta"))
+                                await self.note_native_user_prompt(
+                                    session, " ".join(user_texts), shown=not obj.get("isMeta"),
+                                    native_position=(target_file, record_start),
+                                )
                             for b in content:
                                 if not isinstance(b, dict) or b.get("type") != "tool_result":
                                     continue
@@ -18411,8 +19494,9 @@ class HubSessionManager:
                                         "source": "claude_jsonl",
                                         "hook_event": "PostToolUse",
                                         "tool_response": res_content or "",
+                                        "tool_metadata": b,
                                         "call_id": b.get("tool_use_id"),
-                                        "tool_ok": False if b.get("is_error") is True else None,
+                                        "tool_ok": b.get("is_error") is not True,
                                     },
                                 )
                     elif otype == "queue-operation":
@@ -19187,7 +20271,9 @@ class HubSessionManager:
           kimi   a framed box: "│ > …" on its first row, the wrapped rest of the text on the rows
                  below it, then "╰───╯" (height varies with the task text)
           omp    a bare ❯ row under a rule, with status lines below it
-          codex  a bare › row (placeholder "Ask Codex to do anything") above its status line
+          codex  a bare › row under a rule (placeholder "Ask Codex to do anything"), the wrapped
+                 text, a closing rule, then its status lines (0.172+/0.175+); before 0.172 the
+                 same rows ended on a blank row instead of that closing rule
         Looking only at the last non-empty line (the old code) always found a status line instead.
         K2 (fix 9): a box is located by its frame, so the whole text of a composer of any height is
         returned; the old bottom-rows search missed the "│ > " row of a tall box altogether.
@@ -19205,10 +20291,10 @@ class HubSessionManager:
         first_row/last_row index `lines` and cover the composer's whole drawing (a box's borders
         included); wrapped_rows counts the text rows below its first one, which is how much taller
         it is than a one-line composer. The composer is searched from the bottom: its lowest row
-        (a box's bottom border) must lie in the bottom TUI_PROMPT_SCAN_ROWS rows, as before, while
-        the composer itself may reach any height above that. K7 (fix 9d): for a glyph composer
-        (TUI_GLYPH_COMPOSER_FRAMES) the span is the prompt row and its wrapped rows; its closing
-        row is the one that must lie in the bottom rows.
+        (a box's bottom border, a glyph composer's closing row) must lie in the bottom
+        TUI_PROMPT_SCAN_ROWS rows, as before, while the composer itself may reach any height above
+        that. K7 (fix 9d): for a glyph composer (TUI_GLYPH_COMPOSER_FRAMES) the span is the prompt
+        row and its wrapped rows; its closing row is the one that must lie in the bottom rows.
         """
         eng = (engine or "").strip().lower()
         window = max(0, len(lines) - TUI_PROMPT_SCAN_ROWS)
@@ -19269,6 +20355,14 @@ class HubSessionManager:
         A prompt row in the bottom TUI_PROMPT_SCAN_ROWS rows is the composer as before (one row when
         no closed frame is found); one above them only with its whole frame ("top" row right above
         it as well) and the closing row inside the bottom rows, the K2 rule for kimi's box.
+        K8 (codex 0.172+/0.175+): a rule right above the prompt row is the framed layout, whose
+        wrapped rows may hold blank rows (a multi-paragraph paste) and 2-space bullets and whose
+        closing row is a rule (_tui_codex_framed_rows); a row that sits closer to column 0 than the
+        draft ends the frame instead, and such a frame never falls back to a single prompt row.
+        Without a closing rule the unframed pre-0.172 layout's blank-terminated scan below still
+        applies; a framed draft whose closing rule scrolled below the last row is read only while
+        every row down to it is draft text -- a status row in them means the frame never closed and
+        nothing is returned.
         """
         def task_row(row: str) -> bool:
             return engine == "agy" and bool(TUI_AGY_TASK_ROW_RE.match(row))
@@ -19281,6 +20375,18 @@ class HubSessionManager:
             end -= 1
         has_footer = end > 0 and bool(_NUMBERED_SELECTOR_FOOTER_RE.fullmatch(lines[end - 1].strip()))
         option_end = end - int(has_footer)
+        if has_footer:
+            # K8/F1: a codex selector draws a rule (and sometimes a blank row) between its options
+            # and its footer ("──── / › 1. Yes /   2. No / ──── / esc to cancel"). Without stepping
+            # past them the option block ends at the rule, _numbered_selector_start finds no block
+            # and the selector's "› 1. Yes" row would be read as the composer. The divider may also
+            # be the short one ("────", four glyphs, under TUI_RULE_ROW_RE's eight).
+            while option_end > 0 and (
+                not lines[option_end - 1].strip()
+                or TUI_RULE_ROW_RE.match(lines[option_end - 1])
+                or TUI_SHORT_RULE_ROW_RE.match(lines[option_end - 1])
+            ):
+                option_end -= 1
         selector_start = _numbered_selector_start(lines, option_end)
         for i in range(len(lines) - 1, -1, -1):
             if selector_start is not None and i < selector_start:
@@ -19290,8 +20396,38 @@ class HubSessionManager:
                 continue
             indent = max(2, match.start(1))
             opened = not frame.get("top") or (i > 0 and cls._tui_frame_row_is(lines[i - 1], frame["top"]))
+            # K8: codex 0.172+/0.175+ draws the composer between two rules. A prompt row at the very
+            # top counts too: its own top rule is the one row that may have scrolled out.
+            rule_above = engine == "codex" and i > 0 and cls._tui_codex_rule_row(lines[i - 1])
+            framed = (
+                cls._tui_codex_framed_rows(lines, i, indent, history_row)
+                if engine == "codex" and (rule_above or i == 0)
+                else None
+            )
+            if framed is not None and framed[2]:
+                # A column-0 answer row ends the frame: this "› …" is submitted history and the rows
+                # below it are that answer, never the composer's wrapped text.
+                return None
+            if framed is not None and framed[1] and any(history_row(ln) for ln in lines[framed[0] + 1:]):
+                # F1: the frame closed, but an answer row sits under that closing rule. Then the
+                # whole frame is history ("rule / › Previous question / rows / rule / • Answer"): the
+                # live composer is somewhere below, never here. Falling through to the single-row
+                # fallback would hand this row to _clear_tui_draft, which would send it Ctrl+C.
+                return None
+            rule_closed = framed is not None and framed[1]
+            rule_end = framed[0] if framed is not None else None
+            # F1: the frame scan stopped at a column-0 row that is neither a border nor indented like
+            # the draft, so no frame closed and this "› …" is not a readable draft. Under an opening
+            # rule ("rule / › … / unindented row") that row is the answer of a turn the rule framed,
+            # and at row 0 it is a layout this parser does not know: either way the single-row
+            # fallback below would hand a submitted prompt row to _clear_tui_draft, which sends Ctrl+C.
+            frame_broken = framed is not None and not framed[1] and framed[0] < len(lines)
+            if rule_above and frame_broken:
+                return None
             j = i + 1
-            if opened and frame.get("bottom") == "rule":
+            if rule_closed:
+                j = framed[0]
+            elif opened and frame.get("bottom") == "rule":
                 while (
                     j < len(lines)
                     and (j - i) <= 40
@@ -19303,8 +20439,12 @@ class HubSessionManager:
             else:
                 while j < len(lines) and cls._tui_glyph_wrapped_row(lines[j], indent):
                     j += 1
-            closed = (
-                j < len(lines)
+            # F3: `rule_above` means the framed layout, whose drafts hold blank rows on purpose. The
+            # pre-0.172 unframed layout's blank terminator would cut a two-paragraph paste at its
+            # first blank row, so it only applies when there is no opening rule (its exact prior use).
+            closed = rule_closed or (
+                not rule_above
+                and j < len(lines)
                 and cls._tui_frame_row_is(lines[j], frame.get("bottom") or "")
                 and not any(history_row(ln) for ln in lines[j + 1:])
             )
@@ -19317,7 +20457,13 @@ class HubSessionManager:
                 return None  # The selection cursor owns this row. Earlier glyphs are history.
             # AGY can draw its task list on either side of the lower rule.
             text_end = next((k for k in range(i + 1, j) if task_row(lines[k])), j)
-            if closed and (not frame.get("require_frame") or opened) and (i >= window or (opened and j >= window)):
+            # Above the bottom rows only a frame that is really there counts: a rule-closed codex
+            # frame needs its opening rule (or row 0, whose own rule may have scrolled out), while
+            # the legacy unframed shapes keep the `opened` test they always had.
+            frame_here = (rule_above or i == 0) if rule_closed else opened
+            if closed and (not frame.get("require_frame") or opened) and (
+                i >= window or (frame_here and j >= window)
+            ):
                 parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:text_end]]
                 return " ".join(p for p in parts if p), i, text_end - 1, text_end - 1 - i
             # C3: when a tall wrapped message (e.g. agy 29-row paste with `> ↑ 58 more lines`) has a
@@ -19333,14 +20479,46 @@ class HubSessionManager:
             ):
                 parts = [match.group(1).rstrip()] + [ln.strip() for ln in lines[i + 1:text_end]]
                 return " ".join(p for p in parts if p), i, text_end - 1, text_end - 1 - i
-            if i >= window and not frame.get("require_frame") and (
-                engine != "agy" or not (
-                    # A drawn closing rule puts real history below it, whatever the indent; an
-                    # unclosed frame's 2-space rows are the composer's wrapped text, not history.
-                    (j < len(lines) and cls._tui_frame_row_is(lines[j], frame.get("bottom") or ""))
-                    or any(
-                        history_row(row) and (len(row) - len(row.lstrip())) < 2
-                        for row in lines[i + 1:]
+            # K8/C3 for the framed codex layout: the closing rule itself scrolled below the last row.
+            # Only a draft under an opening rule that reaches the bottom counts, and only when its
+            # rows really are the draft: no status row anywhere in them (that is the chrome under a
+            # frame that never closed, and absorbing it would type the status bar into the message)
+            # and positive evidence of overflow -- either the text fills down to the last visible row
+            # or codex marks the scrolled rows with its arrow. Its blank rows are paragraph breaks
+            # and stay inside the text; trailing ones are just padding and do not fill anything.
+            if not closed and rule_above and rule_end == len(lines):
+                body_end = rule_end
+                while body_end > i + 1 and not lines[body_end - 1].strip():
+                    body_end -= 1
+                body = lines[i + 1:body_end]
+                # F3: codex draws the arrow on the top visible row of the scrolled text, which can be
+                # the prompt row itself (the mark is flush when that row is full, so the row is padded
+                # with the space the span's join would supply); a mark left off the prompt row or
+                # behind trailing whitespace missed the overflow and dropped the draft.
+                has_scroll_mark = any(
+                    TUI_CODEX_SCROLL_MARK_RE.search(f"{ln} ") for ln in lines[i:body_end]
+                )
+                if (
+                    (body_end - 1 - i) >= (1 if has_scroll_mark else 3)
+                    and body_end >= window
+                    and not any(cls._tui_codex_status_row(ln) for ln in body)
+                    and (body_end == len(lines) or has_scroll_mark)
+                ):
+                    parts = [match.group(1).rstrip()] + [ln.strip() for ln in body]
+                    return " ".join(p for p in parts if p), i, body_end - 1, body_end - 1 - i
+            if (
+                i >= window
+                and not frame.get("require_frame")
+                and not frame_broken
+                and (
+                    engine != "agy" or not (
+                        # A drawn closing rule puts real history below it, whatever the indent; an
+                        # unclosed frame's 2-space rows are the composer's wrapped text, not history.
+                        (j < len(lines) and cls._tui_frame_row_is(lines[j], frame.get("bottom") or ""))
+                        or any(
+                            history_row(row) and (len(row) - len(row.lstrip())) < 2
+                            for row in lines[i + 1:]
+                        )
                     )
                 )
             ):
@@ -19369,6 +20547,52 @@ class HubSessionManager:
                         return " ".join(parts), 0, text_end - 1, text_end - 1
                 break
         return None
+
+    @staticmethod
+    def _tui_codex_rule_row(row: str) -> bool:
+        """K8/F2: a row the codex frame draws as its border: rule glyphs from column 0 to its end.
+
+        A paste can carry a divider of its own ("  ──────── divider label"), which TUI_RULE_ROW_RE
+        accepts at any indent and with text after the glyphs. Only a row that is nothing but the rule
+        from column 0 closes the frame.
+        """
+        return bool(TUI_CODEX_RULE_ROW_RE.fullmatch(str(row or "").rstrip()))
+
+    @staticmethod
+    def _tui_codex_status_row(row: str) -> bool:
+        """K8/F3: one of codex's own status rows under the composer (`? for shortcuts`, model line)."""
+        text = str(row or "").strip()
+        return bool(text) and bool(
+            TUI_CODEX_HINT_ROW_RE.match(text) or TUI_CODEX_MODEL_ROW_RE.match(text)
+        )
+
+    @classmethod
+    def _tui_codex_framed_rows(
+        cls, lines: List[str], start: int, indent: int, history_row: Callable[[str], bool]
+    ) -> Tuple[int, bool, bool]:
+        """K8 (codex 0.172+/0.175+): the rows of a rule-framed composer under prompt row `start`.
+
+        Returns (the first row after the draft, whether a rule closes the frame, whether a column-0
+        answer row ended the scan first). The frame reads "rule / › draft / wrapped rows / rule": the
+        draft's rows are blank or indented at least `indent` columns, and -- unlike the rows of the
+        pre-0.172 unframed layout -- may hold blank rows (a multi-paragraph paste; codex-e397dd09
+        drew two of them) and 2-space bullets ("  • item"), both of which are the typed text, not the
+        end of the composer. A row closer to column 0 than the draft's text ends the frame: a
+        column-0 answer row ("• …") means the "› …" above it is submitted history and its answer
+        follows, and any other unindented row means this is no codex draft frame at all, so the scan
+        stops there without a closing rule and the caller never reads those rows as typed text.
+        The scan runs to the end of the screen: it stops at the first border or unindented row, so it
+        never reads further than the viewport, and a draft of any height (41+ rows) reads whole.
+        """
+        j = start + 1
+        while j < len(lines):
+            row = lines[j]
+            if cls._tui_codex_rule_row(row):
+                return j, True, False
+            if row.strip() and (len(row) - len(row.lstrip())) < indent:
+                return (j, False, True) if history_row(row) else (j, False, False)
+            j += 1
+        return j, False, False
 
     @staticmethod
     def _tui_glyph_wrapped_row(row: str, indent: int) -> bool:
@@ -19729,23 +20953,31 @@ class HubSessionManager:
         probe: str,
         tail: str,
         expected_text: Optional[str] = None,
+        *,
+        steer: Optional[SteerDelivery] = None,
     ) -> bool:
         """Directly scans bytes appended to session.transcript_path since size_before for a matching user message."""
         tpath = getattr(session, "transcript_path", None)
         if not tpath:
             return False
+        offset = max(0, int(size_before))
         try:
             p = Path(tpath)
-            if not p.is_file() or p.stat().st_size <= max(0, int(size_before)):
+            if not p.is_file() or p.stat().st_size <= offset:
                 return False
             with open(p, "rb") as f:
-                f.seek(max(0, int(size_before)))
-                lines = f.read().decode("utf-8", errors="replace").splitlines()
+                f.seek(offset)
+                lines = f.read().splitlines(keepends=True)
         except OSError:
             return False
 
-        for raw in lines:
-            raw = raw.strip()
+        consumed = {item.native_ack for item in getattr(session, "steer_deliveries", ()) if item is not steer}
+        for line in lines:
+            position = (p, offset)
+            offset += len(line)
+            if steer and position in consumed:
+                continue
+            raw = line.decode("utf-8", errors="replace").strip()
             if not raw:
                 continue
             try:
@@ -19757,7 +20989,7 @@ class HubSessionManager:
             otype = obj.get("type")
             candidates: List[str] = []
             # 1) Claude: type == "user" or queue-operation enqueue
-            if otype == "user":
+            if otype == "user" and not obj.get("isMeta"):
                 msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
                 c = msg.get("content")
                 if isinstance(c, str) and c.strip():
@@ -19770,7 +21002,8 @@ class HubSessionManager:
                     ]
                     if txts:
                         candidates.append(" ".join(txts).strip())
-            elif otype == "queue-operation" and obj.get("operation") == "enqueue" and obj.get("content"):
+            elif (expected_text is None and otype == "queue-operation"
+                  and obj.get("operation") == "enqueue" and obj.get("content")):
                 candidates.append(str(obj.get("content")).strip())
             # 2) AGY: type == "USER_INPUT"
             elif otype == "USER_INPUT" and obj.get("content"):
@@ -19803,7 +21036,7 @@ class HubSessionManager:
                         and "<environment_context>" not in str(b.get("text"))
                     ]
                     if txts:
-                        candidates.extend(txts)
+                        candidates.extend(txts if expected_text is None else [" ".join(txts)])
             # 5) Kimi: type == "turn.prompt" and origin.kind == "user"
             elif otype == "turn.prompt" and (obj.get("origin") or {}).get("kind") == "user":
                 parts = obj.get("input") or []
@@ -19822,6 +21055,8 @@ class HubSessionManager:
                         key = screen_echo_key(txt)
                         matches = bool(key) and key == screen_echo_key(expected_text)
                 if txt and matches:
+                    if steer:
+                        steer.native_ack = position
                     if hasattr(session, "note_transcript_user_message"):
                         session.note_transcript_user_message(txt)
                     return True
@@ -19829,27 +21064,59 @@ class HubSessionManager:
 
     def _reconcile_codex_submit(self, session: AgentSession) -> bool:
         draft = getattr(session, "_tui_draft_pending", None) or {}
+        steer = draft.get("steer")
+        if steer and steer.native_floor and steer.native_floor[0] != session.transcript_path:
+            return False
         if draft.get("expected_text") and draft.get("attempts") == 1 and self._probe_transcript_for_user_submit(
-            session, draft["size_before"], "", "", expected_text=draft["expected_text"]
+            session, draft["size_before"], "", "", expected_text=draft["expected_text"],
+            **({"steer": steer} if steer else {}),
         ):
-            session._tui_draft_pending = None
+            if steer:
+                steer.update("acknowledged", "transcript_user_message")
+            self._clear_codex_recovery(session)
             return True
         return False
 
-    def _capture_submit_diagnostic(self, session: AgentSession, reason: str) -> Optional[str]:
-        """Keep bounded ANSI evidence locally; never return private screen contents in the tool reply."""
+    @staticmethod
+    def _codex_draft_needs_recovery(session: AgentSession) -> bool:
+        draft = getattr(session, "_tui_draft_pending", None) or {}
+        return bool(getattr(session, "_tui_recovery_required", False) or draft.get("reason") in (
+            "existing_draft", "unsubmitted_draft", "clear_unconfirmed",
+        ))
+
+    @staticmethod
+    def _clear_codex_recovery(session: AgentSession) -> None:
+        session._tui_recovery_required = False
+        session._tui_draft_pending = None
+        for steer in getattr(session, "steer_deliveries", ()):
+            steer.recovery_required = False
+
+    def _capture_submit_diagnostic(
+        self, session: AgentSession, reason: str, screen: Any = None
+    ) -> Optional[str]:
+        """Keep bounded ANSI evidence locally; never return private screen contents in the tool reply.
+
+        Evidence is worth more than the write, and this capture is best-effort: a session object that
+        cannot draw (`read_screen`), has no raw tail, or whose core already closed loses only the file.
+        Nothing it can hit may escape as an exception -- the caller records the reason it already
+        knows (`composer_unavailable`, `typed_text_not_settled`, `unconfirmed`), and an escaping
+        OSError or RuntimeError would replace that reason with a generic submit_error. The caller's own
+        `screen` read is reused when it passes one, so no screen is drawn twice for one record.
+        """
         try:
             target = self.data_dir / "diagnostics" / f"submit-{uuid.uuid4().hex}.json"
             target.parent.mkdir(parents=True, exist_ok=True)
-            screen = session.read_screen()
+            if screen is None:
+                screen = session.read_screen()
             evidence = {"session_id": session.session_id, "reason": reason, "at": time.time(),
                         "cols": session.cols, "rows": session.rows,
                         "screen_cols": screen.cols, "screen_rows": screen.rows,
                         "raw_ansi_tail": session.read_raw_tail(SUBMIT_DIAGNOSTIC_TAIL_CHARS)}
             target.write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
             return str(target)
-        except OSError:
-            logger.warning("Could not save submit diagnostic for %s", session.session_id)
+        except Exception as exc:
+            logger.warning("Could not save submit diagnostic for %s: %s",
+                           getattr(session, "session_id", "?"), exc)
             return None
 
     @staticmethod
@@ -19892,29 +21159,31 @@ class HubSessionManager:
         try:
             await claim.wait_turn()
             await self.poll_tui_screen_interactions_once(session)
-            if session.pending_interaction or session.status not in ("completed", "idle"):
+            if self._steer_interaction(session) or session.status not in ("completed", "idle"):
                 raise ValueError("Cannot clear input during an approval or active turn")
-            screen = session.read_screen(max_lines=40).text
+            # K8/F3: the whole viewport, as in _submit_codex_text: a tall draft on a 50-60 row
+            # terminal keeps its frame in rows a fixed 40-row read never returns.
+            max_lines = max(40, int(getattr(session, "rows", 0) or 0))
+            screen = session.read_screen(max_lines=max_lines).text
             line = self._tui_input_line(screen, "codex")
             if line is None or self._tui_blocking_dialog(screen, session):
                 raise ValueError("Cannot locate a safe Codex composer to clear")
             if self._codex_composer_empty(session, line):
-                if getattr(session, "_tui_draft_pending", None):
-                    raise ValueError("Draft state is uncertain; inspect the terminal before clearing")
+                self._clear_codex_recovery(session)
                 return {"delivered": False, "reason": "input_already_empty", "pty_written": False,
                         "injection": "none", "session_id": session.session_id}
             # Only a visible nonempty idle draft receives Ctrl+C. Never send it to an empty box.
             if not session.write_input("\x03"):
                 raise ValueError("Failed to write clear-input key")
             blank_since = None
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + TUI_CLEAR_VERIFY_SEC
             while time.monotonic() < deadline:
                 await asyncio.sleep(.1)
-                line = self._tui_input_line(session.read_screen(max_lines=40).text, "codex")
+                line = self._tui_input_line(session.read_screen(max_lines=max_lines).text, "codex")
                 if self._codex_composer_empty(session, line) and session.is_process_alive():
                     blank_since = blank_since or time.monotonic()
                     if time.monotonic() - blank_since >= .5:
-                        session._tui_draft_pending = None
+                        self._clear_codex_recovery(session)
                         return {"delivered": False, "reason": "input_cleared", "pty_written": True,
                                 "injection": "none", "session_id": session.session_id,
                                 "input_cleared": True}
@@ -19927,17 +21196,26 @@ class HubSessionManager:
         finally:
             claim.release()
 
-    async def _submit_codex_text(self, session: AgentSession, text: str, submit_key: str) -> Dict[str, Any]:
+    async def _submit_codex_text(self, session: AgentSession, text: str, submit_key: str,
+                                 *, steer: Optional[SteerDelivery] = None) -> Dict[str, Any]:
         """One paste, at most one Enter, and exact native user-message proof. Never retry Enter."""
         # P1-4: the paste and the Enter are PTY writes; a replaced/abandoned object types nothing.
         if not self._tui_startup_session_current(session):
             return self._tui_submit_superseded_result()
-        if getattr(session, "_tui_draft_pending", None) and not self._reconcile_codex_submit(session):
+        if guard := self._steer_guard_result(session, steer):
+            return guard
+        has_draft = getattr(session, "_tui_draft_pending", None) or self._codex_draft_needs_recovery(session)
+        if has_draft and not self._reconcile_codex_submit(session):
             return {"ok": False, "reason": "input_recovery_required", "attempts": 0, "label": "失败"}
         clean = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
         if not clean:
             return {"ok": False, "reason": "empty_text", "attempts": 0, "label": "失败"}
-        screen = session.read_screen(max_lines=40).text
+        # K8/F3: read the whole viewport. codex keeps its composed rows at the top of the frame, so a
+        # fixed 40 rows loses the prompt row of a 50-60 row terminal before the span is parsed; 40
+        # stays the floor (80x24 and the test fakes), never a ceiling.
+        max_lines = max(40, int(getattr(session, "rows", 0) or 0))
+        screen_obj = session.read_screen(max_lines=max_lines)
+        screen = screen_obj.text
         line = self._tui_input_line(screen, "codex")
         # Three different problems, three different recovery hints: the parent is waiting on a
         # prompt, a dialog owns the screen, or the composer simply is not there (yet).
@@ -19949,7 +21227,11 @@ class HubSessionManager:
             return {"ok": False, "reason": "blocked_by_dialog", "attempts": 0, "label": "失败",
                     "dialog": dialog}
         if line is None:
-            return {"ok": False, "reason": "composer_unavailable", "attempts": 0, "label": "失败"}
+            # The screen is the only evidence of WHY no composer was found (a redraw in flight, a
+            # dialog the parser does not know, a layout this parser misreads): keep it locally.
+            return {"ok": False, "reason": "composer_unavailable", "attempts": 0, "label": "失败",
+                    "diagnostic_path": self._capture_submit_diagnostic(
+                        session, "composer_unavailable", screen=screen_obj)}
         if not self._codex_composer_empty(session, line):
             session._tui_draft_pending = {"reason": "existing_draft"}
             return {"ok": False, "reason": "input_recovery_required", "attempts": 0, "label": "失败"}
@@ -19959,34 +21241,53 @@ class HubSessionManager:
             size = Path(session.transcript_path).stat().st_size
         except OSError:
             return {"ok": False, "reason": "native_transcript_unavailable", "attempts": 0, "label": "失败"}
-        draft = {"expected_text": clean, "size_before": size, "attempts": 0}
+        draft = {"expected_text": clean, "size_before": size, "attempts": 0, "steer": steer}
         session._tui_draft_pending = draft
         if not session.write_input(f"\x1b[200~{clean}\x1b[201~"):
             session._tui_draft_pending = None
             return {"ok": False, "reason": "write_failed", "attempts": 0, "label": "失败"}
+        if steer:
+            steer.update("landed", "pty_write")
         screen, echoed, settled, waited = await self._await_typed_text_settled(
             session, "codex", clean[:30], clean[-30:], typed_len=len(clean), expected_text=clean)
         extra = {"echo_settled": settled, "echo_wait_sec": round(waited, 2), "echoed": echoed,
                  "pty_written": True, "extra_press": False}
+        if guard := self._steer_guard_result(session, steer, pasted=True):
+            return {**guard, **extra}
         reason = "typed_text_not_settled"
         if settled and not self._tui_blocking_dialog(screen, session) and not session.pending_interaction:
             # P1-4: re-check after the settle await: the Enter must never reach a successor's PTY.
             if not self._tui_startup_session_current(session):
                 session._tui_draft_pending = None
-                return self._tui_submit_superseded_result()
+                return self._tui_submit_superseded_result(steer)
+            floor = self._steer_native_floor(session) if steer else None
+            if floor:
+                draft["size_before"] = floor[1]
             if session.write_input(submit_key):
+                if steer:
+                    # P2: the native proof is armed by a submit that really happened, never before
+                    # the Enter: a refused Enter submitted nothing, so an identical native user
+                    # record (the user typing it themselves) must not acknowledge this receipt.
+                    self._arm_steer_proof(session, steer, clean, floor)
                 draft["attempts"] = 1
                 deadline = time.monotonic() + TUI_SUBMIT_EVIDENCE_SEC
                 while time.monotonic() < deadline:
-                    if self._reconcile_codex_submit(session):
+                    if (steer and steer.state == "acknowledged") or self._reconcile_codex_submit(session):
                         return {"ok": True, "reason": "transcript_user_message", "attempts": 1,
                                 "label": "成功", **extra}
                     await asyncio.sleep(TUI_SUBMIT_CONFIRM_POLL_SEC)
                 reason = "unconfirmed"
             else:
                 reason = "submit_write_failed"
-        return {"ok": None if draft["attempts"] else False, "reason": reason,
+                # Not an attempt: this Enter never reached the PTY. `attempts` stays 0 so the
+                # receipt cannot claim "尝试 1 次"; enter_failed carries "the text was pasted, the
+                # submit was tried and refused" for the result and keeps the reconcile gate shut
+                # (nothing was submitted, so no native record can prove this draft).
+                draft["enter_failed"] = True
+        return {"ok": None if draft["attempts"] or draft.get("enter_failed") else False,
+                "reason": reason,
                 "attempts": draft["attempts"], "label": "未确认", "recovery_required": True,
+                **({"enter_failed": True} if draft.get("enter_failed") else {}),
                 "diagnostic_path": self._capture_submit_diagnostic(session, reason), **extra}
 
     @staticmethod
@@ -20009,7 +21310,10 @@ class HubSessionManager:
         tail: str,
     ) -> str:
         """K3 (fix 9): the transcript's proof of this submit ("" when it shows none yet)."""
-        if rules.get("transcript") == "exact_user_message":
+        steer = marks.get("steer")
+        if steer and steer.state == "acknowledged":
+            return "transcript_user_message"
+        if rules.get("transcript") == "exact_user_message" or steer:
             if "agy_transcript_floor" in marks:
                 floor = marks["agy_transcript_floor"]
                 if floor is None:
@@ -20019,9 +21323,15 @@ class HubSessionManager:
                 path, size_before = floor
                 if path != session.transcript_path:
                     return ""
-            expected = marks.get("expected_text")
-            return "transcript_user_message" if expected is not None and self._probe_transcript_for_user_submit(
-                session, size_before, probe, tail, expected_text=expected) else ""
+            expected = steer.expected_text if steer else marks.get("expected_text")
+            if steer and not (steer.native_floor and steer.native_floor[0] == session.transcript_path):
+                return ""
+            if expected is not None and self._probe_transcript_for_user_submit(
+                session, size_before, probe, tail, expected_text=expected,
+                **({"steer": steer} if steer else {}),
+            ):
+                return "transcript_user_message"
+            return ""
         seq = int(getattr(session, "transcript_user_seq", 0) or 0)
         if seq > int(marks.get("user_seq") or 0) and self._composer_holds(
             str(getattr(session, "transcript_user_text", "") or ""), probe, tail
@@ -20209,9 +21519,12 @@ class HubSessionManager:
                             min(30.0, typed_len * .01) if engine == "codex" else 0)
         quiet_key: Any = object()
         quiet_since = started
+        # K8/F3: codex's frame is read from the whole viewport (a fixed 40 rows drops its prompt row
+        # on a 50-60 row terminal); every other engine keeps the 40-row read it always had.
+        max_lines = max(40, int(getattr(session, "rows", 0) or 0)) if engine == "codex" else 40
         while True:
             await asyncio.sleep(TUI_TYPE_SETTLE_POLL_SEC)
-            screen = session.read_screen(max_lines=40).text
+            screen = session.read_screen(max_lines=max_lines).text
             lines = [ln.rstrip() for ln in str(screen or "").splitlines()]
             span = self._tui_composer_span(lines, engine)
             line = span[0] if span is not None else None
@@ -20252,6 +21565,8 @@ class HubSessionManager:
         text: str,
         submit_key: str,
         prior: Optional[Dict[str, Any]] = None,
+        *,
+        steer: Optional[SteerDelivery] = None,
     ) -> Dict[str, Any]:
         """V2(b)(c)/W3/K2: type the text, press Enter, and accept the submit only on evidence.
 
@@ -20280,7 +21595,7 @@ class HubSessionManager:
         """
         engine = str(session.engine or "").strip().lower()
         if engine == "codex":
-            return await self._submit_codex_text(session, text, submit_key)
+            return await self._submit_codex_text(session, text, submit_key, **({"steer": steer} if steer else {}))
         clean = str(text).replace("\r", " ").replace("\n", " ").strip()
         if not clean:
             return {"ok": False, "reason": "empty_text", "attempts": 0, "label": "失败"}
@@ -20288,6 +21603,8 @@ class HubSessionManager:
         # this id while the caller waited must never receive this dead object's keystrokes.
         if not self._tui_startup_session_current(session):
             return self._tui_submit_superseded_result()
+        if guard := self._steer_guard_result(session, steer):
+            return guard
         if engine == "agy":
             if session.pending_interaction:
                 return {"ok": False, "reason": "waiting_for_interaction", "recovery_required": False,
@@ -20315,8 +21632,11 @@ class HubSessionManager:
             if engine in ("claude", "agy")
             else clean
         )
-        if not session.write_input(payload_to_write) and engine == "agy":
+        written = session.write_input(payload_to_write)
+        if not written and (steer or engine == "agy"):
             return {"ok": False, "reason": "write_failed", "attempts": 0, "label": "失败"}
+        if steer:
+            steer.update("landed", "pty_write")
         probe = clean[:30].strip()
         tail = clean[-30:].strip()
         # K5 (fix 9b): the first Enter waits for the typed text to settle on the composer.
@@ -20332,12 +21652,17 @@ class HubSessionManager:
         extra["echo_settled"] = settled
         extra["echo_wait_sec"] = round(waited, 2)
         if engine == "agy":
+            # The text was pasted before this look (steer.update("landed") above): it is sitting in
+            # the composer, so this is "could not prove", never a clean failure (the Codex analogue
+            # also answers ok:None). A plain AGY launch text keeps the old failed answer.
+            settled_ok = None if steer else False
+            label = "未确认" if steer else "失败"
             if dialog := self._tui_blocking_dialog(screen, session):
-                return {"ok": False, "reason": "blocked_by_dialog", "dialog": dialog,
-                        "attempts": 0, "echoed": echoed, "recovery_required": True, "label": "失败", **extra}
+                return {"ok": settled_ok, "reason": "blocked_by_dialog", "dialog": dialog,
+                        "attempts": 0, "echoed": echoed, "recovery_required": True, "label": label, **extra}
             if not settled:
-                return {"ok": False, "reason": "typed_text_not_settled", "attempts": 0,
-                        "echoed": echoed, "recovery_required": True, "label": "失败", **extra}
+                return {"ok": settled_ok, "reason": "typed_text_not_settled", "attempts": 0,
+                        "echoed": echoed, "recovery_required": True, "label": label, **extra}
         # K2/K5: echoed is the settled look right before the first Enter, and it is what the result
         # reports. The later presses may additionally be judged by (a) once the text has really been
         # seen sitting on the composer -- that is what turns "the box looked empty while kimi was
@@ -20347,6 +21672,8 @@ class HubSessionManager:
         evidence_deadline = time.time() + TUI_SUBMIT_EVIDENCE_SEC
         # K3 (fix 9): the screen last read before each Enter is that Enter's starting point.
         marks: Dict[str, Any] = {"screen": screen, "expected_text": clean}
+        if steer:
+            marks["steer"] = steer
         if engine == "agy":
             marks["agy_transcript_floor"] = agy_floor
         while attempts < TUI_SUBMIT_MAX_TRIES:
@@ -20354,10 +21681,28 @@ class HubSessionManager:
             # P1-4: the await above (settle / evidence) may have straddled a recovery; the Enter
             # would land in the successor's composer, so it is never pressed on a replaced object.
             if not self._tui_startup_session_current(session):
-                return self._tui_submit_superseded_result()
+                if steer and attempts > 1:
+                    return {"ok": None, "reason": "session_superseded", "attempts": attempts - 1,
+                            "recovery_required": True}
+                return self._tui_submit_superseded_result(steer)
+            if guard := self._steer_guard_result(session, steer, pasted=True):
+                # The text is already in the composer here, so a later press is "could not prove"
+                # that still needs the composer cleared -- never a retryable clean failure.
+                return guard if attempts == 1 else dict(
+                    guard, ok=None, reason="unconfirmed", recovery_required=True)
             marks.update(self._tui_submit_marks(session, marks.get("screen") or "", engine, probe))
-            if not session.write_input(submit_key) and engine == "agy":
-                return {"ok": False, "reason": "submit_write_failed", "attempts": attempts,
+            floor = self._steer_native_floor(session) if steer and attempts == 1 else None
+            if floor:
+                if engine == "agy":
+                    marks["agy_transcript_floor"] = floor
+                else:
+                    size_before = floor[1]
+            enter_written = session.write_input(submit_key)
+            if enter_written and steer and attempts == 1:
+                # P2: the proof is armed only by an Enter that really reached the PTY.
+                self._arm_steer_proof(session, steer, clean, floor)
+            if not enter_written and (steer or engine == "agy"):
+                return {"ok": None if steer else False, "reason": "submit_write_failed", "attempts": attempts,
                         "echoed": echoed, "recovery_required": True, "label": "失败", **extra}
             state, reason = await self._confirm_tui_submit(
                 session, probe, tail, size_before, engine, echoed=seen,
@@ -20366,7 +21711,7 @@ class HubSessionManager:
             if state == "aborted":
                 # A close/terminate took the session while the evidence window ran: nothing more is
                 # typed (never another Enter), so the caller's writer claim is free again at once.
-                return {"ok": False, "reason": "session_terminated", "attempts": attempts,
+                return {"ok": None if steer else False, "reason": "session_terminated", "attempts": attempts,
                         "echoed": echoed, "extra_press": extra_press, "label": "失败", **extra}
             if state == "confirmed":
                 return {"ok": True, "reason": reason, "attempts": attempts, "echoed": echoed,
@@ -20381,7 +21726,7 @@ class HubSessionManager:
                     result["retype"] = True
                 return result
             if state == "unknown":
-                if self._tui_submit_proof_rules(engine).get("transcript") == "exact_user_message":
+                if steer or self._tui_submit_proof_rules(engine).get("transcript") == "exact_user_message":
                     if engine == "agy":
                         extra["_agy_submit_proof"] = (marks["agy_transcript_floor"], clean)
                     return {"ok": None, "reason": "unconfirmed", "attempts": attempts,
@@ -20410,6 +21755,7 @@ class HubSessionManager:
             seen = True
             await asyncio.sleep(TUI_SUBMIT_RETRY_STEP_SEC * attempts)
         return {"ok": False, "reason": "text_still_in_input_line", "attempts": attempts,
+                **({"recovery_required": True} if steer else {}),
                 "echoed": echoed, "extra_press": extra_press, "label": "失败", **extra}
 
     @staticmethod
@@ -20433,13 +21779,22 @@ class HubSessionManager:
         except Exception:
             return False
 
-    async def _record_tui_injection(self, session: AgentSession, result: Dict[str, Any]) -> None:
+    async def _record_tui_injection(self, session: AgentSession, result: Dict[str, Any],
+                                    *, steer: Optional[SteerDelivery] = None) -> None:
         """W3/K6: last_injection, the pane's red/grey line and the persisted row for one typed text.
 
         K6 (fix 9c): a live message (mode "parent_message") is recorded here too, under its own name;
         an unchecked one (an unknown composer) gets no grey line, as nothing was checked.
         """
         agy_proof = result.pop("_agy_submit_proof", None)
+        if steer:
+            result["submit_id"] = steer.submit_id
+            self._settle_steer(steer, result)
+        if session.engine == "codex":
+            if result.get("ok") is True:
+                self._clear_codex_recovery(session)
+            elif result.get("recovery_required") and (not steer or steer.state != "acknowledged"):
+                session._tui_recovery_required = True
         session.last_injection = result
         if result.get("ok") is True:
             # P0-1: a submit this turn's own text is proved -- a startup task, a checked parent
@@ -20479,6 +21834,7 @@ class HubSessionManager:
         # end itself (done with feedback_missing), so it does not wake the wait a second time.
         feedback_hold = time.monotonic() < getattr(session, "_codex_abort_hold_until", 0.0)
         if (result.get("mode") == "parent_message" and not feedback_hold
+                and (not steer or steer.state != "acknowledged")
                 and self._live_message_undelivered(result)):
             if agy_proof and result.get("submit_id"):
                 session._agy_late_submit_proofs[result["submit_id"]] = agy_proof
@@ -20585,6 +21941,7 @@ class HubSessionManager:
             remaining = []
             for item in items:
                 message_id = item.get("message_id")
+                steer = next((row for row in session.steer_deliveries if row.submit_id == message_id), None)
                 proof = session._agy_late_submit_proofs.get(message_id)
                 if proof and not item.get("confirmed_failure"):
                     floor, expected = proof
@@ -20593,8 +21950,10 @@ class HubSessionManager:
                         if floor is not None:
                             session._agy_late_submit_proofs[message_id] = (floor, expected)
                     elif floor[0] == session.transcript_path and self._probe_transcript_for_user_submit(
-                        session, floor[1], "", "", expected_text=expected
+                        session, floor[1], "", "", expected_text=expected, **({"steer": steer} if steer else {}),
                     ):
+                        if steer:
+                            steer.update("acknowledged", "transcript_user_message")
                         del session._agy_late_submit_proofs[message_id]
                         continue
                 remaining.append(item)
@@ -20629,8 +21988,16 @@ class HubSessionManager:
             return False
 
     @staticmethod
-    def _tui_submit_superseded_result() -> Dict[str, Any]:
-        """The submit result for a session a recovery replaced: nothing was written, nothing proved."""
+    def _tui_submit_superseded_result(steer: Optional[SteerDelivery] = None) -> Dict[str, Any]:
+        """The submit result for a session a recovery replaced: nothing more is written, nothing proved.
+
+        P2: only a replacement that happened BEFORE the paste is a clean failure. Once the text is in
+        the composer (`landed`), the replacement proves nothing either, but a retry would type it a
+        second time: that receipt is `unconfirmed` and owes a composer cleanup.
+        """
+        if steer is not None and steer.state == "landed":
+            return {"ok": None, "reason": "session_superseded", "attempts": 0,
+                    "recovery_required": True, "label": "未确认"}
         return {"ok": False, "reason": "session_superseded", "attempts": 0, "label": "失败"}
 
     async def _auto_handle_tui_startup_and_trust(
@@ -20639,6 +22006,8 @@ class HubSessionManager:
         task_to_inject: Optional[str],
         startup_delay: float = 2.5,
         submit_key: str = "\r",
+        *,
+        steer: Optional[SteerDelivery] = None,
     ):
         """R1/W4: one dialog watcher for every TUI engine for the whole startup window.
 
@@ -20666,13 +22035,18 @@ class HubSessionManager:
         try:
             if claim is not None:
                 await claim.wait_turn()
+                if guard := self._steer_guard_result(session, steer):
+                    await self._record_tui_injection(session, dict(guard, mode="startup_task"), steer=steer)
+                    return
                 # P1-4: the turn this claim waited for may have taken a while; a recovery that
                 # replaced the object meanwhile means this text must never be typed at all.
                 if not self._tui_startup_session_current(session):
                     logger.info("[%s] startup text not typed: the session was replaced or ended",
                                 session.session_id)
                     return
-            await self._watch_tui_startup_and_type(session, task_to_inject, startup_delay, submit_key)
+            await self._watch_tui_startup_and_type(
+                session, task_to_inject, startup_delay, submit_key, **({"steer": steer} if steer else {}),
+            )
             # P1-4: and never report anything on the successor's behalf after that await either.
             if not self._tui_startup_session_current(session):
                 logger.info("[%s] startup watcher finished on a replaced/ended object",
@@ -20683,6 +22057,12 @@ class HubSessionManager:
             session._startup_inject_pending = False
             if claim is not None:
                 claim.release()
+            if steer and steer.state == "pending":
+                steer.update("failed", "startup_not_ready", retryable=True)
+            elif steer and steer.state == "landed" and steer.reason == "pty_write":
+                steer.update("unconfirmed", "startup_interrupted", recovery_required=True)
+                if session.engine == "codex":
+                    session._tui_recovery_required = True
 
     async def _watch_tui_startup_and_type(
         self,
@@ -20690,6 +22070,8 @@ class HubSessionManager:
         task_to_inject: Optional[str],
         startup_delay: float,
         submit_key: str,
+        *,
+        steer: Optional[SteerDelivery] = None,
     ):
         """The startup window itself (see _auto_handle_tui_startup_and_trust)."""
         start = time.time()
@@ -20741,6 +22123,9 @@ class HubSessionManager:
                 # this dead screen would be lost (or land in the successor's PTY).
                 return
             await asyncio.sleep(TUI_DIALOG_POLL_SEC)
+            if guard := self._steer_guard_result(session, steer):
+                await self._record_tui_injection(session, dict(guard, mode="startup_task"), steer=steer)
+                return
             if session.status not in ("starting", "running"):
                 return
             now = time.time()
@@ -20807,6 +22192,9 @@ class HubSessionManager:
                             and trust_presses < TUI_TRUST_MAX_ATTEMPTS
                             and confirm_focused
                             and not TUI_TRUST_NO_FOCUSED_RE.search(screen_txt)):
+                        if guard := self._steer_guard_result(session, steer):
+                            await self._record_tui_injection(session, dict(guard, mode="startup_task"), steer=steer)
+                            return
                         # P1-4: the trust Enter is a PTY write too: only this object's own live
                         # process may be pressed, never a successor installed under the same id.
                         if not self._tui_startup_session_current(session):
@@ -20911,7 +22299,9 @@ class HubSessionManager:
                 if not self._tui_startup_session_current(session):
                     return
                 prior = None if rejected is None else dict(rejected, retyped=retypes)
-                result = await self._submit_text_to_tui(session, task_to_inject, submit_key, prior=prior)
+                result = await self._submit_text_to_tui(
+                    session, task_to_inject, submit_key, prior=prior, **({"steer": steer} if steer else {}),
+                )
                 if not self._tui_startup_session_current(session) and result.get("reason") != "session_superseded":
                     # P1-4: the submit's own await may have straddled a recovery; never record it.
                     return
@@ -20932,7 +22322,7 @@ class HubSessionManager:
                     last_text = None
                     stable_since = time.time()
                     continue
-                await self._record_tui_injection(session, result)
+                await self._record_tui_injection(session, result, **({"steer": steer} if steer else {}))
                 # W4: the text is typed; the readiness wait it could have been lost in is over.
                 return
 
@@ -20962,13 +22352,14 @@ class HubSessionManager:
                             "label": "失败", "at": round(time.time(), 3), "ready": ready,
                             "detail": "not_ready_again_before_deadline",
                         })
-                        await self._record_tui_injection(session, result)
+                        await self._record_tui_injection(session, result, **({"steer": steer} if steer else {}))
                         return
                     await self._record_tui_injection(session, {
                         "ok": None, "reason": "unconfirmed", "attempts": 0,
                         "mode": "startup_task", "at": round(time.time(), 3),
                         "label": "未确认", "ready": ready, "trust_dismissed": trust_dismissed,
-                    })
+                        **({"ok": False, "reason": "startup_not_ready"} if steer else {}),
+                    }, **({"steer": steer} if steer else {}))
                 return
 
     def _crash_tail(self, sess: AgentSession,
@@ -21698,6 +23089,7 @@ class HubSessionManager:
         sess.effective_model = launch.get("model")
         sess.effective_thinking_level = launch.get("thinking_level")
         sess.last_task = str(record.get("last_task") or "")
+        sess.files_changed = normalized_changed_paths(record.get("files_changed"))
         sess.created_at = float(record.get("created_at") or time.time())
         sess.step_count = int(record.get("step_count") or 0)
         sess.resume_count = int(record.get("resume_count") or 0)
@@ -23503,8 +24895,7 @@ class HubSessionManager:
             **mcp_settings,
             'extra_roots': roots,
             'approval_reviewer': reviewer_opt,
-            'env': {key: value for key, value in resolved_env.items()
-                    if key.upper() not in self.approval_reviews.config.backend.protected_env_names},
+            'env': scrub_env(resolved_env, additional=self.approval_reviews.config.backend.protected_env_names),
             'cwd': work_dir,
             'model': resolved_model,
             'model_source': model_source,
@@ -23560,6 +24951,9 @@ class HubSessionManager:
         leaf_worker: bool = False,
         spawned_by: Optional[Dict[str, Any]] = None,
         extra_roots: Any = None,
+        queue_if_full: bool = False,
+        routing_reason: Optional[str] = None,
+        user_directive: Optional[str] = None,
         # Concurrency plumbing, used by the queue and the revive path and never by a plain caller:
         # `_session_id` is the id a queued ticket already gave the parent, and the launch that
         # carries it skips admission because its slot was reserved (`_reservation`) when dequeued.
@@ -23579,8 +24973,12 @@ class HubSessionManager:
         """
         if self._session_input_frozen():
             raise ValueError("Hub 正在关闭或重启")
+        routing_reason = normalize_optional_text(routing_reason, field_name="routing_reason")
+        user_directive = normalize_optional_text(user_directive, field_name="user_directive")
         if launch_source not in ("user", "agent"):
             raise ValueError("launch_source must be user or agent")
+        if type(queue_if_full) is not bool:
+            raise ValueError("queue_if_full 必须是布尔值。")
         if bypass_approvals is not None and type(bypass_approvals) is not bool:
             raise ValueError("bypass_approvals 只能是 true、false 或 null")
         if type(leaf_worker) is not bool:
@@ -23625,9 +25023,8 @@ class HubSessionManager:
         # A queued spawn already reported its id and turn to the parent, so both come back in.
         session_id = str(_session_id or f'{profile_id}-{uuid.uuid4().hex[:8]}')
         turn_id = str(_turn_id or f"turn-{uuid.uuid4().hex[:12]}")
-        # Concurrency: only a launch that opens a turn takes a slot (an empty console session does
-        # not). Agent spawns that find every slot taken wait in the queue up to `max_queue`; every
-        # other caller (a console spawn, or a queue already full) is refused with the snapshot.
+        # Only a launch that opens a turn takes a slot. Agent launches and console launches
+        # that opt in can queue when every slot is taken.
         # P2: the queue's own length limit is decided inside `_admit_launch`'s lock, not here: two
         # spawns reading the same "one place left" outside it would both take that place.
         has_work = bool((task or "").strip() or brief_text is not None)
@@ -23638,7 +25035,7 @@ class HubSessionManager:
                 reservation_id = _reservation
             else:
                 queue_factory: Optional[Callable[[], QueuedLaunch]] = None
-                if launch_source == "agent" and int(self.concurrency_config.max_queue or 0) > 0:
+                if launch_source == "agent" or queue_if_full:
                     queue_factory = lambda: self._make_queued_launch(
                         session_id=session_id, turn_id=turn_id, wait_handle=_wait_handle,
                         profile_id=profile_id, profile_name=str(prof.get("name", profile_id)),
@@ -23662,16 +25059,12 @@ class HubSessionManager:
                             brief_markdown=brief_markdown, approval_mode=approval_mode,
                             compaction_threshold=compaction_threshold, leaf_worker=leaf_worker,
                             spawned_by=spawned_by, extra_roots=extra_roots,
+                            routing_reason=routing_reason, user_directive=user_directive,
                         ),
                     )
-                blocked_reason = (
-                    "queue_full"
-                    if (launch_source == "agent" and int(self.concurrency_config.max_queue or 0) > 0)
-                    else "capacity_full"
-                )
                 admitted, queued_entry = await self._admit_launch(
                     session_id=session_id, engine=engine, group=group,
-                    queue_factory=queue_factory, blocked_reason=blocked_reason,
+                    queue_factory=queue_factory,
                 )
                 if queued_entry is not None:
                     await self._write_queued_row(queued_entry)
@@ -23895,6 +25288,24 @@ class HubSessionManager:
                 self._delete_session_brief(session_id)
             self._release_reservation(reservation_id)
             raise
+        if has_work and self.routing_critic.config.enabled:
+            try:
+                ticket = self._launching_queued.get(session_id)
+                if not _skip_admission:
+                    self._admit_routing_review(sess, user_directive, queued=False)
+                if ticket and ticket.cancelled_while_launching:
+                    self._abandon_routing_review(ticket)
+                else:
+                    self.routing_critic.start(RoutingRequest(
+                        session_id=session_id, turn_id=turn_id, agent_type=profile_id,
+                        engine=sess.engine, model=sess.effective_model or "",
+                        thinking_level=sess.effective_thinking_level or "",
+                        task=task or "", brief_markdown=brief_text or "",
+                        routing_reason=routing_reason, user_directive=user_directive,
+                    ), self._routing_critic_context())
+            except Exception:
+                logger.warning("Routing review start failed")
+                self._abandon_routing_review(sess, "internal_error")
         await self.persist_session(sess)
 
         if engine == "codex":

@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from hub_database import HubDatabase
 
@@ -125,6 +125,43 @@ class TerminalDrainTickTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(max(apply_seconds), 0.25,
                         f"one tick of 50 records took {max(apply_seconds):.3f}s")
         self.assertLess(total, 2.0, f"20 ticks took {total:.3f}s")
+
+
+class GitIdentityPollTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_polls_stay_responsive_while_git_workers_are_stalled(self):
+        import cwd_git_status
+
+        with patch("session_manager.HubSessionManager"):
+            server = importlib.import_module("server")
+        cache = cwd_git_status.GitIdentityCache(HUB_DIR)
+        hub = Mock(start=AsyncMock(), archive_all_sessions_on_shutdown=AsyncMock(),
+                   db=Mock(list_persisted_sessions=AsyncMock(return_value=[]), count_archived=AsyncMock(return_value=0)),
+                   worker_events=[])
+        hub.live_session_views.side_effect = lambda: [{"cwd": f"repo{i}"} for i in range(30)]
+        started, stalled = asyncio.Event(), asyncio.Event()
+        probes, cancelled = [], []
+
+        async def probe(key):
+            probes.append(key)
+            if len(probes) == 2:
+                started.set()
+            try:
+                await stalled.wait()
+            finally:
+                cancelled.append(key)
+
+        with patch.object(server, "hub", hub), patch.object(server, "git_identity_cache", cache), \
+             patch.object(cwd_git_status, "_git_identity", side_effect=probe):
+            async with server.combined_lifespan(server.app):
+                first = await asyncio.wait_for(server.api_list_sessions(), 0.5)
+                await asyncio.wait_for(started.wait(), 0.5)
+                second = await asyncio.wait_for(server.api_list_sessions(), 0.5)
+                self.assertEqual(len(first["sessions"]), 30)
+                self.assertEqual(second["sessions"], first["sessions"])
+                self.assertTrue(all(view["git_root"] is None for view in second["sessions"]))
+                self.assertEqual(cache._queue.qsize(), 28)
+        self.assertCountEqual(probes, cancelled)
+        self.assertFalse(cache._workers)
 
 
 if __name__ == "__main__":

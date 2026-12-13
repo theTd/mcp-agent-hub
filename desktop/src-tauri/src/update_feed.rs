@@ -18,10 +18,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::update_store::{
-    is_eligible, new_update_id, now_timestamp, strip_build_metadata, timestamp_after,
-    timestamp_seconds, wide_path, CacheEntry, DownloadProgress, FailedVersionRecord, ManifestV1,
-    StagedUpdate, UpdateActivity, UpdateChannel, UpdateErrorRecord, UpdateStore, MAX_API_BYTES,
-    MAX_EXE_BYTES, MAX_MANIFEST_BYTES,
+    is_eligible, is_excluded, new_update_id, now_timestamp, strip_build_metadata, timestamp_after,
+    timestamp_seconds, wide_path, CacheEntry, CheckResult, DownloadProgress, FailedVersionRecord,
+    ManifestV1, StagedUpdate, UpdateActivity, UpdateChannel, UpdateErrorRecord, UpdateState,
+    UpdateStore, MAX_API_BYTES, MAX_EXE_BYTES, MAX_MANIFEST_BYTES,
 };
 use crate::windows_process::{self, HubJob};
 
@@ -64,8 +64,14 @@ impl FeedError {
         }
     }
 
-    fn local(_: String) -> Self {
-        Self::permanent("update_store_failed")
+    fn local(error: String) -> Self {
+        Self::permanent(match error.as_str() {
+            "update_lock_busy" => "update_lock_busy",
+            "update_check_suspended" => "update_check_suspended",
+            "download_no_longer_eligible" => "download_no_longer_eligible",
+            "staging_no_longer_eligible" => "staging_no_longer_eligible",
+            _ => "update_store_failed",
+        })
     }
 }
 
@@ -311,25 +317,59 @@ impl UpdateFeed {
         Ok(Self { client, policy })
     }
 
-    /// Run a discovery cycle and record its schedule. Manual callers can also use discovery
-    /// without changing scheduled state.
+    /// Run a discovery cycle and record its schedule and manual-check feedback.
     pub async fn check_for_updates(
         &self,
         store: &UpdateStore,
         current: &Version,
         config: &crate::hub_config::UpdaterConfig,
+        manual: bool,
+        usable_stage: impl Fn(&UpdateState) -> Result<bool, String>,
+        log_cleanup_error: impl Fn(String),
     ) -> Result<Option<ManifestV1>, FeedError> {
-        let _check = store.lock_download().map_err(FeedError::local)?;
-        let failed = store
-            .modify_state(|state| {
-                if state.active_attempt.is_some()
-                    || state.activity == UpdateActivity::RecoveryRequired
-                {
-                    return Err("update_check_suspended".into());
+        let _apply = store.lock_apply().map_err(FeedError::local)?;
+        let _download = store.lock_download().map_err(FeedError::local)?;
+        let take_unusable = |state: &mut UpdateState| {
+            // A failed metadata read leaves the stage in place for the next check.
+            if state.staged.is_some() && matches!(usable_stage(state), Ok(false)) {
+                state.staged.take().map(|stage| stage.id)
+            } else {
+                None
+            }
+        };
+        let unlink = |id: Option<String>| {
+            if let Some(id) = id {
+                if let Err(error) = store.remove_staged_download(&id) {
+                    log_cleanup_error(error);
                 }
-                state.activity = UpdateActivity::Checking;
-                Ok(state.failed_versions.clone())
-            })
+            }
+        };
+        let (failed, skipped) = store
+            .modify_state_then(
+                |state| {
+                    if state.active_attempt.is_some()
+                        || state.activity == UpdateActivity::RecoveryRequired
+                    {
+                        return Err("update_check_suspended".into());
+                    }
+                    let detached = take_unusable(state);
+                    state.activity = UpdateActivity::Checking;
+                    state.progress = None;
+                    state.last_check_result = None;
+                    Ok((
+                        (
+                            state.failed_versions.clone(),
+                            state.skipped_versions.clone(),
+                            detached,
+                        ),
+                        true,
+                    ))
+                },
+                |(failed, skipped, detached)| {
+                    unlink(detached);
+                    (failed, skipped)
+                },
+            )
             .map_err(FeedError::local)?;
         let result = self
             .discover(
@@ -337,53 +377,67 @@ impl UpdateFeed {
                 current,
                 config.update_channel,
                 &failed,
+                &skipped,
                 config.update_feed_url.as_deref(),
             )
             .await;
         store
-            .modify_state(|state| {
-                if state.active_attempt.is_some()
-                    || state.activity == UpdateActivity::RecoveryRequired
-                {
-                    return Ok(());
-                }
-                let interval =
-                    Duration::from_secs(u64::from(config.update_check_interval_minutes) * 60);
-                state.last_check_at = Some(now_timestamp());
-                let delay = match &result {
-                    Ok(candidate) => {
-                        state.discovered.clone_from(candidate);
-                        state.consecutive_failures = 0;
-                        state.last_error = None;
-                        state.activity = if state.staged.is_some() {
-                            UpdateActivity::Staged
-                        } else if candidate.is_some() {
-                            UpdateActivity::Available
-                        } else {
-                            UpdateActivity::Idle
-                        };
-                        interval
+            .modify_state_then(
+                |state| {
+                    if state.active_attempt.is_some()
+                        || state.activity == UpdateActivity::RecoveryRequired
+                    {
+                        return Ok((None, false));
                     }
-                    Err(error) => {
-                        state.last_error = Some(UpdateErrorRecord {
-                            code: error.code.into(),
-                            at: now_timestamp(),
-                        });
-                        if error.transient {
-                            state.activity = UpdateActivity::Backoff;
-                            state.consecutive_failures =
-                                state.consecutive_failures.saturating_add(1);
-                            backoff_delay(state.consecutive_failures)
-                                .max(error.retry_after.unwrap_or_default())
-                        } else {
-                            state.activity = UpdateActivity::Failed;
+                    let interval =
+                        Duration::from_secs(u64::from(config.update_check_interval_minutes) * 60);
+                    state.last_check_at = Some(now_timestamp());
+                    let mut detached = None;
+                    let delay = match &result {
+                        Ok(candidate) => {
+                            detached = take_unusable(state);
+                            state.discovered.clone_from(candidate);
+                            state.last_check_result = if candidate.is_some() {
+                                Some(CheckResult::Available)
+                            } else if manual && state.staged.is_none() {
+                                Some(CheckResult::UpToDate)
+                            } else {
+                                None
+                            };
+                            state.consecutive_failures = 0;
+                            state.last_error = None;
+                            state.activity = if state.staged.is_some() {
+                                UpdateActivity::Staged
+                            } else if candidate.is_some() {
+                                UpdateActivity::Available
+                            } else {
+                                UpdateActivity::Idle
+                            };
                             interval
                         }
-                    }
-                };
-                state.next_check_at = Some(timestamp_after(delay));
-                Ok(())
-            })
+                        Err(error) => {
+                            state.last_check_result = Some(CheckResult::Failed);
+                            state.last_error = Some(UpdateErrorRecord {
+                                code: error.code.into(),
+                                at: now_timestamp(),
+                            });
+                            if error.transient {
+                                state.activity = UpdateActivity::Backoff;
+                                state.consecutive_failures =
+                                    state.consecutive_failures.saturating_add(1);
+                                backoff_delay(state.consecutive_failures)
+                                    .max(error.retry_after.unwrap_or_default())
+                            } else {
+                                state.activity = UpdateActivity::Failed;
+                                interval
+                            }
+                        }
+                    };
+                    state.next_check_at = Some(timestamp_after(delay));
+                    Ok((detached, true))
+                },
+                unlink,
+            )
             .map_err(FeedError::local)?;
         result
     }
@@ -394,6 +448,7 @@ impl UpdateFeed {
         current: &Version,
         channel: UpdateChannel,
         failed: &BTreeMap<String, FailedVersionRecord>,
+        skipped: &[String],
         override_url: Option<&str>,
     ) -> Result<Option<ManifestV1>, FeedError> {
         let stable = self.policy.stable_url();
@@ -406,7 +461,7 @@ impl UpdateFeed {
                 if channel == UpdateChannel::Prerelease
                     || candidate.channel == UpdateChannel::Stable
                 {
-                    consider(&mut best, candidate, current, channel, failed)?;
+                    consider(&mut best, candidate, current, channel, failed, skipped)?;
                 } else {
                     return Err(FeedError::permanent("invalid_manifest_channel"));
                 }
@@ -419,7 +474,7 @@ impl UpdateFeed {
                 if candidate.channel != UpdateChannel::Stable {
                     return Err(FeedError::permanent("invalid_manifest_channel"));
                 }
-                consider(&mut best, candidate, current, channel, failed)?;
+                consider(&mut best, candidate, current, channel, failed, skipped)?;
             }
         }
         if channel == UpdateChannel::Prerelease {
@@ -451,7 +506,7 @@ impl UpdateFeed {
                         continue;
                     };
                     if version.pre.is_empty()
-                        || !is_eligible(&version, current, channel, failed)
+                        || !is_eligible(&version, current, channel, failed, skipped)
                         || best
                             .as_ref()
                             .is_some_and(|(_, v)| version.cmp_precedence(v).is_lt())
@@ -461,7 +516,7 @@ impl UpdateFeed {
                     }
                     let url = self.policy.tag_url(&release.tag_name, "latest.json");
                     if let Some(manifest) = self.fetch_manifest(store, url).await? {
-                        consider(&mut best, manifest, current, channel, failed)?;
+                        consider(&mut best, manifest, current, channel, failed, skipped)?;
                     }
                 }
             }
@@ -694,17 +749,31 @@ impl UpdateFeed {
             .validate()
             .map_err(|_| FeedError::permanent("invalid_manifest"))?;
         let state = store.load_state().map_err(FeedError::local)?;
-        if !is_eligible(&version, current, channel, &state.failed_versions) {
+        if !is_eligible(
+            &version,
+            current,
+            channel,
+            &state.failed_versions,
+            &state.skipped_versions,
+        ) || state.discovered.as_ref() != Some(manifest)
+        {
             return Err(FeedError::permanent("download_no_longer_eligible"));
         }
-        self.download_with(store, manifest, free_disk_bytes, verify_build_info)
-            .await
+        self.download_with(
+            store,
+            manifest,
+            Some((current, channel)),
+            free_disk_bytes,
+            verify_build_info,
+        )
+        .await
     }
 
     async fn download_with(
         &self,
         store: &UpdateStore,
         manifest: &ManifestV1,
+        binding: Option<(&Version, UpdateChannel)>,
         free_bytes: impl FnOnce(&Path) -> Result<u64, FeedError>,
         probe: impl FnOnce(&Path, &ManifestV1) -> Result<(), FeedError> + Send + 'static,
     ) -> Result<StagedUpdate, FeedError> {
@@ -719,9 +788,17 @@ impl UpdateFeed {
             .modify_state(|state| {
                 if state.active_attempt.is_some()
                     || state.activity == UpdateActivity::RecoveryRequired
-                    || state
-                        .failed_versions
-                        .contains_key(&strip_build_metadata(&version))
+                    || is_excluded(&version, &state.failed_versions, &state.skipped_versions)
+                    || binding.is_some_and(|(current, channel)| {
+                        state.discovered.as_ref() != Some(manifest)
+                            || !is_eligible(
+                                &version,
+                                current,
+                                channel,
+                                &state.failed_versions,
+                                &state.skipped_versions,
+                            )
+                    })
                 {
                     return Err("download_no_longer_eligible".into());
                 }
@@ -887,11 +964,12 @@ fn consider(
     current: &Version,
     channel: UpdateChannel,
     failed: &BTreeMap<String, FailedVersionRecord>,
+    skipped: &[String],
 ) -> Result<(), FeedError> {
     let version = candidate
         .validate()
         .map_err(|_| FeedError::permanent("invalid_manifest"))?;
-    if is_eligible(&version, current, channel, failed)
+    if is_eligible(&version, current, channel, failed, skipped)
         && best
             .as_ref()
             .is_none_or(|(_, v)| version.cmp_precedence(v).is_gt())
@@ -1276,6 +1354,7 @@ mod tests {
                     &"1.0.0".parse().unwrap(),
                     UpdateChannel::Stable,
                     &BTreeMap::new(),
+                    &[],
                     None,
                 )
                 .await
@@ -1332,6 +1411,7 @@ mod tests {
                     &"1.0.0".parse().unwrap(),
                     Prerelease,
                     &BTreeMap::new(),
+                    &[],
                     None,
                 )
                 .await
@@ -1530,7 +1610,7 @@ mod tests {
         let config = crate::hub_config::UpdaterConfig::default();
         let current = "1.0.0".parse().unwrap();
         assert_eq!(
-            feed.check_for_updates(&store, &current, &config)
+            feed.check_for_updates(&store, &current, &config, false, |_| Ok(true), |_| {})
                 .await
                 .unwrap_err()
                 .code,
@@ -1539,9 +1619,10 @@ mod tests {
         let state = store.load_state().unwrap();
         assert_eq!(state.consecutive_failures, 1);
         assert_eq!(state.activity, UpdateActivity::Backoff);
+        assert_eq!(state.last_check_result, Some(CheckResult::Failed));
         assert!(state.next_check_at > state.last_check_at);
         assert!(feed
-            .check_for_updates(&store, &current, &config)
+            .check_for_updates(&store, &current, &config, false, |_| Ok(true), |_| {})
             .await
             .unwrap()
             .is_some());
@@ -1549,6 +1630,92 @@ mod tests {
         assert_eq!(state.consecutive_failures, 0);
         assert_eq!(state.activity, UpdateActivity::Available);
         assert!(state.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_discovery_excludes_skipped_releases_and_records_up_to_date() {
+        let policy = mock(|policy, request| {
+            if path(request) == STABLE_ALIAS {
+                return response(
+                    "302 Found",
+                    &format!("Location: {}\r\n", policy.tag_url("v2.0.0", "latest.json")),
+                    "",
+                );
+            }
+            let body = serde_json::to_string(&test_manifest(&policy, "2.0.0", b"app")).unwrap();
+            response("200 OK", "", &body)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpdateStore::new(dir.path()).unwrap();
+        let feed = UpdateFeed::new(policy).unwrap();
+        let config = crate::hub_config::UpdaterConfig {
+            auto_update: false,
+            ..Default::default()
+        };
+        let current = Version::new(1, 0, 0);
+        store
+            .modify_state(|state| {
+                state.skipped_versions.push(" v2.0.0+ignored ".into());
+                Ok(())
+            })
+            .unwrap();
+        assert!(feed
+            .check_for_updates(&store, &current, &config, true, |_| Ok(true), |_| {})
+            .await
+            .unwrap()
+            .is_none());
+        let state = store.load_state().unwrap();
+        assert!(state.last_check_at.is_some());
+        assert_eq!(state.last_check_result, Some(CheckResult::UpToDate));
+        assert_eq!(state.activity, UpdateActivity::Idle);
+        assert!(state.discovered.is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_stage_metadata_error_preserves_staged_download() {
+        let policy = mock(|_, _| response("404 Not Found", "", ""));
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpdateStore::new(dir.path()).unwrap();
+        let id = new_update_id().unwrap();
+        let (part, exe) = store.download_paths(&id).unwrap();
+        std::fs::write(&part, b"app").unwrap();
+        let stage = store
+            .promote_download(&id, test_manifest(&policy, "2.0.0", b"app"))
+            .unwrap();
+        let feed = UpdateFeed::new(policy).unwrap();
+        let current = Version::new(1, 0, 0);
+        let config = crate::hub_config::UpdaterConfig::default();
+        let probes = std::cell::Cell::new(0);
+        feed.check_for_updates(
+            &store,
+            &current,
+            &config,
+            true,
+            |_| {
+                probes.set(probes.get() + 1);
+                Err("transient metadata error".into())
+            },
+            |error| panic!("unexpected cleanup: {error}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probes.get(), 2);
+        assert_eq!(store.load_state().unwrap().staged, Some(stage));
+        assert_eq!(std::fs::read(&exe).unwrap().as_slice(), b"app");
+
+        std::fs::write(&exe, b"wrong length").unwrap();
+        feed.check_for_updates(
+            &store,
+            &current,
+            &config,
+            true,
+            |state| store.stage_matches_size(state.staged.as_ref().unwrap()),
+            |error| panic!("unexpected cleanup failure: {error}"),
+        )
+        .await
+        .unwrap();
+        assert!(store.load_state().unwrap().staged.is_none());
+        assert!(!exe.exists());
     }
 
     #[tokio::test]
@@ -1572,6 +1739,7 @@ mod tests {
             .download_with(
                 &store,
                 &manifest,
+                None,
                 |_| Ok(u64::MAX),
                 |path, manifest| {
                     assert_eq!(path.extension().unwrap(), "part");
@@ -1610,6 +1778,7 @@ mod tests {
             .download_with(
                 &store,
                 &candidate,
+                None,
                 |_| Ok(u64::MAX),
                 |_, _| panic!("truncation must never reach build-info validation"),
             )
@@ -1641,6 +1810,7 @@ mod tests {
             .download_with(
                 &store,
                 &candidate,
+                None,
                 |_| Ok(u64::MAX),
                 |_, _| panic!("bad hash"),
             )
@@ -1652,6 +1822,7 @@ mod tests {
             .download_with(
                 &store,
                 &candidate,
+                None,
                 |_| Ok(u64::MAX),
                 |_, m| {
                     BuildInfo {
@@ -1706,6 +1877,7 @@ mod tests {
             .download_with(
                 &store,
                 &candidate,
+                None,
                 |path| {
                     assert_eq!(path, store.updates_dir().join("downloads"));
                     Ok(DISK_RESERVE + 2)

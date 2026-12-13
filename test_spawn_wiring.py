@@ -187,7 +187,8 @@ class SpawnParameterTests(SpawnWiringCase):
 
     async def test_both_parameters_are_in_the_mcp_tool_schema(self):
         async with Client(self.server.mcp) as client:
-            schema = next(t for t in await client.list_tools() if t.name == "spawn_subagent").inputSchema
+            tool = next(t for t in await client.list_tools() if t.name == "spawn_subagent")
+            schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
         self.assertIn("auto_approve_once_prefixes", schema["properties"])
         self.assertIn("brief_markdown", schema["properties"])
 
@@ -225,8 +226,14 @@ class ParentInteractionViewTests(SpawnWiringCase):
             responded = await client.post(f"/api/sessions/{sess.session_id}/respond",
                                           json={"decision": "deny", "request_id": "int-omp-box"})
         listed = next(s for s in listing.json()["sessions"] if s["session_id"] == sess.session_id)
-        self.assertNotIn("selected_index", listed["pending_interaction"]["metadata"])
-        self.assertNotIn("selected_index", one.json()["pending_interaction"]["metadata"])
+        # Wave 1: the console's list and single-session views carry the structured card only, so
+        # the raw engine metadata — and the cursor inside it — is absent, not merely stripped.
+        for name, view in (("list", listed), ("one", one.json())):
+            self.assertTrue(view["pending_interaction"], name)
+            self.assertNotIn("metadata", view["pending_interaction"], name)
+            self.assertNotIn("selected_index", view["pending_interaction"].get("metadata", {}), name)
+        # The trace keeps the parent-shaped view: metadata survives, the omp cursor does not.
+        self.assertIn("metadata", trace.json()["pending_interaction"])
         self.assertNotIn("selected_index", trace.json()["pending_interaction"]["metadata"])
         self.assertNotIn("selected_index", json.dumps(listing.json()))
         self.assertNotIn("selected_index", json.dumps(history.json()))

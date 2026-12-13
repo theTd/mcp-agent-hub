@@ -5,6 +5,7 @@
 // Release builds have no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod desktop_app_bridge;
 mod desktop_toast;
 mod hub_api;
 mod hub_config;
@@ -25,15 +26,52 @@ mod windows_process;
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow, WindowEvent};
 
 use crate::desktop_toast::ToastClick;
-use crate::hub_supervisor::{is_splash_url, HubShell, SplashView};
+use crate::hub_supervisor::{HubShell, SplashView};
+
+#[derive(serde::Serialize)]
+struct SplashState {
+    #[serde(flatten)]
+    view: SplashView,
+    theme_preference: String,
+    can_open_logs: bool,
+}
 
 /// The splash page's state (starting / error with the hub.log tail). Local splash page only.
 #[tauri::command]
-fn splash_state(shell: State<'_, Arc<HubShell>>) -> SplashView {
-    shell.splash_view()
+fn splash_state(shell: State<'_, Arc<HubShell>>) -> SplashState {
+    SplashState {
+        view: shell.splash_view(),
+        theme_preference: hub_config::ui_theme_preference(),
+        can_open_logs: true,
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn splash_surface_ready(
+    window: WebviewWindow,
+    shell: State<'_, Arc<HubShell>>,
+    window_generation: u64,
+    recovery_attempt: u64,
+) -> Result<(), &'static str> {
+    shell.surface_ready(&window, window_generation, recovery_attempt)
+}
+
+#[tauri::command]
+fn retry_webview(window: WebviewWindow, shell: State<'_, Arc<HubShell>>) {
+    if shell.is_local_splash(&window) {
+        shell.rebuild_console_window(window.app_handle(), "splash_retry");
+    }
+}
+
+#[tauri::command]
+fn open_logs(window: WebviewWindow, shell: State<'_, Arc<HubShell>>) -> Result<(), String> {
+    if !shell.is_local_splash(&window) {
+        return Err("invalid_splash_origin".into());
+    }
+    desktop_app_bridge::open_logs(shell.log_dir())
 }
 
 /// The error view's 重试 button. Local splash page only.
@@ -114,23 +152,18 @@ fn main() {
     let setup_shell = shell.clone();
     let window_shell = shell.clone();
     let instance_shell = shell.clone();
-    let page_shell = shell.clone();
+    let mut context = tauri::generate_context!();
+    // Keep the config for recovery, but build the startup window with a document-start script.
+    if let Some(window) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|w| w.label == "main")
+    {
+        window.create = false;
+    }
     let app = tauri::Builder::default()
-        .on_page_load(move |webview, payload| {
-            if webview.label() == "main" {
-                page_shell.log(&format!("page {:?}: {}", payload.event(), payload.url()));
-                page_shell.set_splash_url(payload.url().clone());
-                // A back-navigation (or a reload) can land on the splash while the hub answers.
-                // `tauri::Builder` has no global navigation hook for a window declared in
-                // tauri.conf.json, so the splash page's own redirect is the guard; this puts the
-                // window on the console as soon as the splash finishes loading.
-                if payload.event() == tauri::webview::PageLoadEvent::Finished
-                    && is_splash_url(payload.url())
-                {
-                    page_shell.reconcile_console_if_ready(webview.app_handle());
-                }
-            }
-        })
         // Must be first: a second launch hands over to this one and exits.
         .plugin(tauri_plugin_single_instance::init(
             move |app, argv, _cwd| {
@@ -161,7 +194,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             splash_state,
             retry_hub,
-            recover_hub
+            recover_hub,
+            splash_surface_ready,
+            retry_webview,
+            open_logs,
         ])
         .setup(move |app| {
             #[cfg(feature = "portable")]
@@ -187,20 +223,10 @@ fn main() {
                 updater
             };
             desktop_toast::init(&handle);
-            if let Some(window) = app.get_webview_window("main") {
-                if let Ok(url) = window.url() {
-                    setup_shell.set_splash_url(url);
-                }
-                // Same hook every rebuilt window gets (see webview_recovery): one code path for the
-                // startup window and the ones the tray / a pending recovery recreate. The startup
-                // window is the first instance, so it takes the first generation.
-                let generation = webview_recovery::begin_window_generation();
-                webview_recovery::attach_process_failed_hook(&handle, &window, generation);
-                if !start_hidden {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-            }
+            let generation = webview_recovery::begin_window_generation();
+            setup_shell.begin_surface(generation, false, !start_hidden);
+            webview_recovery::build_main_window(&handle, generation)
+                .map_err(std::io::Error::other)?;
             tray_menu::create(&handle)?;
             #[cfg(feature = "portable")]
             updater.start(&handle, &setup_shell);
@@ -216,6 +242,7 @@ fn main() {
                     desktop_toast::dispatch_click(&h, click, "startup");
                 }
             });
+            tauri::async_runtime::spawn(desktop_app_bridge::watch(setup_shell.clone()));
             tauri::async_runtime::spawn(waiting_notifier::run(handle.clone(), setup_shell.clone()));
             tauri::async_runtime::spawn(setup_shell.clone().watch(handle));
             Ok(())
@@ -230,6 +257,7 @@ fn main() {
                     }
                     // Closing the window is not quitting: the hub keeps running (tray 退出 quits).
                     api.prevent_close();
+                    window_shell.hide_surface();
                     let _ = window.hide();
                     if window_shell.first_close_hint() {
                         desktop_toast::show(
@@ -243,7 +271,7 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build the MCP Agent Hub app");
 
     app.run(move |_app, event| match event {

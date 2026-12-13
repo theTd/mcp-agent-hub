@@ -1,0 +1,12 @@
+# pnpm settings for the standalone console-ui package (its own workspace root, not the repo's).
+# pnpm 12 records the release-age exemption it needs for a freshly published jsdom.
+minimumReleaseAgeExclude:
+  - jsdom@31.2.0
+
+# Vite executes the esbuild binary that its install script stages, so the build must stay approved.
+# `allowBuilds` is the pnpm 11+ form; `onlyBuiltDependencies` is kept for the pnpm 10 used by CI.
+allowBuilds:
+  esbuild: true
+
+onlyBuiltDependencies:
+  - esbuild

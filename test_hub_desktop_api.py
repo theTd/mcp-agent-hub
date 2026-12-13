@@ -8,6 +8,7 @@ Starts two throwaway hubs from this checkout on test ports (never 4444):
 Run: <venv python> test_hub_desktop_api.py
 """
 
+import hashlib
 import io
 import json
 import os
@@ -19,8 +20,11 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 
@@ -202,6 +206,167 @@ def scenario_token(log_dir: Path) -> None:
         )
     finally:
         stop(proc)
+
+
+class DesktopProjectionApiTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import importlib
+
+        from session_manager import HubSessionManager
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="hub-desktop-api-")))
+        with patch.object(HubSessionManager, "_initial_discovery", lambda hub: hub._discovery_ready.set()), \
+                patch.dict(os.environ, {"HUB_DATA_DIR": str(self.root)}):
+            self.server = importlib.import_module("server")
+            self.hub = HubSessionManager(self.root / "profiles.json", data_dir=self.root)
+        self.enterContext(patch.object(self.server, "hub", self.hub))
+        self.addAsyncCleanup(self.hub.db.close)
+        self.origin = "http://127.0.0.1:4444"
+        self.headers = {"Origin": self.origin}
+        self.client = await self.enterAsyncContext(self.http_client())
+
+    def http_client(self, peer="127.0.0.1"):
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.server.app, client=(peer, 12345)),
+            base_url=self.origin,
+        )
+
+    async def test_sessions_can_be_listed_directly_and_http_caps_failed_session_ids(self):
+        from session_manager import RestartResumeRequest
+
+        await self.hub.db.start()
+        max_id = "a" * 64
+        long_id = max_id + "b"
+        restart = RestartResumeRequest(None, True, None, "", self.root, restart_id="restart", mode="hub")
+        self.hub._finish_restart_phase(restart, {max_id: {"ok": False}, long_id: {"ok": False}}, {}, 0)
+
+        direct = await self.server.api_list_sessions()
+        self.assertEqual(direct["sessions"], [])
+        self.assertNotIn("restart_result", direct)
+
+        response = await self.client.get("/api/sessions", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.json()["restart_result"]["failed_sessions"], [
+            {"session_id": max_id, "code": "resume_failed"},
+            {"session_id": hashlib.sha256(long_id.encode()).hexdigest(), "code": "resume_failed"},
+        ])
+
+    async def test_desktop_app_actions_are_validated_and_queued(self):
+        from desktop_update_bridge import DesktopUpdateBridge
+
+        bridge = DesktopUpdateBridge("", "", "1.0.3", app_directory=str(self.root), app_bridge_id="fixture")
+        self.enterContext(patch.object(self.server, "_DESKTOP_UPDATE_BRIDGE", bridge))
+        route = "/api/hub/desktop-update/app-request"
+        body = {"action": "open_logs"}
+        for headers in ({}, {"Origin": "http://localhost:4444"},
+                        {**self.headers, "X-Forwarded-For": "127.0.0.1"}):
+            res = await self.client.post(route, json=body, headers=headers)
+            self.assertEqual(res.status_code, 403, res.text)
+        self.assertEqual((await self.client.post(route, json=body, headers=self.headers)).status_code, 409)
+        prefs = {"auto_update": True, "auto_download": False, "auto_apply_on_restart": False}
+        (self.root / "app-status.json").write_text(json.dumps({
+            "schema_version": 1, "bridge_id": "fixture", "mode": "portable",
+            "shell_version": "1.0.3", "can_open_logs": True,
+            "update_preferences": {"effective": prefs, "saved": prefs},
+        }), encoding="utf-8")
+        for invalid in ({"action": "unknown"}, {**body, "preferences": prefs}, {"action": "save_update_preferences"}):
+            self.assertEqual((await self.client.post(route, json=invalid, headers=self.headers)).status_code, 400)
+        request_file = self.root / "app-request.json"
+        for action in (body, {"action": "save_update_preferences", "preferences": prefs}):
+            res = await self.client.post(route, json=action, headers=self.headers)
+            self.assertEqual(res.status_code, 202, res.text)
+            queued = json.loads(request_file.read_text(encoding="utf-8"))
+            self.assertEqual(queued["request_id"], res.json()["request_id"])
+            self.assertEqual(queued["bridge_id"], "fixture")
+            self.assertEqual({key: queued[key] for key in action}, action)
+            self.assertEqual((await self.client.post(route, json=body, headers=self.headers)).status_code, 409)
+            request_file.unlink()
+        bridge.app_directory = None
+        self.assertEqual((await self.client.post(route, json=body, headers=self.headers)).status_code, 404)
+
+    async def test_desktop_telemetry_projects_counts_and_new_console_waits(self):
+        self.hub.sessions.update({str(i): SimpleNamespace(status=status) for i, status in enumerate((
+            "waiting_parent", "running", "running", "starting", "queued", "completed", "exited",
+        ))})
+        self.hub._launching_queued.update({"new": object(), "3": object()})
+        examples = (
+            ("question_waiting_reply", {}),
+            ("approval_waiting_reply", {"data": {"escalation": {"principle_required": True}}}),
+            ("approval_waiting_reply", {"data": {"escalation": {"principle_required": False}}}),
+            ("approval_waiting_reply", {"interaction": {"principle_required": True}}),
+            ("question_waiting_reply", {"request_id": None}),
+            ("question_waiting_reply", {"launch_source": "agent"}),
+            ("message", {}),
+        )
+        for seq, (category, extra) in enumerate(examples, 1):
+            self.hub.worker_events.append({
+                "seq": seq, "timestamp": 10.25, "category": category, "launch_source": "user",
+                "session_id": "console-session", "request_id": f"req-{seq}",
+                "content": "private prompt", **extra,
+            })
+        self.hub.global_seq = len(examples)
+        self.hub.parent_messages["console-session"] = ["private parent message"]
+        route = "/api/telemetry/events"
+        res = await self.client.get(route, params={"view": "desktop", "after_seq": 1}, headers=self.headers)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.headers["Cache-Control"], "no-store")
+        expected = [
+            {"seq": seq, "timestamp": 10.25, "session_id": "console-session", "request_id": request_id, "kind": kind}
+            for seq, request_id, kind in (
+                (2, "req-2", "principle_required"), (3, "req-3", "approval"),
+                (4, "req-4", "principle_required"), (5, None, "question"),
+            )
+        ]
+        self.assertEqual(res.json(), {
+            "schema_version": 1, "global_seq": 7,
+            "counts": {"live": 5, "waiting": 1, "running": 2, "starting": 2},
+            "waits": expected, "events": expected,
+        })
+        empty = await self.client.get(route, params={"view": "desktop", "after_seq": 7})
+        self.assertEqual(empty.json()["waits"], [])
+        legacy = await self.client.get(route, params={"after_seq": 1, "session_id": "console-session"})
+        self.assertEqual(legacy.json(), {
+            "global_seq": 7, "events": self.hub.worker_events[1:], "parent_messages": ["private parent message"],
+        })
+        self.assertNotIn("Cache-Control", legacy.headers)
+
+    async def test_desktop_view_rejects_proxy_headers_nonlocal_peers_and_cross_origin(self):
+        route = "/api/telemetry/events?view=desktop"
+        for headers in (
+            {"Host": "example.invalid:4444"}, {"Origin": "http://localhost:4444"},
+            {"Origin": "http://127.0.0.1:4445"}, {"Origin": self.origin + "/"},
+            {"Forwarded": "for=127.0.0.1"}, {"X-Forwarded-Host": "127.0.0.1"},
+            {"X-Forwarded-Prefix": "/"},
+        ):
+            with self.subTest(headers=headers):
+                res = await self.client.get(route, headers=headers)
+                self.assertEqual(res.status_code, 403, res.text)
+                self.assertEqual(res.headers["Cache-Control"], "no-store")
+        async with self.http_client("192.0.2.2") as client:
+            self.assertEqual((await client.get(route)).status_code, 403)
+            self.assertEqual((await client.get("/api/telemetry/events")).status_code, 200)
+
+    async def test_desktop_telemetry_resolves_late_wait_provenance(self):
+        await self.hub.db.start()
+        self.hub.sessions["live-user"] = SimpleNamespace(status="running", launch_source="user")
+        for source in ("agent", "user"):
+            await self.hub.db.upsert_session({
+                "session_id": f"archived-{source}", "profile_id": "fixture", "profile_name": "Fixture",
+                "kind": "terminal", "title": "Fixture", "cwd": str(self.root), "status": "exited",
+                "created_at": 1.0,
+            }, archive={"archived_at": 2.0, "profile_snapshot": json.dumps({"launch_source": source})})
+        await self.hub.db.flush()
+        for seq, session_id in enumerate(("archived-agent", "archived-user", "live-user", "missing"), 1):
+            self.hub.worker_events.append({
+                "seq": seq, "timestamp": 10.25, "category": "question_waiting_reply",
+                "session_id": session_id, "request_id": f"req-{seq}", "launch_source": None,
+            })
+        self.hub.global_seq = 4
+
+        response = await self.client.get("/api/telemetry/events?view=desktop", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([wait["session_id"] for wait in response.json()["waits"]], ["archived-user", "live-user"])
 
 
 def main() -> int:

@@ -587,7 +587,7 @@ class PlannedRestartTests(_HubCase):
         for sid, engine in (("codex-a", "codex"), ("codex-b", "codex"), ("codex-c", "codex")):
             await self.live_session(hub, sid, engine, "running")
         await hub.archive_all_sessions_on_shutdown(planned=True)
-        (self.root / REQUEST_NAME).write_text("{}", encoding="utf-8")
+        (self.root / REQUEST_NAME).write_text('{"mode":"hub","restart_id":"retry"}', encoding="utf-8")
 
         hub = self.make_hub()
         calls = {}
@@ -596,6 +596,8 @@ class PlannedRestartTests(_HubCase):
             await hub.start()
             await asyncio.wait_for(hub.restart_resume_gate._open.wait(), 5)
         self.assertEqual(calls, {"codex-a": None})
+        self.assertIsNone(hub.restart_status()["console_result"])
+        self.assertFalse(hub.acknowledge_restart_result("retry"))
         # The pass died inside b: the manifest and the request both stay for the next start.
         self.assertTrue((self.root / KEPT_AT_STOP).exists())
         self.assertTrue((self.root / REQUEST_NAME).is_file(), "the request goes back")
@@ -620,6 +622,10 @@ class PlannedRestartTests(_HubCase):
         result = json.loads((self.root / RESULT_NAME).read_text(encoding="utf-8"))["sessions"]
         self.assertTrue(result["codex-a"]["already_live"])
         self.assertFalse(result["codex-a"]["continued"])
+        projected = hub.restart_status()["console_result"]
+        self.assertEqual(projected["restart_id"], "retry")
+        self.assertEqual(projected["restored_count"], 3)
+        self.assertEqual(projected["target_count"], 3)
         self.assertFalse((self.root / KEPT_AT_STOP).exists())
 
 

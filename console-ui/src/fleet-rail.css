@@ -1,0 +1,854 @@
+/* fleet-rail.css — the Fleet rail: pinned 需要处理 zone, toolbar, list, batch bar, footer, resizer.
+   Only tokens.css colours. The rail is the query container named `fleet`, so the step column can drop
+   out on a narrow rail without a media query guessing the window width. */
+
+.fleet-rail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-height: 0;
+  width: var(--fleet-w, 320px);
+  min-width: var(--fleet-min, 280px);
+  max-width: var(--fleet-max, 420px);
+  background: var(--bg-1);
+  border-right: 1px solid var(--line-1);
+  container-type: inline-size;
+  container-name: fleet;
+}
+
+/* ------------------------------------------------------------- pinned 需要处理 */
+
+.na-zone {
+  flex: none;
+  max-height: 42%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  border-bottom: 1px solid var(--line-1);
+  background: var(--bg-0);
+}
+
+.na-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 28px;
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  border-bottom: 1px solid var(--line-1);
+  background: var(--bg-0);
+}
+
+.na-title {
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-strong);
+  letter-spacing: 0.06em;
+  color: var(--warning-text);
+  white-space: nowrap;
+}
+
+.na-steps {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.na-step {
+  width: 22px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-1);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font: var(--fw-strong) var(--fs-mono)/1 var(--font-mono);
+  cursor: pointer;
+}
+
+.na-step:hover {
+  color: var(--text-1);
+  border-color: var(--line-3);
+}
+
+.na-step:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.na-list {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 2px;
+  gap: 1px;
+}
+
+.fleet-rail .na-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: 44px;
+  padding: 3px var(--sp-2) 3px var(--sp-3);
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+
+.fleet-rail .na-item:hover {
+  background: var(--bg-2);
+}
+
+.fleet-rail .na-item[data-tier="escalated"] {
+  background: var(--escalated-soft, var(--danger-soft));
+}
+
+.fleet-rail .na-item[data-tier="escalated"]:hover {
+  background: var(--bg-3);
+}
+
+.na-glyph {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  margin-top: 2px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--warning-text);
+}
+
+.na-glyph .icon {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.na-item[data-tier="escalated"] .na-glyph,
+.na-item[data-tier="error"] .na-glyph {
+  color: var(--danger-text);
+}
+
+.na-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.na-line {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.na-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-dense);
+  font-weight: var(--fw-strong);
+  color: var(--text-1);
+}
+
+.na-tag {
+  flex: none;
+  max-width: 96px;
+  height: 16px;
+  padding: 0 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--warning-line);
+  border-radius: var(--r-1);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-strong);
+  line-height: 14px;
+}
+
+.na-item[data-tier="escalated"] .na-tag {
+  border-color: var(--escalated-line, var(--danger-line));
+  background: var(--escalated-soft, var(--danger-soft));
+  color: var(--escalated-text, var(--danger-text));
+}
+
+.na-item[data-tier="error"] .na-tag {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.na-age {
+  flex: none;
+  color: var(--text-3);
+  font: var(--fs-meta)/var(--lh-meta) var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.na-ask {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font: var(--fs-meta)/var(--lh-meta) var(--font-mono);
+}
+
+/* -------------------------------------------------------------------- toolbar */
+
+.fl-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 36px;
+  padding: 0 var(--sp-2);
+  border-bottom: 1px solid var(--line-1);
+  background: var(--bg-1);
+  position: relative;
+  z-index: 2;
+}
+
+.fl-menu-wrap {
+  position: relative;
+  flex: none;
+}
+
+.fl-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-2);
+  font: var(--fs-meta)/1 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fl-menu-btn b {
+  color: var(--text-1);
+  font-weight: var(--fw-strong);
+}
+
+.fl-menu-btn:hover {
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+
+.fl-menu-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.fl-caret {
+  flex: none;
+  font-size: 9px;
+  color: var(--text-3);
+}
+
+.fl-menu {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  min-width: 132px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: var(--sp-1);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-1);
+  z-index: var(--z-popover);
+}
+
+.fl-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-2);
+  font: var(--fs-dense)/1 var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.fl-menu-item:hover {
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+
+.fl-menu-item[aria-checked="true"] {
+  color: var(--text-1);
+  font-weight: var(--fw-strong);
+}
+
+.fl-menu-check {
+  width: 12px;
+  flex: none;
+  color: var(--accent-text);
+}
+
+.fl-search {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-0);
+}
+
+.fl-search:focus-within {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--focus-halo);
+}
+
+.fl-search-icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--text-3);
+}
+
+.fl-search-input {
+  min-width: 0;
+  width: 100%;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-1);
+  font: var(--fs-dense)/1 var(--font-ui);
+  outline: none;
+}
+
+.fl-search-input::placeholder {
+  color: var(--text-3);
+}
+
+.fl-search-kbd {
+  flex: none;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-1);
+  background: var(--kbd-bg);
+  color: var(--text-3);
+  font: var(--fs-meta)/12px var(--font-mono);
+  text-align: center;
+}
+
+.fl-density {
+  flex: none;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-1);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font: var(--fs-meta)/1 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fl-density:hover {
+  color: var(--text-1);
+  border-color: var(--line-3);
+}
+
+.fl-density[aria-pressed="true"] {
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+
+.fl-density:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* ----------------------------------------------------------------------- list */
+
+.fl-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px var(--sp-1) var(--sp-2);
+}
+
+/* Flexbox §4.5: `.fl-row` is `overflow: hidden`, so as a flex item it gets an implied
+   `min-height: 0` and the archive list (whose rows are direct children, unlike the grouped
+   session list) squashed its rows instead of scrolling once they overflowed. Rows keep their
+   `height` and the list scrolls. */
+.fl-list > * {
+  flex-shrink: 0;
+}
+
+.fl-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.fl-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 24px;
+  padding: 0 var(--sp-2) 0 var(--sp-1);
+  background: var(--bg-1);
+}
+
+.fl-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  height: 20px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-3);
+  font: var(--fw-strong) var(--fs-meta)/1 var(--font-ui);
+  /* Room for descenders: a 1.0 line box clips the tail of g / p / y inside an ellipsised label. */
+  line-height: var(--lh-dense);
+  letter-spacing: 0.04em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fl-group-toggle:hover {
+  color: var(--text-1);
+}
+
+.fl-group-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.fl-group-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: var(--lh-dense);
+}
+
+.fl-group-count {
+  flex: none;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.fl-group-head .fl-archive-all {
+  flex: none;
+  height: 20px;
+  padding: 0 6px;
+  font-size: var(--fs-meta);
+}
+
+.fleet-rail .fl-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  height: var(--row-compact, 28px);
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-2);
+  font: var(--fs-dense)/1 var(--font-ui);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.fleet-rail[data-density="comfortable"] .fl-row {
+  height: var(--row-comfy, 44px);
+}
+
+.fleet-rail .fl-row:hover {
+  background: var(--bg-2);
+  color: var(--text-1);
+}
+
+.fleet-rail .fl-row[data-active="true"] {
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+
+.fleet-rail .fl-row[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--text-1);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+/* A row the last batch could not archive or terminate keeps its place and says so. */
+.fleet-rail .fl-row[data-failed="true"] {
+  box-shadow: inset 2px 0 0 var(--danger);
+}
+
+.fleet-rail .fl-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.fl-glyph {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+}
+
+.fl-glyph .icon {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.fl-glyph[data-tone="warning"] { color: var(--warning-text); }
+.fl-glyph[data-tone="danger"] { color: var(--danger-text); }
+.fl-glyph[data-tone="escalated"] { color: var(--escalated-text, var(--danger-text)); }
+.fl-glyph[data-tone="queued"] { color: var(--text-3); }
+
+.fl-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
+
+.fl-step {
+  flex: none;
+  display: inline-block;
+  color: var(--text-3);
+  font: var(--fs-meta)/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The pinned zone already names the tier; the row repeats it in words beside the shield icon. */
+.fl-tag {
+  flex: none;
+  max-width: 84px;
+  height: 16px;
+  padding: 0 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--escalated-line);
+  border-radius: var(--r-1);
+  background: var(--escalated-soft);
+  color: var(--escalated-text);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-strong);
+  line-height: 14px;
+}
+
+/* A narrow rail drops the step column; a comfortable rail keeps it. */
+@container fleet (max-width: 319px) {
+  .fl-row .fl-step {
+    display: none;
+  }
+}
+
+.fleet-rail[data-density="comfortable"] .fl-step {
+  display: inline-block;
+}
+
+/* The row's trailing column: with the unread pill gone, `1m` / `45m` / `2h` all end on the same
+   right edge, so the durations line up down the list instead of stepping in behind a badge. */
+.fl-dur {
+  flex: none;
+  margin-left: auto;
+  min-width: 30px;
+  text-align: right;
+  color: var(--text-3);
+  font: var(--fs-meta)/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+/* The hover actions take the trailing edge, so the duration yields its slot cleanly instead of
+   peeking out from under the action scrim. */
+.fleet-rail .fl-row:hover .fl-dur,
+.fleet-rail .fl-row:focus-within .fl-dur {
+  opacity: 0;
+}
+
+.fl-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 0 18px;
+  background: linear-gradient(90deg, transparent, var(--bg-2) 38%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.fleet-rail .fl-row:hover .fl-actions,
+.fleet-rail .fl-row:focus-within .fl-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.fl-act {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.fl-act .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.fl-act:hover {
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+
+.fl-act:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.fl-act-danger:hover {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.fl-act-danger[data-armed] {
+  background: var(--danger);
+  color: var(--text-on-accent);
+}
+
+.fl-empty {
+  margin: var(--sp-4) var(--sp-2);
+  color: var(--text-3);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-body);
+}
+
+/* --------------------------------------------------------------------- archive */
+
+.fl-archive-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 28px;
+  padding: 0 var(--sp-2) 0 var(--sp-2);
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--line-1);
+}
+
+.fl-archive-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-strong);
+  letter-spacing: 0.04em;
+}
+
+.fleet-rail .fl-archive-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  height: var(--row-compact, 28px);
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-1);
+  background: transparent;
+  color: var(--text-2);
+  font: var(--fs-dense)/1 var(--font-ui);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.fleet-rail .fl-archive-row:hover {
+  background: var(--bg-2);
+  color: var(--text-1);
+}
+
+.fl-archive-note,
+.fl-archive-error {
+  margin: var(--sp-2);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  color: var(--text-3);
+}
+
+.fl-archive-error {
+  color: var(--danger-text);
+}
+
+.fl-archive-more {
+  align-self: center;
+  margin: var(--sp-1) 0 var(--sp-2);
+}
+
+/* ------------------------------------------------------------------ batch bar */
+
+.fl-batchbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-2);
+  border-top: 1px solid var(--line-2);
+  background: var(--bg-2);
+}
+
+.fl-batch-count {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: var(--fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Why the last batch left rows behind — inline, next to the rows it kept selected. */
+.fl-batch-error {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--danger-text);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-meta);
+  overflow-wrap: anywhere;
+}
+
+.fl-batchbar .fl-batch-danger[data-armed] {
+  border-color: var(--danger-strong);
+  background: var(--danger);
+  color: var(--text-on-accent);
+}
+
+/* ---------------------------------------------------------------------- footer */
+
+.fl-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 44px;
+  padding: 0 var(--sp-2);
+  border-top: 1px solid var(--line-1);
+  background: var(--bg-1);
+}
+
+.fl-foot .fl-new {
+  flex: 1;
+  min-width: 0;
+  justify-content: center;
+  gap: 5px;
+}
+
+.fl-foot .fl-new .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.fl-new-label {
+  white-space: nowrap;
+}
+
+.fl-foot .fl-archive-toggle {
+  flex: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------- resizer */
+
+.fleet-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -3px;
+  width: 6px;
+  z-index: 12;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+}
+
+.fleet-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.fleet-resizer:hover::after,
+.fleet-resizer:focus-visible::after {
+  background: var(--accent);
+}
+
+.fleet-resizer:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}

@@ -1,0 +1,84 @@
+/* status-rail.css — the one status rail every session surface shares.
+   Colours come only from tokens.css; the rail is 3px (--rail-w) and always accompanied by a glyph or
+   a word, so colour is never the only carrier of meaning. */
+
+.status-rail-host {
+  position: relative;
+  min-width: 0;
+  padding-left: var(--sp-3);
+  border: 0;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.status-rail-host::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 3px;
+  bottom: 3px;
+  width: var(--rail-w, 3px);
+  border-radius: var(--r-round);
+  background: var(--line-3);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.status-rail-host[data-tone="run"]::before { background: var(--run); }
+.status-rail-host[data-tone="warning"]::before { background: var(--warning); }
+.status-rail-host[data-tone="danger"]::before { background: var(--danger); }
+.status-rail-host[data-tone="done"]::before { background: var(--done); }
+.status-rail-host[data-tone="muted"]::before { background: var(--line-3); }
+.status-rail-host[data-tone="escalated"]::before { background: var(--escalated, var(--danger)); }
+
+/* A queued session has no process yet: the rail is a dashed waiting mark, not a colour of its own. */
+.status-rail-host[data-tone="queued"]::before {
+  background: repeating-linear-gradient(
+    180deg,
+    var(--line-3) 0,
+    var(--line-3) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+}
+
+.status-rail-host:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* One neutral two-letter engine label. The full name lives in the title attribute. */
+.fleet-rail .engine-badge,
+.wall .engine-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 16px;
+  padding: 0 var(--sp-1);
+  flex: none;
+  border: 1px solid var(--badge-line);
+  border-radius: var(--r-1);
+  background: var(--badge-bg);
+  color: var(--badge-text);
+  font: var(--fw-strong) var(--fs-meta)/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+}
+
+/* Tone words, used beside the rail on cards and in the pinned zone. */
+.status-word {
+  font-weight: var(--fw-strong);
+  white-space: nowrap;
+}
+
+.status-word[data-tone="run"] { color: var(--run-text); }
+.status-word[data-tone="warning"] { color: var(--warning-text); }
+.status-word[data-tone="danger"] { color: var(--danger-text); }
+.status-word[data-tone="done"] { color: var(--done-text); }
+.status-word[data-tone="muted"] { color: var(--text-3); }

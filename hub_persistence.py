@@ -76,13 +76,16 @@ def logical_write(function):
 
 class HubPersistence:
     READS = frozenset({
+        "has_routing_reviews", "get_routing_review", "get_latest_routing_review", "get_routing_reviews", "get_session_turn_ids",
         "get_max_seq", "get_session_record", "get_recent_tool_calls",
         "get_recent_intermediate_messages", "get_recent_worker_events",
         "list_persisted_sessions", "list_queued_session_ids",
         "list_archived", "count_archived", "get_scrollback_blob", "list_session_ids",
+        "list_unnormalized_session_ids",
         "list_approval_reviews", "approval_review_usage",
     })
     WRITES = frozenset({
+        "save_routing_review", "abandon_routing_reviews", "record_routing_review_disposition",
         "upsert_session", "add_tool_call", "complete_latest_tool_call",
         "add_intermediate_message", "insert_worker_event", "delete_session_record",
         "update_archive_fields", "update_archive_fields_bulk", "reset_session_after_resume",
@@ -113,6 +116,7 @@ class HubPersistence:
         self._closed = False
         self._task = None
         self._backend = None
+        self.on_review_retry = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hub-database")
 
     async def start(self):
@@ -176,6 +180,24 @@ class HubPersistence:
     def stop_accepting(self):
         """Reject external producers while final internal snapshots are collected."""
         self._accepting = False
+
+    async def enqueue_routing_review_save(self, record):
+        """Try once without waiting for capacity or joining a caller's logical unit."""
+        operation = pickle.dumps(("save_routing_review", (record,), {}), protocol=pickle.HIGHEST_PROTOCOL)
+        size = len(operation)
+        if self._condition.locked():
+            return False
+        async with self._condition:
+            if (not self._accepting or self._closing or self._closed or self._fatal
+                    or self._task is None or self._task.done()
+                    or self._units >= self.max_units * 0.75 or self._bytes + size > self.max_bytes * 0.75):
+                return False
+            self._units += 1
+            self._bytes += size
+            self._accepted_ticket += 1
+            self._queue.append(_Unit(None, operations=[operation], ticket=self._accepted_ticket, size=size))
+            self._condition.notify_all()
+            return True
 
     async def _reserve(self, size):
         if size > self.max_bytes:
@@ -320,10 +342,15 @@ class HubPersistence:
                 backoff = 0.05
                 while True:
                     try:
-                        await asyncio.get_running_loop().run_in_executor(
+                        loop = asyncio.get_running_loop()
+                        retries = await loop.run_in_executor(
                             self._executor, self._backend.apply_batch,
                             [tuple(unit.operations) for unit in self._active],
                         )
+                        # Already back on the owner loop. Notify only after commit.
+                        if self.on_review_retry is not None:
+                            for row in retries or ():
+                                loop.call_soon(self.on_review_retry, row)
                         break
                     except sqlite3.OperationalError as exc:
                         if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):

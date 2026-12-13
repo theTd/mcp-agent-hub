@@ -664,18 +664,41 @@ class PendingBridgeNoteTests(_BridgeCase):
 
 
 class FrontendGatingTests(unittest.TestCase):
-    def test_launcher_and_html_gate_doubao(self):
-        launcher = (ROOT / "static" / "js" / "session-launcher.js").read_text(encoding="utf-8")
+    """The Wave 3 surface: Quick Launch v2 is a TSX dialog mounted into ``#quickLaunchMount``.
+
+    The legacy ``static/js/session-launcher.js`` modal and its ``#doubaoMcpHint`` /
+    ``#disabledMcpField`` nodes are gone, so the gating is proven where it now lives: the engine
+    rules in ``commands/types.ts``, the fields the dialog renders, and the compiled bundle.
+    """
+
+    def test_html_mounts_quick_launch_and_drops_the_legacy_modal(self):
         html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("['codex', 'claude', 'doubao']", launcher)
-        self.assertIn("doubaoMcpHint", launcher)
-        self.assertIn("id=\"doubaoMcpHint\"", html)
-        self.assertIn("id=\"disabledMcpField\"", html)
-        self.assertIn("$('#disabledMcpField').hidden", launcher)
-        # The submit path mirrors the backend: no disable list and no bare shell for a bridge.
-        self.assertIn("$('#disabledMcpField').hidden ? [] :", launcher)
-        self.assertIn("bareShell", launcher)
-        self.assertIn("bridged", launcher)
+        self.assertIn('id="quickLaunchMount"', html)
+        for dead in ("launchModal", "doubaoMcpHint", "disabledMcpField"):
+            self.assertNotIn(dead, html, f"{dead} is a retired Wave 2 modal node")
+
+    def test_engine_rules_gate_the_doubao_bridge(self):
+        rules = (ROOT / "console-ui" / "src" / "commands" / "types.ts").read_text(encoding="utf-8")
+        # Doubao is an MCP-capable engine whose TUI profile is bridged through the Hub pool.
+        self.assertIn("['codex', 'claude', 'doubao']", rules)
+        self.assertIn("disabledMcp", rules)
+        self.assertIn("doubaoMcpHint", rules)
+        self.assertIn("bareShell", rules)
+        self.assertIn("bridged", rules)
+        # The bridge has no inherited MCP source: a hint instead of a disable list.
+        self.assertIn("disabledMcp: mcp && !bridged", rules)
+        self.assertIn("doubaoMcpHint: bridged", rules)
+
+    def test_quick_launch_modal_renders_both_hints(self):
+        modal = (ROOT / "console-ui" / "src" / "commands" / "QuickLaunchModal.tsx").read_text(
+            encoding="utf-8")
+        self.assertIn("rules.disabledMcp", modal)
+        self.assertIn("rules.doubaoMcpHint", modal)
+
+    def test_compiled_bundle_keeps_the_bridge_gating(self):
+        bundle = (ROOT / "static" / "dist" / "wave0.mjs").read_text(encoding="utf-8")
+        self.assertIn("doubaoMcpHint", bundle)
+        self.assertIn("disabled_mcp_servers", bundle)
 
 
 if __name__ == "__main__":

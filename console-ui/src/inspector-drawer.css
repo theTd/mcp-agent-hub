@@ -1,0 +1,97 @@
+.insp {
+  display: flex;
+  flex-direction: column;
+  width: min(var(--inspector-w), 92vw);
+  height: 100%;
+  border-inline-start: 1px solid var(--line-2);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  visibility: hidden;
+  transform: translateX(100%);
+  transition: transform var(--dur-panel) var(--ease-out),
+    visibility 0s linear var(--dur-panel);
+}
+.insp[data-open="true"] {
+  visibility: visible;
+  transform: translateX(0);
+  box-shadow: var(--shadow-lift);
+  transition-delay: 0s;
+  pointer-events: auto;
+}
+.insp-head, .insp-card > header, .insp-principle footer, .insp-timeline header, .insp-activity-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.insp-head { padding: var(--sp-2) var(--sp-3); }
+.insp-head > div { flex: 1; min-width: 0; }
+.insp-title, .insp-card h3 { margin: 0; font-size: var(--fs-heading); }
+.insp-sub { margin: 0; overflow: hidden; color: var(--text-2); text-overflow: ellipsis; white-space: nowrap; }
+.insp-esc, .insp-tab-count {
+  padding: 0 var(--sp-1);
+  background: var(--bg-3);
+  color: var(--text-2);
+  border-radius: var(--r-1);
+  font-size: var(--fs-dense);
+}
+.insp-tabs { display: flex; border-bottom: 1px solid var(--line-2); padding: 0 var(--sp-2); }
+.insp-tabs button {
+  flex: 1;
+  padding: var(--sp-2);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+.insp-tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--accent-text); }
+.insp-tabs button:focus-visible, .insp-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.insp-tab-count { margin-inline-start: var(--sp-1); }
+.insp-body { flex: 1; overflow: auto; overscroll-behavior: contain; padding: var(--sp-2); }
+.insp-card {
+  margin-block-end: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  overflow-wrap: anywhere;
+}
+.insp-card dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--sp-1) var(--sp-2); }
+.insp-card dt, .insp-muted, .insp time { color: var(--text-2); }
+.insp time { font-size: var(--fs-dense); font-variant-numeric: tabular-nums; }
+.insp-card dd, .insp-card p { margin: 0; }
+.insp-card > header { margin-block-end: var(--sp-1); }
+.insp-copy { margin-inline-start: var(--sp-1); vertical-align: middle; }
+.insp-copy .insp-copy-done, .insp-copy[data-morph-state="success"] .insp-copy-idle { display: none; }
+.insp-copy[data-morph-state="success"] .insp-copy-done { display: inline-block; visibility: visible; color: var(--success-text); }
+.insp-copy[data-morph-state="success"] .morph-status { display: none; }
+.insp-inline-error { color: var(--danger-text); }
+.insp-files, .insp-events { list-style: none; margin: 0; padding: 0; }
+.insp-files { font-family: var(--font-mono); font-size: var(--fs-dense); }
+.insp-link {
+  padding: var(--sp-1);
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  text-align: start;
+  font: inherit;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.insp-link:hover { text-decoration: underline; }
+.insp-principle, .insp-timeline article, .insp-events li {
+  padding: var(--sp-2) 0;
+  border-top: 1px solid var(--line-1);
+}
+.insp-timeline header { flex-wrap: wrap; justify-content: flex-start; }
+.insp-timeline [data-verdict="approved"] { color: var(--success-text); background: var(--success-soft); }
+.insp-timeline [data-verdict="denied"] { color: var(--danger-text); background: var(--danger-soft); }
+.insp-timeline [data-verdict="escalated"] { color: var(--warning-text); background: var(--warning-soft); }
+.insp-timeline [data-verdict="passed"] { color: var(--run-text); background: var(--run-soft); }
+.insp-review-detail summary { cursor: pointer; }
+.insp-review-detail pre { margin: 0; white-space: pre-wrap; }
+.insp-activity-bar { position: sticky; top: 0; padding: var(--sp-1) 0; background: var(--bg-elevated); }
+.insp-events button { display: grid; width: 100%; }
+.history-footer { flex: none; }

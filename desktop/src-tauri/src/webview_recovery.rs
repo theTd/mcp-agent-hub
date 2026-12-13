@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow,
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size, Url, WebviewWindow,
     WebviewWindowBuilder,
 };
 
@@ -121,6 +121,7 @@ pub struct ProcessFailedRegistration {
     state: AtomicU8,
     installed: AtomicU32,
     skipped: AtomicU32,
+    input_handlers_started: AtomicBool,
 }
 
 impl ProcessFailedRegistration {
@@ -485,6 +486,12 @@ impl WebViewHealth {
         PendingRecovery::Rebuild
     }
 
+    fn begin_rebuild_retry(&mut self) {
+        if self.pending == PendingRecovery::Rebuild {
+            self.pending = PendingRecovery::None;
+        }
+    }
+
     /// The reload could not even be started, so the surface is exactly as broken as before:
     /// escalate to the rebuild the reload was meant to avoid.
     pub fn record_reload_failed(&mut self) -> RecoveryAction {
@@ -671,9 +678,7 @@ impl Drop for RebuildGuard {
 /// Building the replacement also lets Tauri do its own marshalling, so nothing here blocks the
 /// event loop. The hub, its sessions and the owned process are never touched.
 ///
-/// The navigation target is resolved by the worker *after* the new window exists, never here: the
-/// session a window should open is only decided once the window can take it (see
-/// `hub_supervisor::take_main_target`).
+/// The replacement's painted surface owns the handoff and consumes the pending session.
 ///
 /// Returns `false` when another rebuild is already in flight (the caller then simply does not
 /// navigate anywhere).
@@ -739,33 +744,24 @@ fn rebuild_on_worker(app: AppHandle, reveal: bool, reason: &str, guard: RebuildG
         record_rebuild_failed(&app, "the old window is still registered after destroy");
         return;
     }
-    let window = match build_main_window(&app, generation) {
-        Ok(window) => window,
-        Err(error) => {
-            log_from(&app, &format!("webview2 rebuild failed ({reason}): {error}"));
-            record_rebuild_failed(&app, "the replacement window could not be built");
+    let shell = app.state::<Arc<crate::hub_supervisor::HubShell>>();
+    let attempt = shell.begin_surface(generation, true, reveal);
+    if let Err(error) = build_main_window(&app, generation) {
+        log_from(&app, &format!("webview2 rebuild failed ({reason}): {error}"));
+        record_rebuild_failed(&app, "the replacement window could not be built");
+        // Consume the deferred plan before attaching the replacement's hooks, so any
+        // failure reported by the replacement keeps its own recovery plan.
+        health().begin_rebuild_retry();
+        if let Err(error) = build_main_window(&app, generation) {
+            log_from(&app, &format!("webview2 recovery surface unavailable: {error}"));
+            record_rebuild_failed(&app, "the immediate retry could not build the replacement window");
+            shell.fail_recovery_surface(generation, attempt);
             return;
         }
-    };
-    log_from(&app, &format!("webview2 rebuild: \"main\" window is back ({reason})"));
-    // The new window decides what to load *now*: consuming the pending session at this point lets a
-    // session that arrived while the rebuild was in flight win over the snapshot taken when it
-    // started, and means a stale session can never be replayed by a later "just open the console".
-    if let Some(url) = crate::hub_supervisor::take_main_target(&app) {
-        log_from(&app, &format!("webview2 rebuild: navigating the new window to {url}"));
-        if let Err(error) = window.navigate(url.clone()) {
-            log_from(&app, &format!("webview2 rebuild: navigation to {url} failed: {error}"));
-        }
     }
+    log_from(&app, &format!("webview2 rebuild: main window created ({reason})"));
     drop(_guard);
-    if reveal {
-        let reveal_app = app.clone();
-        if let Err(error) = app.run_on_main_thread(move || {
-            crate::hub_supervisor::reveal_main_window(&reveal_app);
-        }) {
-            log_from(&app, &format!("webview2 rebuild: reveal could not be scheduled: {error}"));
-        }
-    }
+    monitor_recovery_surface(&app, generation, attempt, false);
 }
 
 /// Read the current window's geometry **in physical pixels** and keep it only while enough of it is
@@ -822,8 +818,32 @@ pub fn build_main_window(app: &AppHandle, generation: u64) -> Result<WebviewWind
         .find(|window| window.label == MAIN_LABEL)
         .cloned()
         .ok_or_else(|| "tauri.conf.json 中没有 label 为 main 的窗口配置".to_string())?;
-    let mut builder = WebviewWindowBuilder::from_config(app, &config).map_err(|e| e.to_string())?;
-    builder = builder.visible(false);
+    let preference = crate::hub_config::ui_theme_preference();
+    let (r, g, b) = splash_background(&preference);
+    let builder = WebviewWindowBuilder::from_config(app, &config)
+        .map_err(|error| error.to_string())?
+        .visible(false)
+        .background_color(tauri::window::Color(r, g, b, 255))
+        .initialization_script(theme_bootstrap(generation, &preference))
+        .on_page_load(move |window, payload| {
+            if !generation_is_current(generation) {
+                return;
+            }
+            let shell = window.state::<Arc<crate::hub_supervisor::HubShell>>();
+            if !crate::hub_supervisor::is_splash_url(payload.url()) {
+                if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                    shell.deliver_pending_session(&window);
+                }
+                return;
+            }
+            shell.set_splash_url(payload.url().clone());
+            match payload.event() {
+                tauri::webview::PageLoadEvent::Started => shell.splash_navigation_started(),
+                tauri::webview::PageLoadEvent::Finished => {
+                    shell.reconcile_console_if_ready(window.app_handle());
+                }
+            }
+        });
     // The window is created exactly as configured — including its `center: true` — and the
     // remembered geometry is then restored in physical pixels below, while it is still hidden. The
     // builder only takes logical sizes, and converting a physical rectangle through one scale
@@ -839,7 +859,95 @@ pub fn build_main_window(app: &AppHandle, generation: u64) -> Result<WebviewWind
         let _ = window.set_position(Position::Physical(position));
     }
     attach_process_failed_hook(app, &window, generation);
+    let shell = app.state::<Arc<crate::hub_supervisor::HubShell>>();
+    shell.arm_startup_reveal_watchdog(app, generation);
     Ok(window)
+}
+
+const SPLASH_TOKENS: &str = include_str!("../../splash/tokens.css");
+
+fn token_background(light: bool) -> Option<(u8, u8, u8)> {
+    let theme = if light { "light" } else { "dark" };
+    let selector = format!(":root[data-theme=\"{theme}\"]");
+    let declarations = SPLASH_TOKENS.split_once(&selector)?.1
+        .split_once('{')?.1.split_once('}')?.0;
+    let color = declarations.split_once("--bg-0:")?.1
+        .split_once(';')?.0.trim().strip_prefix('#')?;
+    if color.len() != 6 || !color.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |start| u8::from_str_radix(&color[start..start + 2], 16).ok();
+    Some((channel(0)?, channel(2)?, channel(4)?))
+}
+
+fn splash_background(preference: &str) -> (u8, u8, u8) {
+    let light = match preference {
+        "light" => true,
+        "dark" => false,
+        _ => os_apps_use_light_theme(),
+    };
+    token_background(light).expect("bundled tokens.css has an opaque --bg-0 for each theme")
+}
+
+fn os_apps_use_light_theme() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        .encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain([0]).collect();
+    let mut light = 1u32;
+    let mut size = std::mem::size_of_val(&light) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_DWORD,
+            std::ptr::null_mut(), (&mut light as *mut u32).cast(), &mut size,
+        )
+    };
+    status != 0 || light != 0
+}
+
+fn theme_bootstrap(generation: u64, preference: &str) -> String {
+    format!(r#"
+        if (window === window.top) {{
+            const app = location.origin === 'http://tauri.localhost'
+                || location.origin === 'https://tauri.localhost'
+                || (location.protocol === 'tauri:' && location.host === 'localhost');
+            if (app) {{
+                window.__HUB_WINDOW_GENERATION__ = {generation};
+                window.__HUB_INITIAL_THEME_PREF__ = '{preference}';
+            }} else if (location.protocol === 'http:' && location.hostname === '127.0.0.1'
+                    && location.pathname === '/') {{
+                try {{
+                    const key = 'subAgentHub.console.theme.v1';
+                    if (localStorage.getItem(key) === null) localStorage.setItem(key, '{preference}');
+                }} catch (_) {{}}
+            }}
+        }}
+    "#)
+}
+
+fn monitor_recovery_surface(app: &AppHandle, generation: u64, attempt: u64, reload: bool) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let shell = handle.state::<Arc<crate::hub_supervisor::HubShell>>();
+        if !generation_is_current(generation) {
+            return;
+        }
+        let Some(reveal) = shell.fail_recovery_surface(generation, attempt) else {
+            return;
+        };
+        if reload {
+            record_reload_failure(&handle);
+            let visible = handle.get_webview_window(MAIN_LABEL).is_some_and(|window| {
+                window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+            });
+            if (reveal || visible) && automated_recovery_allowed(RecoveryAction::Rebuild) {
+                rebuild_main_window(&handle, true, Trigger::Automated, "recovery_paint_timeout");
+            }
+        } else {
+            record_rebuild_failed(&handle, "recovery surface did not acknowledge paint");
+        }
+    });
 }
 
 /// Register the WebView2 `ProcessFailed` hook on a `"main"` window instance. Every failure is
@@ -873,7 +981,7 @@ pub fn attach_process_failed_hook(app: &AppHandle, window: &WebviewWindow, gener
                 let attempt_registration = Arc::clone(&registration);
                 let dispatched = hook_window.clone().with_webview(move |platform| {
                     let installed = install_once(&attempt_registration, || {
-                        install_process_failed_hook(&attempt_app, platform, generation)
+                        install_process_failed_hook(&attempt_app, platform, generation, &attempt_registration)
                     });
                     let _ = installed_tx.send(installed);
                 });
@@ -925,6 +1033,7 @@ fn install_process_failed_hook(
     app: &AppHandle,
     platform: tauri::webview::PlatformWebview,
     generation: u64,
+    registration: &ProcessFailedRegistration,
 ) -> bool {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2ProcessFailedEventArgs,
@@ -953,7 +1062,11 @@ fn install_process_failed_hook(
         },
     ));
     let mut token = 0i64;
-    match unsafe { webview.add_ProcessFailed(&handler, &mut token) } {
+    let registered = unsafe { webview.add_ProcessFailed(&handler, &mut token) };
+    if !registration.input_handlers_started.swap(true, Ordering::SeqCst) {
+        install_input_handlers(app, &controller, &webview);
+    }
+    match registered {
         Ok(()) => {
             log_from(
                 app,
@@ -966,6 +1079,79 @@ fn install_process_failed_hook(
             false
         }
     }
+}
+
+#[cfg(windows)]
+fn install_input_handlers(
+    app: &AppHandle,
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    webview: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::{AcceleratorKeyPressedEventHandler, NewWindowRequestedEventHandler};
+    use windows::core::Interface;
+
+    let accelerator = AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        unsafe {
+            let mut kind = Default::default();
+            args.KeyEventKind(&mut kind)?;
+            let mut key = 0;
+            args.VirtualKey(&mut key)?;
+            if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && exact_console_shortcut(key) {
+                if let Ok(args2) = args.cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>() {
+                    args2.SetIsBrowserAcceleratorKeyEnabled(false)?;
+                }
+            }
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    if let Err(error) = unsafe { controller.add_AcceleratorKeyPressed(&accelerator, &mut token) } {
+        log_from(app, &format!("webview2 accelerator hook failed: {error}"));
+    }
+
+    let popup = NewWindowRequestedEventHandler::create(Box::new(|sender, args| {
+        let Some(args) = args else { return Ok(()) };
+        unsafe {
+            args.SetHandled(true)?;
+            let mut initiated = Default::default();
+            args.IsUserInitiated(&mut initiated)?;
+            if initiated.as_bool() {
+                let mut raw = windows::core::PWSTR::null();
+                args.Uri(&mut raw)?;
+                let uri = webview2_com::take_pwstr(raw);
+                let origin = if let Some(sender) = sender {
+                    sender.Source(&mut raw)?;
+                    Url::parse(&webview2_com::take_pwstr(raw)).ok().map(|url| url.origin())
+                } else {
+                    None
+                };
+                if Url::parse(&uri).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https") && origin.as_ref() != Some(&url.origin())
+                }) {
+                    let _ = crate::desktop_app_bridge::shell_open(std::ffi::OsStr::new(&uri));
+                }
+            }
+        }
+        Ok(())
+    }));
+    if let Err(error) = unsafe { webview.add_NewWindowRequested(&popup, &mut token) } {
+        log_from(app, &format!("webview2 new-window hook failed: {error}"));
+    }
+}
+
+#[cfg(windows)]
+fn exact_console_shortcut(key: u32) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetKeyState(virtual_key: i32) -> i16;
+    }
+    // VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, and VK_OEM_COMMA.
+    let down = |virtual_key| unsafe { GetKeyState(virtual_key) < 0 };
+    matches!(key, 0x4E | 0x4B | 0xBC)
+        && down(0x11)
+        && ![0x10, 0x12, 0x5B, 0x5C].into_iter().any(down)
 }
 
 #[cfg(not(windows))]
@@ -1098,7 +1284,7 @@ fn on_process_failed(app: &AppHandle, failure: &ProcessFailure, generation: u64)
             health().begin(RecoveryAction::Reload, Trigger::Automated, now);
             if let Some(window) = app.get_webview_window(MAIN_LABEL) {
                 log_from(app, "webview2: reloading the console window after a renderer failure");
-                match reload_webview(app, &window) {
+                match reload_webview(app, &window, false) {
                     Ok(()) => resync_surface(app, &window),
                     Err(error) => {
                         log_from(app, &format!("webview2: reload failed: {error}"));
@@ -1134,17 +1320,20 @@ fn escalate_reload_failure(app: &AppHandle, window: &WebviewWindow) {
     }
 }
 
-/// Reload the page through `ICoreWebView2::Reload()` and report what actually happened.
-///
-/// Tauri's `window.reload()` only reports whether the message was *queued*: a reload that the
-/// WebView2 controller refuses (dead browser process, wedged controller) looks like a success there
-/// and the window stays blank. `Reload()`'s `HRESULT` is the only honest answer, so the call runs
-/// inside `with_webview` and its result is handed back through a channel.
-pub fn reload_webview(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
+/// Recover the renderer on its existing controller by loading the bundled surface.
+pub fn reload_webview(app: &AppHandle, window: &WebviewWindow, reveal: bool) -> Result<(), String> {
+    let shell = app.state::<Arc<crate::hub_supervisor::HubShell>>();
+    let splash = shell.splash_destination().ok_or("bundled splash URL unavailable")?;
+    let generation = current_window_generation();
+    let attempt = shell.begin_renderer_reload(generation, reveal, window.url().ok());
+    let background = splash_background(&crate::hub_config::ui_theme_preference());
     let (result_tx, result_rx) = std::sync::mpsc::channel();
-    let report_app = app.clone();
     let dispatched = window.with_webview(move |platform| {
-        let result = reload_now(&report_app, platform);
+        let result = if generation_is_current(generation) {
+            reload_now(platform, &splash, background)
+        } else {
+            Err("stale recovery controller".into())
+        };
         let _ = result_tx.send(result);
     });
     if let Err(error) = dispatched {
@@ -1152,8 +1341,12 @@ pub fn reload_webview(app: &AppHandle, window: &WebviewWindow) -> Result<(), Str
         return Err(format!("with_webview failed: {error}"));
     }
     match result_rx.recv_timeout(RELOAD_RESULT_WAIT) {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => {
+            monitor_recovery_surface(app, generation, attempt, true);
+            Ok(())
+        }
         Ok(Err(error)) => {
+            shell.fail_recovery_surface(generation, attempt);
             log_from(app, &format!("webview2 reload: {error}"));
             Err(error)
         }
@@ -1166,17 +1359,26 @@ pub fn reload_webview(app: &AppHandle, window: &WebviewWindow) -> Result<(), Str
 }
 
 #[cfg(windows)]
-fn reload_now(_app: &AppHandle, platform: tauri::webview::PlatformWebview) -> Result<(), String> {
-    let controller = platform.controller();
-    // SAFETY: the controller belongs to this window's WebView2 and this runs on its owning thread.
-    let webview = unsafe { controller.CoreWebView2() }
-        .map_err(|error| format!("CoreWebView2 is not available: {error}"))?;
-    unsafe { webview.Reload() }.map_err(|error| format!("ICoreWebView2::Reload failed: {error}"))
-}
+fn reload_now(
+    platform: tauri::webview::PlatformWebview,
+    splash: &Url,
+    (r, g, b): (u8, u8, u8),
+) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller2, COREWEBVIEW2_COLOR,
+    };
+    use windows::core::{Interface, PCWSTR};
 
-#[cfg(not(windows))]
-fn reload_now(_app: &AppHandle, _platform: tauri::webview::PlatformWebview) -> Result<(), String> {
-    Err("the WebView2 reload is Windows only".to_string())
+    let controller = platform.controller();
+    let next: Vec<u16> = splash.as_str().encode_utf16().chain([0]).collect();
+    unsafe {
+        let background = controller.cast::<ICoreWebView2Controller2>()
+            .map_err(|error| error.to_string())?;
+        background.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: r, G: g, B: b })
+            .map_err(|error| error.to_string())?;
+        controller.CoreWebView2().and_then(|webview| webview.Navigate(PCWSTR(next.as_ptr())))
+            .map_err(|error| format!("WebView2 recovery navigation failed: {error}"))
+    }
 }
 
 /// Force WebView2 to re-create its composition surface without losing the page: toggle the
@@ -1285,6 +1487,17 @@ mod tests {
 
     fn base() -> Instant {
         Instant::now()
+    }
+
+    #[test]
+    fn splash_background_uses_bundled_dark_and_light_ground() {
+        let dark = token_background(false).unwrap();
+        let light = token_background(true).unwrap();
+        assert_eq!(splash_background("dark"), dark);
+        assert_eq!(splash_background("light"), light);
+        assert!(dark.0 < light.0 && dark.1 < light.1 && dark.2 < light.2);
+        let system = if os_apps_use_light_theme() { light } else { dark };
+        assert_eq!(splash_background("system"), system);
     }
 
     #[test]
@@ -1701,6 +1914,19 @@ mod tests {
             RecoveryAction::Reload,
             now + MIN_RECOVERY_INTERVAL
         ));
+    }
+
+    #[test]
+    fn an_immediate_rebuild_retry_consumes_its_plan_and_can_record_a_new_failure() {
+        let mut health = WebViewHealth::new();
+        health.record_rebuild_failed();
+        health.begin_rebuild_retry();
+        assert_eq!(health.take_pending(), PendingRecovery::None);
+
+        health.record_rebuild_failed();
+        health.begin_rebuild_retry();
+        health.record_rebuild_failed();
+        assert_eq!(health.take_pending(), PendingRecovery::Rebuild);
     }
 
     #[test]

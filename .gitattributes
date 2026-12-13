@@ -1,2 +1,10 @@
 # Terminal goldens are byte-exact (CRLF, lone CR, escape bytes): git must never rewrite their line endings.
 tools/fixtures/terminal/** -text
+
+# Wave 0 build outputs and design tokens are hashed and byte-compared by the release gates
+# (verify-build.mjs, check-portable-privacy.mjs, build-portable.ps1), so they must stay LF on every OS.
+static/dist/wave0.mjs text eol=lf
+static/dist/wave0.css text eol=lf
+static/css/tokens.css text eol=lf
+desktop/splash/tokens.css text eol=lf
+desktop/update-ui-states.json text eol=lf

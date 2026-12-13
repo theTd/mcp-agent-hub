@@ -1,61 +1,99 @@
-:root {
-  color-scheme: dark;
-  --bg: #0f1420;
-  --panel: #161d2c;
-  --text: #e6eaf2;
-  --muted: #8b95a8;
-  --accent: #6f7dff;
-  --danger: #ff6b6b;
-  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
-}
+/* The bundled splash / error window. Every colour comes from tokens.css, which loads first. */
+
 * { box-sizing: border-box; }
-html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); }
+html, body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg-0);
+  color: var(--text-1);
+  font-family: var(--font-ui);
+}
 main {
   min-height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  padding: 32px;
+  gap: var(--sp-3);
+  padding: var(--sp-5);
 }
-main[hidden], section[hidden] { display: none; }
-.logo { border-radius: 16px; }
-h1 { font-size: 22px; font-weight: 600; margin: 8px 0 0; }
-h2 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0 0 6px; }
-.detail { color: var(--muted); font-size: 13px; margin: 0; text-align: center; word-break: break-all; }
-.message { color: var(--danger); font-size: 15px; max-width: 900px; text-align: center; margin: 0; white-space: pre-wrap; }
+[hidden] { display: none !important; }
+.logo { border-radius: var(--r-3); }
+h1 { font-size: var(--fs-heading); font-weight: var(--fw-strong); line-height: var(--lh-heading); margin: var(--sp-2) 0 0; text-align: center; }
+h2 { font-size: var(--fs-dense); font-weight: var(--fw-strong); color: var(--text-3); margin: 0 0 6px; }
+.detail { color: var(--text-3); font-size: var(--fs-dense); margin: 0; text-align: center; word-break: break-all; }
+
+/* The failure sentence, with the icon that says it is a failure and not a status line. */
+.splash-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  max-width: 900px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--danger-line);
+  border-radius: var(--r-2);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+.splash-alert .icon { flex: none; width: var(--icon-md); height: var(--icon-md); margin-top: 2px; }
+.splash-alert p { margin: 0; font-size: var(--fs-body); line-height: var(--lh-prose); text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 section { width: min(1100px, 100%); }
 pre {
   margin: 0;
   max-height: 46vh;
   overflow: auto;
-  background: var(--panel);
-  border: 1px solid #263048;
-  border-radius: 8px;
-  padding: 12px 14px;
-  font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
+  background: var(--pre-bg);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  padding: var(--sp-3) 14px;
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-mono)/var(--lh-prose) var(--font-mono);
   white-space: pre-wrap;
   word-break: break-all;
 }
-button {
-  margin-top: 8px;
-  padding: 8px 28px;
-  font-size: 15px;
-  color: #fff;
-  background: var(--accent);
-  border: 0;
-  border-radius: 8px;
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ctl-lg);
+  padding: 0 var(--sp-4);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-3);
+  color: var(--text-1);
+  font: var(--fw-regular) var(--fs-body)/1 var(--font-ui);
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), opacity var(--dur-fast);
 }
-button:disabled { opacity: 0.5; cursor: default; }
-.actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.btn:hover { background: var(--bg-2); border-color: var(--line-3); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.btn-primary { background: var(--accent); border-color: transparent; color: var(--text-on-accent); }
+.btn-primary:hover { background: var(--accent-hover); border-color: transparent; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: var(--sp-2); }
+
+.splash-progress {
+  width: 240px;
+  height: 4px;
+  background: var(--track);
+  outline: 1px solid var(--text-3);
+  border-radius: var(--r-round);
+  overflow: hidden;
+}
+.splash-progress > div {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--dur-morph) var(--ease-out);
+}
+
 .spinner {
   width: 28px;
   height: 28px;
-  border: 3px solid #2a3450;
+  border: 3px solid var(--line-2);
   border-top-color: var(--accent);
   border-radius: 50%;
-  animation: spin 0.9s linear infinite;
+  animation: spin var(--dur-spin) linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }

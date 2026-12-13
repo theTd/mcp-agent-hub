@@ -1,0 +1,126 @@
+/* topbar-shell.css — the top bar's attention slot and its 待处理 pill.
+   The pill is hidden at zero, names its reason in words, and its entrance animation runs exactly
+   once (data-enter is cleared on animationend); reduced motion drops the animation entirely. */
+
+.topbar-attn,
+.topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.attn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-md, 28px);
+  padding: 0 10px;
+  flex: none;
+  border: 1px solid var(--warning-line);
+  border-radius: var(--r-round);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font: var(--fw-strong) var(--fs-dense)/1 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.attn-pill[hidden] {
+  display: none;
+}
+
+.attn-pill:hover {
+  border-color: var(--warning);
+  background: var(--bg-3);
+}
+
+.attn-pill:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.attn-pill .attn-pill-icon {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  flex: none;
+}
+
+.attn-pill-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.attn-pill-label {
+  font-weight: var(--fw-regular);
+}
+
+.attn-pill[data-tone="escalated"] {
+  border-color: var(--escalated-line, var(--danger-line));
+  background: var(--escalated-soft, var(--danger-soft));
+  color: var(--escalated-text, var(--danger-text));
+}
+
+.attn-pill[data-tone="escalated"]:hover {
+  border-color: var(--escalated, var(--danger));
+  background: var(--bg-3);
+}
+
+/* One shot per count increase. Never loops, never pulses. */
+.attn-pill[data-enter] {
+  animation: attn-pill-enter var(--dur-panel) var(--ease-out) 1;
+}
+
+@keyframes attn-pill-enter {
+  from {
+    opacity: 0.35;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .attn-pill[data-enter] {
+    animation: none;
+  }
+}
+
+
+.tb-conn,
+.tb-search {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  flex: none;
+  height: var(--ctl-md);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-round);
+  background: var(--bg-0);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-dense) var(--font-ui);
+  cursor: pointer;
+}
+.tb-conn:hover,
+.tb-search:hover {
+  border-color: var(--line-3);
+  color: var(--text-1);
+}
+.tb-search kbd { margin-left: var(--sp-2); }
+
+.banner-details { min-width: 0; overflow-wrap: anywhere; }
+.banner-details summary { cursor: pointer; }
+.banner-details ul { max-height: 30vh; overflow: auto; padding-inline-start: var(--sp-4); }
+
+@media (max-width: 899px) {
+  .tb-search { width: var(--ctl-md); padding: 0; border-radius: var(--r-2); }
+  .tb-search > :where(span, kbd) { display: none; }
+}

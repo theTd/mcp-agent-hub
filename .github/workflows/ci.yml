@@ -28,15 +28,47 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@v5
 
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
       - name: Set up Node.js
         uses: actions/setup-node@v5
         with:
           node-version: "24"
+          cache: pnpm
+          cache-dependency-path: |
+            console-ui/pnpm-lock.yaml
 
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+
+      - name: Install the console UI dependencies
+        run: pnpm --dir console-ui install --frozen-lockfile
+
+      - name: Typecheck the console UI
+        run: pnpm --dir console-ui typecheck
+
+      - name: Test the console UI
+        run: pnpm --dir console-ui test
+
+      - name: Build the console UI and verify the committed bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir console-ui build
+          git diff --exit-code -- static/dist
+          if [ -n "$(git status --porcelain -- static/dist)" ]; then
+            git status --porcelain -- static/dist
+            echo "static/dist must be rebuilt and committed together with its sources." >&2
+            exit 1
+          fi
+          if git ls-files --error-unmatch desktop/splash/tokens.css >/dev/null 2>&1; then
+            git diff --exit-code -- desktop/splash/tokens.css
+          fi
 
       - name: Check tracked JavaScript and ESM syntax
         shell: bash
@@ -269,6 +301,15 @@ jobs:
           }
           New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
           python -m unittest discover -s . -t . -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run the desktop theme bridge tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Discovery already covers this module; running it explicitly keeps the console/splash
+          # theme mirror contract from being dropped by a rename or an import error.
+          python -m unittest test_desktop_theme_bridge -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run the standalone desktop API smoke test

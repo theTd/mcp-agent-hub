@@ -19,6 +19,56 @@ def check(condition, message):
     print("PASS:", message, flush=True)
 
 
+def check_console_payload(client, base, source):
+    """Verify the offline console, mirrored theme tokens and bare-Python bridge endpoints."""
+    for route in ("/", "/ui"):
+        response = client.get(base + route)
+        check(response.status_code == 200, f"{route} serves the console")
+        html = response.text
+        check("wave0.css" in html and "tokens.css" in html,
+              f"{route} loads the Wave 0 stylesheet and the design tokens")
+        check("cdn.jsdelivr.net" not in html, f"{route} keeps the console fully offline")
+        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "inspectorDrawerMount",
+                     "quickLaunchMount", "settingsWorkbenchMount", "commandPaletteMount", "shortcutSheetMount",
+                     "historyModal", "confirmDialog", "bannerSlot", "snackbarSlot"):
+            check(f'id="{root}"' in html, f"{route} declares the {root} mount")
+        for root in ("profileModal", "mcpModal", "launchModal", "updateSettingsIsland"):
+            check(f'id="{root}"' not in html, f"{route} omits the retired {root} mount")
+
+    assets = (
+        ("/static/css/tokens.css", "text/css", source / "static/css/tokens.css"),
+        ("/static/dist/wave0.mjs", "javascript", source / "static/dist/wave0.mjs"),
+        ("/static/dist/wave0.css", "text/css", source / "static/dist/wave0.css"),
+    )
+    for url, mime, path in assets:
+        if not path.is_file():
+            check(False, f"{path.relative_to(source)} is packaged for {url}")
+            continue
+        response = client.get(base + url)
+        content_type = response.headers.get("content-type", "").lower()
+        cache_control = response.headers.get("cache-control", "").lower()
+        check(response.status_code == 200, f"{url} is served from the extracted payload")
+        check(mime in content_type,
+              f"{url} is served as {mime} (got {content_type or 'no content type'})")
+        check("no-cache" in cache_control, f"{url} asks the browser to revalidate")
+        check(response.content == path.read_bytes(), f"{url} matches the packaged bytes")
+        if url.endswith("/wave0.mjs"):
+            check(b"mountWave1" in response.content, "the packaged module exports the Wave 1 mount")
+
+    for name in ("desktop-update.js", "session-board.js", "event-feed.js", "profile-manager.js",
+                 "engine-catalog.js", "routing-guide.js", "reviewer-settings.js", "session-launcher.js"):
+        check(not (source / "static/js" / name).exists(), f"retired {name} is not packaged")
+        check(client.get(base + "/static/js/" + name).status_code == 404, f"retired {name} is not served")
+
+    status = client.get(base + "/api/hub/desktop-update/status")
+    check(status.status_code == 200, "bare-Python Hub answers the desktop update probe")
+    payload = status.json()
+    check(payload.get("supported") is False and payload.get("activity") == "unsupported",
+          "bare-Python Hub reports the desktop update surface as unsupported")
+    check(client.get(base + "/api/hub/ui-theme").status_code == 404,
+          "desktop theme mirror is disabled without HUB_DESKTOP_THEME_FILE")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -31,7 +81,7 @@ def main():
     exe = location / "Agent Hub.exe"
     shutil.copy2(args.exe, exe)
     env = dict(os.environ)
-    for key in ("AGENT_HUB_REPO", "AGENT_HUB_PYTHON", "AGENT_HUB_PORT", "PYTHONHOME", "PYTHONPATH", "HUB_DATA_DIR", "HUB_PROFILES_PATH"):
+    for key in ("AGENT_HUB_REPO", "AGENT_HUB_PYTHON", "AGENT_HUB_PORT", "PYTHONHOME", "PYTHONPATH", "HUB_DATA_DIR", "HUB_PROFILES_PATH", "HUB_DESKTOP_THEME_FILE", "HUB_UPDATE_DIR", "HUB_UPDATE_BRIDGE_ID"):
         env.pop(key, None)
     env.update(APPDATA=str(root / "Roaming"), LOCALAPPDATA=str(root / "Local"), PIP_INDEX_URL="https://127.0.0.1:1/simple", HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     runtime = root / "Local" / "mcp-agent-hub-portable" / "portable"
@@ -122,6 +172,7 @@ def main():
             check("cdn.jsdelivr.net" not in index, "console does not depend on CDN resources")
             for asset in ("xterm.js", "xterm.css", "addon-fit.js"):
                 check(client.get(base + "/static/vendor/" + asset).status_code == 200, f"offline terminal resource {asset} is served")
+            check_console_payload(client, base, source)
             check((data / "hub_state.db").is_file() and not (source / "hub_state.db").exists(), "database is stored separately from extracted code")
             check(client.get(base + "/api/sessions").json()["sessions"] == [], "isolated test Hub has no personal live sessions")
             empty = client.post(base + "/api/sessions/payload-empty-check/respond", json={"text": ""})

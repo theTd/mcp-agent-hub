@@ -34,6 +34,23 @@ def payload_entries() -> set:
     return {line.strip() for line in lines if line.strip()}
 
 
+def _static_only_client():
+    """A TestClient over nothing but the Hub's `/static` mount.
+
+    Deliberately not `from server import app`: that builds a ``HubSessionManager`` against the real
+    default ``HUB_DATA_DIR``, so merely asking whether a deleted asset 404s would create session
+    directories and ``payload.txt`` in the user's own data dir. ``StaticFiles`` is the same code the
+    Hub mounts, and it answers those 404s by itself.
+    """
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    from starlette.staticfiles import StaticFiles
+    from starlette.testclient import TestClient
+
+    routes = [Mount("/static", app=StaticFiles(directory=str(ROOT / "static")))]
+    return TestClient(Starlette(routes=routes), base_url="http://127.0.0.1:4444")
+
+
 class _StaticAssetParser(html.parser.HTMLParser):
     """`/static/` CSS/JS references from index.html, in whichever quotes the tag happens to use."""
 
@@ -225,11 +242,19 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(imported - payload_entries()), [],
                          "the portable payload leaves out modules server.py imports")
 
+    def test_payload_includes_routing_critic(self):
+        payload = payload_entries()
+        for suffix in ("", "_config", "_context", "_backend", "_env"):
+            self.assertIn(f"routing_critic{suffix}.py", payload)
+
     def test_payload_includes_desktop_update_modules(self):
         payload = payload_entries()
-        for name in ("desktop_update_bridge.py", "static/js/desktop-update.js"):
+        for name in ("desktop_update_bridge.py", "desktop_theme_bridge.py"):
             self.assertIn(name, payload)
             self.assertTrue((ROOT / name).is_file(), f"{name} is listed but missing from the repository")
+        # Wave 0 moved the console half of the updater into the bundle: the old page-side module is
+        # retired and must not reappear in the manifest.
+        self.assertNotIn("static/js/desktop-update.js", payload)
 
     def test_payload_includes_console_modules_and_styles(self):
         """Every `/static/` asset index.html names — in single or double quotes — must ship."""
@@ -241,12 +266,46 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
     def test_payload_includes_recursive_console_module_graph(self):
         needed = console_asset_graph()
         self.assertIn("static/js/hub-console.js", needed)
-        self.assertIn("static/js/desktop-update.js", needed)
+        self.assertIn("static/js/ui-kit.js", needed)
         self.assertIn("static/js/hub-api.js", needed)
         for entry in sorted(needed):
             self.assertTrue((ROOT / entry).is_file(), f"the console references missing file {entry}")
         self.assertEqual(sorted(needed - payload_entries()), [],
                          "the console module graph reaches files the portable build leaves out")
+        # The islands live in the bundles the modules import; both must ship with the page.
+        for asset in ("static/dist/wave0.mjs", "static/dist/wave0.css"):
+            self.assertIn(asset, payload_entries())
+
+    def test_wave3_mounts_and_retired_modules(self):
+        index = (ROOT / "static/index.html").read_text(encoding="utf-8")
+        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "inspectorDrawerMount",
+                     "quickLaunchMount", "settingsWorkbenchMount", "commandPaletteMount", "shortcutSheetMount",
+                     "historyModal", "confirmDialog", "historyComposerMount"):
+            self.assertIn(f'id="{root}"', index)
+        for root in ("profileModal", "mcpModal", "launchModal", "updateSettingsIsland"):
+            self.assertNotIn(f'id="{root}"', index)
+        bundle = (ROOT / "static/dist/wave0.mjs").read_text(encoding="utf-8")
+        for marker in ("mountWave1", "执行结果未知", "historyComposerMount"):
+            self.assertIn(marker, bundle)
+        styles = (ROOT / "static/dist/wave0.css").read_text(encoding="utf-8")
+        for selector in (".insp-timeline", ".sc-delivery", ".tx-file-chip"):
+            self.assertIn(selector, styles)
+        workspace = (ROOT / "static/js/session-workspace.js").read_text(encoding="utf-8")
+        for source in (index, workspace, bundle):
+            self.assertNotRegex(source, r"(?i)reviewHistoryModal|openReviewerHistory|tui[-_]?waiting[-_]?banner")
+        payload = payload_entries()
+        # The HTTP half of this check is served by a bare StaticFiles mount, not by importing
+        # `server`: constructing the real app here would build a HubSessionManager against the
+        # user's default `HUB_DATA_DIR` (creating session dirs and payload.txt) just to read 404s.
+        client = _static_only_client()
+        self.addCleanup(client.close)
+        for name in ("session-board.js", "event-feed.js", "profile-manager.js", "engine-catalog.js",
+                     "routing-guide.js", "reviewer-settings.js", "session-launcher.js"):
+            with self.subTest(name=name):
+                relative = f"static/js/{name}"
+                self.assertNotIn(relative, payload)
+                self.assertFalse((ROOT / relative).exists())
+                self.assertEqual(client.get(f"/{relative}").status_code, 404)
 
     def test_claude_hook_uses_same_data_root(self):
         path = Path(__file__).parent / "engine_policies" / "claude_pre_tool_hook.py"

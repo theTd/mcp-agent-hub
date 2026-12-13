@@ -7,6 +7,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from session_manager import AgentSession, HubSessionManager
 
 
@@ -179,6 +181,108 @@ class TranscriptViewTests(unittest.IsolatedAsyncioTestCase):
         feed = await self.hub.get_transcript_view("view")
         self.assertEqual(feed["pending_interaction"]["request_id"], "req-1")
         self.assertEqual(feed["pending_interaction"]["options"], ["继续", "停止"])
+
+    async def test_console_routes_share_one_live_card_and_invalidate_version_on_card_changes(self):
+        session = self.hub.sessions["view"]
+        session.status = "waiting_parent"
+        raw = session.pending_interaction = {
+            "request_id": "approval-1", "kind": "approval_request", "title": "Run?",
+            "prompt": "$ git status", "created_at": 123, "source": "test", "waiting_on": "reviewer",
+            "options": ["Once", "", "Deny"],
+            "review": {"decision": "escalate", "reason_code": "scope", "suggestion": "deny",
+                       "principle_required": False, "summary": "Check the scope", "token": "hidden"},
+            "metadata": {
+                "option_actions": ["approve_once", "unrecognized", "deny"], "token": "hidden",
+                "review_view": {"gate_stage": "stored stage", "gate_detail": "stored detail",
+                                "subject_kind": "shell", "subject_family": "git",
+                                "subject_summary": "git command", "principle_required": True},
+                "active_principles": {"count": 8, "items": [
+                    {"principle_id": f"p-{i}", "decision": "permit", "text": "x" * 200, "token": "hidden"}
+                    for i in range(7)
+                ]},
+            },
+        }
+        with patch("session_manager.HubSessionManager", return_value=self.hub):
+            server = importlib.import_module("server")
+        with patch.object(server, "hub", self.hub), patch.object(
+                self.hub, "_review_subject_view", side_effect=AssertionError("poll normalized a subject")):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                         base_url="http://127.0.0.1") as client:
+                path = "/api/sessions/view/transcript"
+                initial = (await client.get(path)).json()
+                card = initial["pending_interaction"]
+                listing = (await client.get("/api/sessions")).json()
+                detail = (await client.get("/api/sessions/view")).json()
+                self.assertEqual(listing["sessions"][0]["pending_interaction"], card)
+                self.assertEqual(detail["pending_interaction"], card)
+                self.assertEqual(set(card), {
+                    "request_id", "session_id", "engine", "kind", "title", "summary", "prompt", "source",
+                    "created_at", "waiting_on", "can_respond", "options", "option_actions", "escalated_by_reviewer",
+                    "escalation_reason", "gate_stage", "gate_detail", "subject_kind", "subject_family",
+                    "subject_summary", "principle_required", "active_principles", "review",
+                })
+                self.assertEqual(card["options"], ["Once", "", "Deny"])
+                self.assertEqual(card["option_actions"], ["approve_once", "other", "deny"])
+                self.assertTrue(card["can_respond"])
+                self.assertTrue(card["escalated_by_reviewer"])
+                self.assertFalse(card["principle_required"])
+                self.assertEqual(card["gate_stage"], "stored stage")
+                self.assertEqual(card["subject_summary"], "git command")
+                self.assertEqual(card["review"], {"summary": "Check the scope", "decision": "escalate",
+                                                  "reason_code": "scope", "suggestion": "deny"})
+                self.assertEqual(card["active_principles"]["count"], 8)
+                self.assertEqual(len(card["active_principles"]["items"]), 5)
+                self.assertEqual(len(card["active_principles"]["items"][0]["text"]), 160)
+                self.assertNotIn("token", card["active_principles"]["items"][0])
+
+                current = initial
+                for data, key, value, field, expected in (
+                    (raw, "options", ["Now", "", "Deny"], "options", ["Now", "", "Deny"]),
+                    (raw["metadata"], "option_actions", ["deny"], "option_actions", None),
+                    (raw["metadata"], "response_state", "sending", "can_respond", False),
+                    (raw, "waiting_on", "confirmation", "waiting_on", "confirmation"),
+                    (raw["metadata"]["review_view"], "gate_stage", "new stage", "gate_stage", "new stage"),
+                ):
+                    with self.subTest(field=field):
+                        data[key] = value
+                        previous = current["version"]
+                        current = (await client.get(path, params={"since": previous})).json()
+                        self.assertNotEqual(current["version"], previous)
+                        self.assertNotIn("unchanged", current)
+                        self.assertEqual(current["pending_interaction"][field], expected)
+                for data, key, value in ((raw["review"], "summary", "New advice"),
+                                         (raw["metadata"]["active_principles"], "count", 9)):
+                    data[key] = value
+                    previous = current["version"]
+                    current = (await client.get(path, params={"since": previous})).json()
+                    self.assertNotEqual(current["version"], previous)
+                raw["metadata"].pop("response_state")
+                confirmed = (await client.get(path)).json()["pending_interaction"]
+                self.assertFalse(confirmed["can_respond"])
+
+    async def test_ordinary_approval_subject_is_prepared_at_registration_and_adoption(self):
+        session = self.hub.sessions["view"]
+        metadata = {"command": "git status", "tool_name": "exec_command"}
+        with patch.object(self.hub, "_review_subject_view", wraps=self.hub._review_subject_view) as prepare:
+            interaction = await self.hub.register_pending_interaction(
+                session, "approval_request", "Run?", "$ git status", ["Once", "Deny"],
+                "test_screen_detector", "screen-1", metadata,
+            )
+            self.assertEqual(prepare.await_count, 1)
+            adopted = await self.hub.register_pending_interaction(
+                session, "approval_request", "Run Git?", "$ git status", ["Once", "Deny"],
+                "native", "native-1", metadata,
+            )
+            self.assertIs(adopted, interaction)
+            self.assertEqual(prepare.await_count, 2)
+            feed = await self.hub.get_transcript_view("view")
+            card = feed["pending_interaction"]
+            self.assertEqual(self.hub.get_session_view("view")["pending_interaction"], card)
+            self.assertEqual(prepare.await_count, 2)
+        self.assertEqual(card["request_id"], "native-1")
+        self.assertFalse(card["escalated_by_reviewer"])
+        self.assertTrue(all(card[key] for key in ("subject_kind", "subject_family", "subject_summary")))
+        self.assertNotIn("review_subject", self.hub.parent_pending_interaction(session)["metadata"])
 
 
 if __name__ == "__main__":

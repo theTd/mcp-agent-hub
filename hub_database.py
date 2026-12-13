@@ -1,5 +1,6 @@
 """SQLite storage and transactions. Called only off the asyncio event loop."""
 import json
+import logging
 import os
 import pickle
 import sqlite3
@@ -58,6 +59,76 @@ ARCHIVE_COLUMNS = (
 )
 
 
+_ROUTING_REVIEWS_DDL = """
+CREATE TABLE IF NOT EXISTS {table} (
+    session_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    agent_type TEXT NOT NULL,
+
+    engine TEXT NOT NULL,
+    effective_model TEXT NOT NULL,
+    effective_thinking_level TEXT NOT NULL,
+
+    critic_model TEXT NOT NULL,
+    routing_context_digest TEXT,
+    prompt_version TEXT NOT NULL,
+    directive_source TEXT,
+
+    status TEXT NOT NULL,
+    verdict TEXT,
+    reason_code TEXT,
+    reason TEXT,
+    recommendation TEXT,
+    basis TEXT,
+    truncated_fields_json TEXT NOT NULL DEFAULT '[]',
+
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    updated_at REAL NOT NULL,
+
+    disposition TEXT,
+    disposition_reason TEXT,
+    disposition_at REAL,
+
+    PRIMARY KEY (session_id, turn_id),
+
+    CHECK (length(session_id) > 0),
+    CHECK (length(turn_id) > 0),
+    CHECK (status IN ('pending', 'complete', 'unreviewed')),
+    CHECK (verdict IS NULL OR verdict IN ('MATCH', 'OVERRIDE', 'UNCERTAIN', 'WARNING', 'HIGH_RISK')),
+    CHECK (directive_source IS NULL OR directive_source = 'parent_relayed'),
+    CHECK (basis IS NULL OR basis IN ('parent_relayed', 'reasonable_exception')),
+    CHECK (
+        (status = 'pending' AND verdict IS NULL AND reason_code IS NULL AND finished_at IS NULL)
+        OR (status = 'complete' AND verdict IS NOT NULL AND reason_code IS NULL AND finished_at IS NOT NULL)
+        OR (status = 'unreviewed' AND verdict IS NULL AND reason_code IS NOT NULL AND finished_at IS NOT NULL)
+    ),
+    CHECK (disposition IS NULL OR disposition IN ('adopted', 'kept_with_reason', 'extra_verification')),
+    CHECK (
+        (disposition IS NULL AND disposition_at IS NULL AND disposition_reason IS NULL)
+        OR (disposition IS NOT NULL AND status = 'complete' AND verdict = 'HIGH_RISK' AND disposition_at IS NOT NULL)
+    ),
+    CHECK (
+        disposition IS NULL
+        OR disposition <> 'kept_with_reason'
+        OR length(trim(coalesce(disposition_reason, ''))) > 0
+    ),
+    CHECK (reason IS NULL OR length(reason) <= 480),
+    CHECK (recommendation IS NULL OR length(recommendation) <= 360),
+    CHECK (disposition_reason IS NULL OR length(disposition_reason) <= 300)
+);
+"""
+
+_ROUTING_REVIEW_COLUMNS = """
+    session_id, turn_id, agent_type, engine, effective_model,
+    effective_thinking_level, critic_model, routing_context_digest, prompt_version, directive_source,
+    status, verdict, reason_code, reason, recommendation,
+    basis, truncated_fields_json, created_at, started_at, finished_at,
+    updated_at, disposition, disposition_reason, disposition_at
+"""
+
+
 class HubDatabase:
     """SQLite persistence layer ensuring Sub-Agent trace, intermediate messages, and final_response survive process exit & hub restarts."""
 
@@ -102,13 +173,24 @@ class HubDatabase:
     def apply_batch(self, units):
         """One transaction; rollback retains every logical unit for an ordered retry."""
         conn = self._writer
+        retry_reviews = []
         try:
             conn.execute("BEGIN IMMEDIATE")
             for operations in units:
                 for operation in operations:
                     name, args, kwargs = pickle.loads(operation)
-                    getattr(self, name)(*args, **kwargs)
+                    if name == "save_routing_review":
+                        try:
+                            with self._review_savepoint(conn):
+                                self.save_routing_review(*args, **kwargs)
+                        except Exception as exc:
+                            if isinstance(exc, sqlite3.OperationalError):
+                                retry_reviews.append(args[0] if args else kwargs.get("record"))
+                            logging.getLogger(__name__).warning("Routing review write failed")
+                    else:
+                        getattr(self, name)(*args, **kwargs)
             conn.commit()
+            return retry_reviews
         except BaseException:
             conn.rollback()
             raise
@@ -252,6 +334,28 @@ class HubDatabase:
                 );
                 """
             )
+            # Serialize the schema check and keep the rebuild and indexes atomic.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(_ROUTING_REVIEWS_DDL.format(table="routing_reviews"))
+                schema = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='routing_reviews'"
+                ).fetchone()[0]
+                if "length(reason) <= 240" in schema or "length(recommendation) <= 200" in schema:
+                    conn.execute("DROP TABLE IF EXISTS routing_reviews_new")
+                    conn.execute(_ROUTING_REVIEWS_DDL.format(table="routing_reviews_new"))
+                    columns = _ROUTING_REVIEW_COLUMNS
+                    conn.execute(f"INSERT INTO routing_reviews_new ({columns}) SELECT {columns} FROM routing_reviews")
+                    conn.execute("DROP TABLE routing_reviews")
+                    conn.execute("ALTER TABLE routing_reviews_new RENAME TO routing_reviews")
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_routing_reviews_session_created
+                    ON routing_reviews(session_id, created_at DESC, turn_id DESC)
+                """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_routing_reviews_pending
+                    ON routing_reviews(updated_at) WHERE status = 'pending'
+                """)
             # B9: persisted history must say which engine/model really ran, and which process status ended.
             # Archive spec §3: an ended session keeps everything needed to view and revive it. Old rows
             # get NULLs; every ALTER that already ran fails harmlessly, so a second start is a no-op.
@@ -300,12 +404,131 @@ class HubDatabase:
                 except sqlite3.OperationalError as exc:
                     if 'duplicate column name' not in str(exc).lower():
                         raise
+            # The console polls `/api/sessions` every 2 s, and each poll reads the newest rows plus the
+            # archive count. On the live 5.01 GB state (8,874 session rows) the two reads scanned the
+            # whole table (911 ms + 736 ms) and routinely blew the 2.0 s persistence read budget,
+            # answering 503. These are additive partial indexes on the exact orderings those queries
+            # use, so each one becomes an index walk that stops after `LIMIT` rows.
+            #
+            # They must come AFTER the ALTERs above: `archived_at` only exists on an old database
+            # once that migration has run, and an index naming a missing column would fail.
+            for index_ddl in (
+                # list_persisted_sessions(include_archived=True): newest rows, queued placeholders out.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_recent_nonqueued "
+                "ON sessions(COALESCE(ended_at, updated_at, created_at) DESC) "
+                "WHERE status <> 'queued'",
+                # list_persisted_sessions(include_archived=False): the same walk over unarchived rows.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_unarchived_recent "
+                "ON sessions(COALESCE(ended_at, updated_at, created_at) DESC) "
+                "WHERE archived_at IS NULL AND status <> 'queued'",
+                # list_archived() / count_archived(): archive order, and a covering count.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_archived_order "
+                "ON sessions(COALESCE(ended_at, archived_at, updated_at) DESC, archived_at DESC) "
+                "WHERE archived_at IS NOT NULL",
+                # list_queued_session_ids(): a covering scan of the handful of queued placeholders.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_queued "
+                "ON sessions(session_id) WHERE status = 'queued'",
+                # list_unnormalized_session_ids(): the start-up archive normalisation used to read
+                # every row (8,899 open/close roundtrips on the live 5.27 GB state, 21-65 s) just to
+                # skip the rows it had already normalised. This covering partial index holds only the
+                # rows that still need work, so that loop is normally empty.
+                "CREATE INDEX IF NOT EXISTS idx_sessions_unnormalized "
+                "ON sessions(session_id) "
+                "WHERE archived_at IS NULL OR archived_at = 0 OR archived_at = '' OR resumable IS NULL",
+            ):
+                conn.execute(index_ddl)
             # Every worker_events read filters by session. Without this index each one scanned the
             # whole table (66k rows, ~65 ms on the live data of 2026-11-12, three scans per mailbox
             # history); with it a lookup takes well under a millisecond.
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_worker_events_session ON worker_events(session_id, seq)"
             )
+
+    @staticmethod
+    @contextmanager
+    def _review_savepoint(conn):
+        conn.execute("SAVEPOINT routing_write")
+        try:
+            yield
+        except BaseException:
+            conn.execute("ROLLBACK TO routing_write")
+            raise
+        finally:
+            conn.execute("RELEASE routing_write")
+
+    _ROUTING_FIELDS = (
+        "session_id", "turn_id", "agent_type", "engine", "effective_model",
+        "effective_thinking_level", "critic_model", "routing_context_digest",
+        "prompt_version", "directive_source", "status", "verdict", "reason_code",
+        "reason", "recommendation", "basis", "truncated_fields_json", "created_at",
+        "started_at", "finished_at", "updated_at",
+    )
+
+    def save_routing_review(self, record: dict[str, Any]) -> None:
+        fields = self._ROUTING_FIELDS
+        updates = ", ".join(f"{key}=excluded.{key}" for key in fields[2:])
+        values = dict.fromkeys(fields)
+        values["truncated_fields_json"] = "[]"
+        values.update(record)
+        with self._conn() as conn, self._review_savepoint(conn):
+            conn.execute(
+                f"INSERT INTO routing_reviews ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)}) "
+                f"ON CONFLICT(session_id, turn_id) DO UPDATE SET {updates} "
+                "WHERE routing_reviews.status='pending' AND "
+                "(excluded.status <> 'pending' OR excluded.updated_at >= routing_reviews.updated_at)",
+                tuple(values[k] for k in fields),
+            )
+
+    def abandon_routing_reviews(self, reason_code: str, timestamp: float) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE routing_reviews SET status='unreviewed', verdict=NULL, reason_code=?, "
+                "finished_at=?, updated_at=? WHERE status='pending'", (reason_code, timestamp, timestamp))
+
+    def record_routing_review_disposition(self, session_id: str, turn_id: str, disposition: str,
+                                          reason: str | None, timestamp: float) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE routing_reviews SET disposition=?, disposition_reason=?, disposition_at=?, updated_at=? "
+                "WHERE session_id=? AND turn_id=? AND status='complete' AND verdict='HIGH_RISK' "
+                "AND disposition IS NULL", (disposition, reason, timestamp, timestamp, session_id, turn_id))
+
+    def get_routing_review(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
+        rows = self.get_routing_reviews([(session_id, turn_id)])
+        return rows[0] if rows else None
+
+    def has_routing_reviews(self) -> bool:
+        with self._conn() as conn:
+            return conn.execute("SELECT 1 FROM routing_reviews LIMIT 1").fetchone() is not None
+
+    def get_latest_routing_review(self, session_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM routing_reviews WHERE session_id=? ORDER BY created_at DESC, turn_id DESC LIMIT 1",
+                (session_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_routing_reviews(self, keys: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        result = []
+        with self._conn() as conn:
+            for index in range(0, len(keys), 400):
+                chunk = keys[index:index + 400]
+                markers = ",".join("(?,?)" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM routing_reviews WHERE (session_id,turn_id) IN (VALUES {markers})",
+                    tuple(value for pair in chunk for value in pair)).fetchall()
+                result.extend(map(dict, rows))
+        return result
+
+    def get_session_turn_ids(self, session_ids: list[str]) -> dict[str, str]:
+        result = {}
+        with self._conn() as conn:
+            for index in range(0, len(session_ids), 800):
+                chunk = session_ids[index:index + 800]
+                markers = ",".join("?" for _ in chunk)
+                result.update(conn.execute(
+                    f"SELECT session_id,turn_id FROM sessions WHERE session_id IN ({markers})", chunk).fetchall())
+        return result
 
     _REVIEW_FIELDS = (
         "review_id", "session_id", "turn_id", "request_id", "subject_hash", "state",
@@ -1069,3 +1292,17 @@ class HubDatabase:
     def list_session_ids(self) -> List[str]:
         with self._conn() as conn:
             return [str(r["session_id"]) for r in conn.execute("SELECT session_id FROM sessions").fetchall()]
+
+    def list_unnormalized_session_ids(self) -> List[str]:
+        """The rows the start-up archive normalisation still has to touch (spec §1.5/§5).
+
+        Answered by the partial index `idx_sessions_unnormalized`, so a store whose rows are all
+        archived + resumable costs one empty index walk instead of one connection and one
+        `SELECT *` + six `json.loads` per historical session.
+        """
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM sessions "
+                "WHERE archived_at IS NULL OR archived_at = 0 OR archived_at = '' OR resumable IS NULL"
+            ).fetchall()
+            return [str(r["session_id"]) for r in rows]

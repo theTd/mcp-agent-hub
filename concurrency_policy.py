@@ -306,6 +306,23 @@ def _strict_limit(value: Any, *, field_name: str) -> Optional[int]:
     return value
 
 
+def patch_global_concurrency(raw_data: Dict[str, Any], updates: Dict[str, Any]) -> None:
+    """Validate and update just the global fields in the stored concurrency section."""
+    if not isinstance(updates, dict) or not updates or updates.keys() - {"default", "max_queue"}:
+        raise ConcurrencyValidationError("请求体只能包含 default 和 max_queue，且至少包含一项。")
+
+    existing = raw_data.get("concurrency")
+    section = dict(existing) if isinstance(existing, dict) else {}
+    if "default" in updates:
+        section["default"] = _strict_limit(updates["default"], field_name="default")
+    if "max_queue" in updates:
+        max_queue = updates["max_queue"]
+        if not _is_int(max_queue) or not 0 <= max_queue <= MAX_QUEUE_LIMIT:
+            raise ConcurrencyValidationError(f"max_queue 必须是 0 到 {MAX_QUEUE_LIMIT} 之间的整数。")
+        section["max_queue"] = max_queue
+    raw_data["concurrency"] = section
+
+
 def validate_engine_concurrency_update(
     engine: str,
     max_concurrency: Any,

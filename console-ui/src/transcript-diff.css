@@ -1,0 +1,212 @@
+/* Tool changes, file chips and the paused-follow pill.
+ *
+ * Lives in the console bundle and is imported by Workspace.tsx, but every selector is a legacy
+ * transcript class: transcript-view.js builds these nodes, and the pane is the same pane whichever
+ * bundle rendered it.
+ *
+ * The diff's three roles, in the names this stylesheet uses: the scroll box is `.tx-diff-lines`
+ * (the review calls it `tx-diff-scroll`), a row is `.tx-diff-line` (`.tx-dl`) and the line's text is
+ * `.tx-diff-code` (`.tx-dl-text`). None of them may wrap: a narrow 2-slot Split scrolls sideways.
+ *
+ * House rules, same as the rest of the console: tokens only (no raw colours), radius 0 / pill /
+ * circle, no glow bands, and the diff's code text is never tinted — colour lives in the sign, the
+ * rail and the row fill, so a hunk of code still reads like code.
+ */
+
+.tx {
+  /* Wave 2 diff tokens (tokens.css, Slice 2C). The fallbacks keep an older tokens.css legible. */
+  --tx-diff-add-bg: var(--diff-add-bg, var(--success-soft));
+  --tx-diff-add-rail: var(--diff-add-rail, var(--success-text));
+  --tx-diff-del-bg: var(--diff-del-bg, var(--danger-soft));
+  --tx-diff-del-rail: var(--diff-del-rail, var(--danger-text));
+  --tx-diff-hunk-bg: var(--diff-hunk-bg, var(--bg-3));
+  --tx-diff-meta-bg: var(--diff-meta-bg, var(--bg-1));
+  --tx-diff-sign-add: var(--diff-add-sign, var(--success-text));
+  --tx-diff-sign-del: var(--diff-del-sign, var(--danger-text));
+}
+
+/* ------------------------------------------------------------------ diff figure */
+.tx-diff {
+  margin: 8px 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  overflow: hidden;
+}
+
+.tx-diff-lines {
+  display: flex;
+  flex-direction: column;
+  font: var(--fw-regular) var(--fs-dense) / 1.55 var(--font-mono);
+  /* A narrow 2-slot Split must scroll a long diff line sideways, never wrap it into two rows. */
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+/* A long diff scrolls inside its own box instead of pushing the reading pane's height around. */
+.tx-diff[data-clamped="false"] .tx-diff-lines {
+  max-height: min(62vh, 720px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.tx-diff-line {
+  display: grid;
+  grid-template-columns: 3.4em 1.2em max-content;
+  align-items: start;
+  padding-right: 10px;
+  /* The row grows with its longest line so the scroll box keeps the text on one line. */
+  width: max-content;
+  min-width: 100%;
+}
+
+.tx-diff-num {
+  padding-right: 8px;
+  color: var(--text-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.tx-diff-sign {
+  color: var(--text-3);
+  text-align: center;
+  user-select: none;
+}
+
+/* Code is code: no colour, no background of its own, no wrapping; the row carries the state. */
+.tx-diff-code {
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  color: var(--text-1);
+}
+
+.tx-diff-line[data-kind="add"] {
+  background: var(--tx-diff-add-bg);
+  box-shadow: inset var(--rail-w) 0 0 var(--tx-diff-add-rail);
+}
+.tx-diff-line[data-kind="add"] .tx-diff-sign { color: var(--tx-diff-sign-add); }
+
+.tx-diff-line[data-kind="del"] {
+  background: var(--tx-diff-del-bg);
+  box-shadow: inset var(--rail-w) 0 0 var(--tx-diff-del-rail);
+}
+.tx-diff-line[data-kind="del"] .tx-diff-sign { color: var(--tx-diff-sign-del); }
+
+.tx-diff-line[data-kind="hunk"] {
+  background: var(--tx-diff-hunk-bg);
+  margin-top: 2px;
+}
+.tx-diff-line[data-kind="hunk"] .tx-diff-code,
+.tx-diff-line[data-kind="hunk"] .tx-diff-sign { color: var(--text-3); }
+
+/* File headers (`diff --git`, `*** Update File:`) are structure, not content. */
+.tx-diff-line[data-kind="meta"] {
+  background: var(--tx-diff-meta-bg);
+  border-top: 1px solid var(--line-2);
+}
+.tx-diff-line[data-kind="meta"] .tx-diff-code,
+.tx-diff-line[data-kind="meta"] .tx-diff-sign { color: var(--text-3); }
+
+/* A synthesised line number is worse than none: hide the gutter when the source had no numbers. */
+.tx-diff[data-numbers="false"] .tx-diff-line { grid-template-columns: 1.2em max-content; }
+.tx-diff[data-numbers="false"] .tx-diff-num { display: none; }
+
+.tx-diff-more {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-top: 1px solid var(--line-2);
+  background: var(--bg-3);
+  color: var(--accent-text);
+  font: var(--fw-regular) var(--fs-meta) / 18px var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.tx-diff-more:hover { color: var(--text-1); }
+.tx-diff-more:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+
+.tx-diff-note {
+  margin: 0;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line-2);
+  color: var(--text-3);
+  font-size: var(--fs-meta);
+}
+
+/* The patch text the figure replaced stays one click away. */
+.tx-diff-raw {
+  margin: 6px 0 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-1);
+}
+.tx-diff-raw > summary {
+  padding: 5px 10px;
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-meta) / 18px var(--font-ui);
+  cursor: pointer;
+}
+.tx-diff-raw > summary:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.tx-diff-raw > pre {
+  margin: 0;
+  padding: 0 10px 8px;
+  max-height: 320px;
+  overflow: auto;
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-dense) / 1.55 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ file chips */
+/* A sibling row of the group head, never inside it: chips are buttons and the head is a button. */
+.tx-group-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 10px 7px 32px;
+}
+
+.tx-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 18em;
+  padding: 1px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-round);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-meta) / 18px var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.tx-file-chip:hover { border-color: var(--line-3); color: var(--text-1); }
+.tx-file-chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.tx-file-chip[data-status="error"] { border-color: var(--danger-text); color: var(--danger-text); }
+
+.tx-file-chip-delta { display: inline-flex; gap: 4px; flex: none; }
+.tx-file-chip-delta b { font-weight: var(--fw-strong); }
+.tx-file-chip-delta b[data-sign="add"] { color: var(--tx-diff-sign-add); }
+.tx-file-chip-delta b[data-sign="del"] { color: var(--tx-diff-sign-del); }
+
+.tx-file-chip-more {
+  align-self: center;
+  color: var(--text-3);
+  font-size: var(--fs-meta);
+}
+
+/* ------------------------------------------------------------------ jumped-to row */
+/* data-flash is set by transcript-view.js for 1200 ms; the fade back is this transition, so no
+   keyframes and nothing to clean up when the pane is disposed. */
+.tx-row { transition: background-color 1200ms ease; }
+.tx-row[data-flash] {
+  background: var(--tx-diff-hunk-bg);
+  transition: none;
+}

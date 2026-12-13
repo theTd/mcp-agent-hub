@@ -10,6 +10,9 @@ fn main() {
                 "splash_state",
                 "retry_hub",
                 "recover_hub",
+                "splash_surface_ready",
+                "retry_webview",
+                "open_logs",
             ])),
     )
     .expect("failed to run tauri-build");
@@ -21,11 +24,25 @@ fn embed_portable_resources() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let manifest = repo.join("desktop/portable/payload.txt");
     println!("cargo:rerun-if-changed={}", manifest.display());
+    const CORE_ARTIFACT_ENV: &str = "HUB_DESKTOP_TERMINAL_CORE_ARTIFACT";
+    println!("cargo:rerun-if-env-changed={CORE_ARTIFACT_ENV}");
+    let core_artifact = std::env::var_os(CORE_ARTIFACT_ENV);
     let mut files = BTreeMap::new();
     for name in fs::read_to_string(manifest).unwrap().lines().filter(|s| !s.is_empty()) {
         assert!(!name.contains("..") && !name.contains(':') && !name.contains('\\'), "invalid portable payload path");
-        let path = repo.join(name);
-        assert!(!path.is_symlink() && path.is_file(), "payload must be a regular file");
+        let staged = repo.join(name);
+        // CI stages the PyO3 extension beside the manifest. Local worktrees can point at
+        // the already-built artifact without copying it into the portable source directory.
+        let path = if name == "desktop/portable/hub_terminal_core.pyd" && !staged.exists() {
+            core_artifact.as_ref().map(std::path::PathBuf::from).unwrap_or(staged)
+        } else {
+            staged
+        };
+        assert!(
+            !path.is_symlink() && path.is_file(),
+            "portable payload input must be a regular file: {}",
+            path.display()
+        );
         let target = name.strip_prefix("desktop/portable/").unwrap_or(name);
         assert!(files.insert(target.to_string(), path).is_none(), "duplicate portable payload");
     }

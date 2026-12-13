@@ -3,5 +3,12 @@
   "identifier": "splash",
   "description": "The bundled splash/error page (app origin only) reads the start state and asks for a retry or a verified stale-hub recovery. Remote pages, i.e. the hub console on http://127.0.0.1, get no IPC permission.",
   "windows": ["main"],
-  "permissions": ["allow-splash-state", "allow-retry-hub", "allow-recover-hub"]
+  "permissions": [
+    "allow-splash-state",
+    "allow-retry-hub",
+    "allow-recover-hub",
+    "allow-splash-surface-ready",
+    "allow-retry-webview",
+    "allow-open-logs"
+  ]
 }

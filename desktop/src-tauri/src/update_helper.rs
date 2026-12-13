@@ -249,9 +249,13 @@ fn sha256_reader(mut file: impl Read) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+pub(crate) fn sha256_regular(file: fs::File) -> Result<String, String> {
+    sha256_reader(file).map_err(|e| e.to_string())
+}
+
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
-    sha256_reader(file).map_err(|e| format!("无法读取 {}：{e}", path.display()))
+    sha256_regular(file).map_err(|e| format!("无法读取 {}：{e}", path.display()))
 }
 
 fn payload_id() -> Option<&'static str> {
@@ -1000,7 +1004,9 @@ fn swap(plan: &RestartPlanV2, paths: &UpdatePaths) -> Result<(), String> {
             && staged.as_deref() == Some(plan.new_hash())
             && backup.is_none();
         if !intact
-            || !result.as_ref().is_err_and(update_store::is_transient_file_error)
+            || !result
+                .as_ref()
+                .is_err_and(update_store::is_transient_file_error)
             || Instant::now() >= deadline
         {
             return Err(if intact {
@@ -1528,12 +1534,14 @@ fn authorize(store: &UpdateStore, plan: &RestartPlanV2) -> Result<AttemptJournal
         return Err("update_plan_no_longer_eligible".into());
     }
     if let Some(id) = &plan.stage_id {
-        if !state.staged.as_ref().is_some_and(|stage| {
-            stage.id == *id
-                && stage.manifest.version == plan.to_version
-                && stage.manifest.exe.sha256 == plan.new_hash()
-                && stage.manifest.exe.bytes == plan.new_exe_bytes
-        }) {
+        if update_store::is_excluded(&version, &state.failed_versions, &state.skipped_versions)
+            || !state.staged.as_ref().is_some_and(|stage| {
+                stage.id == *id
+                    && stage.manifest.version == plan.to_version
+                    && stage.manifest.exe.sha256 == plan.new_hash()
+                    && stage.manifest.exe.bytes == plan.new_exe_bytes
+            })
+        {
             return Err("update_stage_no_longer_matches".into());
         }
     }
@@ -1616,9 +1624,11 @@ fn apply_v2(
     let swapped = swap(&plan, &paths);
     drop(data);
     if let Err(error) = swapped {
-        if matches!(error.as_str(), "replace_exe_failed" | "unowned_update_backup")
-            || (matches!(digest_at(&paths.backup), Ok(None))
-                && digest_at(&paths.target).ok().flatten().as_deref() == Some(plan.old_hash()))
+        if matches!(
+            error.as_str(),
+            "replace_exe_failed" | "unowned_update_backup"
+        ) || (matches!(digest_at(&paths.backup), Ok(None))
+            && digest_at(&paths.target).ok().flatten().as_deref() == Some(plan.old_hash()))
         {
             recover_before_swap(store, &mut journal, &error, relaunch_old)?;
         } else {
@@ -2478,6 +2488,7 @@ mod tests {
             &"1.0.0".parse().unwrap(),
             update_store::UpdateChannel::Stable,
             &state.failed_versions,
+            &[],
         ));
     }
 

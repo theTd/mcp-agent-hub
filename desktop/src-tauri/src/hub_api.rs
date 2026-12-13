@@ -6,7 +6,6 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const SERVICE_NAME: &str = "mcp-agent-hub";
-pub const LIVE_STATUSES: [&str; 3] = ["starting", "running", "waiting_parent"];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HubInfo {
@@ -32,53 +31,49 @@ impl HubInfo {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionSummary {
-    pub session_id: String,
-    #[serde(default)]
-    pub title: Option<String>,
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
-    pub profile_id: Option<String>,
 }
 
-impl SessionSummary {
-    pub fn is_live(&self) -> bool {
-        LIVE_STATUSES.contains(&self.status.as_str())
-    }
-
-    pub fn is_waiting(&self) -> bool {
-        self.status == "waiting_parent"
-    }
-
-    /// What a toast calls this session.
-    pub fn display_title(&self) -> String {
-        if let Some(t) = self
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            return t.to_string();
-        }
-        let short: String = self.session_id.chars().take(8).collect();
-        match self.profile_id.as_deref().filter(|p| !p.is_empty()) {
-            Some(p) => format!("{p} · {short}"),
-            None => format!("会话 {short}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "LiveCounts")]
 pub struct SessionCounts {
     pub live: usize,
     pub waiting: usize,
+    pub running: usize,
+    pub starting: usize,
+}
+
+#[derive(Default, Deserialize)]
+struct LiveCounts {
+    #[serde(alias = "waiting_parent")]
+    waiting: usize,
+    running: usize,
+    starting: usize,
+}
+
+impl From<LiveCounts> for SessionCounts {
+    fn from(counts: LiveCounts) -> Self {
+        Self {
+            live: counts.waiting.saturating_add(counts.running).saturating_add(counts.starting),
+            waiting: counts.waiting,
+            running: counts.running,
+            starting: counts.starting,
+        }
+    }
 }
 
 pub fn count_sessions(sessions: &[SessionSummary]) -> SessionCounts {
-    SessionCounts {
-        live: sessions.iter().filter(|s| s.is_live()).count(),
-        waiting: sessions.iter().filter(|s| s.is_waiting()).count(),
+    let mut counts = LiveCounts::default();
+    for session in sessions {
+        match session.status.as_str() {
+            "waiting_parent" => counts.waiting += 1,
+            "running" => counts.running += 1,
+            "starting" => counts.starting += 1,
+            _ => {}
+        }
     }
+    counts.into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,10 +149,27 @@ fn restart_error(code: u16, body: &str) -> RestartError {
 
 #[derive(Debug, Deserialize)]
 pub struct TelemetryEvents {
-    #[serde(default)]
     pub global_seq: u64,
-    #[serde(default)]
     pub events: Vec<Value>,
+    #[serde(default, alias = "session_counts")]
+    pub counts: Option<SessionCounts>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct RestartConsoleResult {
+    pub restart_id: String,
+    pub finished_at: String,
+    pub target_count: u32,
+    pub restored_count: u32,
+    pub failed_count: u32,
+    pub skipped_count: u32,
+    pub failed_sessions: Vec<RestartFailedSession>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct RestartFailedSession {
+    pub session_id: String,
+    pub code: String,
 }
 
 /// The hub's restart progress: `idle` → `stopping` → `resuming` → `ready` (or `failed`).
@@ -179,6 +191,8 @@ pub struct RestartStatus {
     pub skipped_count: u32,
     #[serde(default)]
     pub failed_count: u32,
+    #[serde(default)]
+    pub console_result: Option<RestartConsoleResult>,
 }
 
 impl RestartStatus {
@@ -339,17 +353,33 @@ impl HubApi {
         if !(200..300).contains(&code) {
             return Err(http_error_text("restart-status", code, &text));
         }
-        serde_json::from_str(&text).map_err(|e| format!("restart-status 不是 JSON：{e}（{text}）"))
+        serde_json::from_str(&text).map_err(|e| format!("restart-status 不是 JSON：{e}"))
     }
 
-    /// Console-only telemetry. This cursor is independent from parent wait handles.
-    pub async fn telemetry(&self, after_seq: u64) -> Result<TelemetryEvents, String> {
-        let reply: TelemetryEvents = self
-            .get_json(
-                &format!("/api/telemetry/events?session_id=all&after_seq={after_seq}"),
-                Duration::from_secs(10),
-            )
-            .await?;
+    /// The desktop projection shares a cursor with legacy telemetry. An older Hub may
+    /// ignore the view query and return its legacy events, in which case only counts need a fallback.
+    pub async fn desktop_telemetry(&self, after_seq: u64) -> Result<TelemetryEvents, String> {
+        let desktop = self.get_json(
+            &format!("/api/telemetry/events?after_seq={after_seq}&view=desktop"),
+            Duration::from_secs(5),
+        ).await;
+        let mut reply: TelemetryEvents = match desktop {
+            Ok(reply) => reply,
+            Err(error) if error.starts_with("HTTP 400")
+                || error.starts_with("HTTP 404")
+                || error.starts_with("HTTP 422")
+                || !error.starts_with("HTTP ") && error.contains("decod") =>
+            {
+                self.get_json(
+                    &format!("/api/telemetry/events?session_id=all&after_seq={after_seq}"),
+                    Duration::from_secs(5),
+                ).await?
+            }
+            Err(error) => return Err(error),
+        };
+        if reply.counts.is_none() {
+            reply.counts = self.sessions().await.ok().map(|rows| count_sessions(&rows));
+        }
         Ok(reply)
     }
 }
@@ -360,10 +390,7 @@ mod tests {
 
     fn session(status: &str) -> SessionSummary {
         SessionSummary {
-            session_id: "abcdef123456".into(),
-            title: None,
             status: status.into(),
-            profile_id: None,
         }
     }
 
@@ -386,13 +413,11 @@ mod tests {
     }
 
     #[test]
-    fn display_title_falls_back() {
-        let mut s = session("running");
-        assert_eq!(s.display_title(), "会话 abcdef12");
-        s.profile_id = Some("pwsh".into());
-        assert_eq!(s.display_title(), "pwsh · abcdef12");
-        s.title = Some("  修复登录  ".into());
-        assert_eq!(s.display_title(), "修复登录");
+    fn desktop_projection_uses_only_live_statuses() {
+        let reply: TelemetryEvents = serde_json::from_str(
+            r#"{"global_seq":24,"events":[],"counts":{"live":100,"waiting":2,"running":3,"starting":4,"queued":91}}"#,
+        ).unwrap();
+        assert_eq!(reply.counts.unwrap(), SessionCounts { live: 9, waiting: 2, running: 3, starting: 4 });
     }
 
     #[test]

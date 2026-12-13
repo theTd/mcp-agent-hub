@@ -15,6 +15,7 @@ except ModuleNotFoundError:  # Python < 3.11
     except ModuleNotFoundError:
         tomllib = None
 
+from routing_critic_env import scrub_env
 from session_mcp_bridge import validate_bridge_mcp_servers
 
 
@@ -69,6 +70,8 @@ def normalize_mcp_config(servers=None, disabled=None, strict=False):
                 entry[key] = [_string(v, label) for v in value]
             else:
                 entry[key] = _string_map(value, label)
+                if key == "env":
+                    entry[key] = scrub_env(entry[key])
         result[name] = entry
     names = []
     for name in disabled:

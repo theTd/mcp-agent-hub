@@ -825,7 +825,9 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.hub, "create_session", create):
             async with Client(self.server.mcp) as client:
                 tools = {t.name: t for t in await client.list_tools()}
-                self.assertIn("approval_mode", tools["spawn_subagent"].inputSchema["properties"])
+                tool = tools["spawn_subagent"]
+                schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
+                self.assertIn("approval_mode", schema["properties"])
                 result = await client.call_tool("spawn_subagent", {"agent_type": "codex", "leaf_worker": False, "approval_mode": "ask"})
                 data = result.data if result.data is not None else json.loads(result.content[0].text)
                 self.assertEqual(data["approval"]["approval_mode"], "ask")

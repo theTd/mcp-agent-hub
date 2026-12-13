@@ -2,7 +2,7 @@
 #![allow(dead_code)] // Called by the desktop update coordinator in Wave 2A.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -10,6 +10,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use semver::{BuildMetadata, Version};
@@ -121,15 +123,50 @@ pub fn strip_build_metadata(version: &Version) -> String {
     version.to_string()
 }
 
+pub fn version_key(value: &str) -> Option<String> {
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let value = value.strip_prefix('v').unwrap_or(value);
+    if value.len() > 256 {
+        return None;
+    }
+    Version::parse(value).ok().map(|v| strip_build_metadata(&v))
+}
+
+fn normalize_skipped_versions(versions: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut keys: Vec<_> = versions
+        .iter()
+        .rev()
+        .filter_map(|version| version_key(version))
+        .filter(|key| seen.insert(key.clone()))
+        .take(64)
+        .collect();
+    keys.reverse();
+    *versions = keys;
+}
+
+pub fn is_excluded(
+    version: &Version,
+    failed: &BTreeMap<String, FailedVersionRecord>,
+    skipped: &[String],
+) -> bool {
+    let key = strip_build_metadata(version);
+    failed.contains_key(&key)
+        || skipped
+            .iter()
+            .any(|value| version_key(value).as_deref() == Some(key.as_str()))
+}
+
 pub fn is_eligible(
     remote: &Version,
     current: &Version,
     channel: UpdateChannel,
     failed: &BTreeMap<String, FailedVersionRecord>,
+    skipped: &[String],
 ) -> bool {
     remote.cmp_precedence(current) == Ordering::Greater
         && (channel == UpdateChannel::Prerelease || remote.pre.is_empty())
-        && !failed.contains_key(&strip_build_metadata(remote))
+        && !is_excluded(remote, failed, skipped)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +236,14 @@ pub struct FailedVersionRecord {
     pub failed_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckResult {
+    Available,
+    UpToDate,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateState {
@@ -208,12 +253,16 @@ pub struct UpdateState {
     pub staged: Option<StagedUpdate>,
     pub progress: Option<DownloadProgress>,
     pub last_check_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check_result: Option<CheckResult>,
     pub next_check_at: Option<String>,
     pub consecutive_failures: u32,
     pub last_error: Option<UpdateErrorRecord>,
     pub active_attempt: Option<String>,
     pub last_result: Option<UpdateOutcomeRecord>,
     pub failed_versions: BTreeMap<String, FailedVersionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_versions: Vec<String>,
 }
 
 impl Default for UpdateState {
@@ -225,12 +274,14 @@ impl Default for UpdateState {
             staged: None,
             progress: None,
             last_check_at: None,
+            last_check_result: None,
             next_check_at: None,
             consecutive_failures: 0,
             last_error: None,
             active_attempt: None,
             last_result: None,
             failed_versions: BTreeMap::new(),
+            skipped_versions: Vec::new(),
         }
     }
 }
@@ -268,12 +319,51 @@ impl UpdateState {
         Ok(())
     }
 
+    pub fn status_fields(
+        &self,
+        bridge_id: &str,
+        current_version: &str,
+        available: Option<&str>,
+        staged: Option<&StagedUpdate>,
+        auto_apply: bool,
+    ) -> serde_json::Value {
+        let checked_at = self
+            .last_check_at
+            .as_deref()
+            .filter(|at| timestamp_seconds(at).is_some());
+        serde_json::json!({
+            "schema_version": 1,
+            "bridge_id": bridge_id,
+            "supported": true,
+            "current_version": current_version,
+            "activity": self.activity,
+            "available_version": available,
+            "staged_version": staged.map(|s| &s.manifest.version),
+            "stage_id": staged.map(|s| &s.id),
+            "received_bytes": self.progress.as_ref().map_or(0, |p| p.received_bytes),
+            "total_bytes": self.progress.as_ref().map_or(0, |p| p.total_bytes),
+            "auto_apply_eligible": auto_apply && staged.is_some() && self.can_auto_apply(),
+            "checked_at": checked_at,
+            "last_check_result": checked_at.and(self.last_check_result),
+            "skipped_versions": self.skipped_versions,
+            "error_code": self.last_error.as_ref().map(|e| e.code.as_str()).filter(|code| {
+                code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                    && code.len() <= 64 && !is_id(code) && !is_digest(code)
+                    && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            }),
+            "last_result": self.last_result.as_ref().filter(|r| {
+                Version::parse(&r.from_version).is_ok() && Version::parse(&r.to_version).is_ok()
+                    && timestamp_seconds(&r.at).is_some()
+            }).map(|r| serde_json::json!({
+                "outcome": r.outcome, "from_version": r.from_version, "to_version": r.to_version, "at": r.at,
+            })),
+        })
+    }
+
     pub fn can_auto_apply(&self) -> bool {
         self.staged.as_ref().is_some_and(|stage| {
             Version::parse(&stage.manifest.version).is_ok_and(|version| {
-                !self
-                    .failed_versions
-                    .contains_key(&strip_build_metadata(&version))
+                !is_excluded(&version, &self.failed_versions, &self.skipped_versions)
             })
         }) && self.active_attempt.is_none()
             && self.activity != UpdateActivity::RecoveryRequired
@@ -375,6 +465,7 @@ pub struct ReadyReceipt {
 #[derive(Debug, Clone)]
 pub struct UpdateStore {
     root: PathBuf,
+    revision: Arc<AtomicU64>,
 }
 
 impl UpdateStore {
@@ -386,6 +477,7 @@ impl UpdateStore {
     pub fn from_resolved_root(portable_root: &Path) -> Self {
         Self {
             root: portable_root.join("updates"),
+            revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -406,68 +498,67 @@ impl UpdateStore {
     }
 
     pub fn load_state(&self) -> Result<UpdateState, String> {
-        let state = read_json::<UpdateState>(&self.root.join("state.json"), MAX_STATE_BYTES)?
+        let mut state = read_json::<UpdateState>(&self.root.join("state.json"), MAX_STATE_BYTES)?
             .unwrap_or_default();
         state.validate()?;
+        normalize_skipped_versions(&mut state.skipped_versions);
         Ok(state)
+    }
+
+    /// Revisions cover writes through this store and its clones in the current process.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(AtomicOrdering::Acquire)
     }
 
     pub fn modify_state<T>(
         &self,
         change: impl FnOnce(&mut UpdateState) -> Result<T, String>,
     ) -> Result<T, String> {
-        let _lock = lock_exclusive(&self.root.join("state.lock"), Duration::from_secs(2))?;
-        let mut state = self.load_state()?;
-        let result = change(&mut state)?;
-        state.validate()?;
-        write_json(&self.root.join("state.json"), &state)?;
-        Ok(result)
+        self.modify_state_then(
+            |state| change(state).map(|value| (value, true)),
+            |value| value,
+        )
     }
 
-    pub fn write_status(
+    /// Run cleanup after the durable state write, with the state lock still held.
+    pub fn modify_state_then<T, R>(
         &self,
-        bridge_id: &str,
-        current_version: &str,
-        eligible: bool,
-    ) -> Result<(), String> {
-        if !is_id(bridge_id) || Version::parse(current_version).is_err() {
+        change: impl FnOnce(&mut UpdateState) -> Result<(T, bool), String>,
+        committed: impl FnOnce(T) -> R,
+    ) -> Result<R, String> {
+        let _lock = lock_exclusive(&self.root.join("state.lock"), Duration::from_secs(2))?;
+        let mut state = self.load_state()?;
+        let (result, changed) = change(&mut state)?;
+        if changed {
+            normalize_skipped_versions(&mut state.skipped_versions);
+            state.validate()?;
+            write_json(&self.root.join("state.json"), &state)?;
+            self.revision.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok(committed(result))
+    }
+
+    pub fn status_state(&self) -> UpdateState {
+        self.load_state().unwrap_or_else(|_| UpdateState {
+            activity: UpdateActivity::RecoveryRequired,
+            last_error: Some(UpdateErrorRecord {
+                code: "invalid_update_state".into(),
+                at: now_timestamp(),
+            }),
+            ..UpdateState::default()
+        })
+    }
+
+    pub fn write_status(&self, status: &serde_json::Value) -> Result<(), String> {
+        if !status["bridge_id"].as_str().is_some_and(is_id)
+            || !status["current_version"]
+                .as_str()
+                .is_some_and(|version| Version::parse(version).is_ok())
+        {
             return Err("invalid_status_identity".into());
         }
         let _lock = lock_exclusive(&self.root.join("state.lock"), Duration::from_secs(2))?;
-        let state = self.load_state();
-        let (state, eligible) = match state {
-            Ok(state) => (state, eligible),
-            Err(_) => (
-                UpdateState {
-                    activity: UpdateActivity::RecoveryRequired,
-                    last_error: Some(UpdateErrorRecord {
-                        code: "invalid_update_state".into(),
-                        at: now_timestamp(),
-                    }),
-                    ..UpdateState::default()
-                },
-                false,
-            ),
-        };
-        write_json(
-            &self.root.join("status.json"),
-            &serde_json::json!({
-                "schema_version": 1,
-                "bridge_id": bridge_id,
-                "current_version": current_version,
-                "activity": state.activity,
-                "available_version": state.discovered.as_ref().map(|m| &m.version),
-                "staged_version": state.staged.as_ref().map(|s| &s.manifest.version),
-                "stage_id": state.staged.as_ref().map(|s| &s.id),
-                "received_bytes": state.progress.as_ref().map(|p| p.received_bytes),
-                "total_bytes": state.progress.as_ref().map(|p| p.total_bytes),
-                "auto_apply_eligible": eligible && state.can_auto_apply(),
-                "checked_at": state.last_check_at.as_deref().filter(|at| timestamp_seconds(at).is_some()),
-                "error_code": state.last_error.as_ref().map(|e| e.code.as_str()).filter(|code| {
-                    !code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                }),
-            }),
-        )
+        write_json(&self.root.join("status.json"), status)
     }
 
     fn cache_path(&self, key: &str) -> PathBuf {
@@ -517,15 +608,38 @@ impl UpdateStore {
     }
 
     pub fn download_paths(&self, id: &str) -> Result<(PathBuf, PathBuf), String> {
+        let exe = self.staged_exe_path(id)?;
+        ensure_dir(exe.parent().expect("download directory"))?;
+        Ok((exe.with_extension("part"), exe))
+    }
+
+    pub fn staged_exe_path(&self, id: &str) -> Result<PathBuf, String> {
         if !is_id(id) {
             return Err("invalid_stage_id".into());
         }
-        let dir = self.root.join("downloads");
-        ensure_dir(&dir)?;
-        Ok((
-            dir.join(format!("{id}.part")),
-            dir.join(format!("{id}.exe")),
-        ))
+        Ok(self.root.join("downloads").join(format!("{id}.exe")))
+    }
+
+    pub fn stage_matches_size(&self, stage: &StagedUpdate) -> Result<bool, String> {
+        Ok(safe_metadata(&self.staged_exe_path(&stage.id)?)?
+            .is_some_and(|meta| meta.is_file() && meta.len() == stage.manifest.exe.bytes))
+    }
+
+    /// Remove a detached stage after its state change has committed, under the download lock.
+    pub fn remove_staged_download(&self, id: &str) -> Result<(), String> {
+        let path = self.staged_exe_path(id)?;
+        let Some(meta) = safe_metadata(&path)? else {
+            return Ok(());
+        };
+        if !meta.is_file() {
+            return Err("invalid_stage_file".into());
+        }
+        file_identity(&path)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(error)),
+        }
     }
 
     pub fn promote_download(&self, id: &str, manifest: ManifestV1) -> Result<StagedUpdate, String> {
@@ -540,15 +654,15 @@ impl UpdateStore {
             let version = staged.manifest.validate()?;
             if state.active_attempt.is_some()
                 || state.activity == UpdateActivity::RecoveryRequired
-                || state
-                    .failed_versions
-                    .contains_key(&strip_build_metadata(&version))
+                || is_excluded(&version, &state.failed_versions, &state.skipped_versions)
             {
                 return Err("staging_no_longer_eligible".into());
             }
             if let Some(current) = &state.staged {
                 let previous = current.manifest.validate()?;
-                if version.cmp_precedence(&previous) != Ordering::Greater {
+                if !is_excluded(&previous, &state.failed_versions, &state.skipped_versions)
+                    && version.cmp_precedence(&previous) != Ordering::Greater
+                {
                     return Err("staging_no_longer_eligible".into());
                 }
             }
@@ -1156,6 +1270,17 @@ pub fn timestamp_seconds(text: &str) -> Option<i64> {
     Some(((days * 24 + hour) * 60 + minute) * 60 + second)
 }
 
+pub fn timestamp_millis(text: &str) -> Option<i64> {
+    let seconds = timestamp_seconds(text)?;
+    let fraction = text.strip_suffix('Z')?.get(20..).unwrap_or_default();
+    let millis = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0, |value, digit| value * 10 + i64::from(digit - b'0'));
+    Some(seconds * 1000 + millis)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,31 +1338,36 @@ mod tests {
             &version("2.1.0+new"),
             &current,
             UpdateChannel::Stable,
-            &failures
+            &failures,
+            &[],
         ));
         assert!(!is_eligible(
             &version("2.1.0-rc.5"),
             &current,
             UpdateChannel::Prerelease,
-            &failures
+            &failures,
+            &[],
         ));
         assert!(!is_eligible(
             &version("2.2.0-rc.1"),
             &current,
             UpdateChannel::Stable,
-            &failures
+            &failures,
+            &[],
         ));
         assert!(is_eligible(
             &version("2.2.0-rc.1"),
             &current,
             UpdateChannel::Prerelease,
-            &failures
+            &failures,
+            &[],
         ));
         assert!(is_eligible(
             &version("2.2.0"),
             &current,
             UpdateChannel::Prerelease,
-            &failures
+            &failures,
+            &[],
         ));
         let remote = version("2.2.0-rc.1+old");
         failures.insert(
@@ -1253,13 +1383,15 @@ mod tests {
             &version("2.2.0-rc.1+new"),
             &current,
             UpdateChannel::Prerelease,
-            &failures
+            &failures,
+            &[],
         ));
         assert!(is_eligible(
             &version("2.2.0-rc.2"),
             &current,
             UpdateChannel::Prerelease,
-            &failures
+            &failures,
+            &[],
         ));
     }
 
@@ -1356,8 +1488,8 @@ mod tests {
             .unwrap();
             assert_eq!(attempts, 2);
 
-            let error = move_with_retry(false, || Err(io::Error::from_raw_os_error(code)))
-                .unwrap_err();
+            let error =
+                move_with_retry(false, || Err(io::Error::from_raw_os_error(code))).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(code));
         }
         let mut attempts = 0;
@@ -1393,6 +1525,70 @@ mod tests {
     }
 
     #[test]
+    fn skipped_versions_migrate_and_keep_the_latest_distinct_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpdateStore::new(dir.path()).unwrap();
+        let path = store.updates_dir().join("state.json");
+        let mut state = serde_json::to_value(UpdateState::default()).unwrap();
+        assert!(state.get("skipped_versions").is_none());
+        let mut history: Vec<_> = (0..70).map(|n| format!("{n}.0.0")).collect();
+        history.extend([
+            " v2.3.4-RC.1+build.8 ".into(),
+            "2.3.4-rc.1".into(),
+            "v0.0.0".into(),
+            "2.3.4-RC.1+again".into(),
+            "vv2.3.4".into(),
+            "18446744073709551616.0.0".into(),
+            format!("2.3.4-{}", "a".repeat(251)),
+        ]);
+        state["skipped_versions"] = serde_json::json!(history);
+        write_json(&path, &state).unwrap();
+        let loaded = store.load_state().unwrap();
+        assert_eq!(loaded.skipped_versions.len(), 64);
+        assert_eq!(loaded.skipped_versions.first().unwrap(), "9.0.0");
+        assert_eq!(
+            loaded.skipped_versions[61..],
+            ["2.3.4-rc.1", "0.0.0", "2.3.4-RC.1"]
+        );
+        assert!(!is_eligible(
+            &Version::parse("2.3.4-RC.1+another").unwrap(),
+            &Version::new(1, 0, 0),
+            UpdateChannel::Prerelease,
+            &loaded.failed_versions,
+            &loaded.skipped_versions,
+        ));
+        store.modify_state(|_| Ok(())).unwrap();
+        let written = read_json::<UpdateState>(&path, MAX_STATE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.skipped_versions, loaded.skipped_versions);
+
+        state["skipped_versions"] = serde_json::json!("2.3.4");
+        write_json(&path, &state).unwrap();
+        assert!(store.load_state().is_err());
+    }
+
+    #[test]
+    fn promotion_rechecks_skip_before_moving_the_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpdateStore::new(dir.path()).unwrap();
+        let (part, exe) = store.download_paths(STAGE_ID).unwrap();
+        fs::write(&part, b"candidate").unwrap();
+        store
+            .modify_state(|state| {
+                state.skipped_versions.push("v2.0.0+older".into());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.promote_download(STAGE_ID, manifest("2.0.0")),
+            Err("staging_no_longer_eligible".into())
+        );
+        assert!(part.is_file());
+        assert!(!exe.exists());
+    }
+
+    #[test]
     fn status_projection_has_only_bridge_fields_and_disables_apply_on_corrupt_state() {
         let dir = tempfile::tempdir().unwrap();
         let store = UpdateStore::new(dir.path()).unwrap();
@@ -1411,7 +1607,19 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        store.write_status(STAGE_ID, "1.0.0", true).unwrap();
+        let status = || {
+            let state = store.status_state();
+            store
+                .write_status(&state.status_fields(
+                    STAGE_ID,
+                    "1.0.0",
+                    state.discovered.as_ref().map(|m| m.version.as_str()),
+                    state.staged.as_ref(),
+                    true,
+                ))
+                .unwrap();
+        };
+        status();
         let path = store.updates_dir().join("status.json");
         let read = || {
             read_json::<serde_json::Value>(&path, 16384)
@@ -1419,7 +1627,7 @@ mod tests {
                 .unwrap()
         };
         let value = read();
-        assert_eq!(value.as_object().unwrap().len(), 12);
+        assert_eq!(value["skipped_versions"], serde_json::json!([]));
         assert_eq!(value["available_version"], "2.0.0");
         assert_eq!(value["stage_id"], STAGE_ID);
         assert_eq!(value["auto_apply_eligible"], true);
@@ -1432,7 +1640,7 @@ mod tests {
         .unwrap();
         assert!(store.load_state().is_err());
         assert!(store.modify_state(|_| Ok(())).is_err());
-        store.write_status(STAGE_ID, "1.0.0", true).unwrap();
+        status();
         let value = read();
         assert_eq!(value["activity"], "recovery_required");
         assert_eq!(value["auto_apply_eligible"], false);

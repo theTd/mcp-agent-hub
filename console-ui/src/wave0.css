@@ -1,0 +1,503 @@
+/* wave0.css: the console islands (update, theme, feedback layer).
+   Colour values live only in tokens.css; this file reads its variables. */
+
+/* ------------------------------------------------------------------ icon helpers */
+.icon.is-spinning { animation: wave0-spin var(--dur-spin) linear infinite; }
+.is-copied .icon { color: var(--success-text); }
+
+.sr-only {
+  position: absolute;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ----------------------------------------------------------------- theme control */
+.theme-wrap { position: relative; display: inline-flex; flex: none; }
+
+.theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  width: var(--ctl-md);
+  height: var(--ctl-md);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-dense)/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast), border-color var(--dur-fast);
+}
+.theme-btn:hover { background: var(--bg-2); border-color: var(--line-1); color: var(--text-1); }
+.theme-btn[data-preference="system"] .theme-icon { color: var(--text-3); }
+.theme-btn[data-preference="dark"] .theme-icon { color: var(--run-text); }
+.theme-btn[data-preference="light"] .theme-icon { color: var(--warning-text); }
+
+.theme-error {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: var(--z-popover);
+  max-width: 260px;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--warning-line);
+  border-radius: var(--r-2);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--shadow-1);
+}
+
+/* ------------------------------------------------------------------ update button */
+.upd-wrap { position: relative; display: inline-flex; flex: none; }
+
+.upd-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: var(--ctl-md);
+  max-width: 260px;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-dense)/1 var(--font-ui);
+  cursor: pointer;
+  overflow: hidden;
+  isolation: isolate;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast), color var(--dur-fast);
+}
+/* The button is the progress bar: --progress is the downloaded share. */
+.upd-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--progress, 0%);
+  background: var(--accent-soft);
+  z-index: -1;
+  transition: width var(--dur-panel) linear;
+}
+.upd-btn:hover { background: var(--bg-2); border-color: var(--line-2); color: var(--text-1); }
+
+.upd-btn[data-state="available"],
+.upd-btn[data-state="ready"] { border-color: var(--accent-line); color: var(--accent-text); background: var(--accent-soft); }
+.upd-btn[data-state="available"]:hover,
+.upd-btn[data-state="ready"]:hover { border-color: var(--accent); color: var(--accent-text); }
+
+/* Ready is the one decision that ends in a restart: it reads as a solid primary, not another
+   accent-tinted chip sitting next to `跳过此版`. */
+.upd-btn[data-state="ready"],
+.upd-btn[data-state="ready"]:hover {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+.upd-btn[data-state="ready"]:hover { background: var(--accent-hover); }
+
+/* Downloading/verifying: the button itself is the bar — accent text on an accent-line border with a
+   left-to-right fill, so the progress is legible without opening the popover. */
+.upd-btn[data-state="downloading"],
+.upd-btn[data-state="verifying"],
+.upd-btn[data-state="downloading"]:hover,
+.upd-btn[data-state="verifying"]:hover {
+  border-color: var(--accent-line);
+  color: var(--accent-text);
+  background: linear-gradient(to right, var(--accent-soft) var(--progress, 0%), transparent var(--progress, 0%));
+}
+.upd-btn[data-progress="true"]::before { content: none; }
+
+/* Up to date is a quiet success, not an invitation: one green check and `已是最新`. */
+.upd-btn[data-state="up_to_date"],
+.upd-btn[data-state="up_to_date"]:hover { border-color: var(--success-line); color: var(--success-text); }
+
+.upd-btn[data-state="failed"],
+.upd-btn[data-state="rolled_back"],
+.upd-btn[data-state="recovery_required"] { border-color: var(--danger-line); color: var(--danger-text); }
+.upd-btn[data-state="busy"],
+.upd-btn[data-state="applying"] { color: var(--text-3); }
+.upd-btn[data-state="backoff"] { color: var(--text-3); }
+.upd-btn[data-busy="true"] { cursor: progress; }
+
+.upd-btn[data-flash="success"] { color: var(--success-text); border-color: var(--success-line); }
+.upd-btn[data-flash="error"] { color: var(--danger-text); border-color: var(--danger-line); }
+.upd-btn[data-flash="pending"] { color: var(--text-2); }
+/* A flash (`已跳过`, a check result) needs a neutral surface: green on the solid ready fill is unreadable. */
+.upd-btn[data-state="ready"][data-flash],
+.upd-btn[data-state="ready"][data-flash]:hover { background: var(--bg-1); border-color: var(--line-1); }
+
+.upd-glyph { display: inline-flex; flex: none; color: inherit; }
+.upd-icon { width: var(--icon-sm); height: var(--icon-sm); }
+
+.upd-text { display: grid; min-width: 0; }
+.upd-face {
+  grid-area: 1 / 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: opacity var(--dur-morph) var(--ease-out), transform var(--dur-morph) var(--ease-out);
+}
+.upd-face-alt { opacity: 0; transform: translateY(3px); }
+/* Idle: `v1.0.3` cross-fades into `检查更新` on hover/focus, both in the same cell (no width jump). */
+.upd-text[data-idle="true"] .upd-face-alt { pointer-events: none; }
+.upd-btn:hover .upd-text[data-idle="true"] .upd-face-main,
+.upd-btn:focus-visible .upd-text[data-idle="true"] .upd-face-main { opacity: 0; transform: translateY(-3px); }
+.upd-btn:hover .upd-text[data-idle="true"] .upd-face-alt,
+.upd-btn:focus-visible .upd-text[data-idle="true"] .upd-face-alt { opacity: 1; transform: none; }
+
+/* --------------------------------------------------------------------- popover */
+/* `position: fixed` with the left/top written by the island: the popover is right-aligned to the
+   button and clamped to the viewport instead of hanging off the far edge. */
+.upd-pop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: auto;
+  z-index: var(--z-popover);
+  width: min(320px, calc(100vw - var(--sp-5)));
+  padding: var(--sp-3);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-3);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  box-shadow: var(--shadow-1);
+  animation: wave0-pop var(--dur-morph) var(--ease-out);
+  text-align: left;
+}
+.upd-pop:focus { outline: none; }
+
+.upd-pop-head { display: flex; align-items: flex-start; gap: var(--sp-2); }
+.upd-pop-glyph { display: inline-flex; flex: none; margin-top: 2px; color: var(--accent-text); }
+.upd-pop-copy { flex: 1; min-width: 0; }
+.upd-pop-title { font: var(--fw-strong) var(--fs-dense)/var(--lh-dense) var(--font-ui); color: var(--text-1); }
+.upd-pop-detail {
+  margin-top: 2px;
+  font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-ui);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.upd-pop-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; flex: none;
+  border: 0; border-radius: var(--r-1);
+  background: transparent; color: var(--text-3);
+  cursor: pointer;
+}
+.upd-pop-close:hover { background: var(--bg-3); color: var(--text-1); }
+.upd-pop-close .icon { width: 12px; height: 12px; }
+
+.upd-cell { margin-top: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); }
+.upd-note {
+  margin-top: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-1);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-ui);
+}
+.upd-versions {
+  display: flex; align-items: center; gap: var(--sp-1);
+  font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-mono);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.upd-next { color: var(--accent-text); font-weight: var(--fw-strong); }
+.upd-arrow { color: var(--text-3); }
+
+.upd-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); justify-content: flex-end; }
+.upd-secondary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--line-1);
+  font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-ui);
+  color: var(--text-3);
+}
+
+.upd-callout {
+  padding: var(--sp-2);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-ui);
+  color: var(--text-2);
+}
+.upd-callout[data-tone="warning"] { border-color: var(--warning-line); background: var(--warning-soft); color: var(--warning-text); }
+.upd-callout[data-tone="muted"] { color: var(--text-3); }
+
+.upd-progress {
+  position: relative;
+  height: 6px;
+  border-radius: var(--r-round);
+  background: var(--track);
+  overflow: hidden;
+}
+.upd-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--dur-panel) linear;
+}
+.upd-progress-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin: 0;
+  font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-mono);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.upd-progress-percent { color: var(--accent-text); font-weight: var(--fw-strong); }
+/* The apply button keeps its shape while it waits for the system dialog: one full-width row, one
+   nowrap label, so switching from `重启并升级到 …` to `等待你在系统对话框中确认…` — and then to the
+   `busy` face the native dialog reports — never rewraps, narrows or jumps. */
+.upd-apply { white-space: nowrap; }
+.upd-actions[data-waiting="true"] { justify-content: stretch; }
+.upd-actions[data-waiting="true"] > :not([data-action="apply"]) { display: none; }
+.upd-actions[data-waiting="true"] > .upd-apply { flex: 1 1 auto; }
+.upd-apply[data-waiting="true"]:disabled { opacity: 1; cursor: progress; }
+.upd-apply[data-waiting="true"] .icon { color: inherit; }
+.upd-meta { font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--text-2); overflow-wrap: anywhere; }
+.upd-time { color: var(--text-3); }
+
+.upd-skipped {
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line-1);
+  display: flex; flex-direction: column; gap: var(--sp-1); align-items: flex-start;
+}
+.upd-skipped-title { font: var(--fw-strong) var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--text-3); }
+.upd-skipped-list { margin: 0; padding-left: var(--sp-4); color: var(--text-2); font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-mono); }
+
+/* ------------------------------------------------------------------- feedback */
+.banner-stack { position: relative; z-index: var(--z-banner); display: flex; flex-direction: column; }
+.banner-list { display: flex; flex-direction: column; }
+
+.banner {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--line-1);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-ui);
+  animation: wave0-slide var(--dur-panel) var(--ease-out);
+}
+.banner[data-tone="warning"] { background: var(--warning-soft); color: var(--warning-text); border-bottom-color: var(--warning-line); }
+.banner[data-tone="danger"] { background: var(--danger-soft); color: var(--danger-text); border-bottom-color: var(--danger-line); }
+.banner[data-tone="success"] { background: var(--success-soft); color: var(--success-text); border-bottom-color: var(--success-line); }
+.banner .icon { flex: none; width: var(--icon-sm); height: var(--icon-sm); }
+.banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+.banner-action {
+  flex: none;
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border: 1px solid currentColor;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: inherit;
+  font: var(--fw-strong) var(--fs-dense)/1 var(--font-ui);
+  cursor: pointer;
+  opacity: 0.9;
+}
+.banner-action:hover { opacity: 1; background: var(--bg-2); }
+
+.banner-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; flex: none;
+  border: 0; border-radius: var(--r-1);
+  background: transparent; color: inherit;
+  cursor: pointer; opacity: 0.7;
+}
+.banner-close:hover { opacity: 1; background: var(--bg-2); }
+.banner-close .icon { width: 12px; height: 12px; }
+
+#snackbarSlot {
+  position: fixed;
+  left: 0; right: 0; bottom: var(--sp-4);
+  display: flex;
+  justify-content: center;
+  z-index: var(--z-snackbar);
+  pointer-events: none;
+}
+.snackbar-stack { pointer-events: none; display: flex; justify-content: center; }
+
+.snackbar {
+  pointer-events: auto;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: min(560px, calc(100vw - var(--sp-5)));
+  padding: var(--sp-2) var(--sp-3);
+  padding-bottom: calc(var(--sp-2) + 2px);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  box-shadow: var(--shadow-1);
+  font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-ui);
+  overflow: hidden;
+  animation: wave0-rise var(--dur-panel) var(--ease-out);
+}
+.snackbar[hidden] { display: none; }
+.snackbar[data-tone="danger"] { border-color: var(--danger-line); }
+.snackbar[data-tone="warning"] { border-color: var(--warning-line); }
+.snackbar-text { min-width: 0; overflow-wrap: anywhere; }
+
+.snackbar-undo {
+  flex: none;
+  height: var(--ctl-sm);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  color: var(--accent-text);
+  font: var(--fw-strong) var(--fs-dense)/1 var(--font-ui);
+  cursor: pointer;
+}
+.snackbar-undo:hover { background: var(--bg-3); }
+
+.snackbar-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; flex: none;
+  border: 0; border-radius: var(--r-1);
+  background: transparent; color: var(--text-3);
+  cursor: pointer;
+}
+.snackbar-close:hover { background: var(--bg-3); color: var(--text-1); }
+.snackbar-close .icon { width: 12px; height: 12px; }
+
+.snackbar-timer {
+  position: absolute;
+  left: 0; bottom: 0;
+  height: 2px;
+  width: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  animation-name: wave0-shrink;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+.snackbar[data-paused="true"] .snackbar-timer { animation-play-state: paused; }
+
+/* ------------------------------------------------------------------------ morph */
+.morph-anchor { position: relative; }
+.morph-status {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  white-space: nowrap;
+  pointer-events: none;
+  font: inherit;
+  color: inherit;
+}
+.morph-anchor[data-morph-state] > .morph-status { display: inline-flex; }
+.morph-anchor[data-morph-state] > *:not(.morph-status) { visibility: hidden; }
+.morph-anchor[data-morph-state="success"] > .morph-status { color: var(--success-text); }
+.morph-anchor[data-morph-state="error"] > .morph-status { color: var(--danger-text); }
+.morph-anchor[data-morph-state="pending"] > .morph-status { color: var(--text-2); }
+
+.field-error { margin: var(--sp-1) 0 0; }
+.is-invalid { border-color: var(--danger); }
+
+/* --------------------------------------------------------------- settings pane */
+/* The mount point is a flex item of the flush tab panel: let it fill the panel instead of shrinking
+   to its text, so the pane below can own the 680px reading width. */
+#updateSettingsIsland { display: flex; flex: 1 1 auto; min-width: 0; }
+
+/* The Settings tab body is flush (`padding: 0`): without this the island pinned itself to the modal
+   edge and every heading read as stray text. The island owns its breathing room and its width.
+   The selector is the island itself — `index.html` puts `settings-update` on the mount point too, and
+   padding both the host and the island would double every inset. */
+.settings-pane.settings-update {
+  padding: var(--sp-4) var(--sp-5);
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  gap: var(--sp-4);
+  max-width: 680px;
+  min-width: 0;
+  overflow-y: auto;
+}
+/* Each section is one L0 card: a surface with a line, so `外观主题`, `桌面更新` and `已跳过的版本`
+   read as three things instead of one wall of labels. */
+.settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-4);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-3);
+  background: var(--bg-1);
+}
+.settings-card .settings-skipped { margin: 0; }
+
+.settings-subtitle { font: var(--fw-strong) var(--fs-dense)/var(--lh-dense) var(--font-ui); color: var(--text-2); }
+.settings-hint { font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--text-3); }
+.settings-error { font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-ui); color: var(--danger-text); }
+.settings-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
+.settings-kv { margin: 0; }
+.settings-skipped {
+  margin: 0;
+  padding-left: var(--sp-4);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-mono);
+}
+.settings-update .segmented button[data-preference="dark"] .icon { color: var(--run-text); }
+.settings-update .segmented button[data-preference="light"] .icon { color: var(--warning-text); }
+
+.engine-badge { min-width: 22px; text-align: center; text-transform: lowercase; }
+
+/* ---------------------------------------------------------------------- keyframes */
+@keyframes wave0-spin { to { transform: rotate(360deg); } }
+@keyframes wave0-pop {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes wave0-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes wave0-slide {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes wave0-shrink {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+/* Reduced motion: no movement, but a busy control still spins (slowly, via --dur-spin). */
+@media (prefers-reduced-motion: reduce) {
+  .upd-pop, .banner, .snackbar { animation: none; }
+  .upd-face, .upd-btn::before, .theme-btn, .upd-progress-fill { transition: none; }
+  .snackbar-timer { animation: none; transform: scaleX(1); }
+}
+
+/* Narrow widths: the system keeps a readable label instead of collapsing to an icon. */
+@media (max-width: 1240px) {
+  .upd-btn { max-width: 180px; }
+  .upd-pop { width: min(300px, calc(100vw - var(--sp-4))); }
+}
+@media (max-width: 980px) {
+  .upd-btn { max-width: 140px; }
+}

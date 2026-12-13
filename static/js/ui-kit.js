@@ -1,4 +1,6 @@
-// Shared UI primitives: DOM helpers, icons, formatting, toasts, modals and the confirm dialog.
+// Shared UI primitives: DOM helpers, icons, formatting, the feedback layer, modals and confirm.
+
+export { banner, snackbar } from '../dist/wave0.mjs';
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -14,30 +16,12 @@ export function icon(name, extraClass = '') {
 }
 
 // ----------------------------------------------------------------- formatting
-export function formatDuration(seconds) {
-  const s = Math.max(0, Math.floor(Number(seconds) || 0));
-  if (s < 60) return `${s} 秒`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m} 分钟`;
-  const h = Math.floor(m / 60);
-  return m % 60 ? `${h} 小时 ${m % 60} 分` : `${h} 小时`;
-}
-
 export function formatClock(epochSeconds) {
   if (!epochSeconds) return '';
   return new Date(epochSeconds * 1000).toLocaleTimeString('zh-CN', { hour12: false });
 }
 
 /** First non-empty line of a multi-line text, trimmed; "" when there is none. */
-export function firstLine(text) {
-  for (const line of String(text ?? '').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed) return trimmed;
-  }
-  return '';
-}
-
-/** Clock time today, otherwise date + clock (used by the 历史 list and the record modal). */
 export function formatWhen(epochSeconds) {
   if (!epochSeconds) return '';
   const date = new Date(epochSeconds * 1000);
@@ -50,19 +34,6 @@ export function formatWhen(epochSeconds) {
 }
 
 /** Shortens a long path to its last segments, e.g. "…\\repo\\static". */
-export function shortPath(path, max = 42) {
-  const p = String(path || '');
-  if (p.length <= max) return p;
-  const sep = p.includes('\\') ? '\\' : '/';
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  let tail = parts.pop() || '';
-  while (parts.length && tail.length + parts[parts.length - 1].length + 3 <= max) {
-    tail = `${parts.pop()}${sep}${tail}`;
-  }
-  return `…${sep}${tail}`;
-}
-
-// --------------------------------------------------------------------- busy
 export function setBusy(button, busy) {
   if (!button) return;
   if (busy) {
@@ -76,49 +47,61 @@ export function setBusy(button, busy) {
   }
 }
 
-// -------------------------------------------------------------------- toasts
-const TOAST_ICONS = { success: 'check-circle', error: 'alert', info: 'info' };
-
-export function toast(message, kind = 'info', timeout) {
-  const host = document.getElementById('toastHost');
-  if (!host) return;
-  const el = document.createElement('div');
-  el.className = `toast ${kind}`;
-  el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
-  el.innerHTML = `${icon(TOAST_ICONS[kind] || 'info')}<div class="toast-msg"></div>`;
-  el.querySelector('.toast-msg').textContent = message;
-  host.appendChild(el);
-  while (host.children.length > 4) host.firstElementChild.remove();
-  let gone = false;
-  const dismiss = () => {
-    if (gone) return;
-    gone = true;
-    el.classList.add('leaving');
-    setTimeout(() => el.remove(), 180);
-  };
-  el.addEventListener('click', dismiss);
-  setTimeout(dismiss, timeout ?? (kind === 'error' ? 6000 : 3000));
-}
-
-export async function copyText(text, doneMessage = '已复制到剪贴板') {
+// --------------------------------------------------------------------- copy
+/**
+ * Copy helper for toolbar and inline copy buttons: an L1 flash on the trigger that was clicked
+ * (`i-copy` → `i-check` for icon buttons, `已复制 ✓` for labelled ones) and a polite announcement.
+ * With no trigger the result goes to a snackbar; a failure is an inline field error, never a toast.
+ */
+export async function copyText(text, triggerEl = null, doneMessage = '已复制') {
+  const value = String(text ?? '');
+  if (!value) return false;
+  let ok = false;
   try {
-    await navigator.clipboard.writeText(text);
-    toast(doneMessage, 'success', 1800);
+    await navigator.clipboard.writeText(value);
+    ok = true;
   } catch {
     const ta = document.createElement('textarea');
-    ta.value = text;
+    ta.value = value;
     ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
     document.body.appendChild(ta);
     ta.select();
     try {
-      document.execCommand('copy');
-      toast(doneMessage, 'success', 1800);
+      // `execCommand` answers a boolean: a `false` return (or a throw) is a failed copy, not a success.
+      ok = document.execCommand('copy') === true;
     } catch {
-      toast('复制失败，请手动选择复制', 'error');
+      ok = false;
     } finally {
       ta.remove();
     }
   }
+  if (!ok) {
+    if (triggerEl) fieldError(triggerEl, '复制失败，请手动选择');
+    else banner({ id: 'copy-failed', message: '复制失败，请手动选择', tone: 'danger', autoClearMs: 6000 });
+    return false;
+  }
+  flashCopied(triggerEl, doneMessage);
+  return true;
+}
+
+/** The success face of a copy button: icon swap for icon-only controls, morph for labelled ones. */
+function flashCopied(triggerEl, message) {
+  announce(message);
+  if (!triggerEl) {
+    snackbar({ message, tone: 'success', durationMs: 1800 });
+    return;
+  }
+  const use = triggerEl.querySelector?.('svg.icon use') ?? null;
+  const previousHref = use?.getAttribute('href') ?? null;
+  if (use) use.setAttribute('href', '#i-check');
+  triggerEl.classList.add('is-copied');
+  const hasLabel = !!triggerEl.querySelector?.('.btn-label, .btn-text')
+    || [...triggerEl.childNodes].some((node) => node.nodeType === 3 && node.textContent.trim());
+  if (hasLabel) morph(triggerEl, { state: 'success', text: message, timeoutMs: 1400 });
+  setTimeout(() => {
+    triggerEl.classList.remove('is-copied');
+    if (use && previousHref) use.setAttribute('href', previousHref);
+  }, 1400);
 }
 
 // -------------------------------------------------------------------- modals
@@ -128,11 +111,6 @@ const modalHooks = new Map();
 /** hooks: { beforeClose?: () => boolean | Promise<boolean>, afterClose?: () => void } */
 export function registerModal(id, hooks) {
   modalHooks.set(id, hooks);
-}
-
-export function isModalOpen(id) {
-  const el = document.getElementById(id);
-  return !!el && !el.hidden;
 }
 
 export function openModal(id) {
@@ -162,12 +140,13 @@ export async function closeModal(id, { force = false } = {}) {
 export function initModalSystem() {
   // Esc closes the top-most modal only; terminals keep Esc when no modal is open.
   document.addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Escape' || !modalStack.length) return;
+    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || !modalStack.length) return;
     // An inline editor that handles Esc itself (e.g. the model note input) keeps the modal open.
-    if (ev.target instanceof Element && ev.target.closest('[data-esc-local]')) return;
+    if (ev.target instanceof Element && ev.target.closest('[data-esc-local], .xterm')) return;
     ev.preventDefault();
     ev.stopPropagation();
-    closeModal(modalStack[modalStack.length - 1].id);
+    const confirm = modalStack.find((entry) => entry.id === 'confirmDialog');
+    closeModal((confirm ?? modalStack[modalStack.length - 1]).id);
   }, true);
 
   // Keep Tab / Shift+Tab inside the top-most modal (spec F9).
@@ -208,7 +187,7 @@ export function initModalSystem() {
       closeModal(closer.closest('.modal-backdrop').id);
       return;
     }
-    if (ev.target.classList?.contains('modal-backdrop') && downTarget === ev.target) {
+    if (ev.target.id && ev.target.classList?.contains('modal-backdrop') && downTarget === ev.target) {
       closeModal(ev.target.id);
     }
   });

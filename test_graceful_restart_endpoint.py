@@ -6,6 +6,7 @@
 resume gate, and walks idle -> stopping -> resuming -> ready/failed.
 """
 import asyncio
+import hashlib
 import importlib
 import json
 import os
@@ -14,13 +15,14 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
 import session_manager
-from restart_resume_request import CONTINUE_TEXT, REQUEST_NAME, RESULT_NAME
+from restart_resume_request import CONTINUE_TEXT, REQUEST_NAME, RESULT_NAME, RestartResumeRequest
 from session_manager import AgentSession, HubSessionManager
 
 TOKEN = "test-restart-token"
@@ -387,6 +389,7 @@ class RestartStatusTests(_HubCase):
         self.assertEqual(body["phase"], "idle")
         self.assertEqual(body["target_count"], 0)
         self.assertEqual(body["resumed_count"], 0)
+        self.assertIsNone(body["console_result"])
         self.bg.assert_not_awaited()
 
         self.live(self.hub, "codex-run", "codex", "running")
@@ -395,6 +398,7 @@ class RestartStatusTests(_HubCase):
         self.assertEqual(body["phase"], "stopping")
         self.assertEqual(body["restart_id"], "r-stop")
         self.assertEqual(body["mode"], "replace-exe")
+        self.assertIsNone(body["console_result"])
         self.assertIsInstance(body["requested_at"], float)
         self.assertEqual(body["pid"], os.getpid())
         self.assertEqual(body["port"], 4444)
@@ -437,6 +441,7 @@ class RestartStatusTests(_HubCase):
                 body = await self.status()
                 self.assertEqual(body["phase"], "resuming", "a closed gate does not hold the status")
                 self.assertEqual(body["restart_id"], "r-full")
+                self.assertIsNone(body["console_result"])
                 # Counts move while the pass runs: codex-run is already back or back in progress.
                 self.assertEqual(body["target_count"], 2)
                 self.assertLessEqual(body["resumed_count"], 2)
@@ -449,6 +454,7 @@ class RestartStatusTests(_HubCase):
         self.assertEqual(body["resumed_count"], 2)
         self.assertEqual(body["failed_count"], 0)
         self.assertEqual(body["skipped_count"], 0)
+        self.assertEqual(body["console_result"]["restored_count"], 2)
         self.assertEqual(set(body["result"]["sessions"]), {"codex-run", "claude-idle"})
         self.assertIsNone(body["result"]["sessions"]["claude-idle"].get("error"))
         self.assertFalse(body["result"]["sessions"]["claude-idle"]["continued"],
@@ -474,6 +480,10 @@ class RestartStatusTests(_HubCase):
         self.assertEqual(body["resumed_count"], 0)
         self.assertEqual(body["target_count"], 1)
         self.assertIn("工作目录已不存在", body["result"]["sessions"]["codex-run"]["error"])
+        self.assertEqual(body["console_result"]["failed_sessions"], [
+            {"session_id": "codex-run", "code": "resume_failed"},
+        ])
+        self.assertNotIn("工作目录已不存在", json.dumps(body["console_result"], ensure_ascii=False))
 
     async def test_a_skip_is_not_a_failure(self):
         await self.hub.start()
@@ -490,6 +500,91 @@ class RestartStatusTests(_HubCase):
         self.assertEqual(body["failed_count"], 0)
         self.assertEqual(body["resumed_count"], 0)
         self.assertEqual(body["target_count"], 1)
+        self.assertEqual(body["console_result"]["skipped_count"], 1)
+
+    async def test_sanitized_restart_result_acknowledges_current_result_only(self):
+        await self.hub.start()
+        raw_id = "private/path with spaces"
+        request = RestartResumeRequest(None, True, None, "", self.root, restart_id=raw_id, mode="hub")
+        self.hub._restart_id = raw_id
+        self.hub._restart_mode = "hub"
+        results = {f"codex-{i}": {"ok": False, "error": "private credential, prompt, and path"}
+                   for i in range(52)}
+        unsafe_session_id = "private/path"
+        results = {unsafe_session_id: results.pop("codex-0"), **results}
+        results.update({
+            "already-live": {"ok": True, "already_live": True},
+            "resumed": {"ok": True, "resumed": True},
+            "skipped": {"ok": True, "skipped": True},
+        })
+        self.hub._finish_restart_phase(request, results, {"skipped": "private skip reason"}, 0)
+        status = await self.status()
+        restart_id = hashlib.sha256(raw_id.encode()).hexdigest()
+        projected = status["console_result"]
+        finished_at = datetime.fromisoformat(projected["finished_at"])
+        self.assertEqual(finished_at.tzinfo, timezone.utc)
+        self.assertEqual(projected, {
+            "restart_id": restart_id, "finished_at": projected["finished_at"],
+            "target_count": 55, "restored_count": 2, "failed_count": 52, "skipped_count": 1,
+            "failed_sessions": [
+                {"session_id": hashlib.sha256(unsafe_session_id.encode()).hexdigest(), "code": "resume_failed"},
+                *[{"session_id": f"codex-{i}", "code": "resume_failed"} for i in range(1, 50)],
+            ],
+        })
+        self.assertEqual(status["restart_id"], raw_id)
+        origin = {"Origin": BASE_URL}
+        ack_path = "/api/hub/restart-result/ack"
+        for peer, headers in (
+            ("127.0.0.1", {"Origin": "http://localhost:4444"}),
+            ("127.0.0.1", {**origin, "Forwarded": "for=127.0.0.1"}),
+            ("127.0.0.1", {**origin, "X-Forwarded-Port": "4444"}),
+            ("192.0.2.1", origin),
+        ):
+            with self.subTest(peer=peer, headers=headers):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=server.app, client=(peer, 12345)), base_url=BASE_URL,
+                ) as client:
+                    sessions = await client.get("/api/sessions", headers=headers)
+                    self.assertEqual(sessions.status_code, 200)
+                    self.assertNotIn("restart_result", sessions.json())
+                    denied = await client.post(ack_path, headers=headers, json={"restart_id": restart_id})
+                    self.assertEqual(denied.status_code, 403, denied.text)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url=BASE_URL) as client:
+            sessions = await client.get("/api/sessions")
+            self.assertEqual(sessions.headers["Cache-Control"], "no-store")
+            self.assertEqual(sessions.json()["restart_result"], projected)
+            self.assertEqual((await client.post(ack_path, json={"restart_id": restart_id})).status_code, 403)
+            wrong_type = await client.post(ack_path, headers=origin, content=json.dumps({"restart_id": restart_id}))
+            self.assertEqual(wrong_type.status_code, 400, wrong_type.text)
+            for content in ("{", "[]", "{}", '{"restart_id":9}', '{"restart_id":"x","extra":true}',
+                            '{"restart_id":"a","restart_id":"b"}'):
+                invalid = await client.post(ack_path, headers={**origin, "Content-Type": "application/json"},
+                                            content=content)
+                self.assertEqual(invalid.status_code, 400, invalid.text)
+            for stale_id in (raw_id, "unknown"):
+                stale = await client.post(ack_path, headers=origin, json={"restart_id": stale_id})
+                self.assertEqual(stale.status_code, 409, stale.text)
+                self.assertEqual(stale.json()["error"], "stale_restart_id")
+            self.assertEqual((await client.get("/api/sessions")).json()["restart_result"], projected)
+            for _ in range(2):
+                ack = await client.post(ack_path, headers=origin, json={"restart_id": restart_id})
+                self.assertEqual(ack.status_code, 204, ack.text)
+                self.assertEqual(ack.content, b"")
+            self.assertIsNone((await client.get("/api/sessions", headers=origin)).json()["restart_result"])
+            self.assertEqual((await self.status())["console_result"], projected)
+            replacement = RestartResumeRequest(None, True, None, "", self.root,
+                                               restart_id="new-result", mode="hub")
+            self.hub._restart_id = replacement.restart_id
+            self.hub._finish_restart_phase(replacement, {}, {}, 0)
+            stale = await client.post(ack_path, headers=origin, json={"restart_id": restart_id})
+            self.assertEqual(stale.status_code, 409, stale.text)
+            self.assertEqual((await client.get("/api/sessions")).json()["restart_result"]["restart_id"], "new-result")
+
+    async def test_completed_executable_replacement_has_no_console_result(self):
+        request = RestartResumeRequest(None, True, None, "", self.root,
+                                       restart_id="replacement", mode="replace-exe")
+        self.hub._finish_restart_phase(request, {}, {}, 0)
+        self.assertIsNone((await self.status())["console_result"])
 
     async def test_a_stale_result_file_does_not_paint_a_cold_start(self):
         (self.root / RESULT_NAME).write_text(json.dumps({"sessions": {"x": {"ok": True}}}),
@@ -497,6 +592,7 @@ class RestartStatusTests(_HubCase):
         body = await self.status()
         self.assertEqual(body["phase"], "idle")
         self.assertIsNone(body["result"])
+        self.assertIsNone(body["console_result"])
 
 
 class CrashedPolicyTests(_HubCase):

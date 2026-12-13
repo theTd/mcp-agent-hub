@@ -39,7 +39,50 @@ class ReviewerApiTests(fixtures.IntegrationCase):
     async def update(self, payload, expected=200):
         response = await self.client.put(self.endpoint, json=payload)
         self.assertEqual(response.status_code, expected, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         return response.json()
+
+    async def test_key_mutations_require_a_direct_local_peer_and_same_origin_when_present(self):
+        origin = "http://127.0.0.1"
+        saved = await self.client.put(self.endpoint, headers={"Origin": origin},
+                                      json={**self.config_payload(), "api_key": self.key})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.headers["Cache-Control"], "no-store")
+        before = self.hub.reviewer_secrets.path.read_bytes()
+        for peer, headers in (
+            ("203.0.113.10", {}),
+            ("127.0.0.1", {"Host": "example.invalid"}),
+            ("127.0.0.1", {"Origin": "http://localhost"}),
+            ("127.0.0.1", {"Origin": "http://127.0.0.1:4444"}),
+            ("127.0.0.1", {"X-Forwarded-Host": "127.0.0.1"}),
+            ("127.0.0.1", {"Forwarded": "for=127.0.0.1"}),
+        ):
+            for body in ({"api_key": "rotated-key"}, {"clear_saved_key": True}):
+                with self.subTest(peer=peer, headers=headers, body=body):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=self.server.app, client=(peer, 12345)),
+                        base_url=origin,
+                    ) as client:
+                        res = await client.put(self.endpoint, headers=headers, json=body)
+                    self.assertEqual(res.status_code, 403, res.text)
+                    self.assertEqual(res.headers["Cache-Control"], "no-store")
+                    self.assertEqual(self.hub.reviewer_secrets.path.read_bytes(), before)
+        cleared = await self.client.put(self.endpoint, headers={"Origin": origin},
+                                        json={"clear_saved_key": True})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertFalse(cleared.json()["secret_status"]["has_saved_key"])
+
+    async def test_reviewer_save_preserves_untouched_gate_fields(self):
+        gates = {"gate_mode": "shadow", "require_parent_principle": False,
+                 "max_low_risk_auto_per_session": 12}
+        await self.update({**self.config_payload(), **gates, "api_key": self.key})
+        draft = self.config_payload()
+        for field in gates:
+            del draft[field]
+        saved = await self.update({**draft, "min_confidence": 0.7})
+        self.assertEqual(saved["config"]["min_confidence"], 0.7)
+        self.assertEqual({field: saved["config"][field] for field in gates}, gates)
+        self.assertTrue(saved["secret_status"]["has_saved_key"])
 
     async def test_get_redacts_legacy_headers_and_put_validates_before_mutating(self):
         doc = json.loads(self.hub.profiles_path.read_text(encoding="utf-8"))
@@ -53,6 +96,7 @@ class ReviewerApiTests(fixtures.IntegrationCase):
         secret_before = self.hub.reviewer_secrets.path.read_bytes()
         response = await self.client.get(self.endpoint)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertNotIn(legacy, response.text)
         self.assertNotIn(self.key, response.text)
         self.assertNotIn(self.key.encode(), profile_before)
@@ -100,11 +144,13 @@ class ReviewerApiTests(fixtures.IntegrationCase):
                              "api_key_env": "OTHER_KEY", "extra_headers": {"X-Fake": "x"}}.items():
             response = await self.client.post(self.endpoint + "/test", json={field: value})
             self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
             self.assertEqual(set(response.json()), expected_fields)
             self.assertEqual(response.json()["error_code"], "invalid_request")
         self.assertEqual(calls, [])
 
         response = await self.client.post(self.endpoint + "/test", json={})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertEqual(set(response.json()), expected_fields)
         self.assertEqual(response.json()["error_code"], "auth_failed")
         self.assertNotIn(self.key, response.text)
@@ -317,11 +363,58 @@ class PrincipleApiTests(fixtures.IntegrationCase):
 
     async def test_a_console_answer_is_never_blocked(self):
         sess, inter = await self.escalated("agy-api-console")
+        self.assertTrue(inter["metadata"]["review_view"]["principle_required"])
         response = await self.client.post(self.respond_url(sess), json={
             "decision": "approve", "request_id": inter["request_id"],
         })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.inputs(sess), ["1"])
+
+    async def test_unmarked_console_principle_is_recorded_and_revocable_by_its_group(self):
+        sess, inter = await self.escalated("agy-api-human-principle")
+        sess.profile_snapshot["spawn_group"] = " project-a "
+        sibling = self.make_session("agy", sid="agy-api-human-sibling")
+        sibling.profile_snapshot["group_name"] = "project-a"
+        outsider = self.make_session("agy", sid="agy-api-human-outsider")
+        response = await self.client.post(self.respond_url(sess), json={
+            "decision": "approve", "request_id": inter["request_id"],
+            "approval_principle": self.principle, "principle_group_scope": True,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        recorded = response.json()["response"]["principle_recorded"]
+        self.assertEqual((recorded["decision"], recorded["text"], recorded["group_name"]),
+                         ("permit", self.principle, "project-a"))
+        self.assertTrue(recorded["allow_sandbox_bypass"])
+        self.assertFalse(recorded["one_off"])
+        self.assertEqual(self.inputs(sess), ["1"])
+
+        def url(session, *, item=False):
+            base = f"/api/sessions/{session.session_id}/approval-principles"
+            return f"{base}/{recorded['principle_id']}" if item else base
+
+        for member in (sess, sibling):
+            listed = await self.client.get(url(member))
+            self.assertEqual([row["principle_id"] for row in listed.json()["principles"]],
+                             [recorded["principle_id"]])
+        self.assertEqual((await self.client.get(url(outsider))).json()["principles"], [])
+        self.assertEqual((await self.client.delete(url(outsider, item=True))).status_code, 404)
+        self.assertEqual((await self.client.delete(url(sibling, item=True))).status_code, 200)
+        self.assertEqual((await self.client.get(url(sess))).json()["principles"], [])
+
+    async def test_unmarked_console_one_off_principle_is_recorded_without_standing_permission(self):
+        sess, inter = await self.escalated("agy-api-human-one-off")
+        response = await self.client.post(self.respond_url(sess), json={
+            "decision": "approve", "request_id": inter["request_id"],
+            "approval_principle": self.principle, "principle_one_off": True,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        recorded = response.json()["response"]["principle_recorded"]
+        self.assertEqual((recorded["decision"], recorded["text"]), ("permit", self.principle))
+        self.assertTrue(recorded["one_off"])
+        self.assertFalse(recorded["allow_sandbox_bypass"])
+        url = f"/api/sessions/{sess.session_id}/approval-principles"
+        self.assertEqual((await self.client.get(url)).json()["principles"], [])
+        self.assertEqual((await self.client.delete(f"{url}/{recorded['principle_id']}")).status_code, 200)
 
     async def test_a_principle_from_http_is_recorded_then_listed_then_revoked(self):
         sess, inter = await self.escalated("agy-api-principle")

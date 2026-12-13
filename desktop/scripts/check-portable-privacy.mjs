@@ -152,19 +152,74 @@ function hostMarkers() {
 }
 
 export function assertPayloadMemberAllowed(name) {
-  if (name.includes('..') || name.includes(':') || name.includes('\\') || /(?:^|\/)(?:config\.json|agent_profiles\.json)|\.(?:db|sqlite|log|exe|pdb)$/i.test(name)) throw new Error('Forbidden payload member');
+  if (name.includes('..') || name.includes(':') || name.includes('\\') || /(?:^|\/)(?:config\.json|agent_profiles\.json)|\.(?:db|sqlite|log|exe|pdb|map)$/i.test(name)) throw new Error('Forbidden payload member');
+  if (/(?:^|\/)\.?app-(?:status|request)\.(?:json|tmp|temp|atomic|claimed)\b[^/]*(?:\/|$)/i.test(name)) {
+    throw new Error('Forbidden payload member');
+  }
   // A DPAPI ciphertext is still the reviewer credential: it must never ship, even as a fixture.
-  if (/(?:^|\/)approval_reviewer_secret\.json(?:\.tmp[^/]*)?(?:\/|$)/i.test(name)) {
+  if (/(?:^|\/)(?:approval_reviewer|routing_critic)_secret\.json(?:\.tmp[^/]*)?(?:\/|$)/i.test(name)) {
     throw new Error('Forbidden payload member');
   }
 }
 
+const SOURCE_TOKENS = 'static/css/tokens.css';
+const SPLASH_TOKENS = 'desktop/splash/tokens.css';
+const DIST_ASSETS = ['static/dist/wave0.mjs', 'static/dist/wave0.css'];
+
+export function readPayloadNames(baseDir = root) {
+  return fs.readFileSync(path.join(baseDir, 'desktop/portable/payload.txt'), 'utf8').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+}
+
+// The Wave 0 build must stay a fixed pair of files: a stray chunk, map or hashed asset would ship
+// unreviewed source and break the offline console that loads exactly these two URLs.
+export function assertDistAssetsClean(baseDir = root) {
+  const distDir = path.join(baseDir, 'static/dist');
+  if (!fs.existsSync(distDir)) throw new Error('static/dist is missing; run the console-ui build first');
+  const entries = fs.readdirSync(distDir, { withFileTypes: true });
+  const allowed = new Set(DIST_ASSETS.map(name => path.posix.basename(name)));
+  const unexpected = entries.filter(entry => !entry.isFile() || !allowed.has(entry.name));
+  if (unexpected.length) {
+    throw new Error(`static/dist may only hold ${[...allowed].join(' and ')}; found ${unexpected.map(entry => `${entry.name}${entry.isDirectory() ? '/' : ''}`).join(', ')}`);
+  }
+  const missing = DIST_ASSETS.filter(name => !fs.existsSync(path.join(baseDir, name)));
+  if (missing.length) throw new Error(`static/dist is missing ${missing.map(name => path.posix.basename(name)).join(', ')}`);
+  return DIST_ASSETS;
+}
+
+// The splash copy is a build artifact of the console tokens; a stale copy is a theme drift bug.
+export function assertSplashTokensMirror(baseDir = root) {
+  const source = path.join(baseDir, SOURCE_TOKENS);
+  const splash = path.join(baseDir, SPLASH_TOKENS);
+  const hasSource = fs.existsSync(source);
+  const hasSplash = fs.existsSync(splash);
+  if (!hasSource && !hasSplash) return null;
+  if (!hasSource) throw new Error(`${SPLASH_TOKENS} is tracked without ${SOURCE_TOKENS}; the splash copy must mirror the console tokens`);
+  if (!hasSplash) throw new Error(`${SOURCE_TOKENS} requires a byte-identical ${SPLASH_TOKENS}`);
+  if (!fs.readFileSync(source).equals(fs.readFileSync(splash))) throw new Error(`${SPLASH_TOKENS} must be byte-identical to ${SOURCE_TOKENS}`);
+  return SPLASH_TOKENS;
+}
+
+// The Wave 0 build must ship as a fixed pair of files, listed unconditionally: a release whose
+// payload.txt silently forgot them would boot a console with no islands at all.
+export function assertWave0BundleListed(names = readPayloadNames(), baseDir = root) {
+  const assets = assertDistAssetsClean(baseDir);
+  const missing = assets.filter(name => !names.includes(name));
+  if (missing.length) throw new Error(`payload.txt must list ${missing.join(', ')}`);
+  return assets;
+}
+
 export function checkRelease(exe, report) {
   const markers = hostMarkers();
-  const names = fs.readFileSync(path.join(root, 'desktop/portable/payload.txt'), 'utf8').trim().split(/\r?\n/);
+  const names = readPayloadNames();
   const sources = [...names, 'desktop/splash/index.html', 'desktop/splash/splash.css', 'desktop/splash/splash.js', 'desktop/splash/hub-icon.svg'];
+  const checks = ['UTF-8/ASCII/UTF-16', 'host identifiers and paths', 'credentials', 'PE section-aware short identifier scan', 'explicit resource manifest', 'x64 PE and CodeView/PDB for .pyd payloads'];
+  const tokensMirror = assertSplashTokensMirror();
+  if (tokensMirror) sources.push(SOURCE_TOKENS, tokensMirror);
+  checks.push(tokensMirror ? 'splash design tokens mirror the console tokens' : 'no splash design tokens to mirror');
+  assertWave0BundleListed(names);
+  checks.push('wave0 bundle is exactly wave0.mjs and wave0.css');
   const hashes = {};
-  for (const name of sources) {
+  for (const name of new Set(sources)) {
     if (process.env.PRIVACY_DEBUG) console.error(`Scanning ${name}`);
     assertPayloadMemberAllowed(name);
     const full = path.join(root, name);
@@ -182,7 +237,7 @@ export function checkRelease(exe, report) {
     scanPeContent(bytes, markers);
     exeHash = crypto.createHash('sha256').update(bytes).digest('hex');
   }
-  const result = { passed: true, exe_sha256: exeHash, source_files: hashes, checks: ['UTF-8/ASCII/UTF-16', 'host identifiers and paths', 'credentials', 'PE section-aware short identifier scan', 'explicit resource manifest', 'x64 PE and CodeView/PDB for .pyd payloads', ...(exe ? ['x64 PE and CodeView/PDB'] : [])] };
+  const result = { passed: true, exe_sha256: exeHash, source_files: hashes, checks: [...checks, ...(exe ? ['x64 PE and CodeView/PDB'] : [])] };
   if (report) fs.writeFileSync(report, JSON.stringify(result, null, 2) + '\n');
   return result;
 }
