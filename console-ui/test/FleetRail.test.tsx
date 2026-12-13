@@ -398,7 +398,7 @@ describe('FleetRail list', () => {
     expect(element?.querySelector<HTMLElement>('.fl-tag')?.dataset.tier).toBe('escalated');
   });
 
-  it('renders each row with its engine, name, steps, duration and unread badge', async () => {
+  it('renders each row with its engine, name, steps and duration', async () => {
     await mount({
       sessions: [
         row({ session_id: 'a', engine: 'claude', title: 'Fix the feed', step_count: 3, created_at: Math.floor(NOW / 1000) - 60 }),
@@ -412,10 +412,34 @@ describe('FleetRail list', () => {
     expect(element?.querySelector('.fl-title')?.textContent).toBe('Fix the feed');
     expect(element?.querySelector('.fl-step')?.textContent).toBe('3 步');
     expect(element?.querySelector('.fl-dur')?.textContent).toBe('1m');
-    expect(element?.querySelector('.fl-unread')?.textContent).toBe('7');
     expect(element?.getAttribute('aria-selected')).toBe('false');
     expect(element?.dataset.status).toBe('running');
     expect(element?.dataset.tone).toBe('run');
+  });
+
+  it('never paints an unread pill on the row, so the duration owns the right edge', async () => {
+    // The rail used to repeat the tab's unread count as a blue pill after the duration, which
+    // pushed `1m` / `45m` off the shared right edge. Unread steps now stay in the store only, for
+    // the quiet dot on background workspace tabs (`.ws-tab-unread`).
+    await mount({
+      sessions: [
+        row({ session_id: 'a', engine: 'claude', title: 'Fix the feed', step_count: 3, created_at: Math.floor(NOW / 1000) - 60 }),
+      ],
+      unreadCounts: { a: 37 },
+    });
+
+    const element = rowFor('a');
+    expect(element?.querySelector('.fl-unread')).toBeNull();
+    expect(element?.querySelector('[aria-label*="未读"]')).toBeNull();
+    expect(element?.textContent).not.toContain('未读');
+    expect(element?.textContent).not.toContain('37');
+
+    // The duration is the last in-flow node; only the absolutely positioned hover actions follow it.
+    const duration = element?.querySelector('.fl-dur');
+    expect(duration?.textContent).toBe('1m');
+    const next = duration?.nextElementSibling as HTMLElement | null;
+    expect(next?.classList.contains('fl-actions')).toBe(true);
+    expect(next?.nextElementSibling).toBeNull();
   });
 
   it('opens on click, selects on ctrl-click and range-selects on shift-click', async () => {

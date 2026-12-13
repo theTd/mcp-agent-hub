@@ -592,27 +592,25 @@
   display: inline-block;
 }
 
+/* The row's trailing column: with the unread pill gone, `1m` / `45m` / `2h` all end on the same
+   right edge, so the durations line up down the list instead of stepping in behind a badge. */
 .fl-dur {
   flex: none;
+  margin-left: auto;
   min-width: 30px;
   text-align: right;
   color: var(--text-3);
   font: var(--fs-meta)/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 
-.fl-unread {
-  flex: none;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: var(--r-round);
-  background: var(--accent);
-  color: var(--text-on-accent);
-  font: var(--fw-strong) var(--fs-meta)/16px var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  text-align: center;
+/* The hover actions take the trailing edge, so the duration yields its slot cleanly instead of
+   peeking out from under the action scrim. */
+.fleet-rail .fl-row:hover .fl-dur,
+.fleet-rail .fl-row:focus-within .fl-dur {
+  opacity: 0;
 }
 
 .fl-actions {

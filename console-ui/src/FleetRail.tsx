@@ -336,7 +336,6 @@ export function FleetRail({
     const attention = attentionBySession.get(sessionId);
     const glyph = glyphFor(session, attention);
     const tone = rowTone(session);
-    const unread = snapshot.unreadCounts[sessionId] ?? 0;
     const active = snapshot.splitSlots[0] === sessionId || snapshot.splitSlots[1] === sessionId;
     const queued = session.status === 'queued' || Boolean(session.queue);
     const duration = queued ? queueAge(session, clock) : rowDuration(session, clock);
@@ -388,9 +387,6 @@ export function FleetRail({
           <span class="fl-step">{session.step_count} 步</span>
         ) : null}
         <span class="fl-dur">{formatDuration(duration)}</span>
-        {unread > 0 ? (
-          <span class="fl-unread" aria-label={`${unread} 条未读`}>{unread > 99 ? '99+' : unread}</span>
-        ) : null}
         <span class="fl-actions">
           <button
             type="button"
