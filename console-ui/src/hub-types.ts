@@ -193,6 +193,7 @@ export interface HubSession {
   profile_id: string | null;
   model: string | null;
   effective_model: string | null;
+  effective_model_label: string | null;
   effective_thinking_level: string | null;
   cwd: string | null;
   status: string;
@@ -293,6 +294,7 @@ export interface ArchiveRecord {
   last_task?: string | null;
   task_first_line?: string | null;
   effective_model?: string | null;
+  effective_model_label: string | null;
   effective_thinking_level?: string | null;
   model_line?: string | null;
   status?: string | null;
@@ -812,6 +814,7 @@ export function normalizeSession(raw: unknown): HubSession | null {
     profile_id: str(row.profile_id),
     model: str(row.model),
     effective_model: str(row.effective_model),
+    effective_model_label: str(row.effective_model_label),
     effective_thinking_level: str(row.effective_thinking_level),
     cwd: str(row.cwd),
     status: str(row.status) ?? 'unknown',
@@ -936,6 +939,7 @@ export function normalizeArchiveRecord(raw: unknown): ArchiveRecord | null {
     last_task: str(row.last_task),
     task_first_line: str(row.task_first_line),
     effective_model: str(row.effective_model),
+    effective_model_label: str(row.effective_model_label),
     effective_thinking_level: str(row.effective_thinking_level),
     model_line: str(row.model_line),
     status: str(row.status),

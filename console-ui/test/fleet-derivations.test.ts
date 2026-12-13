@@ -65,6 +65,7 @@ function session(patch: Partial<HubSession> = {}): HubSession {
     profile_id: null,
     model: null,
     effective_model: null,
+    effective_model_label: null,
     effective_thinking_level: null,
     cwd: 'E:\\repo',
     status: 'running',
@@ -623,6 +624,13 @@ describe('deriveFleetSections grouping', () => {
 });
 
 describe('deriveFleetSections search and buckets', () => {
+  it('finds both the model label and the original ID', () => {
+    const rows = [session({ effective_model: 'person-v4', effective_model_label: 'DeepSeek V4.1 Flash' })];
+    for (const query of ['deepseek V4.1', 'person-v4']) {
+      expect(deriveFleetSections(rows, { query }).filteredCount).toBe(1);
+    }
+  });
+
   it('matches title, task, id, engine, cwd, worktree and spawner', () => {
     const rows = [
       session({ session_id: 's-alpha', title: 'Refactor the ship gate', cwd: 'E:\\one' }),

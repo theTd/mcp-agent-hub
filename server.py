@@ -349,10 +349,19 @@ def _spawned_by_view(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {"process": caller.get("process"), "pid": caller.get("pid")}
 
 
+def _decorate_model_label(item: Dict[str, Any]) -> None:
+    if "effective_model_label" not in item:
+        item["effective_model_label"] = hub.model_display_name(
+            item.get("engine"), item.get("effective_model") or item.get("model")
+        )
+
+
 def _console_persisted_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    if "spawned_by_caller" not in row:
-        return row
-    return {**row, "spawned_by_caller": console_spawned_by(row["spawned_by_caller"])}
+    item = dict(row)
+    if "spawned_by_caller" in item:
+        item["spawned_by_caller"] = console_spawned_by(item["spawned_by_caller"])
+    _decorate_model_label(item)
+    return item
 
 
 def _live_wait_handle(session) -> Optional[str]:
@@ -572,6 +581,7 @@ async def _decorate_sessions(items, *, turns=None, compact=False):
     keys = [(item["session_id"], item.get("turn_id") or turns.get(item["session_id"])) for item in items]
     reviews = await hub.get_routing_review_projections_bulk(keys)
     for item, key in zip(items, keys):
+        _decorate_model_label(item)
         if review := reviews.get(key):
             if compact:
                 item["routing_review_status"] = review["status"]
@@ -1177,7 +1187,8 @@ async def list_archived_sessions(query: Optional[str] = None, limit: int = 20) -
             "session_id": rec.get("session_id"),
             "profile": rec.get("profile_name") or rec.get("profile_id"),
             "profile_id": rec.get("profile_id"),
-            "model": rec.get("model_line") or "",
+            # MCP keeps the engine ID even when the console has a friendly model line.
+            "model": " · ".join(x for x in (rec.get("effective_model"), rec.get("effective_thinking_level")) if x),
             "cwd": rec.get("cwd"),
             "task": rec.get("task_first_line") or "",
             "end_reason": rec.get("end_reason"),
@@ -2536,7 +2547,7 @@ async def api_get_session(session_id: str):
         return _with_git_identity(view)
     rec = await hub.get_archive_record(session_id, inspector=True)
     if rec:
-        return _with_git_identity(rec)
+        return _with_git_identity(_console_persisted_row(rec))
     return not_found(f"找不到会话 {session_id}")
 
 

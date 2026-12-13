@@ -218,6 +218,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
   const levels = thinkingLevelsFor(profile, engines, draft.model);
   const defaultLevel = defaultThinkingLevel(profile, engines, draft.model);
   const defaultModel = defaultModelEntry(profile, engines);
+  const modelLabel = (id: string) => models.find((model) => model.id === id)?.label || id;
   const chips = useMemo(() => cwdChips(recentCwds), [recentCwds]);
   const reviewerHint = reviewHint(profile, reviewerConfig, draft.approvalMode);
 
@@ -755,7 +756,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
   const previewReply = preview.status === 'ok' || preview.status === 'error' ? preview.reply : null;
   const previewBits: string[] = [];
   if (previewReply) {
-    if (previewReply.model) previewBits.push(previewReply.model);
+    if (previewReply.model) previewBits.push(modelLabel(previewReply.model));
     if (previewReply.thinking_level) previewBits.push(`思考 ${previewReply.thinking_level}`);
     if (previewReply.approval_mode) {
       previewBits.push(`${approvalLabel(previewReply.approval_mode)} · ${previewReply.approval_source === 'session' ? '本次会话' : 'Profile'}`);
@@ -788,8 +789,8 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     const entry = models.find((model) => model.id === wanted);
     const firstEnabled = models.find((model) => model.enabled !== false);
     return entry && entry.enabled === false
-      ? `Profile 默认（${wanted} 已停用 → ${firstEnabled?.id ?? '无可用模型'}）`
-      : `Profile 默认（${wanted}）`;
+      ? `Profile 默认（${entry.label || wanted} 已停用 → ${firstEnabled?.label || firstEnabled?.id || '无可用模型'}）`
+      : `Profile 默认（${entry?.label || wanted}）`;
   })();
 
   return (
@@ -964,7 +965,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
               onClick={() => togglePanel('model')}
             >
               <span class="ql-ov-label">模型</span>
-              {draft.model || (defaultModel ? defaultModel.id : '默认')}
+              {draft.model ? modelLabel(draft.model) : defaultModel?.label || defaultModel?.id || '默认'}
             </button>
             <button
               type="button"
@@ -1011,7 +1012,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                       <option value="">{defaultModelLabel}</option>
                       {models.filter((model) => model.enabled !== false).map((model) => (
                         <option key={model.id} value={model.id} title={model.note ?? undefined}>
-                          {model.id}
+                          {model.label && model.label !== model.id ? `${model.label} (${model.id})` : model.id}
                         </option>
                       ))}
                     </select>

@@ -512,6 +512,7 @@ function matchesQuery(session: HubSession, needle: string): boolean {
     session.profile_id,
     session.model,
     session.effective_model,
+    session.effective_model_label,
     session.effective_thinking_level,
     session.cwd,
     session.git_project_root,

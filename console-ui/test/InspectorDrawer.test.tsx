@@ -38,7 +38,10 @@ it('follows the active slot, roves tabs, and restores focus when the invoking me
 });
 
 it('loads an archived overview once, copies identifiers, and opens the archived transcript on a file', async () => {
-  const old = row('old', { process_alive: false, status: 'completed', ended_at: 200 });
+  const old = row('old', {
+    process_alive: false, status: 'completed', ended_at: 200,
+    effective_model: '9', effective_model_label: '豆包 2.1 Lite',
+  });
   app = harness([old], ({ url }) => {
     if (url.pathname === '/api/sessions/old') return json({ ...old, turn_id: 't1',
       conversation_ref: { thread_id: 'native-thread' }, files_changed: ['src/file.ts'] });
@@ -56,6 +59,7 @@ it('loads an archived overview once, copies identifiers, and opens the archived 
     app.store.openInspector('overview');
     await settle();
     expect(element('.insp-body').textContent).toContain('t1');
+    expect(element('.insp-body [title="9"]').textContent).toBe('豆包 2.1 Lite');
     click('.insp-copy[aria-label="复制 thread_id"]');
     await settle();
     expect(writeText).toHaveBeenCalledWith('native-thread');

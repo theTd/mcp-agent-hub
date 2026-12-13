@@ -429,6 +429,7 @@ export function ProfilesPage({
   const thinkingLevels = engineThinkingLevels(draft.engine, draft.defaultModel, engines);
   const approvalApplies = !draft.engine || APPROVAL_ENGINES.includes(draft.engine);
   const defaultModelForEngine = engineDefaultModel(draft.engine, engines);
+  const defaultModelLabel = models.find((model) => model.id === defaultModelForEngine)?.label || defaultModelForEngine;
   const advancedRows = extraProfileEntries(draft.base);
   const usingProfiles = draft.defaultModel
     ? profileIdsUsingDefault(profiles, draft.engine, draft.defaultModel)
@@ -664,10 +665,11 @@ export function ProfilesPage({
                     disabled={!models.length}
                     onChange={(event) => update({ defaultModel: (event.currentTarget as HTMLSelectElement).value, defaultThinking: '' })}
                   >
-                    <option value="">引擎默认（{defaultModelForEngine || '自动'}）</option>
+                    <option value="">引擎默认（{defaultModelLabel || '自动'}）</option>
                     {models.map((model) => (
                       <option value={model.id} key={model.id} disabled={model.enabled === false}>
-                        {model.enabled === false ? `${model.id}（已停用）` : model.id}
+                        {model.label && model.label !== model.id ? `${model.label} (${model.id})` : model.id}
+                        {model.enabled === false && '（已停用）'}
                       </option>
                     ))}
                   </select>
@@ -706,7 +708,7 @@ export function ProfilesPage({
               </div>
               {usingProfiles.length > 0 && (
                 <p class="swb-card-sub">
-                  {usingProfiles.length} 个 Profile 把 <code>{draft.defaultModel}</code> 设为默认模型。
+                  {usingProfiles.length} 个 Profile 把 <code title={draft.defaultModel}>{models.find((model) => model.id === draft.defaultModel)?.label || draft.defaultModel}</code> 设为默认模型。
                 </p>
               )}
             </Card>

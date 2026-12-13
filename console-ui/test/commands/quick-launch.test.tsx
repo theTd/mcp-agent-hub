@@ -29,8 +29,8 @@ const ENGINES: EngineCatalog = {
     label: 'Codex',
     default_model: 'gpt-6.2-sol',
     models: [
-      { id: 'gpt-6.2-sol', thinking_levels: ['low', 'medium', 'high'], default_thinking_level: 'medium' },
-      { id: 'gpt-5.1-codex', thinking_levels: ['low', 'high'] },
+      { id: 'gpt-6.2-sol', label: 'Sol', thinking_levels: ['low', 'medium', 'high'], default_thinking_level: 'medium' },
+      { id: 'gpt-5.1-codex', label: 'Codex 5.1', thinking_levels: ['low', 'high'] },
     ],
   },
   claude: {
@@ -302,6 +302,9 @@ describe('QuickLaunchModal overrides and advanced fields', () => {
     const panel = element(root, '.ql-override-panel');
     expect(modelButton.getAttribute('aria-expanded')).toBe('true');
     const select = element<HTMLSelectElement>(panel, 'select');
+    expect(modelButton.textContent).toContain('Sol');
+    expect(select.options[0].textContent).toBe('Profile 默认（Sol）');
+    expect(select.options[2].textContent).toBe('Codex 5.1 (gpt-5.1-codex)');
     expect(Array.from(select.options).map((option) => option.value)).toEqual(['', 'gpt-6.2-sol', 'gpt-5.1-codex']);
 
     element<HTMLButtonElement>(panel, '.level-pill[data-level="high"]').click();
@@ -379,7 +382,7 @@ describe('QuickLaunchModal preview', () => {
 
     await flush();
     expect(element(root, '.ql-preview').textContent).toContain('将运行');
-    expect(element(root, '.ql-preview').textContent).toContain('gpt-6.2-sol');
+    expect(element(root, '.ql-preview').textContent).toContain('Sol');
   });
 
   it('aborts the stale preview and ignores a late reply', async () => {
@@ -686,7 +689,7 @@ describe('QuickLaunchModal seed', () => {
     await vi.advanceTimersByTimeAsync(0);
     await flush();
     await overrideCodex(root);
-    expect(element(root, '.ql-ov').textContent).toContain('gpt-5.1-codex');
+    expect(element(root, '.ql-ov').textContent).toContain('Codex 5.1');
 
     draw({ open: false });
     draw({ open: true, seed: { profileId: 'claude-tui', task: 'seeded task', cwd: 'E:\\repo\\seeded' } });
@@ -695,7 +698,7 @@ describe('QuickLaunchModal seed', () => {
 
     expect(element(root, '.ql-engine').textContent).toBe('claude');
     expect(element(root, '.ql-ov').textContent).toContain('sonnet-5');
-    expect(element(root, '.ql-ov').textContent).not.toContain('gpt-5.1-codex');
+    expect(element(root, '.ql-ov').textContent).not.toContain('Codex 5.1');
     expect(element(root, '[data-ql-field="strict_mcp_config"]')).not.toBeNull();
     expect(element<HTMLTextAreaElement>(root, '[data-ql-field="mcp_servers"] textarea').value).toBe('');
     expect(element<HTMLTextAreaElement>(root, '[data-ql-field="task"] textarea').value).toBe('seeded task');
@@ -717,7 +720,7 @@ describe('QuickLaunchModal seed', () => {
   });
 
   it('keeps the overrides when a seed points at the same Profile', async () => {
-    const { root, draw } = mount();
+    const { root, draw, submitLaunch } = mount();
     await vi.advanceTimersByTimeAsync(0);
     await flush();
     await overrideCodex(root);
@@ -728,9 +731,12 @@ describe('QuickLaunchModal seed', () => {
     await flush();
 
     expect(element(root, '.ql-engine').textContent).toBe('codex');
-    expect(element(root, '.ql-ov').textContent).toContain('gpt-5.1-codex');
+    expect(element(root, '.ql-ov').textContent).toContain('Codex 5.1');
     expect(element<HTMLTextAreaElement>(root, '[data-ql-field="mcp_servers"] textarea').value).toContain('x.test');
     expect(element<HTMLTextAreaElement>(root, '[data-ql-field="task"] textarea').value).toBe('same profile');
+    await submitNow(root);
+    const [request] = submitLaunch.mock.calls[0] as [LaunchRequest];
+    expect(request.model).toBe('gpt-5.1-codex');
   });
 });
 
@@ -831,7 +837,7 @@ describe('QuickLaunchModal preview lifetime', () => {
     await flush();
     await vi.advanceTimersByTimeAsync(250);
     await flush();
-    expect(element(root, '.ql-preview').textContent).toContain('gpt-6.2-sol');
+    expect(element(root, '.ql-preview').textContent).toContain('Sol');
 
     type(element<HTMLInputElement>(root, '#ql-cwd-input'), 'E:\\repo\\beta');
     await vi.advanceTimersByTimeAsync(20);

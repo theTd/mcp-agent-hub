@@ -27,6 +27,7 @@ function row(patch: Partial<HubSession> = {}): HubSession {
     profile_id: null,
     model: null,
     effective_model: null,
+    effective_model_label: null,
     effective_thinking_level: null,
     cwd: 'E:\\misc\\mcp-agent-hub',
     status: 'running',
@@ -345,6 +346,7 @@ describe('ReadOnlyWall model line', () => {
         row({
           session_id: 'model',
           effective_model: 'person-deepseek-v4-1-flash-261017',
+          effective_model_label: 'DeepSeek V4.1 Flash',
           effective_thinking_level: 'max',
         }),
       ],
@@ -352,10 +354,10 @@ describe('ReadOnlyWall model line', () => {
 
     const card = host.querySelector<HTMLElement>('.wall-card[data-id="model"]');
     const line = card?.querySelector<HTMLElement>('.wc-model');
-    expect(line?.textContent).toBe('person-deepseek-v4-1-flash-261017 · max');
-    expect(line?.getAttribute('title')).toBe('person-deepseek-v4-1-flash-261017 · max');
+    expect(line?.textContent).toBe('DeepSeek V4.1 Flash · max');
+    expect(line?.getAttribute('title')).toBe('DeepSeek V4.1 Flash · max (person-deepseek-v4-1-flash-261017)');
     expect(card?.getAttribute('aria-label')).toBe(
-      'Ship the wall，运行中，模型 person-deepseek-v4-1-flash-261017 · max',
+      'Ship the wall，运行中，模型 DeepSeek V4.1 Flash · max',
     );
 
     // Directly beneath the engine/title/duration row, above whatever the body of the card holds.

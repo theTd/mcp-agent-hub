@@ -75,7 +75,7 @@ function projectChip(session: HubSession): string {
  * Empty on both halves collapses to `''`, and the card then renders no line at all.
  */
 export function modelLine(session: HubSession): string {
-  return [session.effective_model || session.model, session.effective_thinking_level]
+  return [session.effective_model_label || session.effective_model || session.model, session.effective_thinking_level]
     .map((value) => String(value ?? '').trim())
     .filter(Boolean)
     .join(' · ');
@@ -152,6 +152,9 @@ export function ReadOnlyWall({ snapshot, sections, actions, now }: ReadOnlyWallP
     const tone = attention?.tier === 'escalated' ? 'escalated' : statusTone(session.status);
     const label = sessionLabel(session);
     const model = modelLine(session);
+    const rawId = session.effective_model || session.model;
+    const modelTitle = session.effective_model_label && rawId && session.effective_model_label !== rawId
+      ? `${model} (${rawId})` : model;
     return (
       <button
         key={session.session_id}
@@ -172,7 +175,7 @@ export function ReadOnlyWall({ snapshot, sections, actions, now }: ReadOnlyWallP
           <span class="wc-title">{label}</span>
           <span class="wc-dur">{formatDuration(durationSeconds(session, clock))}</span>
         </span>
-        {model ? <span class="wc-model" title={model}>{model}</span> : null}
+        {model ? <span class="wc-model" title={modelTitle}>{model}</span> : null}
         {callout ? (
           <span class="wc-callout" data-tier={callout.tier}>
             <span class="wc-callout-kind">

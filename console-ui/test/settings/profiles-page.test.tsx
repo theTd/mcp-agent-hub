@@ -316,7 +316,10 @@ describe('ProfilesPage · drafts vs. snapshots and inherited defaults', () => {
     });
     await flush();
 
-    expect((fieldControl(host, '默认模型') as HTMLSelectElement).value).toBe('claude/haiku-4');
+    const select = fieldControl(host, '默认模型') as HTMLSelectElement;
+    expect(select.value).toBe('claude/haiku-4');
+    expect(select.options[0].textContent).toBe('引擎默认（Sonnet 4.6）');
+    expect(select.selectedOptions[0].textContent).toBe('Haiku 4 (claude/haiku-4)（已停用）');
     expect((fieldControl(host, '默认思考等级') as HTMLSelectElement).value).toBe('');
   });
 });

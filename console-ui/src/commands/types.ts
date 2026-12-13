@@ -34,6 +34,7 @@ export interface LaunchProfile {
 
 export interface ModelOption {
   id: string;
+  label?: string | null;
   note?: string | null;
   enabled?: boolean;
   thinking_levels?: readonly string[];

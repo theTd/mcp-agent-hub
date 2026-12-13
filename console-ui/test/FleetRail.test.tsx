@@ -27,6 +27,7 @@ function row(patch: Partial<HubSession> = {}): HubSession {
     profile_id: null,
     model: null,
     effective_model: null,
+    effective_model_label: null,
     effective_thinking_level: null,
     cwd: 'E:\\repo',
     status: 'running',
@@ -628,8 +629,8 @@ describe('FleetRail archive list', () => {
       archiveTotal: 2,
       archiveCount: 2,
       archiveItems: [
-        { session_id: 'old-1', title: 'Yesterday', engine: 'claude', status: 'completed', archived_at: Math.floor(NOW / 1000) - 90 },
-        { session_id: 'old-2', title: 'Last week', engine: 'codex', status: 'exited', archived_at: Math.floor(NOW / 1000) - 8 * 86_400 },
+        { effective_model_label: null, session_id: 'old-1', title: 'Yesterday', engine: 'claude', status: 'completed', archived_at: Math.floor(NOW / 1000) - 90 },
+        { effective_model_label: null, session_id: 'old-2', title: 'Last week', engine: 'codex', status: 'exited', archived_at: Math.floor(NOW / 1000) - 8 * 86_400 },
       ],
     }, { onOpenArchiveRecord });
 
@@ -666,7 +667,7 @@ describe('FleetRail archive list', () => {
     const { actions } = await mount({
       archiveOpen: true,
       archiveHasMore: true,
-      archiveItems: [{ session_id: 'old-1', title: 'Yesterday' }],
+      archiveItems: [{ effective_model_label: null, session_id: 'old-1', title: 'Yesterday' }],
     });
     const more = host.querySelector('.fl-archive-more');
     expect(more?.textContent).toBe('加载更多');

@@ -95,6 +95,8 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
   openSession: InspectorProps['openSession']; openFile: InspectorProps['openFile'];
 }) {
   const view = session ?? detail;
+  const rawId = view?.effective_model ?? archive?.effective_model ?? view?.model;
+  const displayLabel = view?.effective_model_label ?? archive?.effective_model_label ?? rawId;
   const status = view?.status ?? archive?.status ?? (archive ? 'completed' : '');
   const parent = view?.spawned_by ?? detail?.spawned_by ?? archive?.spawned_by_caller;
   const parentId = parent && 'session_id' in parent && typeof parent.session_id === 'string' ? parent.session_id : '';
@@ -109,7 +111,7 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
     <Card title="引擎"><dl>
       <Field label="引擎">{engineLabel(view?.engine ?? archive?.engine)}</Field>
       <Field label="Profile">{archive?.profile_name ?? view?.profile_id ?? archive?.profile_id}</Field>
-      <Field label="模型">{view?.effective_model ?? archive?.effective_model ?? view?.model}</Field>
+      <Field label="模型">{rawId && displayLabel !== rawId ? <span title={rawId}>{displayLabel}</span> : displayLabel}</Field>
       <Field label="思考级别">{view?.effective_thinking_level ?? archive?.effective_thinking_level}</Field>
     </dl></Card>
     <Card title="运行"><dl>

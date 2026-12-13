@@ -9744,6 +9744,21 @@ class HubSessionManager:
             live=True, subject=subject if cached is pending else None,
         )
 
+    def model_display_name(self, engine: Optional[str], model_id: Optional[str]) -> Optional[str]:
+        """Resolve a console label without substituting it for the engine's model ID."""
+        if not engine or not model_id:
+            return None
+        info = self.engines_catalog.get(engine.strip().lower()) or {}
+        for source in ("model_details", "models"):
+            for entry in info.get(source) or ():
+                if not isinstance(entry, dict) or entry.get("id") != model_id:
+                    continue
+                for field in ("display_name", "label"):
+                    name = entry.get(field)
+                    if isinstance(name, str) and name.strip():
+                        return name.strip()
+        return None
+
     def console_session_view(self, session: AgentSession) -> Dict[str, Any]:
         view = session.to_dict()
         undelivered = self._undelivered_view(session, reconcile=False)
@@ -9757,6 +9772,9 @@ class HubSessionManager:
                 oldest = stamp
         view.update(
             spawned_by=console_spawned_by((getattr(session, "profile_snapshot", None) or {}).get("spawned_by")),
+            effective_model_label=self.model_display_name(
+                session.engine, session.effective_model or getattr(session, "model", None)
+            ),
             pending_interaction=self._console_pending_view(session),
             last_turn_error_at=getattr(session, "last_turn_error_at", None),
             undelivered_count=len(undelivered), undelivered_since=oldest, queue=None, launch_pending=False,
@@ -9775,6 +9793,7 @@ class HubSessionManager:
     def _console_ticket_view(self, entry: QueuedLaunch, counts=None, *, launching=False) -> Dict[str, Any]:
         view = self._launching_view(entry, counts) if launching else entry.to_dict(self, counts)
         view.update(
+            effective_model_label=self.model_display_name(entry.engine, entry.effective_model),
             last_turn_error_at=None, undelivered_count=0,
             undelivered_since=None, launch_pending=launching, approval_principle_group=self._session_group_name(entry),
             steer_deliveries=[], tui_draft_pending=None, conversation_ref=None,
@@ -11726,7 +11745,8 @@ class HubSessionManager:
         return ref if isinstance(ref, dict) else {}
 
     def _archive_summary(self, rec: Dict[str, Any]) -> Dict[str, Any]:
-        model = " · ".join([x for x in (rec.get("effective_model"), rec.get("effective_thinking_level")) if x])
+        label = self.model_display_name(rec.get("engine"), rec.get("effective_model"))
+        model = " · ".join(x for x in (label or rec.get("effective_model"), rec.get("effective_thinking_level")) if x)
         status = rec.get("status")
         end_reason = rec.get("end_reason")
         # V5: an archived record must never report a live status; its end state is what happened.
@@ -11745,6 +11765,7 @@ class HubSessionManager:
             "task_first_line": self._first_line_text(rec.get("last_task")),
             "effective_model": rec.get("effective_model"),
             "effective_thinking_level": rec.get("effective_thinking_level"),
+            "effective_model_label": label,
             "model_line": model,
             "status": status,
             "end_reason": end_reason,

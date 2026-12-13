@@ -43,6 +43,7 @@ function row(patch: Partial<HubSession> = {}): HubSession {
     profile_id: null,
     model: null,
     effective_model: null,
+    effective_model_label: null,
     effective_thinking_level: null,
     cwd: 'E:\\repo',
     status: 'running',
