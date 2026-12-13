@@ -52,6 +52,7 @@ test('rejects reviewer secret files and atomic temp files even with fake ciphert
   }
   assert.doesNotThrow(() => assertPayloadMemberAllowed('approval_reviewer_secrets.py'));
   assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic_config.py'));
+  assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic_secrets.py'));
   assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic.py'));
 });
 

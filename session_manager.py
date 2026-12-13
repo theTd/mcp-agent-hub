@@ -88,6 +88,8 @@ from session_mcp_bridge import (
 from agent_guidance import PROFILE_DESCRIPTIONS, ROUTING_RULES, with_leaf_worker_note
 from parent_waiting import session_targets
 import routing_critic_config as critic_config
+import routing_critic_secrets as critic_secrets
+from routing_critic_backend import RoutingCriticBackend
 from routing_critic import RoutingAdmission, RoutingCritic, project_review, validate_disposition
 from routing_critic_context import (
     RoutingContext, RoutingRequest, bound_queue_text, build_routing_context, normalize_optional_text,
@@ -5541,7 +5543,9 @@ class HubSessionManager:
             resolve_approval=self._reviewer_approval_mode,
         )
         self._has_routing_reviews = False
+        self.routing_critic_secrets = critic_secrets.RoutingCriticSecretStore(self.data_dir)
         self.routing_critic = RoutingCritic(
+            backend=RoutingCriticBackend(secrets=self.routing_critic_secrets),
             persist=self._persist_routing_review,
             on_review_activity=self._mark_routing_activity,
             forbidden_env_names_provider=self._routing_critic_forbidden_env_names)
@@ -13873,16 +13877,73 @@ class HubSessionManager:
         cfg = self._desired_critic_config
         return {"routing_critic": critic_config.serialize_config(cfg),
                 "configured": critic_config.is_configured(cfg),
-                "credential_available": critic_config.credentials_available(cfg)}
+                "secret_status": self.routing_critic_secrets.status(cfg),
+                "credential_available": critic_config.credentials_available(cfg, secrets=self.routing_critic_secrets)}
+
+    async def test_routing_critic_config(self) -> Dict[str, Any]:
+        return await self.routing_critic.probe()
 
     @_serialize_profile_write
     def save_routing_critic_config(self, raw_payload):
+        if not isinstance(raw_payload, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        raw = copy.deepcopy(raw_payload)
+        key_supplied = "api_key" in raw
+        api_key = raw.pop("api_key", None)
+        clear = raw.pop("clear_saved_key", False)
+        if type(clear) is not bool:
+            raise ValueError("clear_saved_key 必须是布尔值。")
+        if key_supplied and (
+            not isinstance(api_key, str) or not api_key or api_key != api_key.strip()
+            or len(api_key) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+        ):
+            raise ValueError("api_key 格式无效。")
+        if api_key is not None and clear:
+            raise ValueError("不能同时保存和清除已存密钥。")
+
+        current = self._desired_critic_config
         forbidden = self._routing_critic_forbidden_env_names()
-        cfg = critic_config.validate_config(raw_payload, forbidden_env_names=forbidden)
-        register_protected_env_names(cfg.protected_env_names)
         data = self._read_profiles_file()
+        key_only = not raw and (key_supplied or "clear_saved_key" in raw_payload)
+        if key_only:
+            raw = data.get("routing_critic", critic_config.serialize_config(current))
+        try:
+            cfg = critic_config.validate_config(raw, forbidden_env_names=forbidden)
+        except ValueError:
+            if key_only:
+                raise ValueError("路由审查配置无效，请先修正后再修改密钥。") from None
+            raise
+        store = self.routing_critic_secrets
+        base = critic_config.canonical_base_url(cfg.base_url)
+        if key_supplied and not base:
+            raise ValueError("保存密钥需要填写 base_url。")
+        changed = key_supplied or clear
+        if (not changed and base != critic_config.canonical_base_url(current.base_url)
+                and store.status(current)["has_saved_key"]):
+            raise ValueError("修改 base_url 时，请重新录入或清除已保存的密钥。")
         data["routing_critic"] = critic_config.serialize_config(cfg)
-        self._write_profiles_file(data)
+        try:
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except (UnicodeError, ValueError):
+            raise ValueError("Invalid routing critic configuration encoding") from None
+        register_protected_env_names(cfg.protected_env_names)
+        try:
+            if changed:
+                snapshot = store.snapshot()
+                if clear:
+                    store.clear_key()
+                else:
+                    store.save_key(base, api_key)
+            try:
+                self._write_profiles_file(data)
+            except Exception:
+                if changed:
+                    store.restore(snapshot)
+                raise
+        except critic_secrets.SecretStorageUnsupported as exc:
+            raise ValueError(str(exc)) from None
+        except critic_secrets.SecretStorageError as exc:
+            raise OSError("Could not persist routing critic settings") from exc
         self._publish_critic_config(cfg)
         return self.get_routing_critic_settings()
 

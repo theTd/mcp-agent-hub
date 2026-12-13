@@ -31,6 +31,9 @@ import stat
 from pathlib import Path
 
 from windows_paths import lexical_under, link_like, normalize_windows_tool_path, resolve_approval_path
+from routing_critic_secrets import (
+    FILENAME as CRITIC_SECRET_FILENAME, TEMP_PREFIX as CRITIC_SECRET_TEMP_PREFIX,
+)
 from approval_reviewer_secrets import FILENAME as SECRET_FILENAME, TEMP_PREFIX as SECRET_TEMP_PREFIX
 
 CLASSES = ("credential", "engine_config", "engine_state", "engine_scratch", "engine_code",
@@ -63,7 +66,7 @@ ENGINE_CONFIG_NAMES = frozenset({
 CREDENTIAL_LEAVES = frozenset({
     ".npmrc", ".netrc", "_netrc", ".pypirc", ".git-credentials", "credentials",
     "credentials.json", "secrets.json", "known_hosts", "id_rsa", "id_ed25519", "id_ecdsa",
-    "id_dsa", "approval_reviewer_secret.json",
+    "id_dsa", SECRET_FILENAME, CRITIC_SECRET_FILENAME,
 })
 CREDENTIAL_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx", ".ppk", ".keystore", ".jks")
 CREDENTIAL_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"})
@@ -71,7 +74,9 @@ CREDENTIAL_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".kube", ".dock
 # the reviewer's saved key would otherwise be protected only under its exact name, and a
 # `….json.tmp1234` leftover would read as ordinary work. The names come from the module that
 # writes them, so a rename there cannot silently unprotect a key.
-CREDENTIAL_SIBLINGS = (SECRET_FILENAME, SECRET_TEMP_PREFIX)
+CREDENTIAL_SIBLINGS = (
+    SECRET_FILENAME, SECRET_TEMP_PREFIX, CRITIC_SECRET_FILENAME, CRITIC_SECRET_TEMP_PREFIX,
+)
 
 # The Hub's own runtime files, protected wherever they are found.
 HUB_DATA_LEAVES = frozenset({

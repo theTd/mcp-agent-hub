@@ -242,6 +242,31 @@ class RoutingCritic:
 
     # ------------------------------------------------------------------ admission
 
+    async def probe(self) -> dict[str, Any]:
+        cfg = self._config
+        result = {"ok": False, "latency_ms": 0, "protocol": cfg.protocol, "model": cfg.model}
+        if not cfg.base_url or not cfg.endpoint or not cfg.model.strip():
+            return {**result, "error_code": "not_configured"}
+        probe = getattr(self._backend, "probe", None)
+        if not callable(probe):
+            return {**result, "error_code": "unsupported"}
+        started = time.monotonic()
+        try:
+            provider = self._forbidden_env_names_provider
+            await probe(cfg, forbidden_env_names=provider() if provider else None)
+            error = "ok"
+        except CriticFailure as exc:
+            error = {
+                "missing_key": "missing_credentials", "missing_header": "missing_header",
+                "auth_error": "auth_failed", "quota_exhausted": "quota_exhausted",
+                "timeout": "timeout", "network_error": "connection_failed",
+                "invalid_config": "not_configured",
+            }.get(exc.reason_code, "upstream_error")
+        except Exception:
+            error = "upstream_error"
+        return {**result, "ok": error == "ok", "error_code": error,
+                "latency_ms": int((time.monotonic() - started) * 1000)}
+
     def admit(self, admission: RoutingAdmission, *, queued: bool) -> None:
         """Record an intended dispatch synchronously; `queued` only affects write coalescing."""
         del queued  # pending and immediate admissions share the same coalescing outbox

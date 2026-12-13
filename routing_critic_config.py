@@ -214,6 +214,21 @@ def _validate_base_url(value: object) -> str:
     return base
 
 
+def canonical_base_url(value: object) -> str:
+    try:
+        url = urlsplit(_validate_base_url(value))
+    except ValueError:
+        return ""
+    if not url.hostname:
+        return ""
+    host = url.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if url.port and url.port != (443 if url.scheme == "https" else 80):
+        host += f":{url.port}"
+    return urlunsplit((url.scheme, host, url.path.rstrip("/"), "", ""))
+
+
 def _validate_model(value: object) -> str:
     if not isinstance(value, str):
         raise ValueError("routing_critic.model must be a string")
@@ -413,11 +428,15 @@ def _candidate_env_names(raw: Mapping[str, Any]) -> set[str]:
 def credentials_available(
     config: RoutingCriticConfig,
     environ: Mapping[str, str] | None = None,
+    *, secrets: Any = None,
 ) -> bool:
     """Whether every referenced credential exists, without exposing any of them."""
     env = os.environ if environ is None else environ
     try:
-        if config.api_key_env and not _valid_header_value(env.get(config.api_key_env, "")):
+        if secrets is not None and environ is None:
+            if not _valid_header_value(secrets.resolve_key(config)[0]):
+                return False
+        elif config.api_key_env and not _valid_header_value(env.get(config.api_key_env, "")):
             return False
         for spec in config.extra_headers.values():
             if not _valid_header_value(env.get(spec["env"], "")):

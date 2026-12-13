@@ -63,6 +63,7 @@ class Provider(BaseHTTPRequestHandler):
                 self.send_error(500)
                 return
             reply = self.server.replies[index]
+        reply.authorization = self.headers.get("Authorization")
         reply.body = body
         reply.request_started.set()
         try:
@@ -190,8 +191,10 @@ class RoutingIntegration(unittest.IsolatedAsyncioTestCase):
         saved = (await self.client.put(path, json=self.config)).json()
         self.assertTrue(saved["ok"] and saved["configured"] and saved["credential_available"])
         before = self.profiles.read_bytes()
-        for body in (b'{"enabled":true,"enabled":false}', b'[]', b'{"api_key":"bad"}',
-                     b'{"clear_saved_key":false}', b'{"api_key_env":"HUB_REVIEWER_API_KEY"}'):
+        for body in (b'{"enabled":true,"enabled":false}', b'[]', b'{"api_key":" bad"}', b'{"api_key":null}',
+                     b'{"api_key":"bad","base_url":""}', b'{"api_key":"bad","clear_saved_key":true}',
+                     b'{"unknown":false}',
+                     b'{"clear_saved_key":1}', b'{"api_key_env":"HUB_REVIEWER_API_KEY"}'):
             self.assertEqual((await self.client.put(path, content=body)).status_code, 400)
         self.assertEqual(self.profiles.read_bytes(), before)
         reviewer = approval_reviewer_config.serialize_config(self.hub.approval_reviews.config)
@@ -202,6 +205,94 @@ class RoutingIntegration(unittest.IsolatedAsyncioTestCase):
         data["routing_critic"]["api_key_env"] = "HUB_REVIEWER_API_KEY"
         self.hub._apply_profile_data(data, DISCOVERY)
         self.assertFalse(self.hub.routing_critic.config.enabled)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows DPAPI")
+    async def test_saved_credential_isolation_and_rollback(self):
+        path = "/api/routing-critic"
+        saved = "private-saved-critic-12345"
+        os.environ.pop(KEY)
+        response = await self.client.put(path, json={**self.config, "api_key": saved})
+        self.assertTrue(response.json()["credential_available"])
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        original = response.json()["routing_critic"]
+        self.assertNotIn(saved, response.text)
+        self.assertNotIn(saved, self.profiles.read_text(encoding="utf8"))
+        self.assertNotIn(saved, (await self.client.get(path)).text)
+        self.assertEqual((await self.client.put(path, json={"base_url": "https://other.invalid"})).status_code, 400)
+        with patch.object(self.hub, "_write_profiles_file", side_effect=OSError()):
+            for payload in ({"api_key": "replacement"}, {"clear_saved_key": True}):
+                self.assertEqual((await self.client.put(path, json=payload)).status_code, 503)
+                self.assertEqual(self.hub.routing_critic_secrets.saved_key_value(), saved)
+        reply = self.reply()
+        store = self.hub.routing_critic_secrets
+        with patch.object(store, "saved_key_value", wraps=store.saved_key_value) as saved_lookup:
+            review = await self.terminal(await self.spawn())
+            saved_lookup.assert_not_called()
+        self.assertEqual(review["verdict"], "MATCH")
+        self.assertEqual(reply.authorization, "Bearer " + saved)
+        os.environ[KEY] = SECRET
+        self.assertEqual((await self.client.get(path)).json()["secret_status"]["active_key_source"], "env")
+        reply = self.reply("WARNING", basis=saved)
+        review = await self.terminal(await self.spawn())
+        self.assertEqual(reply.authorization, "Bearer " + SECRET)
+        self.assertEqual(review["reason_code"], "unsafe_output")
+        self.assertNotIn(saved, str(review))
+        child = self.hub.resolve_launch("codex-a", cwd=str(self.root))["env"]
+        for key in (saved, SECRET):
+            self.assertNotIn(key, child.values())
+        cleared = (await self.client.put(path, json={"clear_saved_key": True})).json()
+        self.assertEqual(cleared["routing_critic"], original)
+        self.assertFalse(cleared["secret_status"]["has_saved_key"])
+
+    async def test_key_only_put_preserves_invalid_section(self):
+        self.enable()
+        store = self.hub.routing_critic_secrets
+        store.path.write_bytes(b"original")
+        data = json.loads(self.profiles.read_bytes())
+        for invalid in (None, {"api_key_env": "HUB_REVIEWER_API_KEY"}, {"unknown": True}):
+            data["routing_critic"] = invalid
+            before = json.dumps(data).encode()
+            self.profiles.write_bytes(before)
+            for payload in ({"clear_saved_key": True}, {"api_key": "replacement"}):
+                response = await self.client.put("/api/routing-critic", json=payload)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("路由审查配置无效，请先修正后再修改密钥。", response.text)
+                self.assertEqual(self.profiles.read_bytes(), before)
+                self.assertEqual(store.snapshot(), b"original")
+
+    async def test_saved_probe(self):
+        path = "/api/routing-critic/test"
+        denied = await self.client.post(path, json={}, headers={"Forwarded": "for=foo"})
+        self.assertEqual(denied.status_code, 403)
+        bad = await self.client.post(path, json={"api_key": SECRET})
+        self.assertEqual((bad.status_code, bad.json()["error_code"]), (400, "invalid_request"))
+
+        async def check(code):
+            result = await self.client.post(path, json={})
+            self.assertEqual(result.headers["cache-control"], "no-store")
+            self.assertNotIn(SECRET, result.text)
+            self.assertNotIn("upstream-private-text", result.text)
+            self.assertEqual(result.json()["error_code"], code)
+            self.assertEqual(result.json()["ok"], code == "ok")
+            self.assertIsInstance(result.json()["latency_ms"], int)
+
+        await check("not_configured")
+        self.enable(timeout_sec=0.5, enabled=False)
+        os.environ.pop(KEY)
+        await check("missing_credentials")
+        os.environ[KEY] = SECRET
+        self.reply(status=401)
+        await check("auth_failed")
+        self.reply(hold=True)
+        await check("timeout")
+        reply = self.reply(raw=b'{"choices":[{"message":{"content":"upstream-private-text"}}]}')
+        await check("ok")
+        messages = [{"role": "user", "content": "Reply with OK."}]
+        self.assertEqual(reply.body, {"model": "review-test", "messages": messages})
+        self.enable(protocol="responses")
+        reply = self.reply(raw=b'{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}')
+        await check("ok")
+        self.assertEqual(reply.body, {"model": "review-test", "input": messages, "store": False})
 
     async def test_worker_finishes_first_and_restart(self):
         self.enable()

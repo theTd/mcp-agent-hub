@@ -463,9 +463,11 @@ class RoutingCriticBackend:
     def __init__(
         self,
         *,
+        secrets: Any = None,
         transport: httpx.AsyncBaseTransport | None = None,
         forbidden_env_names: Iterable[str] = (),
     ) -> None:
+        self._secrets = secrets
         self._transport = transport
         self._forbidden_env_names = frozenset(
             str(name).strip().upper() for name in forbidden_env_names if str(name).strip())
@@ -515,8 +517,8 @@ class RoutingCriticBackend:
     ) -> bytes:
         # A plaintext endpoint is only ever loopback, and a loopback review must not be
         # routed through an environment proxy that could be a remote host.
-        scheme = urlsplit(endpoint).scheme.lower()
-        trust_env = bool(config.use_env_proxy) and scheme == "https"
+        url = urlsplit(endpoint)
+        trust_env = config.use_env_proxy and url.hostname not in {"localhost", "127.0.0.1", "::1"}
         origin = _endpoint_origin(endpoint)
         request_headers = {"Accept-Encoding": "identity", **dict(headers)}
         _activate_origin(origin)
@@ -568,37 +570,50 @@ class RoutingCriticBackend:
         forbidden_env_names: Iterable[str] | None = None,
     ) -> RoutingDecision:
         config = self._validated(config, forbidden_env_names)
-        endpoint = config.endpoint
+        headers, sensitive = self._credentials(config, redact_saved=True)
+        text = await self._request_text(config, headers, _request_body(config, prompt), config.timeout_sec)
+        return parse_decision(text, directive_present=directive_present, sensitive_values=tuple(sensitive))
 
-        env_name = config.api_key_env if isinstance(config.api_key_env, str) else ""
-        api_key = os.environ.get(env_name, "").strip() if env_name else ""
-        if not api_key or "\r" in api_key or "\n" in api_key:
+    def _credentials(
+        self, config: RoutingCriticConfig, *, redact_saved: bool = False,
+    ) -> tuple[dict[str, str], list[str]]:
+        raw = os.environ.get(config.api_key_env, "")
+        from_env = bool(raw.strip())
+        if not from_env and self._secrets is not None:
+            raw = self._secrets.resolve_key(config)[0]
+        if not raw or not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
             raise CriticFailure("missing_key")
-
-        headers: dict[str, str] = {}
-        header_values: list[str] = []
-        extra_headers = config.extra_headers if isinstance(config.extra_headers, Mapping) else {}
-        for name, spec in extra_headers.items():
-            if not isinstance(spec, Mapping):
+        headers = {}
+        for name, spec in config.extra_headers.items():
+            value = os.environ.get(spec["env"], "")
+            if not value.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
                 raise CriticFailure("missing_header")
-            header_env = spec.get("env") if isinstance(spec.get("env"), str) else ""
-            value = os.environ.get(header_env, "").strip() if header_env else ""
-            if not value or "\r" in value or "\n" in value:
-                raise CriticFailure("missing_header")
-            headers[str(name)] = value
-            header_values.append(value)
-        headers["Authorization"] = f"Bearer {api_key}"
-        # Every resolved secret is echoed back at its own length; a one-character key
-        # would otherwise never be checked.
-        sensitive_values: list[str] = []
-        for value in [api_key, *header_values]:
-            if value and value not in sensitive_values:
-                sensitive_values.append(value)
+            headers[name] = value.strip()
+        sensitive = [raw.strip(), *headers.values()]
+        # A resolved DPAPI key is already in sensitive. Only an env override can hide a second key.
+        if redact_saved and from_env and self._secrets is not None:
+            saved = self._secrets.saved_key_value()
+            if saved:
+                sensitive.append(saved)
+        headers["Authorization"] = f"Bearer {raw.strip()}"
+        return headers, sensitive
 
-        body = _request_body(config, prompt)
+    async def probe(
+        self, config: RoutingCriticConfig, *, forbidden_env_names: Iterable[str] | None = None,
+    ) -> None:
+        config = self._validated(config, forbidden_env_names)
+        headers, _ = self._credentials(config)
+        messages = [{"role": "user", "content": "Reply with OK."}]
+        body = ({"model": config.model, "input": messages, "store": False}
+                if config.protocol == "responses" else {"model": config.model, "messages": messages})
+        await self._request_text(config, headers, body, min(float(config.timeout_sec), 20.0))
+
+    async def _request_text(
+        self, config: RoutingCriticConfig, headers: Mapping[str, str], body: Mapping[str, Any], timeout: float,
+    ) -> str:
         try:
             raw = await asyncio.wait_for(
-                self._post(config, endpoint, headers, body), timeout=config.timeout_sec)
+                self._post(config, config.endpoint, headers, body), timeout=timeout)
         except CriticFailure:
             raise
         except asyncio.CancelledError:
@@ -628,9 +643,9 @@ class RoutingCriticBackend:
                 text = _extract_responses(data)
             else:
                 text = _extract_chat(data)
-            return parse_decision(
-                text, directive_present=directive_present,
-                sensitive_values=tuple(sensitive_values))
+            if not text.strip():
+                raise CriticFailure("invalid_schema")
+            return text
         except CriticFailure:
             raise
         except RecursionError:

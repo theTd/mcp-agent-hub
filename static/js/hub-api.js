@@ -112,6 +112,9 @@ export const hubApi = {
   requestDesktopApp: (body) => request('POST', '/api/hub/desktop-update/app-request', body),
 
   // Hub approval reviewer: the saved document, key status and the fixed-error probe.
+  getRoutingCriticConfig: () => request('GET', '/api/routing-critic'),
+  saveRoutingCriticConfig: (payload) => request('PUT', '/api/routing-critic', payload),
+  testRoutingCriticConfig: () => request('POST', '/api/routing-critic/test', {}),
   getApprovalReviewerConfig: () => request('GET', '/api/approval-reviewer'),
   saveApprovalReviewerConfig: (payload) => request('PUT', '/api/approval-reviewer', payload),
   testApprovalReviewerConfig: () => request('POST', '/api/approval-reviewer/test', {}),

@@ -9,7 +9,7 @@ import type {
 } from './commands';
 import { isSettingsPageId, normalizeProfiles, SETTINGS_PAGES, SettingsWorkbench } from './settings';
 import type {
-  ProfilesPayload, ProfileRecipe, ReviewerPayload, SettingsPageId, SettingsPorts, SettingsSnapshot,
+  ProfilesPayload, ProfileRecipe, RoutingCriticPayload, ReviewerPayload, SettingsPageId, SettingsPorts, SettingsSnapshot,
   SettingsUpdateStatus, UpdatePreferences, UpdateRequestAck,
 } from './settings';
 import { consoleTheme, type ThemeController } from './theme';
@@ -37,6 +37,7 @@ import type { TranscriptData, TranscriptRegistration, TranscriptTransport } from
 
 interface ConsoleApi {
   listProfiles(refresh?: boolean): Promise<ProfilesPayload>;
+  getRoutingCriticConfig(): Promise<RoutingCriticPayload>;
   getApprovalReviewerConfig(): Promise<ReviewerPayload>;
   saveProfile(profile: ProfileRecipe | Parameters<SettingsPorts['saveProfile']>[0],
     options?: Parameters<SettingsPorts['saveProfile']>[1]): Promise<ProfilesPayload & { profile: ProfileRecipe }>;
@@ -49,8 +50,11 @@ interface ConsoleApi {
   saveGlobalConcurrency(...args: Parameters<SettingsPorts['saveGlobalConcurrency']>): Promise<ProfilesPayload>;
   setEngineConcurrency(...args: Parameters<SettingsPorts['saveEngineConcurrency']>): Promise<ProfilesPayload>;
   saveRoutingGuide(...args: Parameters<SettingsPorts['saveRoutingGuide']>): Promise<ProfilesPayload>;
+  saveRoutingCriticConfig(payload: Parameters<SettingsPorts['saveRoutingCriticConfig']>[0]
+    | { clear_saved_key: true }): Promise<RoutingCriticPayload>;
   saveApprovalReviewerConfig(payload: Parameters<SettingsPorts['saveReviewerConfig']>[0]
     | { clear_saved_key: true }): Promise<ReviewerPayload>;
+  testRoutingCriticConfig: SettingsPorts['testRoutingCriticConfig'];
   testApprovalReviewerConfig: SettingsPorts['testReviewerConfig'];
   requestDesktopApp(body: { action: 'open_logs' } | {
     action: 'save_update_preferences'; preferences: UpdatePreferences;
@@ -238,8 +242,10 @@ export function mountWave1(options: Wave1Options) {
   let commandOpener: HTMLElement | null = null;
   let launchSeed: LaunchSeed | null = null;
   let profileData: ProfilesPayload = {};
+  let routingCritic: RoutingCriticPayload | null = null;
   let reviewer: ReviewerPayload | null = null;
   let catalogVersion = 0;
+  let routingCriticVersion = 0;
   let reviewerVersion = 0;
   let profiles: LaunchProfile[] = [];
   let engines: EngineCatalog = {};
@@ -332,10 +338,12 @@ export function mountWave1(options: Wave1Options) {
     const profilesRequest = get(lifetime.signal, () => source.listProfiles(refresh)).then((data) => {
       if (!destroyed && version === catalogVersion) cacheProfiles(data);
     });
+    const routingCriticRequest = refresh && routingCritic ? Promise.resolve() : loadRoutingCritic();
     const reviewerRequest = refresh && reviewer ? Promise.resolve() : loadReviewer();
 
-    const load = Promise.all([profilesRequest, reviewerRequest]).then(() => {
+    const load = Promise.all([profilesRequest, reviewerRequest, routingCriticRequest]).then(() => {
       if (destroyed) throw new DOMException('Aborted', 'AbortError');
+      if (!routingCritic) throw new Error('无法读取路由审查配置');
       if (!reviewer) throw new Error('无法读取审批代理配置');
       const current = profileData;
       return {
@@ -347,6 +355,7 @@ export function mountWave1(options: Wave1Options) {
           subagent_idle_timeout_minutes: current.subagent_idle_timeout_minutes ?? 60,
           routing_guide_markdown: current.routing_guide_markdown ?? '',
         },
+        routingCritic,
         reviewer,
         defaultCwd: current.default_cwd ?? null,
         hubPort: current.hub_port ?? null,
@@ -354,6 +363,14 @@ export function mountWave1(options: Wave1Options) {
     }).finally(() => catalogLoads.delete(refresh));
     catalogLoads.set(refresh, load);
     return load;
+  }
+
+  function loadRoutingCritic(): Promise<void> {
+    const version = ++routingCriticVersion;
+    return get(lifetime.signal, () => source.getRoutingCriticConfig()).then((data) => {
+      if (destroyed || version !== routingCriticVersion) return;
+      routingCritic = data;
+    });
   }
 
   function loadReviewer(): Promise<void> {
@@ -370,6 +387,15 @@ export function mountWave1(options: Wave1Options) {
     if (!destroyed) {
       catalogVersion += 1;
       cacheProfiles(data);
+    }
+    return data;
+  }
+
+  async function saveRoutingCritic(payload: Parameters<ConsoleApi['saveRoutingCriticConfig']>[0]) {
+    const data = await source.saveRoutingCriticConfig(payload);
+    if (!destroyed) {
+      routingCriticVersion += 1;
+      routingCritic = data;
     }
     return data;
   }
@@ -416,8 +442,11 @@ export function mountWave1(options: Wave1Options) {
     async saveGlobalConcurrency(payload) { await updateCatalog(source.saveGlobalConcurrency(payload)); },
     async saveEngineConcurrency(engine, payload) { await updateCatalog(source.setEngineConcurrency(engine, payload)); },
     async saveRoutingGuide(payload) { await updateCatalog(source.saveRoutingGuide(payload)); },
+    saveRoutingCriticConfig: saveRoutingCritic,
     saveReviewerConfig: saveReviewer,
+    clearRoutingCriticKey: () => saveRoutingCritic({ clear_saved_key: true }),
     clearReviewerKey: () => saveReviewer({ clear_saved_key: true }),
+    testRoutingCriticConfig: () => source.testRoutingCriticConfig(),
     testReviewerConfig: () => source.testApprovalReviewerConfig(),
     async readUpdate() {
       const view = await options.updateController?.refresh();

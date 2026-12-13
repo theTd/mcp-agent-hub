@@ -59,6 +59,7 @@ export function harness(
       profiles: settings.profiles, engines_catalog: settings.engines, concurrency: settings.concurrency,
       default_cwd: settings.defaultCwd, ...settings.routing,
     });
+    if (call.url.pathname === '/api/routing-critic') return json(settings.routingCritic);
     if (call.url.pathname === '/api/approval-reviewer') return json(settings.reviewer);
     const [, , , id, pathType] = call.url.pathname.split('/');
     if (pathType === 'transcript') {

@@ -78,12 +78,12 @@ function press(key: string, init: KeyboardEventInit = {}): void {
 }
 
 describe('SettingsWorkbench · rail and deep links', () => {
-  it('renders the seven pages as a vertical tablist and shows only the active panel', async () => {
+  it('renders the eight pages as a vertical tablist and shows only the active panel', async () => {
     const h = mount();
     await flush();
 
     const tabs = [...host.querySelectorAll<HTMLElement>('.swb-nav [role="tab"]')];
-    expect(tabs).toHaveLength(7);
+    expect(tabs).toHaveLength(8);
     expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(SETTINGS_PAGES.map((meta) => meta.label));
     expect(tabs[0].getAttribute('aria-selected')).toBe('true');
     expect(tabs[0].getAttribute('tabindex')).toBe('0');

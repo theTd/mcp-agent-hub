@@ -1908,7 +1908,7 @@ class LoopbackRequestGuard(BaseLoopbackRequestGuard):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path")
         if scope["type"] == "http" and (
-            path in {"/api/routing-critic", "/api/approval-reviewer", "/api/approval-reviewer/test", "/api/hub/restart-result/ack"}
+            path in {"/api/routing-critic", "/api/routing-critic/test", "/api/approval-reviewer", "/api/approval-reviewer/test", "/api/hub/restart-result/ack"}
             or (path == "/api/telemetry/events"
                 and QueryParams(scope["query_string"]).get("view") == "desktop")
         ):
@@ -1968,6 +1968,18 @@ async def api_put_routing_critic(req: Request):
         return bad_request(str(exc))
     except OSError:
         return JSONResponse({"detail": "Could not save routing critic settings"}, status_code=503)
+
+
+@app.post("/api/routing-critic/test")
+async def api_test_routing_critic(req: Request):
+    if not _is_direct_local_request(req):
+        return JSONResponse({"detail": "Direct local request required"}, status_code=403)
+    body = await _json_object_body(req, allow_empty=False, reject_duplicates=True)
+    if body != {}:
+        cfg = hub.routing_critic.config
+        return JSONResponse({"ok": False, "latency_ms": 0, "protocol": cfg.protocol,
+                             "model": cfg.model, "error_code": "invalid_request"}, status_code=400)
+    return await hub.test_routing_critic_config()
 
 
 @app.get("/api/sessions/{session_id}/routing-review")

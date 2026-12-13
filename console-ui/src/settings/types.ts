@@ -1,5 +1,5 @@
 /**
- * The typed contract of the seven-page settings workbench.
+ * The typed contract of the eight-page settings workbench.
  *
  * Two things live here and nowhere else:
  *
@@ -27,6 +27,7 @@ export type SettingsPageId =
   | 'engines'
   | 'concurrency'
   | 'routing'
+  | 'routing-critic'
   | 'reviewer'
   | 'update'
   | 'mcp';
@@ -39,12 +40,13 @@ export interface SettingsPageMeta {
   icon: string;
 }
 
-/** The 7 pages, in rail order. Labels double as the breadcrumb tail and the guard's page list. */
+/** The 8 pages, in rail order. Labels double as the breadcrumb tail and the guard's page list. */
 export const SETTINGS_PAGES: readonly SettingsPageMeta[] = [
   { id: 'profiles', label: 'Profile', icon: '#i-layers' },
   { id: 'engines', label: '引擎与模型', icon: '#i-cpu' },
   { id: 'concurrency', label: '并发', icon: '#i-gauge' },
   { id: 'routing', label: '路由总则', icon: '#i-compass' },
+  { id: 'routing-critic', label: '路由审查', icon: '#i-search' },
   { id: 'reviewer', label: '审批代理', icon: '#i-shield' },
   { id: 'update', label: '更新与应用', icon: '#i-download' },
   { id: 'mcp', label: 'MCP 接入', icon: '#i-plug' },
@@ -984,6 +986,7 @@ export interface ReviewerSecretStatus {
   saved_key_endpoint_mismatch: boolean;
   saved_key_hint: string | null;
   env_key_set: boolean;
+  env_key_invalid?: boolean;
   active_key_source: ReviewerKeySource;
 }
 
@@ -1035,6 +1038,9 @@ export interface ReviewerKeyState {
  */
 export function reviewerKeyState(status: ReviewerSecretStatus | null | undefined): ReviewerKeyState {
   if (!status) return { label: '未保存', tone: 'done', title: '尚未读取密钥状态' };
+  if (status.env_key_invalid) {
+    return { label: '环境变量含控制字符', tone: 'danger', title: '环境变量含控制字符，密钥已停用，请修复环境变量值。' };
+  }
   if (status.saved_key_endpoint_mismatch) {
     return {
       label: '密钥绑定其他地址',
@@ -1272,6 +1278,153 @@ export function reviewerTestLabel(result: ReviewerTestResult | null | undefined)
   return REVIEWER_TEST_LABELS[code] ?? (code || '测试失败');
 }
 
+// ----------------------------------------------------------------------------- routing critic
+
+export const ROUTING_CRITIC_EFFORTS = ['', 'minimal', 'low', 'medium', 'high'] as const;
+export const ROUTING_CRITIC_TEST_LABELS: Readonly<Record<string, string>> = {
+  ...REVIEWER_TEST_LABELS, missing_header: '缺少请求头环境变量', quota_exhausted: '额度不足或请求过多',
+};
+
+export interface RoutingCriticConfig {
+  enabled: boolean;
+  protocol: ReviewerProtocol;
+  base_url: string;
+  model: string;
+  api_key_env: string;
+  extra_headers: Record<string, { env: string }>;
+  reasoning_effort: string | null;
+  use_env_proxy: boolean;
+  timeout_sec: number;
+  max_concurrency: number;
+  max_input_chars: number;
+  max_output_tokens: number;
+}
+
+export interface RoutingCriticPayload {
+  routing_critic: RoutingCriticConfig;
+  configured: boolean;
+  credential_available: boolean;
+  secret_status: ReviewerSecretStatus;
+}
+
+export interface RoutingCriticDraft {
+  enabled: boolean;
+  protocol: ReviewerProtocol;
+  baseUrl: string;
+  model: string;
+  apiKeyEnv: string;
+  apiKey: string;
+  extraHeaders: RoutingCriticConfig['extra_headers'];
+  reasoningEffort: string;
+  useEnvProxy: boolean;
+  timeoutSec: string;
+  maxConcurrency: string;
+  maxInputChars: string;
+  maxOutputTokens: string;
+}
+
+export type RoutingCriticConfigUpdate = RoutingCriticConfig & { api_key?: string; clear_saved_key?: boolean };
+export type RoutingCriticFieldErrors = Partial<Record<keyof RoutingCriticDraft, string>>;
+export interface RoutingCriticValidation {
+  errors: RoutingCriticFieldErrors;
+  formError: string | null;
+  payload: RoutingCriticConfigUpdate | null;
+}
+export type RoutingCriticTestResult = ReviewerTestResult;
+
+export function routingCriticDraftFromPayload({ routing_critic: cfg }: RoutingCriticPayload): RoutingCriticDraft {
+  return {
+    enabled: cfg.enabled, protocol: cfg.protocol, baseUrl: cfg.base_url, model: cfg.model,
+    apiKeyEnv: cfg.api_key_env, apiKey: '', extraHeaders: cfg.extra_headers,
+    reasoningEffort: cfg.reasoning_effort ?? '', useEnvProxy: cfg.use_env_proxy,
+    timeoutSec: String(cfg.timeout_sec), maxConcurrency: String(cfg.max_concurrency),
+    maxInputChars: String(cfg.max_input_chars), maxOutputTokens: String(cfg.max_output_tokens),
+  };
+}
+
+export function canonicalRoutingCriticDraft(draft: RoutingCriticDraft): string {
+  return JSON.stringify({ ...draft, apiKey: Boolean(draft.apiKey) });
+}
+
+// Host names ignore case and default ports. Paths are case-sensitive in the DPAPI binding.
+function criticBinding(value: string): string {
+  try {
+    const url = new URL(value.trim());
+    const path = value.trim().replace(/^https?:\/\/[^/]*/i, '').replace(/\/+$/, '');
+    return normalizeEndpoint(url.origin) + path;
+  } catch {
+    return '';
+  }
+}
+
+export function routingCriticEndpointMismatch(
+  draft: RoutingCriticDraft, secret: ReviewerSecretStatus | null | undefined, savedBaseUrl: string,
+): boolean {
+  return !draft.apiKey.trim() && !!secret && (secret.saved_key_endpoint_mismatch ||
+    (secret.has_saved_key && criticBinding(draft.baseUrl) !== criticBinding(savedBaseUrl)));
+}
+
+export const ROUTING_CRITIC_LIMITS = [
+  ['timeoutSec', '单次超时（秒）', 'timeout_sec', 0.5, 30],
+  ['maxConcurrency', '最大并发', 'max_concurrency', 1, 8],
+  ['maxInputChars', '最大输入字符数', 'max_input_chars', 4096, 65536],
+  ['maxOutputTokens', '最大输出 Token 数', 'max_output_tokens', 128, 1024],
+] as const;
+
+export function validateRoutingCriticDraft(
+  draft: RoutingCriticDraft, secret: ReviewerSecretStatus | null | undefined, savedBaseUrl: string,
+): RoutingCriticValidation {
+  const errors: RoutingCriticFieldErrors = {};
+  const base = draft.baseUrl.trim();
+  const model = draft.model.trim();
+  const env = draft.apiKeyEnv.trim();
+  const controls = /[\x00-\x1f\x7f]/;
+  if (!base && (draft.enabled || draft.apiKey)) errors.baseUrl = '启用路由审查或录入密钥时必须填写 http(s) 端点';
+  if (base) {
+    try {
+      const url = new URL(base);
+      if (!/^https?:\/\/[^/]/i.test(base) || /^https?:\/\/[^/]*@/i.test(base) ||
+          /[\s\\?#]/.test(base) || controls.test(base) || [...base].length > 512 || url.port === '0') {
+        errors.baseUrl = '请输入有效的端点地址，不能包含用户信息、查询或片段';
+      } else if (url.protocol === 'http:' && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(base)) {
+        errors.baseUrl = '非本机端点必须使用 HTTPS';
+      }
+    } catch {
+      errors.baseUrl = '请输入有效的 http(s) 端点';
+    }
+  }
+  if (!errors.baseUrl && routingCriticEndpointMismatch(draft, secret, savedBaseUrl)) {
+    errors.baseUrl = '端点与已保存密钥不匹配，请重新录入或清除已保存的密钥';
+  }
+  if ((draft.enabled && !model) || [...model].length > 160 || controls.test(model)) errors.model = '启用时请填写模型，最多 160 个字符';
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(env) || env.toUpperCase() === 'HUB_REVIEWER_API_KEY') {
+    errors.apiKeyEnv = '请填写独立的密钥环境变量名，最多 128 个字符';
+  }
+  if (draft.apiKey && (draft.apiKey !== draft.apiKey.trim() || controls.test(draft.apiKey) || [...draft.apiKey].length > 4096)) {
+    errors.apiKey = '密钥格式无效';
+  }
+  for (const [field, label, , min, max] of ROUTING_CRITIC_LIMITS) {
+    const n = Number(draft[field]);
+    if (!Number.isFinite(n) || n < min || n > max || (field !== 'timeoutSec' && !Number.isInteger(n))) {
+      errors[field] = label + '应在 ' + min + '–' + max + ' 之间' + (field === 'timeoutSec' ? '' : '，且为整数');
+    }
+  }
+  const formError = Object.values(errors)[0] ?? null;
+  return { errors, formError, payload: formError ? null : {
+    enabled: draft.enabled, protocol: draft.protocol, base_url: base, model, api_key_env: env,
+    extra_headers: draft.extraHeaders, reasoning_effort: draft.reasoningEffort || null,
+    use_env_proxy: draft.useEnvProxy, timeout_sec: Number(draft.timeoutSec),
+    max_concurrency: Number(draft.maxConcurrency), max_input_chars: Number(draft.maxInputChars),
+    max_output_tokens: Number(draft.maxOutputTokens), ...(draft.apiKey ? { api_key: draft.apiKey } : {}),
+  } };
+}
+
+export function routingCriticTestLabel(result: RoutingCriticTestResult | null | undefined): string {
+  if (!result) return '';
+  if (result.ok) return reviewerTestLabel(result);
+  return ROUTING_CRITIC_TEST_LABELS[result.error_code ?? ''] ?? '测试失败';
+}
+
 // ------------------------------------------------------------------------------- update
 
 export type AppMode = 'portable' | 'installed';
@@ -1448,6 +1601,7 @@ export interface SettingsSnapshot {
   engines: Record<string, EngineInfo>;
   concurrency: ConcurrencyDocument;
   routing: RoutingGuideState;
+  routingCritic: RoutingCriticPayload;
   reviewer: ReviewerPayload;
   defaultCwd: string | null;
   hubPort: number | null;
@@ -1505,6 +1659,9 @@ export interface SettingsPorts {
 
   saveRoutingGuide(payload: RoutingGuideUpdate): Promise<void>;
 
+  saveRoutingCriticConfig(payload: RoutingCriticConfigUpdate): Promise<RoutingCriticPayload>;
+  clearRoutingCriticKey(): Promise<RoutingCriticPayload>;
+  testRoutingCriticConfig(): Promise<RoutingCriticTestResult>;
   saveReviewerConfig(payload: ReviewerConfigUpdate): Promise<ReviewerPayload>;
   clearReviewerKey(): Promise<ReviewerPayload>;
   testReviewerConfig(): Promise<ReviewerTestResult>;

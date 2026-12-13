@@ -12,6 +12,7 @@ import type {
   ProfileSaveOptions,
   ProfileSavePayload,
   ReviewerConfig,
+  RoutingCriticPayload,
   ReviewerPayload,
   RoutingGuideState,
   SettingsPageBridge,
@@ -136,6 +137,7 @@ export function baseSnapshot(patch: Partial<SettingsSnapshot> = {}): SettingsSna
       subagent_idle_timeout_minutes: 30,
       routing_guide_markdown: '# 路由指南\n- code-reviewer：审查 PR',
     },
+    routingCritic: routingCriticPayload(),
     reviewer: reviewerPayload(),
     defaultCwd: 'E:\\repo',
     hubPort: 8799,
@@ -166,6 +168,20 @@ export function reviewerConfig(patch: Partial<ReviewerConfig> = {}): ReviewerCon
     require_parent_principle: true,
     max_low_risk_auto_per_session: 7,
     ...patch,
+  };
+}
+
+export function routingCriticPayload(): RoutingCriticPayload {
+  return {
+    routing_critic: {
+      enabled: true, protocol: 'chat_completions', base_url: 'https://api.example.com/v1', model: 'gpt-5.1',
+      api_key_env: 'HUB_ROUTING_CRITIC_API_KEY', extra_headers: { 'X-Org': { env: 'ORG_ID' } },
+      reasoning_effort: null, use_env_proxy: false, timeout_sec: 8, max_concurrency: 2,
+      max_input_chars: 24000, max_output_tokens: 384,
+    },
+    configured: true,
+    credential_available: true,
+    secret_status: reviewerPayload().secret_status,
   };
 }
 
@@ -263,8 +279,11 @@ export interface Harness {
     saveGlobalConcurrency: ReturnType<typeof vi.fn>;
     saveEngineConcurrency: ReturnType<typeof vi.fn>;
     saveRoutingGuide: ReturnType<typeof vi.fn>;
+    saveRoutingCriticConfig: ReturnType<typeof vi.fn>;
     saveReviewerConfig: ReturnType<typeof vi.fn>;
+    clearRoutingCriticKey: ReturnType<typeof vi.fn>;
     clearReviewerKey: ReturnType<typeof vi.fn>;
+    testRoutingCriticConfig: ReturnType<typeof vi.fn>;
     testReviewerConfig: ReturnType<typeof vi.fn>;
     readUpdate: ReturnType<typeof vi.fn>;
     runUpdateAction: ReturnType<typeof vi.fn>;
@@ -309,8 +328,11 @@ export function harness(
     saveGlobalConcurrency: vi.fn(async (): Promise<void> => undefined),
     saveEngineConcurrency: vi.fn(async (_engine: string, _payload: unknown): Promise<void> => undefined),
     saveRoutingGuide: vi.fn(async (): Promise<void> => undefined),
+    saveRoutingCriticConfig: vi.fn(async (): Promise<RoutingCriticPayload> => current.routingCritic),
     saveReviewerConfig: vi.fn(async (): Promise<ReviewerPayload> => current.reviewer),
+    clearRoutingCriticKey: vi.fn(async (): Promise<RoutingCriticPayload> => current.routingCritic),
     clearReviewerKey: vi.fn(async (): Promise<ReviewerPayload> => current.reviewer),
+    testRoutingCriticConfig: vi.fn(async () => ({ ok: true, latency_ms: 412, model: 'gpt-5.1' })),
     testReviewerConfig: vi.fn(async () => ({ ok: true, latency_ms: 412, model: 'gpt-5.1' })),
     readUpdate: vi.fn(async (): Promise<UpdateSnapshot> => updateSnapshot()),
     runUpdateAction: vi.fn(async () => ({ ok: true, requestId: 'req-2' })),
@@ -333,8 +355,11 @@ export function harness(
     saveGlobalConcurrency: calls.saveGlobalConcurrency,
     saveEngineConcurrency: calls.saveEngineConcurrency,
     saveRoutingGuide: calls.saveRoutingGuide,
+    saveRoutingCriticConfig: calls.saveRoutingCriticConfig,
     saveReviewerConfig: calls.saveReviewerConfig,
+    clearRoutingCriticKey: calls.clearRoutingCriticKey,
     clearReviewerKey: calls.clearReviewerKey,
+    testRoutingCriticConfig: calls.testRoutingCriticConfig,
     testReviewerConfig: calls.testReviewerConfig,
     readUpdate: calls.readUpdate,
     runUpdateAction: calls.runUpdateAction,

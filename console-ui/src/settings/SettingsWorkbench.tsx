@@ -1,7 +1,7 @@
 /**
  * The settings workbench shell.
  *
- * One fullscreen takeover inside `.app-body`: a vertical rail of the seven pages, a head that morphs
+ * One fullscreen takeover inside `.app-body`: a vertical rail of the eight pages, a head that morphs
  * in place into the unsaved-changes guard, and a sticky-foot contract every page shares. The shell
  * owns *chrome and data* (load, dirty aggregation, Ctrl+S dispatch, Esc, focus); each page owns its
  * own draft. That split is why `Foot`/`FormError`/`useFlash` are exported from here: pages import
@@ -19,6 +19,7 @@ import { ConcurrencyPage } from './ConcurrencyPage';
 import { EnginesPage } from './EnginesPage';
 import { McpPage } from './McpPage';
 import { ProfilesPage } from './ProfilesPage';
+import { RoutingCriticPage } from './RoutingCriticPage';
 import { ReviewerPage } from './ReviewerPage';
 import { RoutingPage } from './RoutingPage';
 import { UpdateAppPage } from './UpdateAppPage';
@@ -33,6 +34,7 @@ import {
   type SettingsPorts,
   type SettingsSaveHandler,
   type SettingsSnapshot,
+  type RoutingCriticPayload,
   type ReviewerPayload,
   type UpdateSnapshot,
 } from './types';
@@ -136,6 +138,17 @@ const EMPTY_REVIEWER: ReviewerPayload = {
     active_key_source: 'none',
   },
   engines_meta: [],
+};
+
+const EMPTY_ROUTING_CRITIC: RoutingCriticPayload = {
+  routing_critic: {
+    enabled: false, protocol: 'chat_completions', base_url: '', model: '',
+    api_key_env: 'HUB_ROUTING_CRITIC_API_KEY', extra_headers: {}, reasoning_effort: null,
+    use_env_proxy: false, timeout_sec: 8, max_concurrency: 2, max_input_chars: 24000, max_output_tokens: 384,
+  },
+  configured: false,
+  credential_available: false,
+  secret_status: { ...EMPTY_REVIEWER.secret_status },
 };
 
 // ------------------------------------------------------------------------ shared atoms
@@ -828,6 +841,9 @@ export function SettingsWorkbench({
   const routingData = useMemo(() => ({
     routing: snapshot?.routing ?? { global_routing_instructions: '', subagent_idle_timeout_minutes: 0, routing_guide_markdown: '' },
   }), [snapshot]);
+  const routingCriticData = useMemo(() => ({
+    routingCritic: snapshot?.routingCritic ?? EMPTY_ROUTING_CRITIC,
+  }), [snapshot]);
   const reviewerData = useMemo(() => ({
     reviewer: snapshot?.reviewer ?? EMPTY_REVIEWER,
   }), [snapshot]);
@@ -1057,6 +1073,27 @@ export function SettingsWorkbench({
                 anchor={anchor}
                 ports={ports}
                 bridge={bridges.routing}
+                errorMessage={pageError}
+              />
+            </section>
+
+            <section
+              class="swb-page"
+              data-page="routing-critic"
+              role="tabpanel"
+              id="swb-panel-routing-critic"
+              aria-labelledby="swb-tab-routing-critic"
+              hidden={active !== 'routing-critic'}
+            >
+              <RoutingCriticPage
+                data={routingCriticData}
+                loading={loading}
+                error={loadError}
+                onRetry={() => { void load(); }}
+                active={active === 'routing-critic'}
+                anchor={anchor}
+                ports={ports}
+                bridge={bridges['routing-critic']}
                 errorMessage={pageError}
               />
             </section>

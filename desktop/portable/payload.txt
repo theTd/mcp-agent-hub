@@ -13,6 +13,7 @@ approval_review_policy.py
 approval_review_payload.py
 approval_reviewer_backend.py
 routing_critic_config.py
+routing_critic_secrets.py
 routing_critic_context.py
 routing_critic_backend.py
 routing_critic.py
