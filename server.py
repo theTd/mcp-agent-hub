@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -14,10 +15,12 @@ from collections.abc import Mapping
 
 from contextlib import AsyncExitStack, asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
-from starlette.datastructures import MutableHeaders, QueryParams
+from starlette.datastructures import Headers, MutableHeaders, QueryParams
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message, Receive, Scope, Send
 import fastmcp
 from fastmcp import Context, FastMCP
@@ -67,6 +70,8 @@ from agent_guidance import SERVER_INSTRUCTIONS
 from codex_daemon_client import daemon_protected_pids
 from mcp_caller_identity import peer_pid, resolve_caller, same_caller
 import windows_accept_guard
+from hub_v2_reads import error as v2_error
+import hub_v2_commands as v2_commands
 
 BASE_DIR = Path(__file__).parent.resolve()
 PROFILES_PATH = default_profiles_path(BASE_DIR)
@@ -76,6 +81,7 @@ STATIC_INDEX = STATIC_DIR / "index.html"
 HUB_VERSION = "1.1.0"
 # Consume the owning desktop shell's handoff before starting discovery or any child process.
 _HUB_SHUTDOWN_TOKEN = os.environ.pop("HUB_SHUTDOWN_TOKEN", "")
+_HUB_API_V2_TOKENS = os.environ.pop("HUB_API_V2_TOKENS", "{}")
 _DESKTOP_UPDATE_BRIDGE = DesktopUpdateBridge(
     os.environ.pop("HUB_UPDATE_DIR", ""),
     os.environ.pop("HUB_UPDATE_BRIDGE_ID", ""),
@@ -621,6 +627,10 @@ async def spawn_subagent(
     approval_mode: Optional[str] = None,
     compaction_threshold: Optional[Union[int, str]] = None,
     extra_roots: Optional[List[str]] = None,
+    scope_refs: Optional[List[str]] = None,
+    owner_ref: Optional[str] = None,
+    parent_task_id: Optional[str] = None,
+    responder_ref: Optional[str] = None,
     routing_reason: Optional[str] = None,
     user_directive: Optional[str] = None,
     ctx: Optional[Context] = None,
@@ -693,6 +703,8 @@ async def spawn_subagent(
             user_directive=user_directive,
             launch_source="agent",
             spawned_by=await _spawn_caller(),
+            scope_refs=scope_refs, owner_ref=owner_ref,
+            parent_task_id=parent_task_id, responder_ref=responder_ref,
             bypass_approvals=bypass_approvals,
             approval_mode=approval_mode,
             compaction_threshold=compaction_threshold,
@@ -1852,8 +1864,30 @@ app = FastAPI(
 )
 
 
+API_V2_PREFIX = "/api/v2/"
+V2_HTTP_ERRORS = {
+    400: "invalid", 401: "unauthenticated", 403: "denied",
+    404: "unknown", 405: "invalid", 503: "unavailable",
+}
+
+
+def _v2_http_error(status, headers=None):
+    token = V2_HTTP_ERRORS.get(status, "unavailable" if status >= 500 else "invalid")
+    return JSONResponse(v2_error(status, token)[1], status_code=status,
+                        headers={**(headers or {}), "Cache-Control": "no-store"})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def hub_http_exception(request: Request, exc: StarletteHTTPException):
+    if request.scope["path"].startswith(API_V2_PREFIX):
+        return _v2_http_error(exc.status_code, exc.headers)
+    return await http_exception_handler(request, exc)
+
+
 @app.exception_handler(PersistenceUnavailable)
 async def persistence_unavailable_handler(request: Request, exc: PersistenceUnavailable):
+    if request.scope["path"].startswith(API_V2_PREFIX):
+        return _v2_http_error(503, {"Retry-After": "1"})
     return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "1"})
 
 
@@ -1892,6 +1926,8 @@ def _is_direct_local_request(request: Request, *, require_origin: bool = False) 
 @app.middleware("http")
 async def reject_work_during_shutdown(request: Request, call_next):
     if hub._shutting_down and not (_is_hub_probe(request) or _is_desktop_update_write(request)):
+        if request.url.path.startswith(API_V2_PREFIX):
+            return _v2_http_error(503)
         if getattr(hub, "_planned_restart", False):
             # A restart, not a stop: the caller should retry, not treat the hub as gone for good.
             return JSONResponse({"detail": "Hub 正在重启", "restarting": True},
@@ -1925,6 +1961,23 @@ class LoopbackRequestGuard(BaseLoopbackRequestGuard):
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path")
+        if scope["type"] == "http" and path.startswith(API_V2_PREFIX):
+            headers = Headers(scope=scope)
+            hosts, origins = headers.getlist("host"), headers.getlist("origin")
+            if path.startswith((API_V2_PREFIX + "commands", API_V2_PREFIX + "dispatch-pauses")):
+                if (not self._accepted(scope, hosts, origins)
+                        or not v2_commands.exact_origin(scope, hosts, origins, self.allowed_origins)):
+                    await v2_commands.response(403, "forbidden")(scope, receive, send)
+                    return
+                if path.endswith("/"):
+                    await v2_commands.response(400, "invalid")(scope, receive, send)
+                    return
+            if not self._accepted(scope, hosts, origins):
+                self._log_refusal(hosts, origins, path)
+                await _v2_http_error(403)(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
+            return
         if scope["type"] == "http" and (
             path in {"/api/routing-critic", "/api/routing-critic/test", "/api/approval-reviewer", "/api/approval-reviewer/test", "/api/hub/restart-result/ack"}
             or (path == "/api/telemetry/events"
@@ -1942,6 +1995,55 @@ class LoopbackRequestGuard(BaseLoopbackRequestGuard):
 
 # Register the guard last so Host and Origin are checked before the shutdown gates or routes.
 app.add_middleware(LoopbackRequestGuard)
+
+
+@app.post("/api/v2/commands")
+@app.get("/api/v2/commands/{command_id}")
+@app.get("/api/v2/dispatch-pauses")
+async def v2_control(request: Request):
+    try:
+        return await v2_commands.handle(hub, request, _HUB_API_V2_TOKENS)
+    except PersistenceUnavailable:
+        return v2_commands.response(503, "unavailable")
+
+
+async def _v2_get(request: Request, route: str, object_id=None):
+    scopes = None
+    if "authorization" in request.headers:
+        grant = v2_commands.authenticate(request.headers, _HUB_API_V2_TOKENS)
+        if grant is None:
+            return v2_commands.response(401, "unauthorized")
+        scopes = grant["allowed_scopes"]
+    async for chunk in request.stream():
+        if chunk:
+            return v2_commands.response(400, "invalid")
+    query = request.query_params
+    if len(query.multi_items()) != len(query):
+        status, body = v2_error(400, "invalid")
+    else:
+        try:
+            # The existing Hub guard admits loopback clients. Bind any caller credential
+            # to continuations without putting it in the cursor or the business log.
+            subject = hashlib.sha256(request.headers.get("authorization", "").encode()).hexdigest()
+            status, body = await hub.db.v2_read(route, dict(query), subject, object_id, scopes)
+        except PersistenceUnavailable:
+            status, body = v2_error(503, "unavailable")
+    return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/v2/snapshot")
+async def v2_snapshot(request: Request):
+    return await _v2_get(request, "snapshot")
+
+
+@app.get("/api/v2/changes")
+async def v2_changes(request: Request):
+    return await _v2_get(request, "changes")
+
+
+@app.get("/api/v2/objects/{object_id}")
+async def v2_object(request: Request, object_id: str):
+    return await _v2_get(request, "objects", object_id)
 
 
 # ============================================================================
@@ -2745,6 +2847,8 @@ async def api_create_session(req: Request):
             approval_reviewer=body.get("approval_reviewer"),
             brief_markdown=body.get("brief_markdown"),
             leaf_worker=body.get("leaf_worker", False),
+            owner_ref=body.get("owner_ref"), responder_ref=body.get("responder_ref"),
+            scope_refs=body.get("scope_refs"), parent_task_id=body.get("parent_task_id"),
             extra_roots=body.get("extra_roots"),
             queue_if_full=queue_if_full,
             routing_reason=body.get("routing_reason"),

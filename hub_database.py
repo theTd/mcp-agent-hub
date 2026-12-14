@@ -6,9 +6,13 @@ import pickle
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+import hub_v2_store as v2_store
+import hub_v2_events as native
+import hub_v2_reads as reads
 
 
 class _ClosingCursor(sqlite3.Cursor):
@@ -443,6 +447,47 @@ class HubDatabase:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_worker_events_session ON worker_events(session_id, seq)"
             )
+            v2_store.initialize(conn)
+
+    def v2_read(self, *args, **kwargs):
+        # Never borrow the writer, even for an in-process reader on its thread.
+        uri = Path(self.db_path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as conn:
+            return reads.read(conn, *args, **kwargs)
+
+    def v2_command(self, operation, args):
+        from hub_v2_commands import TRANSACTIONS
+        with self._conn() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return TRANSACTIONS[operation](conn, *args)
+
+    @contextmanager
+    def _v2_writer(self):
+        # Persistence batches already hold the write lock. Direct producers
+        # must take it before observing the task and allocating a sequence.
+        with self._conn() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def v2_record_transition(self, sid, state, **fields):
+        with self._v2_writer() as conn:
+            return native.transition(conn, sid, state, **fields)
+
+    def v2_request(self, sid, turn_id, context, item, state, answer):
+        with self._v2_writer() as conn:
+            task = v2_store.task_for(conn, sid)
+            if not task or task["payload"]["turn_id"] != turn_id or (
+                    state == "open" and task["payload"]["state"] == "running"):
+                task = native.transition(conn, sid, "waiting", turn_id=turn_id, context=context)
+            if task and task["payload"]["state"] not in native.TERMINAL:
+                native.request_event(conn, task["payload"], item, state, answer)
+
+    def v2_dequeue(self, sid):
+        with self._v2_writer() as conn:
+            task = v2_store.task_for(conn, sid)
+            if task:
+                v2_store.append(conn, dict(task["payload"], dequeued=True))
 
     @staticmethod
     @contextmanager
@@ -839,6 +884,7 @@ class HubDatabase:
         scrollback_text: str = "",
         archive: Optional[Dict[str, Any]] = None,
         timestamp: Optional[float] = None,
+        v2_context=None,
     ):
         """Inserts or refreshes one session row; `archive` carries the archive-spec columns (§3).
 
@@ -949,6 +995,8 @@ class HubDatabase:
                 f"ON CONFLICT(session_id) DO UPDATE SET {', '.join(updates)}",
                 values,
             )
+            if v2_context:
+                native.observe(conn, s_dict, v2_context)
 
     def add_tool_call(
         self,
@@ -1231,6 +1279,7 @@ class HubDatabase:
         """Deletes the hub's row only; the CLI's own conversation files are never touched."""
         with self._conn() as conn:
             cur = conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
+            native.owner_lost(conn, session_id)
             return cur.rowcount > 0
 
     def update_archive_fields(self, session_id: str, **fields: Any) -> None:
@@ -1251,6 +1300,7 @@ class HubDatabase:
         params.append(session_id)
         with self._conn() as conn:
             conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE session_id=?", params)
+            native.archive(conn, session_id, fields)
 
     def update_archive_fields_bulk(self, updates: List[tuple]) -> None:
         """R8: writes many rows' archive fields in ONE transaction (one commit per archive page)."""
@@ -1270,6 +1320,7 @@ class HubDatabase:
                     continue
                 params.append(session_id)
                 conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE session_id=?", params)
+                native.archive(conn, session_id, fields)
 
     def reset_session_after_resume(self, session_id: str) -> None:
         """A revived session is live again: it leaves the archive and its end state (§5.3).

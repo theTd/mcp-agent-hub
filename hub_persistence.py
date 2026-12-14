@@ -76,6 +76,7 @@ def logical_write(function):
 
 class HubPersistence:
     READS = frozenset({
+        "v2_read",
         "has_routing_reviews", "get_routing_review", "get_latest_routing_review", "get_routing_reviews", "get_session_turn_ids",
         "get_max_seq", "get_session_record", "get_recent_tool_calls",
         "get_recent_intermediate_messages", "get_recent_worker_events",
@@ -85,6 +86,7 @@ class HubPersistence:
         "list_approval_reviews", "approval_review_usage",
     })
     WRITES = frozenset({
+        "v2_request", "v2_dequeue", "v2_record_transition",
         "save_routing_review", "abandon_routing_reviews", "record_routing_review_disposition",
         "upsert_session", "add_tool_call", "complete_latest_tool_call",
         "add_intermediate_message", "insert_worker_event", "delete_session_record",
@@ -312,6 +314,18 @@ class HubPersistence:
             )
         except (asyncio.TimeoutError, sqlite3.Error) as exc:
             raise PersistenceUnavailable("数据库查询暂时不可用，请稍后重试") from exc
+
+    async def v2_command(self, operation, *args):
+        # Native answer claims can originate inside a telemetry unit. Flush only
+        # already accepted units. The claim must outlive a rollback of telemetry.
+        self._check_open()
+        await self.flush()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._executor, self._backend.v2_command, operation,
+                pickle.loads(pickle.dumps(args)))
+        except sqlite3.Error as exc:
+            raise PersistenceUnavailable("Hub v2 command storage unavailable") from exc
 
     async def flush(self, ticket=None, timeout=2.0):
         target = self._accepted_ticket if ticket is None else ticket

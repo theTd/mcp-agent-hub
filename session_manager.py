@@ -97,6 +97,9 @@ from routing_critic_context import (
 from routing_critic_env import register_protected_env_names, scrub_env
 from hub_database import HubDatabase, END_REASON_LABELS, ARCHIVE_COLUMNS
 from hub_persistence import HubPersistence, PersistenceRecordTooLarge, PersistenceUnavailable, logical_write
+import hub_v2_events as v2_events
+import hub_v2_commands as controls
+from hub_v2_schema import uid as v2_uid, digest as v2_digest
 from retired_engine_purge import purge_retired_engine_data
 from wait_inbox import WaitInbox, WAKE_EVENT_TYPES, UNDELIVERED_EVENT_TYPE, engine_errors_of
 from engine_errors import classify_engine_error, engine_error_summary
@@ -562,6 +565,8 @@ def parent_interaction_view(interaction: Optional[Dict[str, Any]]) -> Optional[D
     if not isinstance(interaction, dict):
         return interaction
     view = dict(interaction)
+    view.pop("v2_request_id", None)
+    view.pop("v2_answer", None)
     metadata = dict(view.get("metadata") or {})
     for key in ("selected_index", "tool_input_json", "review_screen_command", "review_screen_header"):
         metadata.pop(key, None)
@@ -4261,6 +4266,43 @@ class CoreCallRefused(KeyError):
     """
 
 
+class ConditionalReviewHost(HubApprovalReviewHost):
+    """Reserve the same business prompt as interactive callers before reviewer input."""
+
+    async def review_approve_once(self, snapshot, review_id, recheck, *, principle_id=""):
+        target = self.review_target(snapshot)
+        if not target:
+            return "blocked:stale"
+        session, inter = target
+        key = controls.answer_key(session, inter)
+        claimed = False
+
+        async def check():
+            nonlocal claimed
+            if not await recheck() or not self.review_target(snapshot):
+                return False
+            if not claimed:
+                options = v2_events.options(inter)
+                index = next((i for i, o in enumerate(options) if o["action"] == "approve_once"), 0)
+                label = options[index]["label"] if options else "Approve once"
+                choice = controls.answer_result(key[2], index, label, "approve_once")
+                claimed = await self.hub.db.v2_command(
+                    "claim_answer", key, inter["request_id"], "reviewer", choice)
+            return claimed and bool(self.review_target(snapshot))
+
+        try:
+            outcome = await super().review_approve_once(snapshot, review_id, check, principle_id=principle_id)
+        except BaseException:
+            if claimed:
+                await asyncio.shield(self.hub.db.v2_command("release_answer", key))
+            raise
+        if claimed and outcome.startswith("blocked"):
+            await self.hub.db.v2_command("release_answer", key)
+        elif claimed and outcome in ("sent", "confirmed"):
+            await self.hub.db.v2_command("confirm_answer", key)
+        return outcome
+
+
 class AgentSession:
     """Represents a single managed Sub-Agent session (TUI via ConPTY, Web GUI, or Win32 Desktop GUI)."""
 
@@ -4374,9 +4416,12 @@ class AgentSession:
         self.launch_notes: List[str] = []
         self.conversation_ref: Dict[str, Any] = {}
         self.instance_id = uuid.uuid4().hex
+        self.session_instance = self.instance_id
         self.codex_thread_id: Optional[str] = None
         self.codex_daemon_socket: Optional[str] = None
         self.codex_active_turn_id: Optional[str] = None
+        self._native_turn_binding = None
+        self._interrupting_turn = None
         self.codex_last_completed_turn_id: Optional[str] = None
         self.codex_thread_status: Optional[Any] = None
         self._codex_rollout_turn_id: Optional[str] = None
@@ -4611,6 +4656,7 @@ class AgentSession:
             env.update(env_overrides)
         blocked = getattr(self, "_reviewer_env_names", BackendConfig().protected_env_names) | {
             "HUB_DESKTOP_APP_DIR", "HUB_DESKTOP_APP_BRIDGE_ID",
+            "HUB_API_V2_TOKENS",
         }
         env = scrub_env(env, additional=blocked)
 
@@ -4816,6 +4862,12 @@ class AgentSession:
                 logger.exception("tui tool-line callback failed for %s", self.session_id)
 
     def write_input(self, text: str, *, during_cancel: bool = False):
+        writer = controls.answer_writer.get()
+        if writer is not None and not during_cancel:
+            return writer.write(self, text)
+        return self._write_input(text, during_cancel=during_cancel)
+
+    def _write_input(self, text: str, *, during_cancel: bool = False):
         """`write` (§5.2): the whole text or nothing.
 
         One attempt. A full queue past the core's deadline raises `TimeoutError` with nothing
@@ -5373,6 +5425,7 @@ class QueuedLaunch:
     # closes the session it just registered (and releases its slot) instead of leaking a live process
     # nobody asked for any more.
     cancelled_while_launching: bool = False
+    session_instance: str = field(default_factory=lambda: v2_uid("execution"))
 
     @property
     def high_risk_approval(self) -> Optional[bool]:
@@ -5530,7 +5583,7 @@ class HubSessionManager:
         self.reviewer_secrets = ReviewerSecretStore(self.data_dir)
         self._profiles_lock = threading.RLock()
         self._desired_reviewer_config = None
-        self.review_host = HubApprovalReviewHost(
+        self.review_host = ConditionalReviewHost(
             self, parsers={"omp": parse_omp_approval_prompt, "agy": parse_agy_approval_prompt,
                            "doubao": parse_doubao_prompt, "claude": parse_claude_approval_prompt,
                            "codex": parse_codex_approval_prompt, "kimi": parse_kimi_reviewer_panel},
@@ -5658,6 +5711,9 @@ class HubSessionManager:
         # starve its siblings. Indexes are pointers only; a stale index is harmless.
         self._queue_cursor: Dict[str, int] = {}
         self._admission_lock = asyncio.Lock()
+        self._paused_scopes = set()
+        self._starting_queued = {}
+        self._cancelling_queued = set()
         self._drain_task: Optional["asyncio.Task"] = None
         self._queue_dirty: bool = False
         self._queue_tick_task: Optional["asyncio.Task"] = None
@@ -5751,6 +5807,7 @@ class HubSessionManager:
         # a terminal (and every test that injects a fake) never loads the extension (F14).
         try:
             await self.db.start()
+            await self._restore_dispatch_pauses()
             self._has_routing_reviews = await self.db.has_routing_reviews() or self._has_routing_reviews
             await self.db.abandon_approval_reviews()
             await self.db.abandon_routing_reviews("hub_restarted", time.time())
@@ -6537,8 +6594,16 @@ class HubSessionManager:
 
             def observe(_thread_id: str, _method: str, _params: Dict[str, Any]) -> None:
                 state = client.get_thread_state(thread_id)
-                session.codex_active_turn_id = state.get("active_turn_id")
-                session.codex_last_completed_turn_id = state.get("last_completed_turn_id")
+                active = state.get("active_turn_id")
+                if active != session.codex_active_turn_id:
+                    session._native_turn_binding = (session.turn_id, active) if active else None
+                session.codex_active_turn_id = active
+                completed = state.get("last_completed_turn_id")
+                if completed and completed == session._interrupting_turn and _method:
+                    session._interrupting_turn = None
+                    self._schedule(self.db.v2_command(
+                        "evidence", "interrupt_turn", (session.session_id, session.session_instance, completed)))
+                session.codex_last_completed_turn_id = completed
                 session.codex_thread_status = state.get("thread_status")
 
             client.subscribe_thread_events(thread_id, observe)
@@ -9129,6 +9194,7 @@ class HubSessionManager:
         if not reservation_id:
             return
         self._launch_reservations.pop(reservation_id, None)
+        self._starting_queued.pop(reservation_id, None)
 
     def _prune_queues(self) -> None:
         for engine, buckets in list(self._queues.items()):
@@ -9150,6 +9216,8 @@ class HubSessionManager:
 
     def _take_queued(self, session_id: str) -> Optional[QueuedLaunch]:
         """Removes one queued launch from the queue (memory only) and returns it."""
+        if session_id in self._cancelling_queued:
+            return None
         entry = self.queued_launches.pop(str(session_id or ""), None)
         if entry is None:
             return None
@@ -9268,8 +9336,20 @@ class HubSessionManager:
 
         task.add_done_callback(_finished)
 
+    async def _restore_dispatch_pauses(self):
+        async with self._admission_lock:
+            rows = await self.db.v2_command("pauses")
+            self._paused_scopes = {(r["scope_kind"], r["scope_id"]) for r in rows if r["paused"]}
+
+    def _check_dispatch(self, context):
+        if self._paused_scopes.intersection(controls.dispatch_scopes(context)):
+            raise CapacityError("Dispatch paused", capacity={"reason": "dispatch_paused"})
+
     async def _try_reserve(self, engine: str, group: str, session_id: str) -> bool:
         async with self._admission_lock:
+            entry = self.queued_launches.get(session_id)
+            if entry and self._paused_scopes.intersection(controls.dispatch_scopes(v2_events.context(entry))):
+                return False
             if self._concurrency_state(engine, group)["at_capacity"]:
                 return False
             self._launch_reservations[session_id] = (engine, group)
@@ -9291,15 +9371,21 @@ class HubSessionManager:
                 for offset in range(len(keys)):
                     key = keys[(cursor + offset) % len(keys)]
                     dq = buckets.get(key)
-                    while dq:
-                        sid = dq[0]
+                    for sid in list(dq or ()):
                         entry = self.queued_launches.get(sid)
                         if entry is None:
-                            dq.popleft()
+                            if sid in dq:
+                                dq.remove(sid)
                             continue
                         if not await self._try_reserve(engine, key, sid):
+                            if self._paused_scopes.intersection(controls.dispatch_scopes(v2_events.context(entry))):
+                                continue
                             break
-                        dq.popleft()
+                        if self.queued_launches.get(sid) is not entry:
+                            # Cancellation can now win while admission waits on storage.
+                            self._release_reservation(sid)
+                            continue
+                        dq.remove(sid)
                         self.queued_launches.pop(sid, None)
                         # P1-1: the id is out of the line but still a launch in flight. It is
                         # remembered BEFORE the task starts, so no observation point ever sees it
@@ -9342,6 +9428,7 @@ class HubSessionManager:
         """One dequeued spawn: the very launch the parent asked for, without a second admission."""
         session = None
         try:
+            await self.db.v2_dequeue(entry.session_id)
             session = await self.create_session(
                 _session_id=entry.session_id, _turn_id=entry.turn_id,
                 _wait_handle=entry.wait_handle, _reservation=reservation_id,
@@ -9812,13 +9899,17 @@ class HubSessionManager:
         return record, archive
 
     async def _write_queued_row(self, entry: QueuedLaunch) -> None:
+        record, archive = self._queued_row(entry)
+        await self.db.upsert_session(record, scrollback_text="", archive=archive,
+                                     v2_context=v2_events.context(entry))
         try:
-            record, archive = self._queued_row(entry)
-            await self.db.upsert_session(record, scrollback_text="", archive=archive)
-        except Exception:
-            # The queue ticket lives in memory; a row that cannot be written must not fail the
-            # spawn the parent just made.
-            logger.exception("[%s] the queued row could not be written", entry.session_id)
+            await self.db.flush()
+        except (asyncio.CancelledError, PersistenceUnavailable):
+            # An accepted write can still commit after a caller timeout. Close that
+            # ticket in writer order so it cannot become a phantom queue entry.
+            await self.db.update_archive_fields(entry.session_id, status="cancelled",
+                                                end_reason="admission_failed", ended_at=time.time())
+            raise
 
     async def _admit_launch(
         self,
@@ -9827,6 +9918,7 @@ class HubSessionManager:
         engine: str,
         group: str,
         queue_factory: Optional[Callable[[], QueuedLaunch]] = None,
+        dispatch_context=None,
     ) -> Tuple[bool, Optional[QueuedLaunch]]:
         """Reserves a slot, or queues the launch, or raises: the one admission decision.
 
@@ -9837,14 +9929,22 @@ class HubSessionManager:
         exactly the number `concurrency_payload.queue_depth` reports.
         """
         async with self._admission_lock:
+            self._check_dispatch(dispatch_context or {})
             state = self._concurrency_state(engine, group)
             if not state["at_capacity"]:
+                self._starting_queued[session_id] = dispatch_context or {}
                 self._launch_reservations[session_id] = (engine, group)
                 return True, None
             can_queue = queue_factory is not None and state["max_queue"] > 0
             if can_queue and state["queue_depth"] < state["max_queue"]:
                 entry = queue_factory()
+                # Do not make an uncommitted ticket visible to the drain or the caller.
+                await self._write_queued_row(entry)
                 self._register_queued(entry)
+                # Only drain if a slot opened during the durability barrier. An
+                # unnecessary pass can retain a stale set of round-robin buckets.
+                if not self._concurrency_state(engine, group)["at_capacity"]:
+                    self._kick_queue()
                 self._admit_routing_review(entry, entry.launch_kwargs.get("user_directive"), queued=True)
                 return False, entry
             detail = dict(state)
@@ -9932,6 +10032,7 @@ class HubSessionManager:
         effective_thinking: Optional[str],
         launch_source: str,
         spawned_by: Optional[Dict[str, Any]],
+        v2_context: Dict[str, Any],
         shown_task: str,
         launch: Dict[str, Any],
         launch_kwargs: Dict[str, Any],
@@ -9957,6 +10058,7 @@ class HubSessionManager:
             "spawned_by": dict(spawned_by) if isinstance(spawned_by, dict) else None,
             "bypass_approvals": bool(launch.get("bypass_approvals")),
             "queued": True,
+            "v2_context": dict(v2_context, queue_ticket=v2_uid("ticket")),
             **resolve_session_approval_fields(launch),
         }
         return QueuedLaunch(
@@ -10212,6 +10314,7 @@ class HubSessionManager:
         record = self._record_from_session(session)
         await self.db.upsert_session(
             record,
+            v2_context=v2_events.context(session),
             scrollback_text=scrollback,
             archive=self._archive_payload(session, force_scrollback=force_scrollback, final=final,
                                           snapshot=snapshot),
@@ -11037,6 +11140,7 @@ class HubSessionManager:
             record["profile_snapshot"] = dict(record.get("profile_snapshot") or {})
             record["profile_snapshot"]["auto_approval_rules"] = auto_approval_rules
         return await self._resume_process_session(sid, record, text, over_capacity=over_capacity,
+                                                  **({"source": source} if source == "hub_v2" else {}),
                                                   **({"steer": steer} if steer else {}))
 
     @staticmethod
@@ -11371,10 +11475,16 @@ class HubSessionManager:
         # CONTINUES the same turn (it already owns its slot), and a restart resume runs at
         # whatever load is left, so none of those is checked.
         reservation_id: Optional[str] = None
+        context = snapshot.get("v2_context") or {}
+        if not message or same_turn or over_capacity:
+            async with self._admission_lock:
+                self._check_dispatch(context)
+                self._starting_queued[session_id] = context
         if message and not same_turn and not over_capacity:
             eng = str(built.get("engine") or engine or "").strip().lower()
             grp = extract_model_group(built.get("model") or "")
             async with self._admission_lock:
+                self._check_dispatch(context)
                 state = self._concurrency_state(eng, grp)
                 if state["at_capacity"]:
                     detail = dict(state)
@@ -11384,6 +11494,7 @@ class HubSessionManager:
                     )
                 self._launch_reservations[session_id] = (eng, grp)
                 reservation_id = session_id
+                self._starting_queued[session_id] = context
 
         def marked(value: str) -> str:
             return str(value) if raw_text else self._resume_task_text(session_id, str(value), engine)
@@ -11535,6 +11646,7 @@ class HubSessionManager:
                 await self._detach_codex_daemon(sess)
             # A resume that never installed its process leaves no slot reserved either.
             self._release_reservation(reservation_id)
+            self._starting_queued.pop(session_id, None)
             # Scheme B: the pool and bridge folder a failed resume just created are not leftovers.
             if bridge_created:
                 await self._release_mcp_bridge(session_id)
@@ -11602,6 +11714,9 @@ class HubSessionManager:
         # slot a recovery held for this id belongs to the revived session now (P1-3).
         self._release_reservation(reservation_id)
         self._release_death_slot(session_id)
+        self._starting_queued.pop(session_id, None)
+        if steer and source == "hub_v2":
+            steer.conditional_binding = (id(sess), sess.turn_id)
         await self.persist_session(sess)
 
         if engine == "codex":
@@ -12113,7 +12228,7 @@ class HubSessionManager:
         })
 
     async def _close_session(self, session_id: str, source: str, *,
-                             archive_only: bool = False) -> Dict[str, Any]:
+                             archive_only: bool = False, bound_session=None) -> Dict[str, Any]:
         """B9: removes a session from the live list without rewriting the status an ended process already earned.
 
         A session whose process was alive is terminated and emits a `terminated` worker event; one
@@ -12143,6 +12258,8 @@ class HubSessionManager:
         sess = self.sessions.get(session_id)
         if not sess:
             return {"found": False, "was_alive": False, "status": None}
+        if bound_session is not None and sess is not bound_session:
+            raise ValueError("Session replaced")
         was_alive = sess.is_process_alive()
         if sess.engine == "codex":
             self.revoke_mcp_caller_token(session_id, instance_id=sess.instance_id)
@@ -12171,6 +12288,8 @@ class HubSessionManager:
         try:
             if not was_alive and sess.engine == "codex":
                 codex_cancel.update(await self._cancel_codex_turn(sess, pre_close_status=pre_close_status))
+            if bound_session is not None and self.sessions.get(session_id) is not bound_session:
+                raise ValueError("Session replaced")
             terminated = await sess.terminate(before_kill=before_kill)
         finally:
             if sess.engine == "codex":
@@ -13255,6 +13374,14 @@ class HubSessionManager:
         ev_type = payload.get("type", "message")
         content = (payload.get("content") or "").strip()
         if sess:
+            if ev_type == "approval_auto_resolved" and sess.pending_interaction:
+                inter = sess.pending_interaction
+                review = payload.get("data") or {}
+                if review.get("review_id") and review["review_id"] == inter["metadata"].get("review_id"):
+                    answer = v2_events.reviewer_answer(inter, review.get("decision"))
+                    answer["delivered"] = review.get("executed_state") == "sent"
+                    inter["v2_answer"] = answer
+                    await self._v2_request(sess, inter, answer=answer)
             if ev_type == "turn_completed":
                 # Any turn end closes a held one-shot error: it may never end a later turn, and a
                 # turn that already ended must not be ended a second time.
@@ -14219,6 +14346,10 @@ class HubSessionManager:
             "approval_reviewer_status": self.approval_reviewer_status_view(session),
         }
 
+    async def _v2_request(self, session, interaction, state="open", answer=None):
+        await self.db.v2_request(session.session_id, session.turn_id, v2_events.context(session),
+                                     v2_events.interaction(interaction), state, answer)
+
     @logical_write
     async def register_pending_interaction(
         self,
@@ -14304,7 +14435,9 @@ class HubSessionManager:
             session, interaction, self._interaction_ids(interaction)
         ):
             session.current_activity = "Approval reviewer evaluating"
+            await self._v2_request(session, interaction)
             return interaction
+        await self._v2_request(session, interaction)
         if auto_match is not None:
             interaction["auto_approval"] = auto_match
             try:
@@ -14346,6 +14479,8 @@ class HubSessionManager:
         return interaction
 
     async def _emit_pending_interaction(self, session, interaction):
+        if interaction.get("v2_request_id"):
+            await self._v2_request(session, interaction)
         req_id = interaction["request_id"]
         kind, title = interaction["kind"], interaction["title"]
         prompt, source, options = interaction["prompt"], interaction["source"], interaction["options"]
@@ -14611,6 +14746,7 @@ class HubSessionManager:
             cand["review_version"] = cand.get("review_version", 0) + 1
             cand.pop("origin", None)
             session.pending_question_id = request_id
+            await self._v2_request(session, cand)
             if entry is not None:
                 entry["request_id"] = request_id
                 entry["interaction"] = cand
@@ -14647,6 +14783,7 @@ class HubSessionManager:
     @logical_write
     async def clear_pending_interaction(
         self, session: AgentSession, request_id: Optional[str] = None, *, native_confirmed: bool = False,
+        closure: Optional[str] = None,
     ):
         """Clears an active pending interaction when resolved via Parent response or native Transcript event."""
         if not session.pending_interaction:
@@ -14665,6 +14802,19 @@ class HubSessionManager:
                 await self.review_host.abandon_input(session)
         elif metadata.get("response_state") in ("sent", "unconfirmed"):
             metadata["response_state"] = "confirmed"
+        inter = session.pending_interaction
+        answer = inter.get("v2_answer")
+        if metadata.get("review_id") and not answer:
+            # Native confirmation can beat the review event. Only review_approve_once
+            # attaches a review_id directly to a live interaction.
+            answer = v2_events.reviewer_answer(inter, metadata.get("decision", "approve_once"))
+        if (answer and answer.get("response_state") == "unconfirmed"
+                and metadata.get("response_state") == "confirmed" and closure != "expired"):
+            answer = dict(answer, response_state="confirmed")
+        closure = closure or ("resolved" if answer or native_confirmed else "cancelled")
+        if native_confirmed and metadata.get("response_state") == "confirmed":
+            await self.db.v2_command("confirm_answer", controls.answer_key(session, inter))
+        await self._v2_request(session, inter, closure, answer)
         resolved = getattr(session, "_resolved_interactions", {})
         for qid in ids:
             resolved[qid] = session.pending_interaction
@@ -15347,6 +15497,7 @@ class HubSessionManager:
         except BaseException:
             if meta.get("response_state") == "sending":
                 meta.pop("response_state", None)
+                await self.db.v2_command("release_answer", controls.answer_key(sess, inter))
             raise
 
     async def _answer_doubao_card(
@@ -15767,6 +15918,7 @@ class HubSessionManager:
         principle_one_off: bool = False,
         principle_group_scope: bool = False,
         require_principle: bool = False,
+        conditional_binding=None,
     ) -> Dict[str, Any]:
         """
         Executes the Parent Agent's approval decision (`approve`, `approve_session`, `deny`) or
@@ -15788,7 +15940,7 @@ class HubSessionManager:
 
         # request_id is the idempotency key for approvals/questions.  A retried deny or answer
         # returns the original compact outcome and never writes another native key.
-        if request_id and request_id in getattr(sess, "_responded_request_ids", {}):
+        if not conditional_binding and request_id and request_id in getattr(sess, "_responded_request_ids", {}):
             return dict(sess._responded_request_ids[request_id], idempotent=True)
 
         eng = (sess.engine or self._infer_engine(sess.profile_id, {})).lower()
@@ -15831,8 +15983,11 @@ class HubSessionManager:
         requested_approval_action: Optional[str] = None
         notes: List[str] = []
         if kind == "approval_request" and eng in ("kimi", "omp", "codex", "claude", "agy", "doubao"):
+            # A permitted hub_v2 custom answer is feedback, even if its text
+            # happens to match an allow label or shortcut.
             approval_action, chosen_label, chosen_idx_1based = self._resolve_approval_choice(
-                dec_norm, option_index, custom_input, options, meta.get("option_actions")
+                "deny" if conditional_binding and custom_input else dec_norm,
+                option_index, custom_input, options, meta.get("option_actions")
             )
             requested_approval_action = approval_action
 
@@ -15842,7 +15997,7 @@ class HubSessionManager:
         elif chosen_idx_1based is None:
             if dec_norm in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
                 chosen_idx_1based = int(dec_norm)
-            elif custom_input and options:
+            elif custom_input and options and not conditional_binding:
                 ci_clean = custom_input.strip().lower()
                 for idx, opt_txt in enumerate(options):
                     if ci_clean == opt_txt.strip().lower() or ci_clean in opt_txt.strip().lower():
@@ -15874,6 +16029,23 @@ class HubSessionManager:
         else:
             chosen_idx_1based = 1
             chosen_label = options[0] if options else "Approve once"
+
+        key = controls.answer_key(sess, inter)
+        if conditional_binding:
+            instance, turn, request, expected_digest, scope = conditional_binding
+            if (key[1:] != (instance, request) or sess.turn_id != turn
+                    or v2_digest(v2_events.options(inter)) != expected_digest
+                    or (approval_action == "approve_session" and scope != "session")):
+                raise ValueError("Approval binding changed")
+        else:
+            index = chosen_idx_1based - 1 if chosen_idx_1based else None
+            choice = controls.answer_result(key[2], index, chosen_label, approval_action or "custom")
+            turn = sess.turn_id
+            if not await self.db.v2_command("claim_answer", key, inter["request_id"], actor, choice):
+                raise ValueError("Interaction already claimed")
+            if (self.sessions.get(session_id) is not sess or sess.pending_interaction is not inter
+                    or sess.turn_id != turn or sess.terminated_by_user):
+                raise ValueError("Interaction replaced")
 
         action_trace = ""
         delivered = False
@@ -16227,7 +16399,23 @@ class HubSessionManager:
             "resolved_question_id": target_qid,
             "read_by_worker": bool(delivered),
         })
-        if response_state != "unconfirmed":
+        if not conditional_binding:
+            choice.update(chosen_label=chosen_label,
+                          chosen_option_index=chosen_idx_1based - 1 if chosen_idx_1based else None)
+            proven = bool(delivered) and response_state not in ("unconfirmed", "unknown")
+            choice.update(approval_action=approval_action or "custom", delivered=proven,
+                          response_state="delivered" if proven else "accepted" if delivered else "undelivered")
+            await self.db.v2_command("finish_answer", key, choice)
+        inter["v2_answer"] = dict(
+            answered_by=actor, resolved_request_id=target_qid, chosen_option_index=chosen_idx_1based,
+            chosen_label=chosen_label, requested_approval_action=requested_approval_action,
+            approval_action=approval_action, response_state=response_state, delivered=bool(delivered),
+        )
+        if sess.pending_interaction is not inter:
+            await self._v2_request(sess, inter, "resolved", inter["v2_answer"])
+        elif response_state == "unconfirmed":
+            await self._v2_request(sess, inter, answer=inter["v2_answer"])
+        else:
             await self.clear_pending_interaction(sess, target_qid)
         if actor == "parent":
             await self.review_host.parent_answer(
@@ -16428,8 +16616,25 @@ class HubSessionManager:
             return SteerInteractionPending(session.session_id, request_id)
         return None
 
+    async def deliver_conditional_message(self, sid, text, wake, turn, command_key):
+        # Use the guarded writer for both intents. Ordinary parent text could
+        # otherwise become an approval answer while waiting for persistence.
+        steer = SteerDelivery(text)
+        steer.v2_command_key = command_key
+        if wake:
+            result = await self._resume_locked(sid, text, source="hub_v2", steer=steer)
+            if not result["resumed"] or self.sessions.get(sid) is not result["session"]:
+                raise ValueError("Wake replacement lost")
+            return result
+        steer.conditional_binding = (id(self.sessions[sid]), turn)
+        return await self.deliver_parent_message(sid, text, source="hub_v2", steer=steer)
+
     def _steer_guard_result(self, session: AgentSession, steer: Optional[SteerDelivery],
                             *, pasted: bool = False) -> Optional[Dict[str, Any]]:
+        binding = getattr(steer, "conditional_binding", None)
+        if binding and (binding != (id(session), session.turn_id)
+                        or self.sessions.get(session.session_id) is not session or session.pending_interaction):
+            return {"ok": False, "reason": "session_superseded", "recovery_required": pasted}
         if steer is None or not self._steer_interaction(session):
             return None
         return {"ok": False, "reason": "interaction_pending", "recovery_required": pasted,
@@ -17060,6 +17265,8 @@ class HubSessionManager:
                     # the turn now too, so that wait does not return at once; a submit that then
                     # fails for certain undoes it.
                     self.begin_new_turn(sess, status="running")
+                    if getattr(steer, "conditional_binding", None):
+                        steer.conditional_binding = (id(sess), sess.turn_id)
                 elif not getattr(sess, "turn_open", False):
                     # An idle console pane whose first text is this message opens its turn here.
                     sess.turn_open = True
@@ -21790,6 +21997,9 @@ class HubSessionManager:
         if steer:
             result["submit_id"] = steer.submit_id
             self._settle_steer(steer, result)
+            command_key = getattr(steer, "v2_command_key", None)
+            if command_key and type(result.get("ok")) is bool:
+                await self.db.v2_command("evidence", "send_message", command_key, result["ok"])
         if session.engine == "codex":
             if result.get("ok") is True:
                 self._clear_codex_recovery(session)
@@ -23034,6 +23244,8 @@ class HubSessionManager:
         """
         loop = asyncio.get_running_loop()
         snapshot = dict(record.get("profile_snapshot") or {})
+        async with self._admission_lock:
+            self._check_dispatch(snapshot.get("v2_context") or {})
         profile_id = str(snapshot.get("profile_id") or record.get("profile_id") or "")
         if not profile_id:
             raise ValueError("会话记录缺少 profile_id，无法自动恢复")
@@ -24045,7 +24257,7 @@ class HubSessionManager:
             source="parent_approval_proxy",
         )
         await self.review_host.abandon_input(session)
-        await self.clear_pending_interaction(session, request_id)
+        await self.clear_pending_interaction(session, request_id, closure="expired")
         self._forget_doubao_card_state(session, request_id)
         session._prompt_quiet_until = 0.0
         session._seen_tui_prompt_signatures.clear()
@@ -24950,6 +25162,10 @@ class HubSessionManager:
         compaction_threshold: Any = None,
         leaf_worker: bool = False,
         spawned_by: Optional[Dict[str, Any]] = None,
+        scope_refs: Optional[List[str]] = None,
+        parent_task_id: Optional[str] = None,
+        owner_ref: Optional[str] = None,
+        responder_ref: Optional[str] = None,
         extra_roots: Any = None,
         queue_if_full: bool = False,
         routing_reason: Optional[str] = None,
@@ -24975,6 +25191,8 @@ class HubSessionManager:
             raise ValueError("Hub 正在关闭或重启")
         routing_reason = normalize_optional_text(routing_reason, field_name="routing_reason")
         user_directive = normalize_optional_text(user_directive, field_name="user_directive")
+        if launch_source == "console":
+            launch_source = "user"  # Preserve the Hub's persisted launch-source vocabulary.
         if launch_source not in ("user", "agent"):
             raise ValueError("launch_source must be user or agent")
         if type(queue_if_full) is not bool:
@@ -25023,6 +25241,13 @@ class HubSessionManager:
         # A queued spawn already reported its id and turn to the parent, so both come back in.
         session_id = str(_session_id or f'{profile_id}-{uuid.uuid4().hex[:8]}')
         turn_id = str(_turn_id or f"turn-{uuid.uuid4().hex[:12]}")
+        ticket = self._launching_queued.get(session_id)
+        dispatch_context = (ticket.profile_snapshot or {}).get("v2_context") if ticket else None
+        if not dispatch_context:
+            dispatch_context = v2_events.dispatch(
+                spawned_by, owner_ref, scope_refs, responder_ref, parent_task_id,
+                leaf_worker and launch_source == "agent" and not owner_ref and not spawned_by,
+            )
         # Only a launch that opens a turn takes a slot. Agent launches and console launches
         # that opt in can queue when every slot is taken.
         # P2: the queue's own length limit is decided inside `_admit_launch`'s lock, not here: two
@@ -25030,6 +25255,14 @@ class HubSessionManager:
         has_work = bool((task or "").strip() or brief_text is not None)
         group = extract_model_group(launch.get("model") or "")
         reservation_id: Optional[str] = None
+        if not ticket and (dispatch_context.get("parent_session_id") or dispatch_context.get("parent_task_id")):
+            inherited = await self.db.v2_command("context", dispatch_context)
+            dispatch_context.update(inherited)
+        if not has_work and not ticket:
+            async with self._admission_lock:
+                self._check_dispatch(dispatch_context)
+                self._starting_queued[session_id] = dispatch_context
+                reservation_id = session_id
         if has_work:
             if _skip_admission:
                 reservation_id = _reservation
@@ -25037,6 +25270,7 @@ class HubSessionManager:
                 queue_factory: Optional[Callable[[], QueuedLaunch]] = None
                 if launch_source == "agent" or queue_if_full:
                     queue_factory = lambda: self._make_queued_launch(
+                        v2_context=dispatch_context,
                         session_id=session_id, turn_id=turn_id, wait_handle=_wait_handle,
                         profile_id=profile_id, profile_name=str(prof.get("name", profile_id)),
                         engine=engine, group=group, kind=kind,
@@ -25064,10 +25298,9 @@ class HubSessionManager:
                     )
                 admitted, queued_entry = await self._admit_launch(
                     session_id=session_id, engine=engine, group=group,
-                    queue_factory=queue_factory,
+                    queue_factory=queue_factory, dispatch_context=dispatch_context,
                 )
                 if queued_entry is not None:
-                    await self._write_queued_row(queued_entry)
                     return queued_entry
                 reservation_id = session_id if admitted else None
         compaction = launch.get('compaction_threshold')
@@ -25182,6 +25415,7 @@ class HubSessionManager:
             if claude_session_uuid:
                 sess.conversation_ref = {"session_id": claude_session_uuid}
             sess.profile_snapshot = {
+                "v2_context": dispatch_context,
                 "launch_source": launch_source,
                 "profile_id": profile_id,
                 "engine": engine,
