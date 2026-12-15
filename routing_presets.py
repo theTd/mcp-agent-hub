@@ -26,7 +26,7 @@ def _validate_policy(raw, ids):
     if not isinstance(raw, dict):
         raise ValueError("请指定路由策略")
     result = {"fallback_minutes": _minutes(raw.get("fallback_minutes"))}
-    for field in ("projects", "sessions", "fallbacks"):
+    for field in ("projects", "fallbacks"):
         mapping = raw.get(field)
         if not isinstance(mapping, dict):
             raise ValueError("缺少绑定列表")
@@ -47,7 +47,7 @@ def _live(entry, now):
     return entry is not None and entry["until"] > now
 
 
-def effective_route(state, cwd="", session_id="", now=None):
+def effective_route(state, cwd="", *, now=None):
     """Resolve at read time. A fallback applies once, never recursively."""
     now = time.time() if now is None else now
     policy = state.get("policy", {})
@@ -61,8 +61,6 @@ def effective_route(state, cwd="", session_id="", now=None):
                 key=len, default=None)
     if match:
         key, source = projects[match], "project"
-    if session_id in policy.get("sessions", {}):
-        key, source = policy["sessions"][session_id], "session"
     fallback = state.get("failovers", {}).get(key)
     if _live(fallback, now):
         key, source = fallback["id"], "fallback"
@@ -156,7 +154,7 @@ def update_presets(data, text, action):
     _purge_expired(state, now)
     before = resolve_routing_preset(state)
     policy = state.get("policy", {})
-    bound = set(policy.get("projects", {}).values()) | set(policy.get("sessions", {}).values())
+    bound = set(policy.get("projects", {}).values())
     bound.update(policy.get("fallbacks", {}))
     bound.update(policy.get("fallbacks", {}).values())
     if state.get("temporary"):
@@ -219,7 +217,7 @@ def update_presets(data, text, action):
         if key == state["active"]:
             raise ValueError("请先切换到其他预设")
         if key in bound:
-            raise ValueError("请先解除项目、会话、回退或临时绑定")
+            raise ValueError("请先解除项目、回退或临时绑定")
         state["items"].remove(by_id[key])
         if state["previous"] == key:
             state["previous"] = None

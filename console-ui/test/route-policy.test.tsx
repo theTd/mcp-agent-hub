@@ -25,7 +25,6 @@ afterEach(() => {
 
 interface PolicyConfig {
   projects: Record<string, string>;
-  sessions: Record<string, string>;
   fallbacks: Record<string, string>;
   fallback_minutes: number;
 }
@@ -49,7 +48,7 @@ function baseState(patch: Partial<PolicyState> = {}): PolicyState {
     previous: null,
     version: 7,
     revision: 11,
-    policy: { projects: {}, sessions: {}, fallbacks: {}, fallback_minutes: 15 },
+    policy: { projects: {}, fallbacks: {}, fallback_minutes: 15 },
     temporary: null,
     failovers: {},
     ...patch,
@@ -96,7 +95,6 @@ describe('RoutePolicy · fold and explanation', () => {
     const state = baseState({
       policy: {
         projects: { '/repo': 'default' },
-        sessions: { 'sess-1': 'careful' },
         fallbacks: { default: 'careful' },
         fallback_minutes: 20,
       },
@@ -109,16 +107,17 @@ describe('RoutePolicy · fold and explanation', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(bodyText(host)).toContain('临时覆盖：快速路由');
     expect(bodyText(host)).toContain('目录 1');
-    expect(bodyText(host)).toContain('会话 1');
+    expect(bodyText(host)).not.toContain('会话');
     expect(bodyText(host)).toContain('自动回退 1');
     expect(bodyText(host)).not.toContain('最长目录匹配');
 
     await expand();
     const body = bodyText(host);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(body).toContain('父会话绑定 > 最长目录匹配 > 临时全局覆盖 > 当前生效预设');
-    expect(body).toContain('会话优先');
+    expect(body).toContain('最长目录匹配 > 临时全局覆盖 > 当前生效预设');
     expect(body).toContain('临时覆盖只替换全局预设');
+    expect(body).not.toContain('会话绑定');
+    expect(host.querySelector('[data-section="sessions"]')).toBeNull();
     expect(body).toContain('quota');
     expect(body).toContain('不重发原请求');
     expect(submit).not.toHaveBeenCalled();
@@ -218,7 +217,6 @@ describe('RoutePolicy · project bindings', () => {
 
     const expectedPolicy: PolicyConfig = {
       projects: { '/home/me/repo': 'careful' },
-      sessions: {},
       fallbacks: {},
       fallback_minutes: 15,
     };
@@ -254,7 +252,7 @@ describe('RoutePolicy · project bindings', () => {
     expect(submit).toHaveBeenLastCalledWith({
       op: 'policy',
       version: 8,
-      policy: { projects: {}, sessions: {}, fallbacks: {}, fallback_minutes: 15 },
+      policy: { projects: {}, fallbacks: {}, fallback_minutes: 15 },
     });
   });
 
@@ -270,67 +268,9 @@ describe('RoutePolicy · project bindings', () => {
       version: 7,
       policy: {
         projects: { 'E:\\repo': 'default' },
-        sessions: {},
         fallbacks: {},
         fallback_minutes: 15,
       },
-    });
-  });
-});
-
-describe('RoutePolicy · session bindings', () => {
-  it('notes session priority, validates input, submits adds immediately and deletes after confirmation', async () => {
-    const { submit, rerender } = renderPolicy(baseState());
-    await expand();
-    expect(bodyText(host)).toContain('会话绑定优先');
-
-    const input = field('session-id');
-    setValue(input, '   ');
-    await flush();
-    click(action(host, 'add-session'));
-    await flush();
-    expect(submit).not.toHaveBeenCalled();
-    expect(within(host, '.route-policy-error').textContent).toContain('父 Hub 会话 ID');
-
-    setValue(field('session-preset'), 'quick');
-    setValue(input, 'sess-42');
-    await flush();
-    click(action(host, 'add-session'));
-    await flush();
-
-    const expectedPolicy: PolicyConfig = {
-      projects: {},
-      sessions: { 'sess-42': 'quick' },
-      fallbacks: {},
-      fallback_minutes: 15,
-    };
-    expect(submit).toHaveBeenLastCalledWith({ op: 'policy', version: 7, policy: expectedPolicy });
-    expect((field('session-id')).value).toBe('');
-
-    const withSession = baseState({ policy: expectedPolicy, version: 8 });
-    rerender(withSession);
-    await flush();
-    const row = all<HTMLElement>(host, '[data-kind="session"]')
-      .find((node) => node.dataset.key === 'sess-42');
-    expect(row).toBeTruthy();
-    expect(bodyText(row!)).toContain('快速路由');
-
-    setValue(field('session-id'), 'sess-42');
-    await flush();
-    click(action(host, 'add-session'));
-    await flush();
-    expect(submit).toHaveBeenCalledTimes(1);
-    expect(within(host, '.route-policy-error').textContent).toContain('已有绑定');
-
-    click(row!.querySelector('[data-action="delete-session"]') as HTMLButtonElement);
-    await flush();
-    expect(submit).toHaveBeenCalledTimes(1);
-    click(row!.querySelector('[data-action="delete-session"]') as HTMLButtonElement);
-    await flush();
-    expect(submit).toHaveBeenLastCalledWith({
-      op: 'policy',
-      version: 8,
-      policy: { projects: {}, sessions: {}, fallbacks: {}, fallback_minutes: 15 },
     });
   });
 });
@@ -341,7 +281,6 @@ describe('RoutePolicy · quota failover and rules', () => {
     const state = baseState({
       policy: {
         projects: {},
-        sessions: {},
         fallbacks: { default: 'careful' },
         fallback_minutes: 20,
       },
@@ -382,7 +321,6 @@ describe('RoutePolicy · quota failover and rules', () => {
     const initial = baseState({
       policy: {
         projects: {},
-        sessions: {},
         fallbacks: { default: 'careful' },
         fallback_minutes: 20,
       },
@@ -410,7 +348,6 @@ describe('RoutePolicy · quota failover and rules', () => {
 
     const addedPolicy: PolicyConfig = {
       projects: {},
-      sessions: {},
       fallbacks: { default: 'careful', quick: 'default' },
       fallback_minutes: 20,
     };
@@ -478,7 +415,6 @@ describe('RoutePolicy · errors and disabled state', () => {
     const state = baseState({
       policy: {
         projects: { '/repo': 'default' },
-        sessions: { 'sess-1': 'careful' },
         fallbacks: { default: 'careful' },
         fallback_minutes: 15,
       },
@@ -494,7 +430,6 @@ describe('RoutePolicy · errors and disabled state', () => {
     const buttonActions = [
       'apply-temporary', 'restore-temporary', 'restore-failover', 'add-fallback',
       'delete-fallback', 'save-fallback-minutes', 'add-project', 'delete-project',
-      'add-session', 'delete-session',
     ];
     for (const name of buttonActions) {
       const nodes = all<HTMLButtonElement>(host, `[data-action="${name}"]`);
@@ -503,7 +438,7 @@ describe('RoutePolicy · errors and disabled state', () => {
     }
     const controls = [
       'temp-preset', 'temp-minutes', 'fallback-source', 'fallback-target', 'fallback-minutes',
-      'project-dir', 'project-preset', 'session-id', 'session-preset',
+      'project-dir', 'project-preset',
     ];
     for (const name of controls) {
       const node = field(name);

@@ -25069,9 +25069,7 @@ class HubSessionManager:
             route = ticket.profile_snapshot.get("routing_preset")
             instructions = ticket.routing_instructions
         else:
-            caller = spawned_by if isinstance(spawned_by, dict) else {}
-            route = routing_presets.effective_route(
-                self.routing_presets, cwd=work_dir, session_id=caller.get("hub_session_id") or "")
+            route = routing_presets.effective_route(self.routing_presets, cwd=work_dir)
             instructions = route["instructions"]
         group = extract_model_group(launch.get("model") or "")
         reservation_id: Optional[str] = None

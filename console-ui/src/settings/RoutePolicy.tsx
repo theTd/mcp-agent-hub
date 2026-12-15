@@ -1,10 +1,10 @@
 /**
  * Route policy card for the routing settings page.
  *
- * Three scopes share one preset collection: project directory bindings, parent-session bindings and
- * quota failover rules, plus the temporary global override and any failover the Hub has already
- * applied. Every add/delete is its own `policy` action against the collection version, deletions and
- * early restores need an in-place second click, and rejections stay in the panel as an error.
+ * Two scopes share one preset collection: project directory bindings and quota failover rules, plus
+ * the temporary global override and any failover the Hub has already applied. Every add/delete is
+ * its own `policy` action against the collection version, deletions and early restores need an
+ * in-place second click, and rejections stay in the panel as an error.
  */
 import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -49,7 +49,6 @@ function validMinutes(value: unknown, fallback: number): number {
 function normalizePolicy(raw: Partial<PolicyConfig> | null | undefined): PolicyConfig {
   return {
     projects: stringMap(raw?.projects),
-    sessions: stringMap(raw?.sessions),
     fallbacks: stringMap(raw?.fallbacks),
     fallback_minutes: validMinutes(raw?.fallback_minutes, DEFAULT_FALLBACK_MINUTES),
   };
@@ -142,10 +141,6 @@ export function RoutePolicy({ state, submit, disabled }: RoutePolicyProps): JSX.
     () => Object.entries(policy.projects).sort(([a], [b]) => a.localeCompare(b)),
     [policy.projects],
   );
-  const sessionEntries = useMemo(
-    () => Object.entries(policy.sessions).sort(([a], [b]) => a.localeCompare(b)),
-    [policy.sessions],
-  );
   const fallbackEntries = useMemo(
     () => Object.entries(policy.fallbacks).sort(([a], [b]) => a.localeCompare(b)),
     [policy.fallbacks],
@@ -166,8 +161,6 @@ export function RoutePolicy({ state, submit, disabled }: RoutePolicyProps): JSX.
   const [tempMinutes, setTempMinutes] = useState('30');
   const [projectDir, setProjectDir] = useState('');
   const [projectTarget, setProjectTarget] = useState(activePreset);
-  const [sessionId, setSessionId] = useState('');
-  const [sessionTarget, setSessionTarget] = useState(activePreset);
   const [fallbackSource, setFallbackSource] = useState(() => items[0]?.id ?? '');
   const [fallbackTarget, setFallbackTarget] = useState(() => pickPreset(items, '', items[0]?.id ?? ''));
   const [minutesText, setMinutesText] = useState(() => String(savedMinutes));
@@ -193,7 +186,6 @@ export function RoutePolicy({ state, submit, disabled }: RoutePolicyProps): JSX.
   const locked = disabled || pending !== null;
   const tempPresetValue = pickPreset(items, tempPreset);
   const projectTargetValue = pickPreset(items, projectTarget);
-  const sessionTargetValue = pickPreset(items, sessionTarget);
   const fallbackSourceValue = pickPreset(items, fallbackSource);
   const fallbackTargetValue = pickPreset(items, fallbackTarget, fallbackSourceValue);
 
@@ -352,42 +344,9 @@ export function RoutePolicy({ state, submit, disabled }: RoutePolicyProps): JSX.
     await submitPolicy({ ...policy, projects: rest }, `project-del:${dir}`);
   };
 
-  const addSession = async (): Promise<void> => {
-    const id = sessionId.trim();
-    if (!id) {
-      setError('请填写父 Hub 会话 ID');
-      return;
-    }
-    if (/\s/.test(id)) {
-      setError('会话 ID 不能包含空白字符');
-      return;
-    }
-    if (hasOwn(policy.sessions, id)) {
-      setError('该会话已有绑定，请先删除原绑定');
-      return;
-    }
-    if (!sessionTargetValue) {
-      setError('请先选择目标预设');
-      return;
-    }
-    const ok = await submitPolicy({
-      ...policy,
-      sessions: { ...policy.sessions, [id]: sessionTargetValue },
-    }, 'session-add');
-    if (ok) setSessionId('');
-  };
-
-  const deleteSession = async (id: string): Promise<void> => {
-    const key = `session:${id}`;
-    if (!armOrConfirm(key)) return;
-    const { [id]: _removed, ...rest } = policy.sessions;
-    await submitPolicy({ ...policy, sessions: rest }, `session-del:${id}`);
-  };
-
   const summaryParts: string[] = [];
   if (activeTemp) summaryParts.push(`临时覆盖：${presetName(items, temporary.id)}`);
   if (projectEntries.length) summaryParts.push(`目录 ${projectEntries.length}`);
-  if (sessionEntries.length) summaryParts.push(`会话 ${sessionEntries.length}`);
   if (activeFailoverCount) summaryParts.push(`自动回退 ${activeFailoverCount}`);
   const summary = summaryParts.length ? summaryParts.join(' · ') : '未配置';
 
@@ -420,9 +379,9 @@ export function RoutePolicy({ state, submit, disabled }: RoutePolicyProps): JSX.
           )}
 
           <p class="route-policy-priority">
-            优先级：父会话绑定 &gt; 最长目录匹配 &gt; 临时全局覆盖 &gt; 当前生效预设。
-            会话与目录同时命中时会话优先；目录按绝对路径前缀匹配，越长越优先。
-            临时覆盖只替换全局预设，不会盖过目录或会话绑定。
+            优先级：最长目录匹配 &gt; 临时全局覆盖 &gt; 当前生效预设。
+            目录按绝对路径前缀匹配，越长越优先。
+            临时覆盖只替换全局预设，不会盖过目录绑定。
           </p>
 
           {/* ------------------------------------------------------------ temporary */}
@@ -737,84 +696,6 @@ export function RoutePolicy({ state, submit, disabled }: RoutePolicyProps): JSX.
             )}
           </div>
 
-          {/* -------------------------------------------------------- session scope */}
-          <div class="route-policy-section" data-section="sessions">
-            <div class="route-policy-section-head">
-              <h4 class="route-policy-section-title">会话绑定</h4>
-              <span class="swb-meta">父 Hub 会话 → 目标预设 · 优先于目录</span>
-            </div>
-            <p class="route-policy-note">
-              按父 Hub 会话 ID 绑定；同时命中目录绑定时，会话绑定优先。
-            </p>
-            <form
-              class="route-policy-form"
-              noValidate
-              onSubmit={(event) => {
-                event.preventDefault();
-                void addSession();
-              }}
-            >
-              <label class="route-policy-field">
-                <span>父 Hub 会话 ID</span>
-                <input
-                  type="text"
-                  data-action="session-id"
-                  placeholder="例如 sess-1234"
-                  value={sessionId}
-                  disabled={locked}
-                  onInput={(event) => setSessionId((event.currentTarget as HTMLInputElement).value)}
-                />
-              </label>
-              <label class="route-policy-field is-narrow">
-                <span>目标预设</span>
-                <select
-                  data-action="session-preset"
-                  value={sessionTargetValue}
-                  disabled={locked || !items.length}
-                  onChange={(event) => setSessionTarget((event.currentTarget as HTMLSelectElement).value)}
-                >
-                  {presetOptions}
-                </select>
-              </label>
-              <button
-                type="submit"
-                class="btn btn-sm"
-                data-action="add-session"
-                disabled={locked || !items.length}
-              >
-                添加会话绑定
-              </button>
-            </form>
-            {sessionEntries.length > 0 ? (
-              <div class="route-policy-list" data-list="sessions">
-                {sessionEntries.map(([id, target]) => {
-                  const key = `session:${id}`;
-                  const isArmed = armed === key;
-                  return (
-                    <div class="route-policy-row" data-kind="session" data-key={id} key={id}>
-                      <span class="route-policy-main swb-mono">{id}</span>
-                      <span class="route-policy-target">
-                        <span class="route-policy-arrow" aria-hidden="true">→ </span>
-                        {presetName(items, target)}
-                      </span>
-                      <button
-                        type="button"
-                        class={isArmed ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-danger-text'}
-                        data-action="delete-session"
-                        disabled={locked}
-                        onClick={() => { void deleteSession(id); }}
-                        onBlur={() => disarm(key)}
-                      >
-                        {isArmed ? '确认删除?' : '删除'}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div class="route-policy-empty">还没有会话绑定。</div>
-            )}
-          </div>
         </div>
       )}
     </section>

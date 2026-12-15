@@ -15,9 +15,11 @@ def example():
         state["items"].append(dict(id=key, name=key, description="", instructions="use " + key, version=1))
     doc = dict(routing_presets=state)
     rules = dict(projects={"E:/Apps": "project", "e:/Apps/one": "nested"},
-                 sessions={"parent": "session"}, fallbacks={"project": "spare", "spare": "project"},
+                 fallbacks={"project": "spare", "spare": "project"},
                  fallback_minutes=10)
     update_presets(doc, "", dict(op="policy", version=0, policy=rules))
+    # Simulate a persisted policy from before parent bindings were retired.
+    doc["routing_presets"]["policy"]["sessions"] = {"parent": "session"}
     return doc
 
 
@@ -27,14 +29,20 @@ class ScopeTests(unittest.TestCase):
         with patch("routing_presets.time.time", return_value=100):
             update_presets(doc, "", dict(op="temporary", id="temp", minutes=5, version=1))
         state = read_presets(json.loads(json.dumps(doc)))
-        for path, sid, expected in [
-                ("E:/apps/one", "parent", "session"), ("E:/apps/ONE/src", "", "nested"),
-                ("e:/apps/one2", "", "project"), ("e:/apps/../app", "", "temp"),
-                ("e:/appstore", "", "temp"), ("", "", "temp")]:
-            self.assertEqual(effective_route(state, path, sid, 399)["id"], expected)
+        for path, expected in [
+                ("E:/apps/one", "nested"), ("E:/apps/ONE/src", "nested"),
+                ("e:/apps/one2", "project"), ("e:/apps/../app", "temp"),
+                ("e:/appstore", "temp"), ("", "temp")]:
+            self.assertEqual(effective_route(state, path, now=399)["id"], expected)
         self.assertEqual(visible_presets(state, 400)["effective"]["id"], "default")
         self.assertNotIn("temporary", visible_presets(state, 401))
         self.assertEqual(doc["global_routing_instructions"], "base instructions")
+
+    def test_legacy_session_binding_is_ignored(self):
+        doc = example()
+        self.assertNotIn("sessions", read_presets(doc)["policy"])
+        update_presets(doc, "", dict(op="delete", id="session", version=1))
+        self.assertNotIn("session", [p["id"] for p in read_presets(doc)["items"]])
 
     def test_quota_only_changes_configured_source(self):
         doc = example()
@@ -53,7 +61,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_invalid_policy_and_stale_writes(self):
         doc = example()
-        for change in [dict(projects={"relative": "project"}), dict(sessions={"a": "bad"}),
+        for change in [dict(projects={"relative": "project"}), dict(projects={"E:/a": "bad"}),
                        dict(fallbacks={"temp": "temp"}), dict(fallback_minutes=True)]:
             policy = dict(read_presets(doc)["policy"], **change)
             with self.assertRaises(ValueError):
@@ -80,7 +88,7 @@ class ScopeApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.server._routing_notice(caller, "E:/apps/one"))
             caller["hub_session_id"] = "parent"
             brief = await self.server.list_agent_profiles(view="routing", cwd="E:/apps/one")
-            self.assertIn("use session", brief["routing_guide_markdown"])
+            self.assertIn("use nested", brief["routing_guide_markdown"])
             caller.pop("hub_session_id")
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app),
                                           base_url="http://127.0.0.1:4444") as client:
