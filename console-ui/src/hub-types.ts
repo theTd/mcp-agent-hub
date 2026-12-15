@@ -184,7 +184,15 @@ export interface ApprovalReviewerStatus {
  * One session row: a live shell, a queued launch, or a persisted record folded into the same shape.
  * The list is exactly what `/api/sessions` returns in `sessions` / `persisted_sessions`.
  */
+export interface RouteStamp {
+  id: string;
+  name: string;
+  source: string;
+  revision: number;
+}
+
 export interface HubSession {
+  routing_preset?: RouteStamp | null;
   session_id: string;
   title: string | null;
   task: string | null;
@@ -314,6 +322,7 @@ export interface ArchiveRecord {
   archived?: boolean;
   has_final_response?: boolean;
   /** Summary rows the sessions envelope still carries (older hubs) keep the raw caller record. */
+  routing_preset?: RouteStamp | null;
   spawned_by_caller?: SpawnedBy | Record<string, unknown> | null;
   /** The last context-window reading the session had; `null` when it was never measured. */
   context_window?: ContextWindowInfo | null;
@@ -561,6 +570,14 @@ export function normalizePendingInteraction(raw: unknown): ConsolePendingInterac
     active_principles: normalizePrinciples(row.active_principles),
     review,
   };
+}
+
+function normalizeRouteStamp(raw: unknown): RouteStamp | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const { id, name, source, revision } = raw as Record<string, unknown>;
+  if (typeof id !== 'string' || typeof name !== 'string' || typeof source !== 'string'
+      || typeof revision !== 'number') return null;
+  return { id, name, source, revision };
 }
 
 function normalizeSpawnedBy(raw: unknown): SpawnedBy {
@@ -829,6 +846,7 @@ export function normalizeSession(raw: unknown): HubSession | null {
     ended_at: num(row.ended_at),
     archived_at: num(row.archived_at),
     pending_interaction: normalizePendingInteraction(row.pending_interaction),
+    routing_preset: normalizeRouteStamp(row.routing_preset),
     spawned_by: normalizeSpawnedBy(row.spawned_by ?? row.spawned_by_caller),
     git_root: str(row.git_root),
     worktree_name: str(row.worktree_name),
@@ -957,6 +975,7 @@ export function normalizeArchiveRecord(raw: unknown): ArchiveRecord | null {
     resume_block_reason: str(row.resume_block_reason),
     archived: bool(row.archived) || num(row.archived_at) !== null,
     has_final_response: bool(row.has_final_response),
+    routing_preset: normalizeRouteStamp(row.routing_preset),
     spawned_by_caller: normalizeSpawnedBy(row.spawned_by ?? row.spawned_by_caller),
     context_window: normalizeContextWindow(row.context_window),
   };

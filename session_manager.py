@@ -85,6 +85,8 @@ from session_mcp_bridge import (
     session_bridge_jobs_dir, session_bridge_output_dir, uses_mcp_bridge,
     verify_mcp_bridge_token, with_mcp_bridge_note, write_session_bridge_file,
 )
+import routing_presets
+from routing_presets import read_presets, resolve_routing_preset, check_version, update_presets
 from agent_guidance import PROFILE_DESCRIPTIONS, ROUTING_RULES, with_leaf_worker_note
 from parent_waiting import session_targets
 import routing_critic_config as critic_config
@@ -96,6 +98,7 @@ from routing_critic_context import (
 )
 from routing_critic_env import register_protected_env_names, scrub_env
 from hub_database import HubDatabase, END_REASON_LABELS, ARCHIVE_COLUMNS
+from hub_persistence import route_metadata, snapshot_route
 from hub_persistence import HubPersistence, PersistenceRecordTooLarge, PersistenceUnavailable, logical_write
 import hub_v2_events as v2_events
 import hub_v2_commands as controls
@@ -5316,6 +5319,7 @@ class AgentSession:
             # Round 2: true = high-risk approval on, false = the profile's bypass_approvals was on
             # for this launch, null = the engine has no hub approval (pwsh).
             "high_risk_approval": self.high_risk_approval,
+            "routing_preset": snapshot_route(self.profile_snapshot),
             **resolve_session_approval_fields(self.profile_snapshot),
             "approval_reviewer_enabled": reviewer_status["requested"],
             "approval_reviewer_status": reviewer_status,
@@ -5426,6 +5430,7 @@ class QueuedLaunch:
     # nobody asked for any more.
     cancelled_while_launching: bool = False
     session_instance: str = field(default_factory=lambda: v2_uid("execution"))
+    routing_instructions: Optional[str] = field(default=None, repr=False)
 
     @property
     def high_risk_approval(self) -> Optional[bool]:
@@ -5503,6 +5508,7 @@ class QueuedLaunch:
             "effective_thinking_level": self.effective_thinking_level,
             "context_window": None,
             "high_risk_approval": self.high_risk_approval,
+            "routing_preset": snapshot_route(self.profile_snapshot),
             **resolve_session_approval_fields(self.profile_snapshot),
             "approval_reviewer_enabled": reviewer_status["requested"],
             "approval_reviewer_status": reviewer_status,
@@ -5683,6 +5689,7 @@ class HubSessionManager:
         self.profiles: Dict[str, Dict[str, Any]] = {}
         self.engines_catalog: Dict[str, Any] = {}
         self.engine_policies: Dict[str, Dict[str, Any]] = {}
+        self.routing_presets = read_presets({})
         self.global_routing_instructions: str = ""
         self.subagent_idle_timeout_minutes = DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES
         self.sessions: Dict[str, AgentSession] = {}
@@ -8070,7 +8077,8 @@ class HubSessionManager:
                     pass
 
         self.engine_policies = data.get("engine_policies") or {}
-        self.global_routing_instructions = str(data.get("global_routing_instructions") or "").strip()
+        self.routing_presets = read_presets(data)
+        self.global_routing_instructions = resolve_routing_preset(self.routing_presets)["instructions"].strip()
         try:
             self.subagent_idle_timeout_minutes = normalize_subagent_idle_timeout(
                 data.get("subagent_idle_timeout_minutes", DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES))
@@ -8257,6 +8265,7 @@ class HubSessionManager:
                         skipped_dsh_profiles)
         self.profiles = enriched
         self._routing_context = self._build_routing_context()
+        self._routing_context_snapshot = (self.global_routing_instructions, self._routing_context)
 
     def _reload_after_write(self, data: Dict[str, Any]) -> None:
         """Q5: the mutation already holds the document it just wrote — apply it with the cached discovery.
@@ -8355,11 +8364,12 @@ class HubSessionManager:
             result[pid] = prof_item
         return result
 
-    def build_routing_guide_markdown(self) -> str:
+    def build_routing_guide_markdown(self, instructions_override: Optional[str] = None) -> str:
         """B12: the guide parent agents read. Only enabled profiles and their engines' enabled models appear."""
         active_engines = self._active_engine_ids()
         lines: List[str] = ["# Subagent routing guide"]
-        instructions = (self.global_routing_instructions or "").strip()
+        instructions = ((self.global_routing_instructions or "") if instructions_override is None
+                        else instructions_override).strip()
         if instructions:
             lines.append(instructions)
         lines.append("")
@@ -8421,14 +8431,15 @@ class HubSessionManager:
                 lines.append(model_line)
         return "\n".join(lines)
 
-    def build_routing_only_markdown(self) -> str:
+    def build_routing_only_markdown(self, instructions_override: Optional[str] = None) -> str:
         """The routing rules and fallbacks alone, for a parent re-reading them after a compaction.
 
         The dispatch and waiting rules also reach every parent in the MCP server instructions, and
         the model catalog is only needed to check a model name, so both stay in the compact view.
         """
         lines: List[str] = ["# Subagent routing guide (routing only)"]
-        instructions = (self.global_routing_instructions or "").strip()
+        instructions = ((self.global_routing_instructions or "") if instructions_override is None
+                        else instructions_override).strip()
         if instructions:
             lines.append(instructions)
         profiles = [
@@ -8944,10 +8955,14 @@ class HubSessionManager:
     def save_global_routing_instructions(self, instructions: str, **settings) -> str:
         """Persists global routing instructions for Parent Agents into agent_profiles.json."""
         raw_data = self._read_profiles_file()
-        if "subagent_idle_timeout_minutes" in settings:
-            raw_data["subagent_idle_timeout_minutes"] = normalize_subagent_idle_timeout(
-                settings["subagent_idle_timeout_minutes"])
-        raw_data["global_routing_instructions"] = instructions.strip()
+        action = settings.get("preset_action")
+        update_presets(raw_data, instructions, action)
+        if "subagent_idle_timeout_minutes" in settings and (action is None or action["op"] == "save"):
+            timeout = normalize_subagent_idle_timeout(settings["subagent_idle_timeout_minutes"])
+            if action is not None:
+                check_version(action.get("expected_timeout"), raw_data.get(
+                    "subagent_idle_timeout_minutes", DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES))
+            raw_data["subagent_idle_timeout_minutes"] = timeout
         self._write_profiles_file(raw_data)
         self._reload_after_write(raw_data)
         return self.global_routing_instructions
@@ -10036,9 +10051,11 @@ class HubSessionManager:
         shown_task: str,
         launch: Dict[str, Any],
         launch_kwargs: Dict[str, Any],
+        route: Dict[str, Any],
     ) -> QueuedLaunch:
         """The queue ticket: the same launch snapshot fields a live session would carry."""
         snapshot = {
+            "routing_preset": route_metadata(route),
             "launch_source": launch_source,
             "profile_id": profile_id,
             "engine": engine,
@@ -10078,6 +10095,7 @@ class HubSessionManager:
             last_task=shown_task,
             launch_kwargs=dict(launch_kwargs),
             profile_snapshot=snapshot,
+            routing_instructions=route["instructions"],
             wait_handle=wait_handle,
         )
 
@@ -11870,6 +11888,7 @@ class HubSessionManager:
             status = end_reason or status
         return {
             "session_id": rec.get("session_id"),
+            "routing_preset": snapshot_route(rec.get("profile_snapshot")),
             "profile_id": rec.get("profile_id"),
             "profile_name": rec.get("profile_name"),
             "engine": rec.get("engine"),
@@ -14116,12 +14135,14 @@ class HubSessionManager:
         desired = self._desired_reviewer_config
         return names | desired.backend.protected_env_names if desired else names
 
-    def _routing_critic_context(self) -> RoutingContext:
-        # Profile writers publish a complete snapshot under _profiles_lock.
-        ctx = getattr(self, "_routing_context", None)
-        return ctx if ctx is not None else self._build_routing_context()
+    def _routing_critic_context(self, instructions_override=None) -> RoutingContext:
+        # Read the key and context together even during a background profile reload.
+        cached = getattr(self, "_routing_context_snapshot", None)
+        if cached and (instructions_override is None or cached[0] == instructions_override):
+            return cached[1]
+        return self._build_routing_context(instructions_override)
 
-    def _build_routing_context(self) -> RoutingContext:
+    def _build_routing_context(self, instructions_override=None) -> RoutingContext:
         engines = {}
         for eng in self._active_engine_ids():
             models = self.engines_catalog.get(eng, {}).get("models") or []
@@ -14133,7 +14154,8 @@ class HubSessionManager:
             }
         # The context builder whitelists the profile and model fields.
         return build_routing_context(
-            global_routing_instructions=self.global_routing_instructions,
+            global_routing_instructions=(self.global_routing_instructions if instructions_override is None
+                                         else instructions_override),
             enabled_profiles=self.get_enabled_profiles(), active_engines=engines)
 
     async def _persist_routing_review(self, row):
@@ -19330,6 +19352,13 @@ class HubSessionManager:
                 pass
             await asyncio.sleep(TRANSCRIPT_TAIL_INTERVAL_SEC)
 
+    @_serialize_profile_write
+    def _apply_quota_fallback(self, route):
+        data = self._read_profiles_file()
+        if routing_presets.quota_fallback(data, route):
+            self._write_profiles_file(data)
+            self._reload_after_write(data)
+
     async def _end_engine_error_turn(
         self,
         session: AgentSession,
@@ -19383,6 +19412,13 @@ class HubSessionManager:
         )
         session.current_activity = f"Turn ended on an engine error ({kind}) — idle at prompt: {message[:80]}"
         await self.persist_session(session)
+        if kind == "quota":
+            route = snapshot_route(getattr(session, "profile_snapshot", None))
+            if route:
+                try:
+                    await asyncio.to_thread(self._apply_quota_fallback, route)
+                except Exception:
+                    logger.exception("Failed to apply routing quota fallback")
         return True
 
     async def _end_agy_error_turn(self, session: AgentSession, error: str) -> bool:
@@ -25253,6 +25289,15 @@ class HubSessionManager:
         # P2: the queue's own length limit is decided inside `_admit_launch`'s lock, not here: two
         # spawns reading the same "one place left" outside it would both take that place.
         has_work = bool((task or "").strip() or brief_text is not None)
+        ticket = self._launching_queued.get(session_id) if _skip_admission else None
+        if ticket is not None:
+            route = ticket.profile_snapshot.get("routing_preset")
+            instructions = ticket.routing_instructions
+        else:
+            caller = spawned_by if isinstance(spawned_by, dict) else {}
+            route = routing_presets.effective_route(
+                self.routing_presets, cwd=work_dir, session_id=caller.get("hub_session_id") or "")
+            instructions = route["instructions"]
         group = extract_model_group(launch.get("model") or "")
         reservation_id: Optional[str] = None
         if not ticket and (dispatch_context.get("parent_session_id") or dispatch_context.get("parent_task_id")):
@@ -25271,6 +25316,7 @@ class HubSessionManager:
                 if launch_source == "agent" or queue_if_full:
                     queue_factory = lambda: self._make_queued_launch(
                         v2_context=dispatch_context,
+                        route=route,
                         session_id=session_id, turn_id=turn_id, wait_handle=_wait_handle,
                         profile_id=profile_id, profile_name=str(prof.get("name", profile_id)),
                         engine=engine, group=group, kind=kind,
@@ -25416,6 +25462,7 @@ class HubSessionManager:
                 sess.conversation_ref = {"session_id": claude_session_uuid}
             sess.profile_snapshot = {
                 "v2_context": dispatch_context,
+                "routing_preset": route_metadata(route),
                 "launch_source": launch_source,
                 "profile_id": profile_id,
                 "engine": engine,
@@ -25524,7 +25571,6 @@ class HubSessionManager:
             raise
         if has_work and self.routing_critic.config.enabled:
             try:
-                ticket = self._launching_queued.get(session_id)
                 if not _skip_admission:
                     self._admit_routing_review(sess, user_directive, queued=False)
                 if ticket and ticket.cancelled_while_launching:
@@ -25536,7 +25582,7 @@ class HubSessionManager:
                         thinking_level=sess.effective_thinking_level or "",
                         task=task or "", brief_markdown=brief_text or "",
                         routing_reason=routing_reason, user_directive=user_directive,
-                    ), self._routing_critic_context())
+                    ), self._routing_critic_context(instructions))
             except Exception:
                 logger.warning("Routing review start failed")
                 self._abandon_routing_review(sess, "internal_error")

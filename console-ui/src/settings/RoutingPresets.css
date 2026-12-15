@@ -1,0 +1,360 @@
+/*
+ * Routing preset editor additions on top of settings-workbench.css.
+ * All colours come from tokens.css so both themes follow the console automatically; the layout
+ * reuses `.swb-master` / `.swb-detail` / `.swb-split-body` so the existing 1000px/780px rules
+ * already stack the two columns on narrow screens.
+ */
+
+.rp-master-tools {
+  flex-wrap: wrap;
+}
+
+.rp-master-tools .btn {
+  gap: 4px;
+}
+
+.rp-row {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  background: transparent;
+}
+
+.rp-row:hover {
+  background: var(--bg-2);
+}
+
+.rp-row[aria-selected="true"] {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.rp-row[data-dragging="true"] {
+  opacity: 0.5;
+}
+
+.rp-row[data-drop-target="true"] {
+  border-color: var(--focus-ring);
+  background: var(--bg-2);
+}
+
+.rp-row-select {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 4px 7px 9px;
+  border: 0;
+  border-radius: var(--r-2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rp-row-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.rp-row[aria-selected="true"] .swb-master-name {
+  color: var(--accent-text);
+}
+
+.rp-row-moves {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 2px 4px 2px 0;
+}
+
+.rp-move {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-1);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font: var(--fw-regular) var(--fs-meta)/1 var(--font-ui);
+  cursor: pointer;
+}
+
+.rp-move:hover:not(:disabled) {
+  border-color: var(--line-3);
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+
+.rp-move:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.rp-move:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.rp-detail-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rp-detail-name-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-detail-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.rp-detail-actions .btn {
+  gap: 4px;
+}
+
+.rp-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.rp-switch-confirm {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--sp-2);
+}
+
+.rp-switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rp-switch-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+  color: var(--warning-text);
+}
+
+.rp-switch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ------------------------------------------------------------------------------- diff */
+
+.rp-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-1);
+  color: var(--text-1);
+}
+
+.rp-diff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line-1);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: var(--fs-dense);
+}
+
+.rp-diff-title {
+  color: var(--text-1);
+  font-weight: var(--fw-strong);
+}
+
+.rp-diff-stat {
+  display: inline-flex;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+}
+
+.rp-diff-add {
+  color: var(--success-text);
+}
+
+.rp-diff-del {
+  color: var(--danger-text);
+}
+
+.rp-diff-side {
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: var(--fs-meta);
+}
+
+.rp-diff-rows {
+  max-height: 220px;
+  margin: 0;
+  padding: 4px 0;
+  overflow: auto;
+  background: var(--bg-0);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  line-height: 1.55;
+  list-style: none;
+}
+
+.rp-diff-row {
+  display: grid;
+  grid-template-columns: 1.4em 2.4em 2.4em minmax(0, 1fr);
+  gap: 4px;
+  align-items: start;
+  min-width: 0;
+  padding: 0 8px;
+}
+
+.rp-diff-sign {
+  color: var(--text-3);
+  text-align: center;
+  user-select: none;
+}
+
+.rp-diff-num {
+  color: var(--text-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.rp-diff-text {
+  min-width: 0;
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rp-diff-row[data-kind="same"] .rp-diff-text {
+  color: var(--text-2);
+}
+
+.rp-diff-row[data-kind="add"] {
+  background: var(--diff-add-bg, var(--success-soft));
+  box-shadow: inset 3px 0 0 var(--success-text);
+}
+
+.rp-diff-row[data-kind="add"] .rp-diff-sign {
+  color: var(--success-text);
+}
+
+.rp-diff-row[data-kind="del"] {
+  background: var(--diff-del-bg, var(--danger-soft));
+  box-shadow: inset 3px 0 0 var(--danger-text);
+}
+
+.rp-diff-row[data-kind="del"] .rp-diff-sign {
+  color: var(--danger-text);
+}
+
+.rp-diff-row[data-kind="gap"] {
+  background: var(--bg-2);
+}
+
+.rp-diff-row[data-kind="gap"] .rp-diff-text,
+.rp-diff-row[data-kind="gap"] .rp-diff-sign {
+  color: var(--text-3);
+}
+
+.rp-diff-empty,
+.rp-diff-note {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--text-3);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+}
+
+.rp-diff-note {
+  border-top: 1px dashed var(--line-1);
+}
+
+/* ------------------------------------------------------------------------- responsive */
+
+@media (max-width: 1000px) {
+  .rp-detail-head {
+    flex-wrap: wrap;
+  }
+
+  .rp-detail-actions {
+    justify-content: flex-start;
+  }
+
+  .rp-switch-actions {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 780px) {
+  .swb .rp-master {
+    max-height: 240px;
+  }
+
+  .rp-master-tools .btn {
+    flex: 1;
+    justify-content: center;
+  }
+
+  .rp-row-moves {
+    flex-direction: row;
+    align-items: center;
+    padding: 4px 4px 0 0;
+  }
+
+  .rp-diff-row {
+    grid-template-columns: 1.2em minmax(0, 1fr);
+  }
+
+  .rp-diff-num {
+    display: none;
+  }
+
+  .rp-diff-side {
+    margin-left: 0;
+  }
+
+  .rp-diff-rows {
+    max-height: 180px;
+  }
+}

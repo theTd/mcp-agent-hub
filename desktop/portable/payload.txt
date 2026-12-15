@@ -4,6 +4,7 @@ desktop_theme_bridge.py
 cwd_git_status.py
 loopback_request_guard.py
 agent_guidance.py
+routing_presets.py
 concurrency_policy.py
 approval_reviewer_config.py
 approval_reviewer_secrets.py

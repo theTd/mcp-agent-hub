@@ -839,6 +839,7 @@ export function SettingsWorkbench({
     engineIds,
   }), [snapshot, engineIds]);
   const routingData = useMemo(() => ({
+    engines: snapshot?.engines,
     routing: snapshot?.routing ?? { global_routing_instructions: '', subagent_idle_timeout_minutes: 0, routing_guide_markdown: '' },
   }), [snapshot]);
   const routingCriticData = useMemo(() => ({
