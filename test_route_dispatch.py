@@ -29,10 +29,10 @@ class RouteDispatch(_ConcurrencyCase):
         queued = await hub.create_session("codex-a", cwd=str(self.root), task="next",
                                           launch_source="agent", spawned_by={"hub_session_id": "p"})
         sid = queued.session_id
-        stamp = dict(id="parent", name="parent", source="session", revision=2)
+        stamp = dict(id="project", name="project", source="project", revision=2)
         self.assertEqual(hub.get_session_view(sid)["routing_preset"], stamp)
         self.assertEqual((await self.row(sid))["profile_snapshot"]["routing_preset"], stamp)
-        hub.routing_presets["policy"]["sessions"].clear()
+        hub.routing_presets["policy"]["projects"].clear()
         cached = hub._routing_context
         critic = hub.routing_critic
         with patch.object(critic, "_config", replace(critic.config, enabled=True)), patch.object(
@@ -41,7 +41,7 @@ class RouteDispatch(_ConcurrencyCase):
                                           "data": {"outcome": "error", "error_kind": "quota"}})
             await self.settle()
             context = start.call_args.args[1]
-            self.assertEqual(json.loads(context.canonical_json)["global_routing_instructions"], "parent-rules")
+            self.assertEqual(json.loads(context.canonical_json)["global_routing_instructions"], "project-rules")
         self.assertIs(cached, hub._routing_context)
         self.assertNotIn("failovers", hub.routing_presets)
         self.assertEqual(hub.get_session_view(sid)["routing_preset"], stamp)

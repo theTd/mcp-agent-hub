@@ -195,7 +195,8 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
             "metadata": {"command": "rm -rf build"}, "created_at": time.time(), "waiting_on": "parent",
         }
         session = SimpleNamespace(
-            session_id="s-adopt", cwd=self.tmp.name, pending_interaction=cand,
+            session_id="s-adopt", turn_id="turn-adopt", session_instance="instance-adopt",
+            profile_snapshot={}, cwd=self.tmp.name, pending_interaction=cand,
             pending_question_id="old", _unadopted_screen_interaction=cand,
             _console_approval_subject=(None, None),
         )
@@ -205,6 +206,7 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
             return {"kind": "shell", "family": "shell", "summary": "rm -rf build"}
 
         with patch.object(hub, "_review_subject_view", side_effect=answered_during_review), \
+             patch.object(hub.db, "v2_request", new=AsyncMock()) as request, \
              patch.object(hub, "persist_session", new=AsyncMock()) as persist:
             adopted = await hub._adopt_screen_interaction(
                 session, "approval_request", "new", "Run?", "rm -rf build", "agy wire",
@@ -213,6 +215,7 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(adopted, cand)
         self.assertEqual(cand["request_id"], "new")
         self.assertEqual(session.pending_question_id, "new")
+        request.assert_awaited_once()
         persist.assert_awaited_once()
 
 

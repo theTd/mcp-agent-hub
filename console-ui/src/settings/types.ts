@@ -926,7 +926,6 @@ export interface RoutingPreset {
 
 export interface RoutePolicyConfig {
   projects: Record<string, string>;
-  sessions: Record<string, string>;
   fallbacks: Record<string, string>;
   fallback_minutes: number;
 }

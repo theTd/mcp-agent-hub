@@ -345,7 +345,7 @@ def _routing_reader(caller):
 def _caller_route(caller, cwd=None):
     sid = (caller or {}).get("hub_session_id")
     parent = hub.sessions.get(sid) if sid else None
-    return effective_route(hub.routing_presets, cwd or getattr(parent, "cwd", ""), sid)
+    return effective_route(hub.routing_presets, cwd or getattr(parent, "cwd", ""))
 
 
 def _guide(route, brief=False):
@@ -567,7 +567,7 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
     List enabled profiles and routing guidance. Models and thinking levels are in
     routing_guide_markdown; view="full" adds the engine catalog.
     Use a thinking_level listed for the selected model.
-    Pass the intended absolute project cwd to apply directory presets. Parent session overrides win.
+    Pass the intended absolute project cwd to apply directory presets.
     Read routing_guide_markdown and each profile's when_to_use before choosing an agent.
     Profiles include defaults; engines_catalog excludes disabled profiles and models.
     view="routing" returns only the routing rules, the fallbacks and the profile ids (about a
