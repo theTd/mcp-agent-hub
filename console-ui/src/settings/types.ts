@@ -916,16 +916,41 @@ export function formatWaitAge(queuedAt: number | null | undefined, nowMs: number
 
 // ------------------------------------------------------------------------------ routing
 
+export interface RoutingPreset {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  version: number;
+}
+
+export interface PresetState {
+  items: RoutingPreset[];
+  active: string;
+  previous: string | null;
+  version: number;
+  revision: number;
+}
+
+export type PresetAction =
+  | { op: 'save'; id: string; name: string; description: string; expected: number;
+      activate: boolean; revision: number; expected_timeout: number }
+  | { op: 'delete'; id: string; version: number }
+  | { op: 'order'; ids: string[]; version: number }
+  | { op: 'activate'; id: string; version: number };
+
 export interface RoutingGuideState {
+  presets?: PresetState;
   global_routing_instructions: string;
   subagent_idle_timeout_minutes: number;
   routing_guide_markdown: string;
 }
 
-export interface RoutingGuideUpdate {
+export type RoutingGuideUpdate = {
+  preset_action?: Extract<PresetAction, { op: 'save' }>;
   global_routing_instructions: string;
   subagent_idle_timeout_minutes: number;
-}
+} | { preset_action: Exclude<PresetAction, { op: 'save' }> };
 
 /** `0` is legal and means "never close an idle sub-agent". */
 export function parseTimeoutInput(raw: string): NumericParse {
@@ -1609,6 +1634,7 @@ export interface SettingsSnapshot {
 
 /** `GET /api/profiles` — the one payload every data page starts from. */
 export interface ProfilesPayload {
+  presets?: PresetState;
   profiles?: Record<string, ProfileRecipe> | null;
   engines_catalog?: Record<string, EngineInfo> | null;
   global_routing_instructions?: string | null;

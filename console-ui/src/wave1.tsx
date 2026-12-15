@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { RoutingSwitcher } from './RoutingSwitcher';
 import { AttentionPill } from './AttentionPill';
 import { FleetRail } from './FleetRail';
 import { ReadOnlyWall } from './ReadOnlyWall';
@@ -158,6 +159,7 @@ export function mountWave1(options: Wave1Options) {
   const doc = options.document ?? document;
   const find = (id: string) => doc.getElementById(id);
   const roots = {
+    routing: find('routingIsland'),
     fleet: find('fleetRailMount'),
     workspace: find('workspaceMount'),
     attention: find('attnPillMount'),
@@ -311,7 +313,51 @@ export function mountWave1(options: Wave1Options) {
   };
   const isUnanswered = (item: { sessionId: string; requestId: string | null }) =>
     !approvals.answered.has(interactionKey(item.sessionId, item.requestId ?? ''));
+  const routingChannel = roots.routing && typeof BroadcastChannel !== 'undefined'
+    ? new BroadcastChannel('hub.routing.changed') : null;
+  const syncRouting = async () => {
+    try {
+      await loadSettings();
+      if (destroyed) return;
+      settingsRefresh += 1;
+      renderSettings(store.getSnapshot());
+    } catch {
+      if (!destroyed) banner({ message: '同步路由预设失败', tone: 'danger' });
+    }
+  };
+  if (routingChannel) routingChannel.onmessage = syncRouting;
+
+  async function writeRouting(payload: Parameters<SettingsPorts['saveRoutingGuide']>[0]) {
+    const result = await updateCatalog(source.saveRoutingGuide(payload));
+    if (!destroyed) routingChannel?.postMessage('refresh');
+    return result;
+  }
+
+  async function activatePreset(id: string, version: number): Promise<void> {
+    try {
+      const updated = await writeRouting({
+        preset_action: { op: 'activate', id, version },
+      });
+      if (destroyed || !updated.presets) return;
+      const { previous, items, active, version: savedVersion } = updated.presets;
+      const name = items.find(p => p.id === active)?.name;
+      snackbar({
+        message: `全局路由已切换至「${name}」`,
+        undo: previous ? { label: '撤销', run: () => { void activatePreset(previous, savedVersion); } } : undefined,
+      });
+      settingsRefresh += 1;
+      renderSettings(store.getSnapshot());
+    } catch (error) {
+      banner({ message: `切换路由失败：${(error as Error).message}`, tone: 'danger' });
+      void syncRouting();
+    }
+  }
+
   function cacheProfiles(data: ProfilesPayload) {
+    if (data.presets && roots.routing) {
+      render(<RoutingSwitcher state={data.presets} activate={activatePreset}
+        manage={() => openSettings('routing')} />, roots.routing);
+    }
     profileData = { ...profileData, ...data };
     profiles = Object.values(normalizeProfiles(profileData.profiles)).map((profile) => ({
       ...profile, name: profile.name || profile.id,
@@ -351,6 +397,7 @@ export function mountWave1(options: Wave1Options) {
         engines: current.engines_catalog ?? {},
         concurrency: current.concurrency ?? {},
         routing: {
+          presets: current.presets,
           global_routing_instructions: current.global_routing_instructions ?? '',
           subagent_idle_timeout_minutes: current.subagent_idle_timeout_minutes ?? 60,
           routing_guide_markdown: current.routing_guide_markdown ?? '',
@@ -441,7 +488,7 @@ export function mountWave1(options: Wave1Options) {
     async setModelNote(...args) { await updateCatalog(source.setModelNote(...args)); },
     async saveGlobalConcurrency(payload) { await updateCatalog(source.saveGlobalConcurrency(payload)); },
     async saveEngineConcurrency(engine, payload) { await updateCatalog(source.setEngineConcurrency(engine, payload)); },
-    async saveRoutingGuide(payload) { await updateCatalog(source.saveRoutingGuide(payload)); },
+    async saveRoutingGuide(payload) { await writeRouting(payload); },
     saveRoutingCriticConfig: saveRoutingCritic,
     saveReviewerConfig: saveReviewer,
     clearRoutingCriticKey: () => saveRoutingCritic({ clear_saved_key: true }),
@@ -1001,6 +1048,8 @@ export function mountWave1(options: Wave1Options) {
       destroyed = true;
       unsubscribe();
       unsubscribeTheme();
+      routingChannel?.close();
+      if (roots.routing) render(null, roots.routing);
       clearBanner('hub-restart');
       clearBanner('profiles-load');
       setWorkspaceInert(false);

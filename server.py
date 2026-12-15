@@ -63,6 +63,7 @@ from transcript_summarizer import sanitize_tui_screen_text
 from mcp_session_pool import error_result as mcp_error_result
 from hub_persistence import PersistenceUnavailable
 from loopback_request_guard import LoopbackRequestGuard as BaseLoopbackRequestGuard, _is_loopback
+from routing_presets import PresetConflict, resolve_routing_preset
 from agent_guidance import SERVER_INSTRUCTIONS
 from codex_daemon_client import daemon_protected_pids
 from mcp_caller_identity import peer_pid, resolve_caller, same_caller
@@ -143,6 +144,7 @@ async def ensure_profiles_loaded(refresh_discovery: bool = False) -> None:
 
 async def profiles_payload() -> Dict[str, Any]:
     return {
+        "presets": hub.routing_presets,
         "profiles": hub.profiles,
         "engines_catalog": hub.engines_catalog,
         "global_routing_instructions": hub.global_routing_instructions,
@@ -320,6 +322,27 @@ def _shared_caller_without_session(caller: Optional[Dict[str, Any]]) -> bool:
 async def _spawn_caller() -> Optional[Dict[str, Any]]:
     caller = await _mcp_caller()
     return None if _shared_caller_without_session(caller) else caller
+
+
+# Advisory only. Never infer a caller from an anonymous or shared connection.
+_routing_reads = {}
+
+
+def _routing_reader(caller):
+    if not caller or _shared_caller_without_session(caller):
+        return None
+    return caller.get("hub_session_id") or caller.get("pid")
+
+
+def _routing_notice(caller):
+    state = hub.routing_presets
+    last = _routing_reads.get(_routing_reader(caller))
+    if last is None or last == state["revision"]:
+        return {}
+    return {"routing_notice": "Routing changed since your last read. Re-read list_agent_profiles "
+            "before the next dispatch. Do not resubmit this accepted request.",
+            "routing_revision": state["revision"],
+            "routing_preset": resolve_routing_preset(state)["name"]}
 
 
 def _recorded_caller(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -518,6 +541,11 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
     await ensure_profiles_loaded(refresh_discovery=refresh_discovery)
     if view not in {"compact", "full", "routing"}:
         raise ValueError("view must be compact, full or routing")
+    reader = _routing_reader(await _mcp_caller())
+    if reader is not None:
+        if len(_routing_reads) >= 4096:
+            _routing_reads.pop(next(iter(_routing_reads)))
+        _routing_reads[reader] = hub.routing_presets["revision"]
     if view == "routing":
         return {"routing_guide_markdown": hub.build_routing_only_markdown()}
     base_url = hub_api_base_url()
@@ -686,13 +714,14 @@ async def spawn_subagent(
     capacity snapshot in the error.
     """
     await ensure_profiles_loaded()
+    caller = await _spawn_caller()
     try:
         session = await hub.create_session(
             profile_id=agent_type,
             routing_reason=routing_reason,
             user_directive=user_directive,
             launch_source="agent",
-            spawned_by=await _spawn_caller(),
+            spawned_by=caller,
             bypass_approvals=bypass_approvals,
             approval_mode=approval_mode,
             compaction_threshold=compaction_threshold,
@@ -724,6 +753,7 @@ async def spawn_subagent(
         hub.set_queued_wait_handle(session.session_id, wait["wait_handle"])
         return {
             **_queued_control_status(session),
+            **_routing_notice(caller),
             **_spawn_review(session),
             **wait,
             "delivery": {"accepted": False, "state": "not_started"},
@@ -739,7 +769,7 @@ async def spawn_subagent(
     current = hub.sessions.get(session.session_id) or session
     current.wait_handle = wait["wait_handle"]
     await hub.persist_session(current)
-    return {**_control_status(current), **wait, **_spawn_review(current), "title": current.title,
+    return {**_control_status(current), **wait, **_routing_notice(caller), **_spawn_review(current), "title": current.title,
             "agent_type": current.profile_id,
             "engine": current.engine, "effective_model": current.effective_model,
             "effective_thinking_level": current.effective_thinking_level,
@@ -820,6 +850,7 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
     payload = {
         "accepted": True,
         "mode": "all_settled" if all_settled else "any_settled",
+        **_routing_notice(caller),
         "sessions": entries,
         "queued_count": sum(1 for entry in entries if entry["status"] == "queued"),
         **wait,
@@ -2313,12 +2344,20 @@ async def api_save_routing_guide(req: Request):
     body = await _json_object_body(req)
     if body is None:
         return bad_request("请求体必须是 JSON 对象。")
-    text = body.get("global_routing_instructions")
+    action = body.get("preset_action")
+    metadata_only = isinstance(action, dict) and action.get("op") in ("activate", "delete", "order")
+    text = "" if metadata_only else body.get("global_routing_instructions")
     if not isinstance(text, str):
         return bad_request("global_routing_instructions 必须是字符串。")
     try:
         settings = {key: body[key] for key in ("subagent_idle_timeout_minutes",) if key in body}
+        if "preset_action" in body:
+            if not isinstance(body["preset_action"], dict):
+                return bad_request("预设操作必须是对象")
+            settings["preset_action"] = body["preset_action"]
         await asyncio.to_thread(hub.save_global_routing_instructions, text, **settings)
+    except PresetConflict as e:
+        return JSONResponse({"detail": str(e)}, status_code=409)
     except ValueError as e:
         return bad_request(str(e))
     payload = await profiles_payload()

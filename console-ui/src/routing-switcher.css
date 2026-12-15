@@ -1,0 +1,20 @@
+.route-switch { position: relative; min-width: 0; }
+.route-switch > .btn { max-width: 100%; color: var(--text-2); }
+.route-switch strong { max-width: 10em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--accent-text); }
+.route-options {
+  position: absolute; right: 0; top: calc(100% + 8px); width: min(300px, 85vw);
+  background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 12px;
+  box-shadow: 0 12px 36px #0003; padding: 6px; max-height: 78vh; overflow: auto;
+}
+.route-options header { display: flex; justify-content: space-between; padding: 8px 10px; color: var(--text-2); }
+.route-options > div { border-block: 1px solid var(--line); padding-block: 4px; margin-bottom: 4px; }
+.route-options button { display: grid; width: 100%; text-align: left; padding: 8px 10px; color: var(--text-1);
+  overflow-wrap: anywhere; gap: 3px; border-radius: 6px; font: inherit; border: 0; background: transparent; cursor: pointer; }
+.route-options button:hover, .route-options button:focus-visible { background: var(--bg-4); }
+.route-options button[aria-pressed=true] { color: var(--accent-text); background: var(--bg-3); }
+.route-options small { color: var(--text-2); }
+@media (max-width: 940px) {
+  .route-switch > .btn span { display: none; }
+  .route-switch strong { max-width: 5em; }
+  .route-options { position: fixed; right: 8px; top: var(--topbar-h); }
+}

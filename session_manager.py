@@ -85,6 +85,7 @@ from session_mcp_bridge import (
     session_bridge_jobs_dir, session_bridge_output_dir, uses_mcp_bridge,
     verify_mcp_bridge_token, with_mcp_bridge_note, write_session_bridge_file,
 )
+from routing_presets import read_presets, resolve_routing_preset, check_version, update_presets
 from agent_guidance import PROFILE_DESCRIPTIONS, ROUTING_RULES, with_leaf_worker_note
 from parent_waiting import session_targets
 import routing_critic_config as critic_config
@@ -5630,6 +5631,7 @@ class HubSessionManager:
         self.profiles: Dict[str, Dict[str, Any]] = {}
         self.engines_catalog: Dict[str, Any] = {}
         self.engine_policies: Dict[str, Dict[str, Any]] = {}
+        self.routing_presets = read_presets({})
         self.global_routing_instructions: str = ""
         self.subagent_idle_timeout_minutes = DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES
         self.sessions: Dict[str, AgentSession] = {}
@@ -8005,7 +8007,8 @@ class HubSessionManager:
                     pass
 
         self.engine_policies = data.get("engine_policies") or {}
-        self.global_routing_instructions = str(data.get("global_routing_instructions") or "").strip()
+        self.routing_presets = read_presets(data)
+        self.global_routing_instructions = resolve_routing_preset(self.routing_presets)["instructions"].strip()
         try:
             self.subagent_idle_timeout_minutes = normalize_subagent_idle_timeout(
                 data.get("subagent_idle_timeout_minutes", DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES))
@@ -8879,10 +8882,14 @@ class HubSessionManager:
     def save_global_routing_instructions(self, instructions: str, **settings) -> str:
         """Persists global routing instructions for Parent Agents into agent_profiles.json."""
         raw_data = self._read_profiles_file()
-        if "subagent_idle_timeout_minutes" in settings:
-            raw_data["subagent_idle_timeout_minutes"] = normalize_subagent_idle_timeout(
-                settings["subagent_idle_timeout_minutes"])
-        raw_data["global_routing_instructions"] = instructions.strip()
+        action = settings.get("preset_action")
+        update_presets(raw_data, instructions, action)
+        if "subagent_idle_timeout_minutes" in settings and (action is None or action["op"] == "save"):
+            timeout = normalize_subagent_idle_timeout(settings["subagent_idle_timeout_minutes"])
+            if action is not None:
+                check_version(action.get("expected_timeout"), raw_data.get(
+                    "subagent_idle_timeout_minutes", DEFAULT_SUBAGENT_IDLE_TIMEOUT_MINUTES))
+            raw_data["subagent_idle_timeout_minutes"] = timeout
         self._write_profiles_file(raw_data)
         self._reload_after_write(raw_data)
         return self.global_routing_instructions
