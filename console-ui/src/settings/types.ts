@@ -924,7 +924,18 @@ export interface RoutingPreset {
   version: number;
 }
 
+export interface RoutePolicyConfig {
+  projects: Record<string, string>;
+  sessions: Record<string, string>;
+  fallbacks: Record<string, string>;
+  fallback_minutes: number;
+}
+
 export interface PresetState {
+  effective?: { id: string; name: string; source: string; revision: number };
+  policy?: RoutePolicyConfig;
+  temporary?: { id: string; until: number } | null;
+  failovers?: Record<string, { id: string; until: number }>;
   items: RoutingPreset[];
   active: string;
   previous: string | null;
@@ -933,6 +944,9 @@ export interface PresetState {
 }
 
 export type PresetAction =
+  | { op: 'policy'; version: number; policy: RoutePolicyConfig }
+  | { op: 'temporary'; version: number; id: string; minutes: number }
+  | { op: 'restore'; version: number; id: string }
   | { op: 'save'; id: string; name: string; description: string; expected: number;
       activate: boolean; revision: number; expected_timeout: number }
   | { op: 'delete'; id: string; version: number }

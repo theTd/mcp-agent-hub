@@ -20,6 +20,34 @@ from hub_database import HubDatabase
 logger = logging.getLogger(__name__)
 
 
+def route_metadata(route):
+    if isinstance(route, dict):
+        return {key: route[key] for key in ("id", "name", "source", "revision") if key in route}
+    return None
+
+
+def snapshot_route(snapshot):
+    return route_metadata(snapshot.get("routing_preset")) if isinstance(snapshot, dict) else None
+
+
+def _history_with_routes(backend, *args, **kwargs):
+    rows = backend.list_persisted_sessions(*args, **kwargs)
+    if not rows:
+        return rows
+    # History summaries discard the launch snapshot. Fetch just this page in bounded
+    # batches on the same reader thread, never passing the full snapshot to clients.
+    by_id = {row["session_id"]: row for row in rows}
+    ids = list(by_id)
+    with backend._conn() as conn:
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            slots = ",".join("?" for _ in batch)
+            for sid, raw in conn.execute(
+                    f"SELECT session_id, profile_snapshot FROM sessions WHERE session_id IN ({slots})", batch):
+                by_id[sid]["routing_preset"] = snapshot_route(backend._decode_json_column(raw, None))
+    return rows
+
+
 class PersistenceUnavailable(RuntimeError):
     """A bounded admission/barrier failed, or storage needs operator attention."""
 
@@ -306,8 +334,10 @@ class HubPersistence:
                 raise RuntimeError("A logical write must not read its own unsubmitted rows")
             await self.flush()
         try:
+            reader = (functools.partial(_history_with_routes, self._backend)
+                      if name == "list_persisted_sessions" else getattr(self._backend, name))
             return await asyncio.wait_for(
-                asyncio.to_thread(getattr(self._backend, name), *args, **kwargs),
+                asyncio.to_thread(reader, *args, **kwargs),
                 timeout=max(0.001, deadline - time.monotonic()),
             )
         except (asyncio.TimeoutError, sqlite3.Error) as exc:

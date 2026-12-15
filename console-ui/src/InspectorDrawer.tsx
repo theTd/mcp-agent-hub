@@ -55,6 +55,46 @@ const EMPTY_PRINCIPLES: PrinciplesSnapshot = { rows: null, error: '' };
 const formatTime = (seconds?: number | null) => seconds == null ? '—' : new Date(seconds * 1000).toLocaleString('zh-CN');
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+interface RoutingPresetSnapshot {
+  id: string;
+  name: string;
+  source: string;
+  revision: number | null;
+}
+
+const ROUTING_SOURCE_LABELS: Readonly<Record<string, string>> = {
+  global: '全局',
+  project: '项目',
+  session: '会话',
+  temporary: '临时',
+  fallback: '回退',
+};
+
+function routingSourceLabel(source: string): string {
+  const key = source.trim().toLowerCase();
+  return ROUTING_SOURCE_LABELS[key] ?? source.trim();
+}
+
+function readRoutingPreset(raw: unknown): RoutingPresetSnapshot | null {
+  if (typeof raw === 'string') {
+    const name = raw.trim();
+    return name ? { id: '', name, source: '', revision: null } : null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const id = typeof row.id === 'string' ? row.id.trim() : '';
+  const name = typeof row.name === 'string' ? row.name.trim() : '';
+  if (!id && !name) return null;
+  const source = typeof row.source === 'string' ? row.source.trim() : '';
+  const revision = typeof row.revision === 'number' && Number.isFinite(row.revision) ? row.revision : null;
+  return { id, name: name || id, source, revision };
+}
+
+function recordRoutingPreset(record: unknown): RoutingPresetSnapshot | null {
+  if (!record || typeof record !== 'object' || !('routing_preset' in record)) return null;
+  return readRoutingPreset(record.routing_preset);
+}
+
 function Card({ title, children, action }: { title: string; children: ComponentChildren; action?: ComponentChildren }) {
   return <section class="insp-card"><header><h3>{title}</h3>{action}</header>{children}</section>;
 }
@@ -90,9 +130,10 @@ function duration(start?: number | null, end?: number | null) {
     .slice(seconds >= 3600 ? 0 : seconds >= 60 ? 1 : 2).join(' ');
 }
 
-function Overview({ id, session, archive, detail, detailError, openSession, openFile }: {
+function Overview({ id, session, archive, detail, detailError, openSession, openFile, routingPreset }: {
   id: string; session?: HubSession; archive?: ArchiveRecord; detail?: HubSession | null; detailError?: string;
   openSession: InspectorProps['openSession']; openFile: InspectorProps['openFile'];
+  routingPreset?: RoutingPresetSnapshot | null;
 }) {
   const view = session ?? detail;
   const rawId = view?.effective_model ?? archive?.effective_model ?? view?.model;
@@ -113,6 +154,14 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
       <Field label="Profile">{archive?.profile_name ?? view?.profile_id ?? archive?.profile_id}</Field>
       <Field label="模型">{rawId && displayLabel !== rawId ? <span title={rawId}>{displayLabel}</span> : displayLabel}</Field>
       <Field label="思考级别">{view?.effective_thinking_level ?? archive?.effective_thinking_level}</Field>
+    </dl></Card>
+    <Card title="路由预设"><dl>
+      <Field label="预设">{routingPreset
+        ? <span title={routingPreset.id || undefined}>{routingPreset.name}</span> : null}</Field>
+      <Field label="来源">{routingPreset?.source
+        ? <span title={routingPreset.source}>{routingSourceLabel(routingPreset.source)}</span> : null}</Field>
+      <Field label="修订">{routingPreset?.revision ?? null}</Field>
+      {routingPreset?.id && <Field label="预设 ID"><code>{routingPreset.id}</code></Field>}
     </dl></Card>
     <Card title="运行"><dl>
       <Field label="状态"><span class="status-dot" data-status={status} /> {statusLabel(status)}</Field>
@@ -313,6 +362,7 @@ export function InspectorDrawer({ snapshot, api, principles, setTab, close, open
   const tab = snapshot.inspectorTab ?? 'overview';
   const tabs = useRef<HTMLDivElement>(null);
   const detailCache = useRef(new Map<string, HubSession | null>());
+  const rawPresetCache = useRef(new Map<string, RoutingPresetSnapshot | null>());
   const [detailError, setDetailError] = useState<{ id: string; message: string }>();
   const [, showDetail] = useState(0);
   const [count, setCount] = useState<{ id: string; count: number; total: number }>();
@@ -334,6 +384,9 @@ export function InspectorDrawer({ snapshot, api, principles, setTab, close, open
     setDetailError(undefined);
     void api.getSessionDetail(id, controller.signal).then((raw) => {
       if (controller.signal.aborted) return;
+      // `routing_preset` may be absent from an old hub or stripped by the session normalizer, so
+      // read it from the raw detail before normalizing.
+      rawPresetCache.current.set(id, recordRoutingPreset(raw));
       detailCache.current.set(id, normalizeSession(raw));
       showDetail((revision) => revision + 1);
     }, (error) => {
@@ -367,6 +420,10 @@ export function InspectorDrawer({ snapshot, api, principles, setTab, close, open
   const activePrinciples = count?.id === id ? count.count : session?.pending_interaction?.active_principles?.count ?? 0;
   const selectedReview = review?.id === id ? review : undefined;
   const detail = id ? detailCache.current.get(id) : undefined;
+  const routingPreset = recordRoutingPreset(session)
+    ?? recordRoutingPreset(detail)
+    ?? (id ? rawPresetCache.current.get(id) : null)
+    ?? recordRoutingPreset(archive);
   const title = session ? sessionLabel(session) : archive?.title || detail?.title || id;
   return <aside id="inspectorDrawer" class="insp" data-open={open} aria-labelledby="inspTitle"
     aria-hidden={!open} inert={!open}>
@@ -398,7 +455,7 @@ export function InspectorDrawer({ snapshot, api, principles, setTab, close, open
         : !id ? <p class="insp-muted">请选择会话</p>
           : tab === 'overview' ? <Overview id={id} session={session} archive={archive}
             detail={detail} detailError={detailError?.id === id ? detailError.message : undefined}
-            openSession={openSession} openFile={openFile} />
+            routingPreset={routingPreset} openSession={openSession} openFile={openFile} />
             : <div key={id}>
               <ReviewerSwitch id={id} session={session} api={api} update={updateReviewer} />
               <PrincipleList id={id} group={group} api={api} cache={principles} value={principleValue} />

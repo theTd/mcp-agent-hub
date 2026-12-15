@@ -1,0 +1,255 @@
+/*
+ * Route policy card additions on top of settings-workbench.css.
+ * Every colour comes from tokens.css so both themes follow the console automatically.
+ */
+
+.route-policy {
+  padding: 0;
+  overflow: hidden;
+}
+
+.route-policy-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.route-policy-toggle:hover {
+  background: var(--bg-2);
+}
+
+.route-policy-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.route-policy-toggle > .icon {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  flex: none;
+  color: var(--text-3);
+}
+
+.route-policy-title {
+  flex: none;
+  font-size: var(--fs-body);
+  font-weight: var(--fw-strong);
+  color: var(--text-1);
+}
+
+.route-policy-summary {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-dense);
+  color: var(--text-3);
+}
+
+.route-policy-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: 10px 14px 14px;
+  border-top: 1px solid var(--line-1);
+}
+
+.route-policy-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.route-policy-error > .icon {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  margin-top: 1px;
+  flex: none;
+}
+
+.route-policy-priority {
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+}
+
+.route-policy-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.route-policy-section + .route-policy-section {
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-1);
+}
+
+.route-policy-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.route-policy-section-title {
+  margin: 0;
+  font-size: var(--fs-dense);
+  font-weight: var(--fw-strong);
+  color: var(--text-1);
+}
+
+.route-policy-note {
+  margin: 0;
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+  color: var(--text-3);
+}
+
+.route-policy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.route-policy-row,
+.route-policy-active {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+}
+
+.route-policy-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.route-policy-active[data-state="expired"] {
+  border-color: var(--line-2);
+  background: var(--bg-2);
+}
+
+.route-policy-main {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-1);
+}
+
+.route-policy-target {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-2);
+}
+
+.route-policy-arrow {
+  color: var(--text-3);
+}
+
+.route-policy-expiry {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.route-policy-row .btn,
+.route-policy-active .btn {
+  flex: none;
+  gap: 4px;
+}
+
+.route-policy-empty {
+  font-size: var(--fs-dense);
+  color: var(--text-3);
+}
+
+.route-policy-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.route-policy-field {
+  display: flex;
+  flex: 1 1 160px;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+}
+
+.route-policy-field.is-narrow {
+  flex: 0 1 130px;
+}
+
+.route-policy-field input,
+.route-policy-field select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--ctl-sm);
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background: var(--bg-0);
+  color: var(--text-1);
+  font: var(--fw-regular) var(--fs-dense) var(--font-ui);
+}
+
+.route-policy-field input:focus,
+.route-policy-field select:focus {
+  border-color: var(--focus-ring);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.route-policy-field input:disabled,
+.route-policy-field select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.route-policy-form .btn {
+  flex: none;
+  gap: 4px;
+}
+
+@media (max-width: 780px) {
+  .route-policy-expiry {
+    margin-left: 0;
+  }
+
+  .route-policy-field.is-narrow {
+    flex: 1 1 120px;
+  }
+}

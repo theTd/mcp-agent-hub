@@ -107,6 +107,7 @@ export const hubApi = {
     request('POST', `/api/engines/${enc(engine)}/models/toggle`,
       { model, note, ...(enabled === undefined ? {} : { enabled }) }),
   saveGlobalConcurrency: (body) => request('PATCH', '/api/concurrency', body),
+  routingStatus: (signal) => request('GET', '/api/routing-guide/status', undefined, { signal, timeoutMs: 5000 }),
   saveRoutingGuide: (body) => request('POST', '/api/routing-guide', body),
 
   requestDesktopApp: (body) => request('POST', '/api/hub/desktop-update/app-request', body),

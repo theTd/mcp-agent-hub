@@ -50,6 +50,7 @@ interface ConsoleApi {
   setModelNote(...args: Parameters<SettingsPorts['setModelNote']>): Promise<ProfilesPayload>;
   saveGlobalConcurrency(...args: Parameters<SettingsPorts['saveGlobalConcurrency']>): Promise<ProfilesPayload>;
   setEngineConcurrency(...args: Parameters<SettingsPorts['saveEngineConcurrency']>): Promise<ProfilesPayload>;
+  routingStatus?(signal: AbortSignal): Promise<{ version: number; id: string; source: string }>;
   saveRoutingGuide(...args: Parameters<SettingsPorts['saveRoutingGuide']>): Promise<ProfilesPayload>;
   saveRoutingCriticConfig(payload: Parameters<SettingsPorts['saveRoutingCriticConfig']>[0]
     | { clear_saved_key: true }): Promise<RoutingCriticPayload>;
@@ -326,6 +327,23 @@ export function mountWave1(options: Wave1Options) {
     }
   };
   if (routingChannel) routingChannel.onmessage = syncRouting;
+  // Other browser profiles, automatic quota changes and expired overrides have no local sender.
+  let checkingRoute = false;
+  async function checkRoute() {
+    const state = profileData.presets;
+    if (checkingRoute || destroyed || doc.hidden || !state?.effective || !source.routingStatus) return;
+    checkingRoute = true;
+    try {
+      const status = await get(lifetime.signal, () => source.routingStatus!(lifetime.signal));
+      const expired = [state.temporary, ...Object.values(state.failovers ?? {})]
+        .some(item => item && item.until <= Date.now() / 1000);
+      if (!destroyed && (status.version !== state.version || status.id !== state.effective.id ||
+          status.source !== state.effective.source || expired)) await syncRouting();
+    } catch { /* A disconnected console retries on the next visible tick. */ }
+    finally { checkingRoute = false; }
+  }
+  const routeTimer = roots.routing && source.routingStatus ? setInterval(checkRoute, 5000) : undefined;
+  doc.addEventListener('visibilitychange', checkRoute);
 
   async function writeRouting(payload: Parameters<SettingsPorts['saveRoutingGuide']>[0]) {
     const result = await updateCatalog(source.saveRoutingGuide(payload));
@@ -356,6 +374,13 @@ export function mountWave1(options: Wave1Options) {
   function cacheProfiles(data: ProfilesPayload) {
     if (data.presets && roots.routing) {
       render(<RoutingSwitcher state={data.presets} activate={activatePreset}
+        onTemporary={async (id, minutes) => {
+          await writeRouting({ preset_action: { op: 'temporary', id, minutes, version: data.presets!.version } });
+          if (destroyed) return;
+          settingsRefresh += 1;
+          renderSettings(store.getSnapshot());
+          snackbar({message: id ? `已临时启用路由，持续 ${minutes} 分钟` : '已取消临时预设'});
+        }}
         manage={() => openSettings('routing')} />, roots.routing);
     }
     profileData = { ...profileData, ...data };
@@ -1049,6 +1074,8 @@ export function mountWave1(options: Wave1Options) {
       unsubscribe();
       unsubscribeTheme();
       routingChannel?.close();
+      clearInterval(routeTimer);
+      doc.removeEventListener('visibilitychange', checkRoute);
       if (roots.routing) render(null, roots.routing);
       clearBanner('hub-restart');
       clearBanner('profiles-load');

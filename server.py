@@ -61,9 +61,9 @@ from session_manager import (
 from transcript_feed import PROMPT_TEXT_LIMIT
 from transcript_summarizer import sanitize_tui_screen_text
 from mcp_session_pool import error_result as mcp_error_result
-from hub_persistence import PersistenceUnavailable
+from hub_persistence import PersistenceUnavailable, snapshot_route
 from loopback_request_guard import LoopbackRequestGuard as BaseLoopbackRequestGuard, _is_loopback
-from routing_presets import PresetConflict, resolve_routing_preset
+from routing_presets import PresetConflict, effective_route, visible_presets
 from agent_guidance import SERVER_INSTRUCTIONS
 from codex_daemon_client import daemon_protected_pids
 from mcp_caller_identity import peer_pid, resolve_caller, same_caller
@@ -143,13 +143,15 @@ async def ensure_profiles_loaded(refresh_discovery: bool = False) -> None:
 
 
 async def profiles_payload() -> Dict[str, Any]:
+    presets = visible_presets(hub.routing_presets)
+    route = effective_route(presets)
     return {
-        "presets": hub.routing_presets,
+        "presets": presets,
         "profiles": hub.profiles,
         "engines_catalog": hub.engines_catalog,
-        "global_routing_instructions": hub.global_routing_instructions,
+        "global_routing_instructions": route["instructions"],
         "subagent_idle_timeout_minutes": hub.subagent_idle_timeout_minutes,
-        "routing_guide_markdown": hub.build_routing_guide_markdown(),
+        "routing_guide_markdown": _guide(route),
         "default_cwd": hub.hub_default_cwd(),
         "hub_port": hub_port(),
         # The console's cap widgets read `concurrency.config` / `concurrency.usage` from every
@@ -334,15 +336,42 @@ def _routing_reader(caller):
     return caller.get("hub_session_id") or caller.get("pid")
 
 
-def _routing_notice(caller):
-    state = hub.routing_presets
+def _caller_route(caller, cwd=None):
+    sid = (caller or {}).get("hub_session_id")
+    parent = hub.sessions.get(sid) if sid else None
+    return effective_route(hub.routing_presets, cwd or getattr(parent, "cwd", ""), sid)
+
+
+def _guide(route, brief=False):
+    build = hub.build_routing_only_markdown if brief else hub.build_routing_guide_markdown
+    if route["source"] == "global":
+        return build()
+    return build(instructions_override=route["instructions"])
+
+
+def _route_key(route):
+    return (route["revision"], route["id"], route["source"])
+
+
+def _record_route(caller, cwd):
+    route = _caller_route(caller, cwd)
+    reader = _routing_reader(caller)
+    if reader is not None:
+        if len(_routing_reads) >= 4096:
+            _routing_reads.pop(next(iter(_routing_reads)))
+        _routing_reads[reader] = _route_key(route)
+    return route
+
+
+def _routing_notice(caller, cwd=None):
     last = _routing_reads.get(_routing_reader(caller))
-    if last is None or last == state["revision"]:
+    route = _caller_route(caller, cwd)
+    if last is None or last == _route_key(route):
         return {}
     return {"routing_notice": "Routing changed since your last read. Re-read list_agent_profiles "
             "before the next dispatch. Do not resubmit this accepted request.",
-            "routing_revision": state["revision"],
-            "routing_preset": resolve_routing_preset(state)["name"]}
+            "routing_revision": route["revision"],
+            "routing_preset_name": route["name"]}
 
 
 def _recorded_caller(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -527,11 +556,12 @@ mcp.add_middleware(LeafWorkerArgumentMiddleware())
 
 
 @mcp.tool()
-async def list_agent_profiles(refresh_discovery: bool = False, view: str = "compact") -> Dict[str, Any]:
+async def list_agent_profiles(refresh_discovery: bool = False, view: str = "compact", cwd: Optional[str] = None) -> Dict[str, Any]:
     """
     List enabled profiles and routing guidance. Models and thinking levels are in
     routing_guide_markdown; view="full" adds the engine catalog.
     Use a thinking_level listed for the selected model.
+    Pass the intended absolute project cwd to apply directory presets. Parent session overrides win.
     Read routing_guide_markdown and each profile's when_to_use before choosing an agent.
     Profiles include defaults; engines_catalog excludes disabled profiles and models.
     view="routing" returns only the routing rules, the fallbacks and the profile ids (about a
@@ -541,17 +571,13 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
     await ensure_profiles_loaded(refresh_discovery=refresh_discovery)
     if view not in {"compact", "full", "routing"}:
         raise ValueError("view must be compact, full or routing")
-    reader = _routing_reader(await _mcp_caller())
-    if reader is not None:
-        if len(_routing_reads) >= 4096:
-            _routing_reads.pop(next(iter(_routing_reads)))
-        _routing_reads[reader] = hub.routing_presets["revision"]
+    route = _record_route(await _mcp_caller(), cwd)
     if view == "routing":
-        return {"routing_guide_markdown": hub.build_routing_only_markdown()}
+        return {"routing_guide_markdown": _guide(route, brief=True)}
     base_url = hub_api_base_url()
     payload = {
-        "routing_guide_markdown": hub.build_routing_guide_markdown(),
-        "global_routing_instructions": hub.global_routing_instructions,
+        "routing_guide_markdown": _guide(route),
+        "global_routing_instructions": route["instructions"],
         "hub_console_url": f"{base_url}/",
         "engines_catalog": hub.get_mcp_engines_catalog(),
         "profiles": hub.get_mcp_enabled_profiles(),
@@ -573,7 +599,7 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
 
 
 @mcp.tool()
-async def discover_agent_models_and_thinking_levels(refresh: bool = False) -> Dict[str, Any]:
+async def discover_agent_models_and_thinking_levels(refresh: bool = False, cwd: Optional[str] = None) -> Dict[str, Any]:
     """
     Discover enabled models and thinking levels for installed engines.
     Choose a listed model and a thinking_level from that model's thinking_levels.
@@ -582,7 +608,7 @@ async def discover_agent_models_and_thinking_levels(refresh: bool = False) -> Di
     """
     await ensure_profiles_loaded(refresh_discovery=refresh)
     return {
-        "routing_guide_markdown": hub.build_routing_guide_markdown(),
+        "routing_guide_markdown": _guide(_record_route(await _mcp_caller(), cwd)),
         "engines": hub.get_mcp_engines_catalog(),
         "usage_hint": (
             "Choose an enabled `model` from `available_models` and, if specified, a "
@@ -598,7 +624,11 @@ async def discover_agent_models_and_thinking_levels(refresh: bool = False) -> Di
 
 def _spawn_review(session):
     review = hub.peek_routing_review_projection(session.session_id, session.turn_id)
-    return {"routing_review": review} if review else {}
+    result = {"routing_review": review} if review else {}
+    stamp = snapshot_route(getattr(session, "profile_snapshot", None))
+    if stamp:
+        result["routing_preset"] = stamp
+    return result
 
 
 async def _persisted_turns(ids):
@@ -753,7 +783,7 @@ async def spawn_subagent(
         hub.set_queued_wait_handle(session.session_id, wait["wait_handle"])
         return {
             **_queued_control_status(session),
-            **_routing_notice(caller),
+            **_routing_notice(caller, session.cwd),
             **_spawn_review(session),
             **wait,
             "delivery": {"accepted": False, "state": "not_started"},
@@ -769,7 +799,7 @@ async def spawn_subagent(
     current = hub.sessions.get(session.session_id) or session
     current.wait_handle = wait["wait_handle"]
     await hub.persist_session(current)
-    return {**_control_status(current), **wait, **_routing_notice(caller), **_spawn_review(current), "title": current.title,
+    return {**_control_status(current), **wait, **_routing_notice(caller, getattr(current, "cwd", cwd)), **_spawn_review(current), "title": current.title,
             "agent_type": current.profile_id,
             "engine": current.engine, "effective_model": current.effective_model,
             "effective_thinking_level": current.effective_thinking_level,
@@ -847,10 +877,14 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
         entries.append({"session_id": live.session_id, "turn_id": live.turn_id,
                         "status": live.status, "group": extract_model_group(live.effective_model or ""),
                         "queue": None})
+    for entry, spawned in zip(entries, sessions):
+        entry.update(_routing_notice(caller, getattr(spawned, "cwd", None)))
+        stamp = snapshot_route(getattr(spawned, "profile_snapshot", None))
+        if stamp:
+            entry["routing_preset"] = stamp
     payload = {
         "accepted": True,
         "mode": "all_settled" if all_settled else "any_settled",
-        **_routing_notice(caller),
         "sessions": entries,
         "queued_count": sum(1 for entry in entries if entry["status"] == "queued"),
         **wait,
@@ -2338,6 +2372,13 @@ async def api_save_profile(req: Request):
     return payload
 
 
+@app.get("/api/routing-guide/status")
+async def routing_status():
+    state = hub.routing_presets
+    route = effective_route(state)
+    return {"version": state["version"], "id": route["id"], "source": route["source"]}
+
+
 @app.post("/api/routing-guide")
 async def api_save_routing_guide(req: Request):
     """R2: persist the global routing instructions every parent agent reads. 400 on bad input."""
@@ -2345,7 +2386,7 @@ async def api_save_routing_guide(req: Request):
     if body is None:
         return bad_request("请求体必须是 JSON 对象。")
     action = body.get("preset_action")
-    metadata_only = isinstance(action, dict) and action.get("op") in ("activate", "delete", "order")
+    metadata_only = isinstance(action, dict) and action.get("op") in ("activate", "delete", "order", "policy", "temporary", "restore")
     text = "" if metadata_only else body.get("global_routing_instructions")
     if not isinstance(text, str):
         return bad_request("global_routing_instructions 必须是字符串。")
@@ -2362,7 +2403,6 @@ async def api_save_routing_guide(req: Request):
         return bad_request(str(e))
     payload = await profiles_payload()
     payload["ok"] = True
-    payload["global_routing_instructions"] = hub.global_routing_instructions
     return payload
 
 
@@ -2460,7 +2500,7 @@ async def api_toggle_engine_model(engine: str, req: Request):
         "engine_info": eng_info,
         "profiles": hub.profiles,
         "engines_catalog": hub.engines_catalog,
-        "routing_guide_markdown": hub.build_routing_guide_markdown(),
+        "routing_guide_markdown": _guide(effective_route(hub.routing_presets)),
         "default_cwd": hub.hub_default_cwd(),
         "hub_port": hub_port(),
     }

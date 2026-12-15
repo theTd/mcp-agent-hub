@@ -1,20 +1,87 @@
 .route-switch { position: relative; min-width: 0; }
-.route-switch > .btn { max-width: 100%; color: var(--text-2); }
+.route-switch > .btn { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; color: var(--text-2); }
 .route-switch strong { max-width: 10em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--accent-text); }
+.route-source, .route-badge, .route-tag {
+  display: inline-block; padding: 0 5px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--bg-3); color: var(--text-2);
+  font-size: 11px; font-style: normal; font-weight: 500; line-height: 1.5;
+}
+.route-source[data-source="temporary"], .route-badge[data-source="temporary"] {
+  border-color: transparent; background: var(--warning-soft); color: var(--warning-text);
+}
+.route-source[data-source="fallback"], .route-badge[data-source="fallback"] {
+  border-color: transparent; background: var(--danger-soft); color: var(--danger-text);
+}
 .route-options {
-  position: absolute; right: 0; top: calc(100% + 8px); width: min(300px, 85vw);
+  position: absolute; right: 0; top: calc(100% + 8px); width: min(340px, 90vw);
   background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 12px;
   box-shadow: 0 12px 36px #0003; padding: 6px; max-height: 78vh; overflow: auto;
+  z-index: 20;
 }
-.route-options header { display: flex; justify-content: space-between; padding: 8px 10px; color: var(--text-2); }
-.route-options > div { border-block: 1px solid var(--line); padding-block: 4px; margin-bottom: 4px; }
-.route-options button { display: grid; width: 100%; text-align: left; padding: 8px 10px; color: var(--text-1);
-  overflow-wrap: anywhere; gap: 3px; border-radius: 6px; font: inherit; border: 0; background: transparent; cursor: pointer; }
+.route-options header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; color: var(--text-2);
+}
+.route-chord {
+  padding: 1px 5px; border: 1px solid var(--line-2); border-radius: 4px;
+  background: var(--bg-3); color: var(--text-2); font: inherit; font-size: 11px;
+}
+.route-effective {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+  margin-bottom: 6px; padding: 6px 10px 8px; border-block: 1px solid var(--line);
+  color: var(--text-2);
+}
+.route-effective strong { color: var(--text-1); }
+.route-effective-label { color: var(--text-2); }
+.route-hint { flex-basis: 100%; margin: 2px 0 0; font-size: 12px; color: var(--warning-text); }
+.route-effective[data-source="fallback"] .route-hint { color: var(--danger-text); }
+.route-search { display: block; padding: 0 4px 6px; }
+.route-search-label { display: block; margin: 0 4px 4px; color: var(--text-2); font-size: 12px; }
+.route-search input {
+  box-sizing: border-box; width: 100%; padding: 6px 8px;
+  border: 1px solid var(--line-2); border-radius: 6px;
+  background: var(--bg-3); color: var(--text-1); font: inherit;
+}
+.route-search input:focus-visible, .route-temp select:focus-visible, .route-temp input:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: -1px;
+}
+.route-list { border-block: 1px solid var(--line); padding-block: 4px; margin-bottom: 4px; }
+.route-options button {
+  display: grid; width: 100%; text-align: left; padding: 8px 10px; color: var(--text-1);
+  overflow-wrap: anywhere; gap: 3px; border-radius: 6px; font: inherit; border: 0;
+  background: transparent; cursor: pointer;
+}
 .route-options button:hover, .route-options button:focus-visible { background: var(--bg-4); }
-.route-options button[aria-pressed=true] { color: var(--accent-text); background: var(--bg-3); }
+.route-options button[aria-pressed="true"] { color: var(--accent-text); background: var(--bg-3); }
+.route-options button[data-highlighted] { background: var(--bg-4); outline: 1px solid var(--accent); outline-offset: -1px; }
+.route-options button:disabled { opacity: .6; cursor: default; }
 .route-options small { color: var(--text-2); }
+.route-empty { margin: 4px 10px 8px; color: var(--text-2); }
+.route-temp {
+  display: grid; gap: 6px; margin-bottom: 4px; padding: 6px 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.route-temp-title { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; color: var(--text-2); }
+.route-temp-title small { font-size: 11px; }
+.route-temp-row { display: flex; align-items: end; gap: 6px; }
+.route-temp-field { display: grid; gap: 2px; flex: 1; min-width: 0; color: var(--text-2); font-size: 11px; }
+.route-temp-minutes { flex: 0 0 7.5em; }
+.route-temp select, .route-temp input {
+  box-sizing: border-box; width: 100%; min-width: 0; padding: 5px 6px;
+  border: 1px solid var(--line-2); border-radius: 6px;
+  background: var(--bg-3); color: var(--text-1); font: inherit;
+}
+.route-temp-actions { display: flex; gap: 6px; }
+.route-temp-actions button {
+  display: flex; align-items: center; justify-content: center; flex: 1;
+  padding: 6px 8px; border: 1px solid var(--line-2); border-radius: 6px;
+  background: var(--bg-3); color: var(--text-1); font: inherit; text-align: center;
+}
+.route-temp-actions button:hover, .route-temp-actions button:focus-visible { background: var(--bg-4); }
+.route-error { margin: 0; color: var(--danger-text); font-size: 12px; }
+.route-note { margin: 0; padding: 4px 10px 6px; color: var(--text-2); font-size: 11px; }
 @media (max-width: 940px) {
-  .route-switch > .btn span { display: none; }
+  .route-switch > .btn span:first-child { display: none; }
   .route-switch strong { max-width: 5em; }
   .route-options { position: fixed; right: 8px; top: var(--topbar-h); }
 }

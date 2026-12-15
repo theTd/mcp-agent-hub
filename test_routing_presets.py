@@ -73,7 +73,7 @@ class PresetApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await post(draft, "stale")).status_code, 409)
                 self.assertEqual((await post(switch)).status_code, 409)
                 self.assertEqual(self.profiles.read_bytes(), written)
-                self.assertEqual(read_presets(json.loads(written)), result["presets"])
+                self.assertEqual(read_presets(json.loads(written)), {k: v for k, v in result["presets"].items() if k != "effective"})
                 back = await post(dict(op="activate", id="default", version=3))
                 self.assertEqual(back.json()["global_routing_instructions"], "updated A")
                 self.assertEqual(back.json()["presets"]["previous"], key)

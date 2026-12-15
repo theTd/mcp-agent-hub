@@ -14,6 +14,8 @@
 import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 
+import { exportPreset, importPreset, modelChecks } from './preset-tools';
+import { RoutePolicy } from './RoutePolicy';
 import { PresetDiff } from './PresetDiff';
 import './RoutingPresets.css';
 import { Card, Field, Foot, FormError, Icon, copyText, errorText, useFlash } from './SettingsWorkbench';
@@ -28,6 +30,7 @@ import {
 } from './types';
 
 export interface RoutingPageData {
+  engines?: Record<string, import('./types').EngineInfo>;
   routing: RoutingGuideState;
 }
 
@@ -814,12 +817,45 @@ function RoutingPresetsPage({
   const items = Array.isArray(presets.items) ? presets.items : [];
   const [compareId, setCompareId] = useState('');
   const comparison = items.find(item => item.id === compareId);
-  const activeItem = items.find((item) => item.id === presets.active) ?? null;
+  const checks = useMemo(() => modelChecks(draft.instructions, data.engines ?? {}), [draft.instructions, data.engines]);
+  const effectiveId = presets.effective?.id ?? presets.active;
+  const activeItem = items.find((item) => item.id === effectiveId) ?? null;
   const activeLabel = activeItem ? (activeItem.name || activeItem.id) : (presets.active || '未设置');
-  const isDraftActive = !draft.isNew && draft.id === presets.active;
+  const isDraftActive = !draft.isNew && (draft.id === presets.active || draft.id === effectiveId);
   const canActivate = draft.isNew || draft.id !== presets.active;
   const activateLabel = draft.isNew || dirty ? '保存并启用' : '启用';
-  const busy = saving || actionBusy !== null;
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const busy = saving || actionBusy !== null || policyBusy || importing;
+
+  async function loadFile(file: File) {
+    if (busy || dirtyRef.current) return;
+    setImporting(true);
+    try {
+      if (file.size > 2 * 1024 * 1024) throw new Error('请选择小于 2 MiB 的预设文件');
+      const seed = importPreset(await file.text());
+      if (dirtyRef.current) throw new Error('请先保存或撤销当前修改');
+      let name = seed.name;
+      let suffix = 2;
+      while (items.some(item => item.name.toLowerCase() === name.toLowerCase())) name = seed.name + ' ' + suffix++;
+      startNew({ ...seed, name });
+      bridge.announce('已导入为新草稿，请检查规则后保存');
+    } catch (e) {
+      setFormError(errorText(e));
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  function downloadDraft() {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([exportPreset(draft)], { type: 'application/json' }));
+    link.download = 'routing-preset.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+
   const instructionsLength = draft.instructions.trim().length;
 
   let switchTarget: { name: string; description: string; instructions: string } | null = null;
@@ -869,12 +905,24 @@ function RoutingPresetsPage({
               复制
             </button>
           </div>
+          <div class="swb-master-tools rp-master-tools">
+            <input hidden type="file" accept=".json,application/json" ref={fileInput}
+              onChange={e => {
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = '';
+                if (file) void loadFile(file);
+              }} />
+            <button type="button" class="btn btn-sm" disabled={busy || dirty}
+              title={dirty ? '请先保存或撤销当前修改' : '导入为新草稿'} onClick={() => fileInput.current?.click()}>导入</button>
+            <button type="button" class="btn btn-sm" disabled={busy || !draft.name.trim()}
+              onClick={downloadDraft}>导出 JSON</button>
+          </div>
           <div class="swb-master-count">
             共 {items.length} 个 · 当前生效：{activeLabel}
           </div>
           <div class="swb-master-list" role="listbox" aria-label="路由预设列表">
             {items.map((item, index) => {
-              const itemActive = item.id === presets.active;
+              const itemActive = item.id === effectiveId;
               const itemSelected = !draft.isNew && draft.id === item.id;
               const itemName = item.name || item.id;
               const ruleLines = String(item.instructions ?? '').split('\n').filter((line) => line.trim()).length;
@@ -1092,6 +1140,22 @@ function RoutingPresetsPage({
               </div>
             </Card>
 
+            <Card title="模型可用性" sub="按当前目录检查引擎名/模型 ID。别名、实时额度和账号权限无法判断。">
+              {checks.length ? checks.map(([name, status]) => <div key={name} class="swb-row">
+                <code style={{ overflowWrap: 'anywhere' }}>{name}</code>
+                <span class={status === '目录中可用' ? 'swb-badge' : 'swb-badge is-warn'}>{status}</span>
+              </div>) : <span class="swb-meta">未识别到完整模型引用</span>}
+            </Card>
+            <RoutePolicy state={presets} disabled={busy} submit={async action => {
+              if (action.op === 'save') throw new Error('无效的策略操作');
+              setPolicyBusy(true);
+              try {
+                await ports.saveRoutingGuide({ preset_action: action });
+                await bridge.refresh();
+              } finally {
+                setPolicyBusy(false);
+              }
+            }} />
             <Card title="对比规则" sub="选择一份已保存的预设，查看当前编辑内容相对它的改动。">
               <Field label="对比基准">
                 <select value={comparison?.id ?? ''} data-action="compare-preset"
