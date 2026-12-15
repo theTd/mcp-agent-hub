@@ -197,7 +197,7 @@ export function RoutePolicy({ state, submit, disabled }: RoutePolicyProps): JSX.
   const fallbackSourceValue = pickPreset(items, fallbackSource);
   const fallbackTargetValue = pickPreset(items, fallbackTarget, fallbackSourceValue);
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  const nowSec = Date.now() / 1000;
   const activeFailoverCount = failovers.filter((entry) => entry.until > nowSec).length;
   const activeTemp = temporary && temporary.until > nowSec;
 
