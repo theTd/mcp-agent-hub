@@ -822,7 +822,7 @@ function RoutingPresetsPage({
   const activeItem = items.find((item) => item.id === effectiveId) ?? null;
   const activeLabel = activeItem ? (activeItem.name || activeItem.id) : (presets.active || '未设置');
   const isDraftActive = !draft.isNew && (draft.id === presets.active || draft.id === effectiveId);
-  const canActivate = draft.isNew || draft.id !== presets.active;
+  const canActivate = draft.isNew || draft.id !== presets.active || effectiveId !== presets.active;
   const activateLabel = draft.isNew || dirty ? '保存并启用' : '启用';
   const [policyBusy, setPolicyBusy] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -1009,11 +1009,13 @@ function RoutingPresetsPage({
                 <span class="rp-detail-name-text">
                   {draft.name.trim() || (draft.isNew ? '新建预设' : draft.id)}
                 </span>
-                {isDraftActive && <span class="swb-badge is-accent">当前生效</span>}
+                {isDraftActive && <span class="swb-badge is-accent">
+                  {draft.id === effectiveId ? '当前生效' : '永久预设'}
+                </span>}
               </span>
               <span class="swb-detail-sub">
                 {draft.isNew
-                  ? '新预设 · 保存后生效'
+                  ? '新预设 · 保存并启用后生效'
                   : `ID ${draft.id} · v${draft.baseVersion}`}
                 {' · '}当前生效：{activeLabel}
               </span>
@@ -1037,7 +1039,7 @@ function RoutingPresetsPage({
                   data-action="delete-preset"
                   aria-live="polite"
                   disabled={isDraftActive || busy}
-                  title={isDraftActive ? '当前生效的预设不能删除' : '删除此预设'}
+                  title={draft.id === effectiveId ? '当前生效的预设不能删除' : isDraftActive ? '永久预设不能删除' : '删除此预设'}
                   onClick={() => {
                     if (armedDelete) {
                       void deleteSelected();

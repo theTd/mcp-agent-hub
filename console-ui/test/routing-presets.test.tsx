@@ -521,3 +521,16 @@ it('compares saved rules without changing the editor or activating the baseline'
   expect(within(host, '.rp-diff').textContent).toContain('先调研。');
   expect((fieldControl(host, '规则') as HTMLTextAreaElement).value).toContain('先问再做。');
 });
+
+it('distinguishes the permanent preset from a temporary override while editing', async () => {
+  mountPresets({ presets: presetState({
+    effective: { id: 'quick', name: '快速路由', source: 'temporary', revision: 12 },
+  }) });
+  await flush();
+  expect(text(row('quick'), '.swb-badge.is-accent')).toBe('当前');
+  expect(text(host, '.rp-detail-name .swb-badge')).toBe('永久预设');
+  expect(action(host, 'activate-preset').disabled).toBe(false);
+  click(rowSelect('quick'));
+  await flush();
+  expect(text(host, '.rp-detail-name .swb-badge')).toBe('当前生效');
+});
