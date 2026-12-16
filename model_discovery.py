@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from routing_critic_env import child_env, scrub_env
 from doubao_session_record import NO_UPDATE_CHECK_ENV, resolve_doubao_binary
+from subprocess_no_window import hidden_window_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +347,7 @@ class AgentModelDiscovery:
                     encoding="utf-8",
                     errors="replace",
                     timeout=6.0,
+                    **hidden_window_kwargs(),
                 )
                 current_provider = None
                 for raw_line in r.stdout.splitlines():
@@ -541,6 +543,7 @@ class AgentModelDiscovery:
                     encoding="utf-8",
                     errors="replace",
                     timeout=AGY_DISCOVERY_TIMEOUT_SEC,
+                    **hidden_window_kwargs(),
                 )
                 returncode = getattr(r, "returncode", 0)
                 if returncode not in (0, None):
@@ -641,6 +644,7 @@ class AgentModelDiscovery:
                     errors="replace",
                     timeout=12.0,
                     env=scrub_env(env),
+                    **hidden_window_kwargs(),
                 )
                 payload = None
                 for line in reversed(str(result.stdout or "").splitlines()):

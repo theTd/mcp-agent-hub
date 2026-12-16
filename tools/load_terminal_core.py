@@ -78,6 +78,11 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from subprocess_no_window import hidden_window_kwargs  # noqa: E402
+
 DEFAULT_CASES = ("live-claude", "live-codex", "live-kimi", "live-omp", "live-agy")
 LIVE_PORTS = (4444, 4445)
 MARKER_RE = re.compile(r"LOADMARK[ \t]+(\d+)(?=[^0-9])")
@@ -88,7 +93,6 @@ REPLAY_END_TYPE = "replay_end"
 HUB_COLS, HUB_ROWS = 120, 36
 ENGINE_TOOL = Path(__file__).resolve().parent / "fake_tui_engine.py"
 HUB_PYTHON = ("py", "-3.15", "-B")
-CREATE_NO_WINDOW = 0x08000000
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -545,7 +549,7 @@ class LoadRun:
         self.hub_log = open(self.hub_log_path, "wb")
         self.proc = subprocess.Popen(
             [*HUB_PYTHON, "server.py"], cwd=str(self.tree), env=env,
-            stdout=self.hub_log, stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW,
+            stdout=self.hub_log, stderr=subprocess.STDOUT, **hidden_window_kwargs(),
         )
         if not self.job.assign(self.proc):
             self.errors.append(f"kill-on-close job not set: {self.job.error}")
@@ -987,11 +991,11 @@ class LoadRun:
         owned = self.owned_pids()
         if self.proc is not None and self.proc.poll() is None:
             subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
-                           capture_output=True, check=False)
+                           capture_output=True, check=False, **hidden_window_kwargs())
         for pid in owned:
             if pid_alive(pid):
                 subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                               capture_output=True, check=False)
+                               capture_output=True, check=False, **hidden_window_kwargs())
         if self.hub_log is not None:
             try:
                 self.hub_log.close()

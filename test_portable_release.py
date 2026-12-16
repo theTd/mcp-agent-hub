@@ -11,6 +11,7 @@ from urllib.parse import unquote
 import zipfile
 
 from tools import portable_release as release
+from subprocess_no_window import hidden_window_kwargs
 
 
 REPO = "theTd/mcp-agent-hub"
@@ -57,7 +58,7 @@ class FakeGitHub:
         self.next_asset += 1
         self.assets[row["id"]][name] = asset, content
 
-    def __call__(self, args, *, stdout, stderr, input=None):
+    def __call__(self, args, *, stdout, stderr, input=None, **kwargs):
         self.calls.append(args)
         self.assert_command(args[0] == "gh", args)
 
@@ -293,7 +294,8 @@ class PortableReleaseTests(unittest.TestCase):
         release.probe_build(exe, "1.0.0", digest(PAYLOAD), runner=runner)
         # probe_build runs the resolved absolute path, so compare against str(exe.resolve()):
         # tempfile may live under an 8.3 short path (e.g. C:\Users\RUNNER~1\...) that expands.
-        runner.assert_called_once_with([str(exe.resolve()), "--print-build-info"], capture_output=True, timeout=30, check=True)
+        runner.assert_called_once_with([str(exe.resolve()), "--print-build-info"], capture_output=True, timeout=30, check=True,
+                                       **hidden_window_kwargs())
         for key, value in (
             ("portable", False), ("version", "1.0.0+different"), ("exe_sha256", "0" * 64),
             ("update_plan_versions", [1, 2.0]), ("update_boot_protocol", True),

@@ -39,7 +39,7 @@ class CwdGitStatusTests(unittest.IsolatedAsyncioTestCase):
             returncode = 0
             async def communicate(self):
                 return b"", b""
-        with patch.object(cwd_git_status.os, "name", "nt"), patch.object(cwd_git_status.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), patch.object(cwd_git_status.asyncio, "create_subprocess_exec", new=AsyncMock(return_value=Proc())) as launch:
+        with patch.object(cwd_git_status.os, "name", "nt"), patch.object(cwd_git_status.asyncio, "create_subprocess_exec", new=AsyncMock(return_value=Proc())) as launch:
             await cwd_git_status._run_git("C:/repo", "status")
         kwargs = launch.call_args.kwargs
         self.assertEqual(kwargs["creationflags"], 0x08000000)

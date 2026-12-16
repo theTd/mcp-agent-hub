@@ -43,6 +43,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from subprocess_no_window import hidden_window_kwargs  # noqa: E402
+
 PLAN_SEC = 600.0
 RESTART_TIMEOUT_SEC = 300.0
 REPLACE_TIMEOUT_SEC = 600.0
@@ -305,10 +310,10 @@ def shell_execute_helper(helper_exe: Path, plan: Path) -> None:
 
 def probe_build_info(exe: Path, timeout: float = 30.0) -> Dict[str, Any]:
     """`<exe> --print-build-info`: proves the new EXE is a portable build of this payload."""
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run([str(exe), "--print-build-info"], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              **hidden_window_kwargs())
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CliError(f"无法运行 {exe} --print-build-info：{exc}")
     if proc.returncode != 0:

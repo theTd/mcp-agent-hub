@@ -2,6 +2,7 @@ server.py
 desktop_update_bridge.py
 desktop_theme_bridge.py
 cwd_git_status.py
+subprocess_no_window.py
 loopback_request_guard.py
 agent_guidance.py
 routing_presets.py

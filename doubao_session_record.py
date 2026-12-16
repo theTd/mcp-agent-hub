@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from routing_critic_env import scrub_env
 from engine_errors import classify_engine_error
+from subprocess_no_window import hidden_window_kwargs
 
 DOUBAO_APP_DIR_NAME = "doubao_cli"
 DOUBAO_NATIVE_RELATIVE = Path("app") / "current" / "doubao.exe"
@@ -581,6 +582,7 @@ def export_doubao_session(
             errors="replace",
             timeout=timeout,
             env=scrub_env(env),
+            **hidden_window_kwargs(),
         )
     except Exception:
         return None

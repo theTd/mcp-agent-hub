@@ -38,6 +38,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from routing_critic_env import child_env
 from spawn_extra_roots import root_refusal
+from subprocess_no_window import hidden_window_kwargs
 
 logger = logging.getLogger("mcp-agent-hub.claude_trust")
 
@@ -87,7 +88,7 @@ def resolve_git_common_root(directory: str) -> Optional[Path]:
             ["git", "-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"],
             env=child_env(),
             capture_output=True, text=True, timeout=GIT_TIMEOUT_SEC,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            **hidden_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

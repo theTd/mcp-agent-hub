@@ -46,6 +46,7 @@ from mcp.client.stdio import get_default_environment
 from mcp.shared.exceptions import MCPError
 
 from routing_critic_env import child_env, scrub_env
+from subprocess_no_window import hidden_window_kwargs
 
 __all__ = [
     "DEFAULT_MAX_INLINE_CHARS",
@@ -409,7 +410,7 @@ def kill_pid_tree(pid: Any, timeout_sec: float = 10.0) -> bool:
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **hidden_window_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             return False
@@ -450,6 +451,7 @@ def query_command_lines(pids: Iterable[Any]) -> Dict[int, str]:
             capture_output=True,
             text=True,
             timeout=20,
+            **hidden_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -485,7 +487,7 @@ def _windows_command_lines(pids: Sequence[int]) -> Dict[int, str]:
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **hidden_window_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             continue

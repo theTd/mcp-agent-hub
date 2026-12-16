@@ -19,6 +19,10 @@ if __package__:
 else:
     from version_sync import REPO_ROOT, compare_precedence, json_field, parse_semver, read_version
 
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from subprocess_no_window import hidden_window_kwargs  # noqa: E402
+
 
 PLATFORM = "windows-x64-portable"
 MAX_EXE_BYTES = 512 * 1024 * 1024
@@ -117,7 +121,8 @@ def inspect_binaries(dist: Path, version: str) -> tuple[int, str]:
 
 
 def probe_build(exe: Path, version: str, digest: str, *, runner=subprocess.run) -> None:
-    result = runner([str(exe.resolve()), "--print-build-info"], capture_output=True, timeout=30, check=True)
+    result = runner([str(exe.resolve()), "--print-build-info"], capture_output=True, timeout=30, check=True,
+                    **hidden_window_kwargs())
     try:
         info = json.loads(result.stdout, object_pairs_hook=unique_object)
     except ValueError as exc:
@@ -253,7 +258,10 @@ class GitHub:
         self.runner = runner
 
     def run(self, args, *, missing_ok=False, stdout=subprocess.PIPE, **kwargs):
-        result = self.runner(["gh", *args], stdout=stdout, stderr=subprocess.PIPE, **kwargs)
+        run_kwargs = dict(kwargs)
+        creationflags = run_kwargs.pop("creationflags", 0)
+        result = self.runner(["gh", *args], stdout=stdout, stderr=subprocess.PIPE, **run_kwargs,
+                             **hidden_window_kwargs(creationflags))
         if result.returncode:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
             error = GitHubError(args, detail)

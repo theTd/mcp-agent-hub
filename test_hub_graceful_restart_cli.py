@@ -1408,6 +1408,20 @@ class MainTests(_RootCase):
         self.assertIn("launch.json", payload["error"])
 
 
+class ProbeBuildInfoWindowTests(unittest.TestCase):
+    def test_build_probe_uses_hidden_window_flags_on_windows(self):
+        completed = subprocess.CompletedProcess([], 0, stdout=json.dumps({"portable": True}) + "\n", stderr="")
+        with patch.object(cli.os, "name", "nt"), patch.object(cli.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(cli.probe_build_info(Path("new.exe")), {"portable": True})
+        self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
+
+    def test_build_probe_omits_creationflags_off_windows(self):
+        completed = subprocess.CompletedProcess([], 0, stdout=json.dumps({"portable": True}) + "\n", stderr="")
+        with patch.object(cli.os, "name", "posix"), patch.object(cli.subprocess, "run", return_value=completed) as run:
+            self.assertEqual(cli.probe_build_info(Path("new.exe")), {"portable": True})
+        self.assertNotIn("creationflags", run.call_args.kwargs)
+
+
 @unittest.skipUnless(os.name == "nt", "query_process_image 是 Win32 进程句柄查询")
 class ProcessImageTests(unittest.TestCase):
     def test_a_running_process_reports_its_image(self):

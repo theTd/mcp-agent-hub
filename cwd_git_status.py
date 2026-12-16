@@ -5,19 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import subprocess
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Iterable, Tuple
 
 from routing_critic_env import scrub_env
+from subprocess_no_window import hidden_window_kwargs
 
 logger = logging.getLogger(__name__)
-
-
-def _creationflags() -> int:
-    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 async def _reap_git(spawn, communication) -> None:
@@ -45,7 +41,7 @@ async def _run_git(path: str, *args: str, timeout: float = 10, identity: bool = 
         "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", path, *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL if identity else asyncio.subprocess.STDOUT,
-        env=scrub_env(env), creationflags=_creationflags(),
+        env=scrub_env(env), **hidden_window_kwargs(),
     ))
     # Keep ownership of the child if shutdown arrives while its pipes are being set up.
     communication = None

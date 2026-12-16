@@ -102,6 +102,7 @@ from session_manager import (  # noqa: E402
 # screen and no process, fed the text the pipe produced (step 6 deleted the pyte oracle).
 from terminal_core import Core  # noqa: E402
 from winpty import PtyProcess  # noqa: E402
+from subprocess_no_window import hidden_window_kwargs  # noqa: E402
 
 # The default backend: the core's own spawn/read code as a headless tap (conpty_record_tap.rs).
 TAP_EXE = REPO_ROOT / "terminal-core" / "target" / "release" / "conpty_record_tap.exe"
@@ -109,8 +110,6 @@ TAP_EXE = REPO_ROOT / "terminal-core" / "target" / "release" / "conpty_record_ta
 TAP_READ_BYTES = 8192
 # The tap's frame header on both pipes: kind, then a little-endian u32 payload length.
 TAP_FRAME_HEADER = struct.Struct("<BI")
-# CREATE_NO_WINDOW: the tap is a console binary, and nothing may appear on the desktop.
-CREATE_NO_WINDOW = 0x08000000
 # 3: meta.json carries ``consumer`` (the chunk index a stop point's screen is replayed to).
 RECORDER_VERSION = 3
 # The hub's default PTY size (SessionManager.default_cols/default_rows, session_manager.py:2922).
@@ -514,12 +513,12 @@ class TapSession:
         self._log: List[str] = []
         self._exit_code: Optional[int] = None
         self._eof = False
-        # CREATE_NO_WINDOW plus pipes: the tap and its ConPTY child never show a window. Its stderr is
-        # dropped because the tap reports its own failures as a frame.
+        # Hidden-window flags plus pipes: the tap and its ConPTY child never show a window. Its stderr
+        # is dropped because the tap reports its own failures as a frame.
         self._proc = subprocess.Popen(
             argv, cwd=str(cwd), env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW,
+            **hidden_window_kwargs(),
         )
         self.pid = self._await_spawn()
 
@@ -1128,7 +1127,8 @@ class Recorder:
             try:
                 if self.pid and pty.isalive():
                     subprocess.run(["taskkill", "/PID", str(self.pid), "/T", "/F"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                                   **hidden_window_kwargs())
             except Exception:
                 pass
             try:

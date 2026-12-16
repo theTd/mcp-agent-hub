@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 from routing_critic_env import child_env
 from session_mcp_config import omit_codex_config_nulls
+from subprocess_no_window import hidden_window_kwargs
 
 _LOG = logging.getLogger(__name__)
 
@@ -312,8 +313,8 @@ def _merged_env(env: Optional[Mapping[str, str]]) -> Dict[str, str]:
 
 
 def _subprocess_kwargs() -> Dict[str, Any]:
-    """Child process options: no console window on Windows, never a prompt on stdin."""
-    kwargs: Dict[str, Any] = {
+    """Child process options: never a prompt on stdin; the console window comes from the helper."""
+    return {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -321,9 +322,6 @@ def _subprocess_kwargs() -> Dict[str, Any]:
         "encoding": "utf-8",
         "errors": "replace",
     }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    return kwargs
 
 
 def _run_daemon_cli(
@@ -343,6 +341,7 @@ def _run_daemon_cli(
             env=_merged_env(env),
             timeout=max(float(timeout_sec), 0.1),
             **_subprocess_kwargs(),
+            **hidden_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
         raise CodexDaemonError(
