@@ -25065,7 +25065,13 @@ class HubSessionManager:
         if caller_args and kind != 'tui':
             raise ValueError(f"{name} 不通过 TUI 命令行启动，不支持 extra_args")
         base_args.extend(caller_args)
-        roots = normalize_extra_roots(extra_roots, forbidden=(str(self.data_dir), str(self.runtime_configs_dir)))
+        roots = normalize_extra_roots(
+            extra_roots,
+            forbidden=(str(self.data_dir), str(self.runtime_configs_dir)),
+            cwd=(self.hub_default_cwd() if cwd is None or str(cwd).strip() == ''
+                 else canonical_windows_path(os.path.abspath(
+                     os.path.expandvars(os.path.expanduser(str(cwd).strip()))))),
+        )
         root_args = extra_root_args(eng, kind, roots)
         if eng == "codex":
             options, literal = _split_codex_args(_strip_codex_no_daemon_args(base_args))

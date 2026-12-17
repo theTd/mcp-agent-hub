@@ -4,6 +4,8 @@ import importlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -115,6 +117,40 @@ class SessionLaunchArgsTests(unittest.IsolatedAsyncioTestCase):
         self.hub.profiles["pwsh"]["kind"] = "web_gui"
         with self.assertRaises(ValueError):
             self.hub.resolve_launch("pwsh", extra_args=["--flag"])
+
+    def _extra_roots_dir(self):
+        # Not the default %TEMP%: on Windows it sits in AppData, which extra_roots refuses.
+        tmp = tempfile.TemporaryDirectory(prefix="launch-roots-", dir=str(Path(__file__).resolve().parent))
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name).resolve()
+
+    async def test_extra_roots_matching_cwd_are_dropped_and_others_kept_in_order(self):
+        base = self._extra_roots_dir()
+        work, side, other = base / "work", base / "side", base / "other"
+        for folder in (work, side, other):
+            folder.mkdir()
+        launch = self.hub.resolve_launch(
+            "claude", cwd=str(work),
+            extra_roots=[str(work), str(side), str(other), str(side)])
+        self.assertEqual(launch["extra_roots"], [str(side), str(other)])
+        self.assertEqual([arg for arg in launch["args"] if arg.startswith("--add-dir=")],
+                         [f"--add-dir={side}", f"--add-dir={other}"])
+
+    @unittest.skipUnless(sys.platform == "win32", "junctions are Windows folders")
+    async def test_extra_roots_junction_to_cwd_is_dropped(self):
+        base = self._extra_roots_dir()
+        work = base / "work"
+        work.mkdir()
+        link = base / "link"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(work)], capture_output=True)
+        if made.returncode != 0:
+            self.skipTest("mklink /J is not available here")
+        self.addCleanup(os.rmdir, link)  # removes the junction only, never its target
+        for cwd, roots in ((str(work), [str(link)]), (str(link), [str(work)])):
+            with self.subTest(cwd=cwd):
+                launch = self.hub.resolve_launch("claude", cwd=cwd, extra_roots=roots)
+                self.assertEqual(launch["extra_roots"], [])
+                self.assertEqual([arg for arg in launch["args"] if arg.startswith("--add-dir=")], [])
 
     async def test_desktop_app_handoff_is_removed_from_child_environment(self):
         with patch.dict(os.environ, {"HUB_DESKTOP_APP_DIR": "private-path",
