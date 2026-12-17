@@ -301,5 +301,354 @@ class OmpApprovalOverlayTests(unittest.TestCase):
         self.assertEqual(_simple_commands('cd a && rm -rf "b c"; ls'), ["cd a", "rm -rf b c", "ls"])
 
 
+class OmpRecursiveDeleteReviewTests(unittest.TestCase):
+    """What the hub does with an omp box raised by the `* rm -r*` rules (handoff B, P1-4).
+
+    omp tests its prompt rules against each simple command with the quotes removed, so a delete
+    word quoted as data (`rg "rm -rf"`, `python -c "print('rm -rf')"`) still raises a box: the
+    overlay cannot tell text from a command. The hub's reviewer decides who answers it. A mention
+    that is provably data goes to the model lane like any other command; everything that could
+    run a delete keeps going to the parent (or is refused).
+    """
+
+    LITERAL_ONLY = (
+        "python -c \"print('rm -rf')\"",
+        "python -c \"print('then rm -rf build')\"",
+        "python -B -c \"import re, json; print(json.dumps(['rm -rf build', 'rm -r x']))\"",
+        "py -3 -c \"print(f'{1} rm -rf')\"",
+        "python -c \"x = 'rm -rf'  # rm -r in a comment\"",
+        'rg "rm -rf" src',
+        "rg -n 'rm -r' .",
+        'grep -rn "rm -r" src',
+        "grep rm -r src",
+        "echo 'rm -rf x'",
+        'echo "rm -rf build"',
+        "cd src && rg -n 'rm -rf' . | head -5",
+        'findstr /n "rd /s" notes.txt',
+        "Select-String -Pattern 'Remove-Item -Recurse' -Path notes.txt",
+        # inline Python the structural allowlist accepts: pure calls on literals
+        "python -c \"import re; print(re.sub('rm -rf', 'x', 'rm -rf build'))\"",
+        "python -c \"import hashlib; print(hashlib.sha256('rm -rf'.encode()).hexdigest())\"",
+        "python -c \"from json import dumps; print(dumps(['rm -rf build']))\"",
+    )
+    # Inert as far as the delete word goes, but the gate's path check still reads `:`, `/` and `*`
+    # in them as paths it cannot prove, so they reach the parent for that reason (report, 5.2).
+    INERT_BUT_PATH_CHECKED = (
+        "python -c \"for word in ['rm -rf', 'rd /s']: print(word.upper())\"",
+        "python -c \"from json import dumps; print(dumps({'cmd': 'rm -rf build'}))\"",
+        'rg -n "rm -rf" src --glob "*.py"',
+    )
+    REAL_DELETES = (
+        # inline interpreters that reach a delete or a process
+        "python -c \"import shutil; shutil.rmtree('build')\"",
+        "python -c \"import os; os.system('rm -rf build')\"",
+        "python -c \"import subprocess; subprocess.run(['rm', '-rf', 'build'])\"",
+        "python -c \"__import__('shutil').rmtree('build')\"",
+        "python -c \"print(f'{__import__(1)}rm -rf')\"",
+        "python -c \"import pathlib; print('rm -rf')\"",
+        "python -c \"import json; exec('rm -rf')\"",
+        "python -c \"open('x.sh', 'w').write('rm -rf build')\"",
+        # string-to-code or string-to-attribute paths: a "literal" that is really code
+        "python -c \"import typing; print(typing.get_type_hints, 'rm -rf')\"",
+        "python -c \"import operator; operator.attrgetter('x')(1); print('rm -rf')\"",
+        "python -c \"import string; string.Formatter(); print('rm -rf')\"",
+        "python -c \"import collections; print('rm -rf')\"",
+        "python -c \"help('modules'); print('rm -rf')\"",
+        "python -c \"if 1: import re; print('rm -rf')\"",
+        "python -c \"from . import x; print('rm -rf')\"",
+        "python -c \"import re, os; print('rm -rf')\"",
+        "python -c \"print(remove)\"",
+        "python -c \"print('rm -rf build', file=open('x.sh', 'w'))\"",
+        "python \"print('rm -rf')\"",
+        "python - \"rm -rf\"",
+        "node -e \"console.log('rm -rf')\"",
+        # wrappers, substitution and subshells
+        'bash -c "rm -rf build"',
+        "sh -c 'echo rm -rf build'",
+        "cmd /c rd /s /q build",
+        'powershell -Command "Remove-Item -Recurse build"',
+        "sudo rm -rf build",
+        "env rm -rf build",
+        "xargs rm -rf < list.txt",
+        "echo $(rm -rf build)",
+        'echo "$(rm -rf build)"',
+        "echo `rm -rf build`",
+        "echo (rm -rf build)",
+        "echo {rm -rf build}",
+        # pipes and chains into something that runs
+        "echo 'rm -rf build' | bash",
+        "echo 'rm -rf build' | python",
+        "echo 'rm -rf build' > x.sh",
+        "cd wt && rm -rf /d/tmp/elsewhere",
+        "python -c \"import re\" ; rm -rf build",
+        "rg 'x' src || rm -rf ../outside",
+        "rg --pre 'rm -rf' x src",
+        # quoting that splits differently in another shell
+        "echo 'a & rd /s /q build'",
+        "echo \u201ca\u201d ; rm -rf build \u201cb\u201d",
+        'echo \\"; rm -rf build; \\"',
+        "echo %X% rm -rf",
+        'echo "unclosed rm -rf',
+        "rm -rf build",
+    )
+    # Security audit r1 (.task_reports/t4_security_audit_r1.md, section 4): every one of these was
+    # read as inert data before the structural allowlist and the stricter shell reading.
+    AUDIT_R1_BYPASSES = (
+        # B1: PowerShell and the C runtime read `""` inside "..." as a quote, bash as two quotes
+        'python -c "print(1); ""#"" ; import os; os.system(\'rm -rf build\')"',
+        "echo 'it''s' rm -rf",
+        'echo "a"b rm -rf',
+        # B2: generator frames reach the builtins with no dunder and no import
+        "python -c \"p='build'; g=(x for x in [1]); g.gi_frame.f_builtins['exec']"
+        "('import shutil; shutil.rmtree(p)'); print('rm -rf')\"",
+        # B3: stdlib re-exports, dotted and wildcard imports
+        "python -c \"import glob; glob.operator.attrgetter('system')(glob.operator.attrgetter"
+        "('__globals__')(glob.glob)['os'])('rm -rf build')\"",
+        "python -c \"import json.tool; print('rm -rf')\"",
+        "python -c \"from glob import *; print('rm -rf')\"",
+        "python -c \"import re; r = re; print(r, 'rm -rf')\"",
+        # B4: NFKC-folded identifiers (`exec`, `getattr` in fullwidth letters)
+        "python -c \"\uff45\uff58\uff45\uff43('import shutil; shutil.rmtree(chr(98))'); print('rm -rf')\"",
+        "python -c \"\uff47\uff45\uff54\uff41\uff54\uff54\uff52(1, 'real'); print('rm -rf')\"",
+        # B5: writes through an open file, truncation, and str.format attribute paths
+        "python -c \"import json; json.dump('rm -rf build', open('x.sh', 'w'))\"",
+        "python -c \"open('important.txt', 'w').close(); print('rm -rf')\"",
+        "python -c \"import glob; print('{0.__globals__[os].environ}'.format(glob.glob), 'rm -rf')\"",
+        "python -c \"print('{0}'.format(1), 'rm -rf')\"",
+        "python -c \"print('rm -rf'.encode('rot13'))\"",
+        "python -c \"f = print; f('rm -rf')\"",
+        "python -c \"print(*['rm -rf'])\"",
+        "python -c \"import re as print; print('rm -rf')\"",
+        # B6: an unquoted backslash bash drops
+        "rg --\\pre=rm 'rm -rf' src | head",
+        "rg \\--pre=rm 'rm -rf' src | head",
+        "rg --p\\re rm 'rm -rf' src | head",
+        # B7: Unicode spaces PowerShell splits words on
+        "rg \u00a0--pre=rm 'rm -rf' src",
+        "rg \u3000--pre=rm 'rm -rf' src",
+        # B8: printf -v, programs named by a path, and other ways a data program runs something
+        "printf -v PROMPT_COMMAND 'rm -rf build'",
+        "./rg 'rm -rf' src",
+        "tools/rg.exe 'rm -rf' src",
+        "rg -z 'rm -rf' src",
+        "rg -nz 'rm -rf' src",
+        "rg --hostname-bin=rm 'rm -rf' src",
+        "rg --hostname-b rm 'rm -rf' src",
+        "rg --pr=rm 'rm -rf' src",
+        "python -c \"import json; print(json.dumps(1, cls=print, sep='rm -rf'))\"",
+        "rg 'rm -rf' src,--pre=rm",
+        "rg 'rm -rf' *",
+        'rg --% "rm -rf" src',
+        # NB3: control and invisible characters
+        "rg 'rm -rf'\x0bsrc",
+        "rg 'rm -rf' src\u200b",
+    )
+    # Audit r2 (.task_reports/t4_security_audit_r2.md, section 4): a module-level name that is not
+    # bound yet is looked up in the builtins, so binding `exec` / `eval` / `open` later in the code
+    # (an import alias, an assignment, a comprehension variable) must not make the earlier use pass.
+    AUDIT_R2_BYPASSES = (
+        # B12: deferred import-as of a builtin name, then a direct call
+        "python -c \"exec('import shutil; shutil.rmtree(chr(98))'); from json import dumps as exec; print('rm -rf')\"",
+        "python -c \"print(eval('__import__(chr(111)+chr(115)).name')); from json import dumps as eval; print('rm -rf')\"",
+        "python -c \"open('x.sh', 'w'); from json import dumps as open; print('rm -rf')\"",
+        "python -c \"list(map(exec, ['import os; os.system(chr(114)+chr(109))'])); from math import pi as exec; print('rm -rf')\"",
+        # B12: use before assignment, through higher-order builtins and callbacks
+        "python -c \"list(map(exec, ['import os; os.system(chr(114)+chr(109))'])); exec = 1; print('rm -rf')\"",
+        "python -c \"sorted(['import os; os.system(chr(114)+chr(109))'], key=exec); exec = 1; print('rm -rf')\"",
+        "python -c \"list(filter(exec, ['import os; os.system(chr(114)+chr(109))'])); exec = 1; print('rm -rf')\"",
+        "python -c \"import re; re.sub('a', exec, 'a'); exec = 1; print('rm -rf')\"",
+        "python -c \"import json; json.loads('1', parse_int=eval); eval = 1; print('rm -rf')\"",
+        "python -c \"list(map(open, ['x.sh'], ['w'])); open = 1; print('rm -rf')\"",
+        # B12: a comprehension variable does not bind in the enclosing scope
+        "python -c \"[0 for exec in [1]]; list(map(exec, ['import os; os.system(chr(114)+chr(109))'])); print('rm -rf')\"",
+        # B12 variants: dead branch, empty loop, augmented assignment
+        "python -c \"if 0:\n exec = 1\nexec('import os'); print('rm -rf')\"",
+        "python -c \"for exec in []:\n pass\nexec('import os'); print('rm -rf')\"",
+        "python -c \"exec += 1; print('rm -rf')\"",
+        # NB7: str(bytes, encoding) names a codec like bytes.decode does
+        "python -c \"print(str(b'rm -rf', 'rot13'))\"",
+        "python -c \"print(str(b'rm -rf', encoding='rot13'))\"",
+    )
+
+    def setUp(self):
+        import tempfile
+
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.temp.cleanup)
+        self.cwd = Path(self.temp.name) / "work"
+        for name in ("src", "build", "scratch"):
+            (self.cwd / name).mkdir(parents=True)
+
+    def gate(self, command):
+        from approval_review_policy import check_request
+
+        meta = {"command": command, "command_source": "transcript", "command_truncated": False,
+                "omp_prompt": "tool", "call_id": "c-1", "screen_matched": True,
+                "transcript_tool": "bash", "option_actions": ["approve_once", "deny"],
+                "approval_reason": "Prompt required by bash pattern: * rm -r*"}
+        return check_request("omp", {"kind": "approval_request", "request_id": "req-1",
+                                     "options": ["Yes", "No"], "metadata": meta},
+                             str(self.cwd), [], [], lambda text: "\u2026" in text)
+
+    def test_the_overlay_still_asks_for_quoted_mentions(self):
+        # Documents why the hub has to judge these: omp cannot see the quotes.
+        rules = load_overlay_rules()
+        for command in ('rg "rm -rf" src', "python -c \"print('then rm -rf build')\"",
+                        "echo 'rm -rf x'", 'grep -rn "rm -r" src'):
+            with self.subTest(command=command):
+                self.assertTrue(asks(command, rules), omp_decision(command, rules))
+
+    def test_literal_mentions_are_inert(self):
+        from approval_subject import inert_delete_mentions
+
+        for command in self.LITERAL_ONLY + self.INERT_BUT_PATH_CHECKED:
+            with self.subTest(command=command):
+                self.assertTrue(inert_delete_mentions(command))
+
+    def test_real_deletes_are_never_inert(self):
+        from approval_subject import inert_delete_mentions
+
+        for command in self.REAL_DELETES:
+            with self.subTest(command=command):
+                self.assertFalse(inert_delete_mentions(command))
+
+    def test_audit_r1_bypasses_are_never_inert(self):
+        from approval_subject import inert_delete_mentions
+
+        for command in self.AUDIT_R1_BYPASSES:
+            with self.subTest(command=command):
+                self.assertFalse(inert_delete_mentions(command))
+
+    def test_audit_r1_bypasses_stay_with_the_parent(self):
+        from approval_subject import _exec_flags
+
+        for command in self.AUDIT_R1_BYPASSES:
+            with self.subTest(command=command):
+                self.assertTrue(_exec_flags(command)[1])
+                gate = self.gate(command)
+                self.assertIn(gate.lane, ("parent", "deny_suggest"), gate)
+                self.assertFalse(gate.auto_approve_once)
+
+    def test_audit_r2_bypasses_are_never_inert(self):
+        from approval_subject import inert_delete_mentions
+
+        for command in self.AUDIT_R2_BYPASSES:
+            with self.subTest(command=command):
+                self.assertFalse(inert_delete_mentions(command))
+
+    def test_audit_r2_bypasses_stay_with_the_parent(self):
+        from approval_subject import _exec_flags
+
+        for command in self.AUDIT_R2_BYPASSES:
+            with self.subTest(command=command):
+                self.assertTrue(_exec_flags(command)[1])
+                gate = self.gate(command)
+                self.assertIn(gate.lane, ("parent", "deny_suggest"), gate)
+                self.assertFalse(gate.auto_approve_once)
+
+    def test_inline_python_names_are_bound_before_use(self):
+        # Audit r2 B12 layer 2: checked in execution order, with the names every path has bound.
+        from approval_subject import _inert_python_code
+
+        for code in (
+            "x = 'rm -rf'; print(x)", "print([w.upper() for w in ['rm -rf']])",
+            "if 1:\n x = 'a'\nelse:\n x = 'b'\nprint(x)", "x = 1\nx += 2\nprint(x)",
+            "a, b = 1, 2\nprint(a + b)", "print([y for x in [[1]] for y in x if y])",
+            "print({k: v for k, v in [('a', 1)]})", "for w in ['rm -rf']:\n y = w\n print(y)",
+            "import re\nfor m in re.finditer('r', 'rm -rf'):\n print(m.span())",
+            "from json import dumps\nprint(dumps(['rm -rf']))",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(_inert_python_code(code))
+        for code in (
+            "print(x); x = 1", "x = x + 1", "x += 1", "[0 for x in [1]]; print(x)",
+            "if 0:\n x = 1\nprint(x)", "for x in []:\n pass\nprint(x)",
+            "print(dumps('a')); from json import dumps", "import re as x; import json as x",
+            "if 0:\n x = 1\nelse:\n pass\nprint(x)", "[a for a in b for b in [[1]]]",
+            "for x in [1]:\n pass\nelse:\n print(x)", "for i in [1]:\n print(z)\n z = 1",
+            "x = 1\nimport re as x", "import re\nre = 1", "from json import dumps\ndumps = print",
+        ):
+            with self.subTest(code=code):
+                self.assertFalse(_inert_python_code(code))
+
+    def test_inline_python_never_names_a_forbidden_builtin(self):
+        # Audit r2 B12 layer 1: a builtin outside the allowlist is refused under every role, so an
+        # unbound name can never fall back to it. NB7: str(bytes, codec) takes the codec rule.
+        from approval_subject import _inert_python_code
+
+        for name in ("exec", "eval", "open", "compile", "getattr", "breakpoint", "globals",
+                     "input", "vars", "type", "Exception"):
+            for code in (f"{name} = 1", f"from json import dumps as {name}",
+                         f"import re as {name}", f"for {name} in [1]:\n pass",
+                         f"print([0 for {name} in [1]])", f"print(1, end={name})",
+                         f"print(sorted([1], key={name}))"):
+                with self.subTest(code=code):
+                    self.assertFalse(_inert_python_code(code))
+        for code in ("print(str(b'rm -rf', 'utf-8'))", "print(b'rm -rf'.decode('ascii'))"):
+            with self.subTest(code=code):
+                self.assertTrue(_inert_python_code(code))
+        for code in ("print(str(b'a', 'rot13'))", "print(str(b'a', encoding='utf-8'))",
+                     "print(str(b'a', 'utf-8', 'strict'))", "c = 'utf-8'; print(str(b'a', c))"):
+            with self.subTest(code=code):
+                self.assertFalse(_inert_python_code(code))
+
+    def test_inline_python_allowlist_is_structural(self):
+        from approval_subject import _inert_python_code
+
+        for code in ("print('rm -rf')", "x = ['a', 'b']; print(len(x))",
+                     "import re; print(re.findall('r', 'rm -rf'))",
+                     "import json as j; print(j.loads('[1]'))"):
+            with self.subTest(code=code):
+                self.assertTrue(_inert_python_code(code))
+        for code in (
+            "def f(): pass", "class A: pass", "lambda: 0", "(x for x in [1])", "with x: pass",
+            "try:\n pass\nexcept Exception: pass", "del x", "global x", "x.y = 1", "x[0] = 1",
+            "print(x.gi_frame)", "print([].__class__)", "print(type(1))", "print(dir())",
+            "print(vars())", "print(open)", "import os", "import os.path", "from os import path",
+            "from re import *", "from . import re", "if 1:\n import re", "print(1 ** 2)",
+            "import re; re.enum", "import re; x = re.sub; print(x)", "print('\u00e9')",
+            "print(input())", "print(\"a\")[0]()", "print(**{})", "print(remove)",
+            "import re; print(re.compile('x').pattern)", "import re; re.sub = print",
+        ):
+            with self.subTest(code=code):
+                self.assertFalse(_inert_python_code(code))
+
+    def test_literal_mentions_do_not_wake_the_parent(self):
+        for command in self.LITERAL_ONLY:
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertEqual((gate.reason, gate.lane), (None, "model"), gate)
+                self.assertEqual(gate.subject["content"]["delete"], False)
+
+    def test_real_deletes_are_not_settled_without_the_parent(self):
+        # A literal workspace delete (`rm -rf build`) is a proved target the model may review;
+        # everything whose target or execution cannot be proved stays with the parent or is denied.
+        for command in self.REAL_DELETES:
+            if command == "rm -rf build":
+                continue
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertIn(gate.lane, ("parent", "deny_suggest"), gate)
+                self.assertFalse(gate.auto_approve_once)
+
+    def test_the_delete_flag_still_follows_delete_words_outside_data(self):
+        from approval_subject import _exec_flags
+
+        self.assertEqual(_exec_flags("rg 'rm -rf' src"), (False, False))
+        self.assertEqual(_exec_flags("rm -rf build"), (False, True))
+        self.assertEqual(_exec_flags("python -c \"import shutil; shutil.rmtree('x')\""), (False, True))
+        self.assertEqual(_exec_flags("git rm -r --cached x"), (False, True))
+
+    def test_workspace_scratch_and_pycache_deletes_are_not_auto_approved(self):
+        # L4 evaluation (see .task_reports/t4_report.md): the delete runs after the check, inside a
+        # folder the worker itself writes, so no auto press may answer it.
+        (self.cwd / "src" / "__pycache__").mkdir()
+        for command in ("rm -rf scratch", "rm -rf src/__pycache__", "rm -r ./scratch"):
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertFalse(gate.auto_approve_once, gate)
+                self.assertNotEqual(gate.lane, "auto", gate)
+
+
 if __name__ == "__main__":
     unittest.main()

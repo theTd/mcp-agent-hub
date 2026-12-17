@@ -16,6 +16,8 @@ the request *is*, and everything it exposes is bounded and redacted for storage.
 """
 from __future__ import annotations
 
+import ast
+import builtins
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -23,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import unicodedata
 
 from approval_assets import PROTECTED_CLASSES, classify, classify_spellings, direction_of, strictest_asset
 from windows_paths import (display_path_matches, is_display_truncated, lexical_under,
@@ -751,9 +754,509 @@ def _exec_flags(command: str) -> tuple[bool, bool]:
     lowered = str(command or "").casefold()
     network = any(re.search(rf"(?:^|[^a-z0-9]){re.escape(word)}(?:[^a-z0-9]|$)", lowered)
                   for word in _NETWORK_WORDS) or bool(re.search(r"\bgit\s+push\b", lowered))
-    delete = any(re.search(rf"(?:^|[^a-z0-9]){re.escape(word)}(?:[^a-z0-9]|$)", lowered)
-                 for word in _DELETE_WORDS)
+    delete = _DELETE_WORD_RE.search(lowered) is not None and not inert_delete_mentions(command)
     return network, delete
+
+
+# ---- delete words that are only data -------------------------------------------------------
+#
+# `_exec_flags` flags a command as a delete when a delete word appears anywhere in its text, so
+# `rg "rm -rf" src` or `python -c "print('rm -rf')"` used to reach the parent as an unproven
+# mutation. `inert_delete_mentions` clears that flag only when it can *prove* every mention is
+# data. It never tries to recognise every way to run a delete (an unknown wrapper - `xargs`,
+# `find -exec`, `timeout`, `env -S`, a planted script - would slip past such a list); it is an
+# allowlist of what cannot run anything, and every doubt keeps the delete flag.
+#
+# What the proof covers is the text of the command. What the program names resolve to (a shell
+# function or alias defined earlier in a persistent shell, PATH, a planted `json.py` next to an
+# inline `import json`, RIPGREP_CONFIG_PATH) is the same for the command with no delete word in it,
+# and is the concern of whatever approved changing that environment.
+_DELETE_WORD_RE = re.compile(
+    "(?:^|[^a-z0-9])(?:" + "|".join(re.escape(word) for word in _DELETE_WORDS) + ")(?:[^a-z0-9]|$)",
+    re.I)
+# Programs that never execute their arguments: a delete word among them is a search pattern or
+# text to print. `cd`/`pwd`/`ls` only make the common `cd x && rg ...` shapes count. `printf` is
+# absent: bash's `printf -v NAME` assigns a variable (PROMPT_COMMAND, BASH_ENV, PATH).
+_DATA_PROGRAMS = frozenset({"rg", "grep", "egrep", "fgrep", "findstr", "select-string", "sls",
+                            "echo", "write-output", "write-host", "cat", "head", "tail", "wc",
+                            "cd", "pwd", "ls"})
+# Options that make a data program run another program: rg's `--pre COMMAND` runs a preprocessor
+# on every file it searches, `-z` / `--search-zip` runs decompressors, and `--hostname-bin COMMAND`
+# runs a program for hyperlinks. A long option is refused when its name is a prefix of one of these
+# or extends one (abbreviations, `--pre-glob`); a short-option bundle containing `z` is refused.
+_DATA_PROGRAM_EXEC_OPTIONS = {"rg": ("--pre", "--search-zip", "--hostname-bin")}
+_DATA_PROGRAM_EXEC_SHORT = {"rg": "z"}
+_PYTHON_PROGRAMS = frozenset({"python", "python3", "py"})
+_PYTHON_SAFE_FLAG = re.compile(r"-[BIEsSuq]+|-3(?:\.[0-9]+)?(?:-(?:32|64))?\Z")
+# The shells' own quoting: PowerShell also takes the typographic quotes as quotes, so a command
+# using them cannot be segmented the same way by every shell.
+_TYPOGRAPHIC_QUOTES = "\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f"
+# Unicode classes no command needs and some shell or terminal reads differently: controls, format
+# characters (bidi overrides, zero-width joiners), surrogates, private use, unassigned, and the
+# line and paragraph separators.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def _shell_segments_for(command: str, single_quotes: bool):
+    """Segments of words, each word a list of (char, quoted) pairs; None when anything in the text
+    could run, expand or re-split a part of it in some shell.
+
+    `single_quotes=False` reads the text as cmd.exe and the C runtime's argv parser do (a `'` is
+    an ordinary character); `True` as bash and PowerShell do. Rejected everywhere:
+
+    - a backtick (bash substitution, PowerShell escape), `$` outside single quotes (expansion,
+      `$(...)`), `%` (cmd expansion), two `!` (cmd delayed expansion), a line break, a control,
+      format or other hidden character, and a typographic quote;
+    - any non-ASCII character outside quotes: PowerShell splits words on Unicode spaces (NBSP,
+      U+3000) and reads Unicode dashes as `-`, bash and cmd do neither;
+    - an unquoted backslash (bash drops it, PowerShell and cmd keep it: `rg --\\pre=rm` is
+      `--pre=rm` to bash only) and a backslash before a quote, a backslash or a metacharacter
+      inside quotes (the C runtime's `\\"` and bash's escapes);
+    - a quote that opens anywhere but at the start of a word, or closes anywhere but at its end:
+      `""` inside "..." is an escaped quote to PowerShell and the C runtime but two quotes to bash,
+      `''` inside '...' is one quote to PowerShell, and `a"b"` / `"a"b` are joined differently;
+    - unquoted `( ) { } < > ^ @ # * ? [ ] ,` (subshells, script blocks, redirects, cmd escapes,
+      splatting, comments, globs that could expand to a file named `--pre=rm`, PowerShell's array
+      comma that passes `src,--pre=rm` as two arguments), PowerShell's
+      `--%` stop-parsing token, and an unclosed quote.
+    """
+    if (any(ch in command for ch in "`%\n\r" + _TYPOGRAPHIC_QUOTES)
+            or command.count("!") >= 2
+            or any(ch != "\t" and unicodedata.category(ch) in _HIDDEN_CATEGORIES for ch in command)):
+        return None
+    segments, words, word = [], [], []
+    quote = None
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        nxt = command[i + 1] if i + 1 < len(command) else ""
+        if quote is not None:
+            if ch == quote:
+                if nxt and nxt not in " \t;&|":
+                    return None  # `""`, `''` or a quote glued to more text
+                quote = None
+            elif quote == '"' and ch == "$" and single_quotes:
+                return None
+            elif ch == "\\" and (not nxt or nxt in "\"'\\$"):
+                return None
+            else:
+                word.append((ch, True))
+            i += 1
+            continue
+        if not ch.isascii():
+            return None
+        if ch == "$" and single_quotes:
+            return None  # bash / PowerShell expansion; cmd.exe has no `$`
+        if ch == "\\":
+            return None
+        if ch == '"' or ch == "'" and single_quotes:
+            if word:
+                return None  # a quote in the middle of a word
+            quote = ch
+            word.append(("", True))  # an empty quoted word is still a word
+            i += 1
+            continue
+        if ch in "(){}<>^@#*?[],":
+            return None
+        if ch in " \t;&|":
+            if word:
+                words.append(word)
+                word = []
+            if ch in ";&|":
+                if words:
+                    segments.append(words)
+                words = []
+            i += 1
+            continue
+        word.append((ch, False))
+        i += 1
+    if quote is not None:
+        return None
+    if word:
+        words.append(word)
+    if words:
+        segments.append(words)
+    if any(_word_text(item) == "--%" for segment in segments for item in segment):
+        return None
+    return segments
+
+
+def _word_text(word) -> str:
+    return "".join(ch for ch, _ in word)
+
+
+# ---- inline Python: a structural allowlist ------------------------------------------------------
+#
+# A token denylist (`os`, `exec`, dunders, ...) cannot hold: Python reaches code from a string
+# through generator frames (`g.gi_frame.f_builtins`), stdlib re-exports (`glob.operator`),
+# `str.format` field paths, NFKC-folded identifiers (`ｅｘｅｃ` is `exec`), and writes files through
+# any function that accepts an open file. So the code is parsed, and every node, name, call and
+# attribute must be on the lists below, and every name bound before it is used (a module-level name
+# that is not bound yet is looked up in the builtins); anything else - a definition, a lambda, a
+# generator, a `with`, an unknown attribute, an unknown function - keeps the delete flag.
+# Operators only; `**` and `<<` are left out (a one-token way to exhaust memory).
+_PY_OPERATORS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.BitAnd,
+                 ast.BitOr, ast.BitXor, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+                 ast.In, ast.NotIn, ast.Is, ast.IsNot, ast.And, ast.Or, ast.Not, ast.USub,
+                 ast.UAdd, ast.Invert)
+# Builtins that compute on their arguments and touch nothing else. Absent on purpose: open, eval,
+# exec, compile, getattr, setattr, delattr, globals, locals, vars, dir, type, object, super,
+# input, breakpoint, help, format, memoryview, __import__, exit, quit.
+_PY_BUILTINS = frozenset({
+    "print", "len", "str", "repr", "ascii", "int", "float", "bool", "list", "tuple", "dict",
+    "set", "frozenset", "sorted", "reversed", "enumerate", "zip", "range", "sum", "min", "max",
+    "any", "all", "abs", "round", "chr", "ord", "hex", "bin", "oct", "isinstance", "map",
+    "filter", "None", "True", "False",
+})
+# Importable modules and, for each, the only functions (called) and constants (read) it may use.
+# A module name may appear only as `module.function(...)` or `module.CONSTANT`: it cannot be
+# stored, passed or walked (`glob.operator`, `re.enum`, `json.codecs` are all unreachable).
+_PY_MODULE_FUNCTIONS = {
+    "re": {"search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split",
+           "compile", "escape"},
+    "json": {"dumps", "loads"},
+    "math": {"floor", "ceil", "sqrt", "log", "log2", "log10", "fabs", "gcd", "isclose", "trunc"},
+    "itertools": {"islice", "chain", "groupby", "product", "permutations", "combinations",
+                  "accumulate", "zip_longest"},
+    "hashlib": {"sha256", "sha1", "md5", "sha512", "sha224", "sha384", "blake2b", "blake2s"},
+    "difflib": {"unified_diff", "ndiff", "context_diff", "get_close_matches"},
+    "textwrap": {"dedent", "indent", "shorten", "wrap", "fill"},
+    "unicodedata": {"normalize", "category", "name", "east_asian_width"},
+    "keyword": {"iskeyword"},
+}
+_PY_MODULE_CONSTANTS = {
+    "re": {"I", "IGNORECASE", "M", "MULTILINE", "S", "DOTALL", "X", "VERBOSE", "A", "ASCII"},
+    "math": {"pi", "e", "inf", "tau"},
+}
+# Methods that may be called on any value the allowed code can produce (str, bytes, numbers,
+# list, tuple, dict, set, re.Pattern / re.Match, hash objects, iterators). None runs code named by
+# a string or reaches a file: `format` / `format_map` (field paths walk attributes), `write`,
+# `expand`, `mro` and every other name are absent.
+_PY_METHODS = frozenset({
+    "split", "rsplit", "splitlines", "join", "strip", "lstrip", "rstrip", "replace",
+    "startswith", "endswith", "lower", "upper", "casefold", "title", "capitalize", "swapcase",
+    "find", "rfind", "index", "rindex", "count", "partition", "rpartition", "zfill", "ljust",
+    "rjust", "center", "isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower",
+    "isidentifier", "items", "keys", "values", "get", "append", "extend", "insert", "pop", "copy",
+    "sort", "reverse", "add", "update", "setdefault", "union", "intersection", "difference",
+    "issubset", "issuperset", "group", "groups", "groupdict", "span", "start", "end", "search",
+    "match", "fullmatch", "findall", "finditer", "sub", "subn", "hexdigest", "digest",
+    "encode", "decode",
+})
+# `str.encode` / `bytes.decode` look a codec up by name: only these names, as literals.
+_PY_CODECS = frozenset({"utf-8", "utf8", "ascii", "latin-1", "latin1"})
+
+
+# Every builtin the code may not name, under any role: not called, not loaded, not assigned, not
+# an import alias, not a loop or comprehension variable. Python looks a module-level name up in
+# the builtins whenever it is not bound *yet* (`exec(...); exec = 1` calls the real exec), so a
+# name the code binds must never be one that also exists as a builtin. The fixed list covers
+# builtins of other Python versions than the hub's own.
+_PY_FORBIDDEN_NAMES = (frozenset(dir(builtins)) | frozenset({
+    "exec", "eval", "compile", "open", "getattr", "setattr", "delattr", "hasattr", "globals",
+    "locals", "vars", "dir", "input", "breakpoint", "help", "type", "object", "super", "format",
+    "memoryview", "exit", "quit", "copyright", "credits", "license", "id", "hash", "iter", "next",
+    "aiter", "anext", "callable", "classmethod", "staticmethod", "property", "issubclass",
+    "bytearray", "bytes", "slice", "complex", "divmod", "pow",
+})) - _PY_BUILTINS
+
+
+class _InertPythonCheck:
+    """Walks the code in execution order with the set of names definitely bound at each point.
+
+    A name may be loaded only when it is an allowed builtin, an import that has already run, or a
+    variable every path so far has assigned: an `if` binds what both branches bind, a `for` body's
+    names stay in the body (it may run zero times), a comprehension's variables stay inside it,
+    and an assignment's value is checked before its targets are bound. Python can therefore never
+    fall back from an unbound name to a builtin.
+    """
+
+    def __init__(self):
+        self.modules = {}       # name bound by an import that has run -> module
+        self.functions = set()  # names bound by `from module import function`
+        self.constants = set()  # names bound by `from module import CONSTANT`
+
+    @staticmethod
+    def identifier(name) -> bool:
+        return (isinstance(name, str) and name.isascii() and name.isidentifier()
+                and not name.startswith("_") and name not in _PY_FORBIDDEN_NAMES
+                and not _DELETE_WORD_RE.search(name))
+
+    def reserved(self) -> set:
+        return set(self.modules) | self.functions | self.constants | _PY_BUILTINS
+
+    def bindable(self, name) -> bool:
+        """A variable name: never an import, an allowed builtin, or a forbidden one."""
+        return self.identifier(name) and name not in self.reserved()
+
+    def target_names(self, target):
+        """The plain names an assignment, loop or comprehension binds; None for anything else
+        (`x.attr = ...`, `x[0] = ...`, `*rest`, a name that may not be bound)."""
+        names = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
+        if not all(isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
+                   and self.bindable(name.id) for name in names):
+            return None
+        return [name.id for name in names]
+
+    # -- statements --------------------------------------------------------------------------
+
+    def module(self, tree) -> bool:
+        scope = set()
+        for node in tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if not self.import_(node, scope):
+                    return False
+            elif not self.statement(node, scope):
+                return False
+        return True
+
+    def import_(self, node, scope) -> bool:
+        """Bind an import at the point it runs; never twice, never over a variable."""
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _PY_MODULE_FUNCTIONS:
+                    return False  # also every dotted name: `json.tool`, `os.path`
+                bound = alias.asname or alias.name
+                if not self.bindable(bound) or bound in scope:
+                    return False
+                self.modules[bound] = alias.name
+            return True
+        if node.level or node.module not in _PY_MODULE_FUNCTIONS:
+            return False
+        for alias in node.names:
+            bound = alias.asname or alias.name
+            if not self.bindable(bound) or bound in scope:
+                return False
+            if alias.name in _PY_MODULE_FUNCTIONS[node.module]:
+                self.functions.add(bound)
+            elif alias.name in _PY_MODULE_CONSTANTS.get(node.module, ()):
+                self.constants.add(bound)
+            else:
+                return False  # also `*`
+        return True
+
+    def statements(self, body, scope) -> bool:
+        return all(self.statement(node, scope) for node in body)
+
+    def statement(self, node, scope) -> bool:
+        """Check one statement (never an import: those run only at the top) and add the names it
+        definitely binds to `scope`."""
+        if isinstance(node, ast.Pass):
+            return True
+        if isinstance(node, ast.Expr):
+            return self.expr(node.value, scope)
+        if isinstance(node, ast.Assign):
+            if not self.expr(node.value, scope):  # the value runs before any target is bound
+                return False
+            bound = []
+            for target in node.targets:
+                names = self.target_names(target)
+                if names is None:
+                    return False
+                bound.extend(names)
+            scope.update(bound)
+            return True
+        if isinstance(node, ast.AugAssign):
+            # `x += 1` loads x first: it must already be bound.
+            return (isinstance(node.target, ast.Name) and node.target.id in scope
+                    and self.bindable(node.target.id) and isinstance(node.op, _PY_OPERATORS)
+                    and self.expr(node.value, scope))
+        if isinstance(node, ast.For):
+            names = self.target_names(node.target)
+            if names is None or not self.expr(node.iter, scope):
+                return False
+            # The body may run zero times and the else may run after it: nothing they bind, nor
+            # the loop variable, is bound after the loop.
+            return (self.statements(node.body, scope | set(names))
+                    and self.statements(node.orelse, set(scope)))
+        if isinstance(node, ast.If):
+            if not self.expr(node.test, scope):
+                return False
+            body, orelse = set(scope), set(scope)
+            if not (self.statements(node.body, body) and self.statements(node.orelse, orelse)):
+                return False
+            scope.update(body & orelse)
+            return True
+        return False
+
+    # -- expressions -------------------------------------------------------------------------
+
+    def exprs(self, nodes, scope) -> bool:
+        return all(self.expr(node, scope) for node in nodes)
+
+    def loadable(self, name, scope) -> bool:
+        return self.identifier(name) and (name in _PY_BUILTINS or name in self.functions
+                                          or name in self.constants or name in scope)
+
+    def expr(self, node, scope) -> bool:
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load) and self.loadable(node.id, scope)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return (isinstance(getattr(node, "ctx", ast.Load()), ast.Load)
+                    and self.exprs(node.elts, scope))
+        if isinstance(node, ast.Dict):
+            return (all(key is not None for key in node.keys)  # `{**x}`
+                    and self.exprs(node.keys, scope) and self.exprs(node.values, scope))
+        if isinstance(node, ast.Subscript):
+            return (isinstance(node.ctx, ast.Load) and self.expr(node.value, scope)
+                    and self.expr(node.slice, scope))
+        if isinstance(node, ast.Slice):
+            return self.exprs([part for part in (node.lower, node.upper, node.step) if part], scope)
+        if isinstance(node, ast.BinOp):
+            return (isinstance(node.op, _PY_OPERATORS) and self.expr(node.left, scope)
+                    and self.expr(node.right, scope))
+        if isinstance(node, ast.UnaryOp):
+            return isinstance(node.op, _PY_OPERATORS) and self.expr(node.operand, scope)
+        if isinstance(node, ast.BoolOp):
+            return isinstance(node.op, _PY_OPERATORS) and self.exprs(node.values, scope)
+        if isinstance(node, ast.Compare):
+            return (all(isinstance(op, _PY_OPERATORS) for op in node.ops)
+                    and self.expr(node.left, scope) and self.exprs(node.comparators, scope))
+        if isinstance(node, ast.IfExp):
+            return self.exprs([node.test, node.body, node.orelse], scope)
+        if isinstance(node, ast.JoinedStr):
+            return all(isinstance(part, (ast.Constant, ast.FormattedValue))
+                       for part in node.values) and self.exprs(node.values, scope)
+        if isinstance(node, ast.FormattedValue):
+            return (node.conversion in (-1, ord("s"), ord("r"), ord("a"))
+                    and self.expr(node.value, scope)
+                    and (node.format_spec is None or self.expr(node.format_spec, scope)))
+        if isinstance(node, (ast.ListComp, ast.SetComp)):
+            return self.comprehension(node.generators, [node.elt], scope)
+        if isinstance(node, ast.DictComp):
+            return self.comprehension(node.generators, [node.key, node.value], scope)
+        if isinstance(node, ast.Call):
+            return self.call(node, scope)
+        if isinstance(node, ast.Attribute):
+            # Read without a call: only a module constant (`re.I`, `math.pi`).
+            return (isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name)
+                    and node.value.id in self.modules
+                    and node.attr in _PY_MODULE_CONSTANTS.get(self.modules[node.value.id], ()))
+        return False
+
+    def comprehension(self, generators, results, scope) -> bool:
+        """The first iterable runs in the enclosing scope; every loop variable, later iterable,
+        condition and result runs in the comprehension's own scope, which is then dropped."""
+        inner = set(scope)
+        for index, generator in enumerate(generators):
+            if generator.is_async or not self.expr(generator.iter, scope if index == 0 else inner):
+                return False
+            names = self.target_names(generator.target)
+            if names is None:
+                return False
+            inner.update(names)
+            if not self.exprs(generator.ifs, inner):
+                return False
+        return self.exprs(results, inner)
+
+    def call(self, node, scope) -> bool:
+        func = node.func
+        if isinstance(func, ast.Name):
+            # An allowed builtin or an imported function; never a variable (it could hold
+            # anything callable).
+            if not self.identifier(func.id) or (func.id not in _PY_BUILTINS
+                                                and func.id not in self.functions):
+                return False
+        elif isinstance(func, ast.Attribute):
+            if not self.identifier(func.attr):
+                return False
+            if isinstance(func.value, ast.Name) and func.value.id in self.modules:
+                if func.attr not in _PY_MODULE_FUNCTIONS[self.modules[func.value.id]]:
+                    return False
+            elif func.attr not in _PY_METHODS or not self.expr(func.value, scope):
+                return False
+        else:
+            return False  # a call of a subscript, of a call result, ...
+        for keyword in node.keywords:
+            if keyword.arg is None or not self.identifier(keyword.arg):
+                return False  # `**kwargs`
+            if keyword.arg in ("file", "cls"):
+                # print(file=...) writes through the value; json's cls= calls a builtin with
+                # every other keyword passed along.
+                return False
+        # A codec named by a string: only the plain text codecs, as literals.
+        if isinstance(func, ast.Attribute) and func.attr in ("encode", "decode"):
+            if node.keywords or not all(isinstance(arg, ast.Constant) and arg.value in _PY_CODECS
+                                        for arg in node.args):
+                return False
+        if isinstance(func, ast.Name) and func.id == "str" and (len(node.args) > 1 or node.keywords):
+            # str(bytes, encoding): the same codec rule as bytes.decode.
+            if node.keywords or len(node.args) != 2 or not (
+                    isinstance(node.args[1], ast.Constant) and node.args[1].value in _PY_CODECS):
+                return False
+        return (self.exprs(node.args, scope)
+                and self.exprs([keyword.value for keyword in node.keywords], scope))
+
+
+def _inert_python_code(code: str) -> bool:
+    """Whether inline Python only computes and prints: ASCII source, every statement, call and
+    attribute on the allowlists above, and every name bound before it is used. A delete word is
+    then data wherever it is."""
+    if not code.isascii() or "\x00" in code:
+        return False
+    try:
+        tree = ast.parse(code, mode="exec")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    try:
+        return _InertPythonCheck().module(tree)
+    except RecursionError:
+        return False
+
+
+def _inert_segment(words) -> bool:
+    head = _word_text(words[0])
+    if any(quoted for _, quoted in words[0]) or any(sep in head for sep in "/\\:"):
+        return False  # only a bare program name: `./rg` or `tools\rg.exe` can be anything
+    program = head.casefold()
+    if program.endswith(".exe"):
+        program = program[:-4]
+    args = [_word_text(word) for word in words[1:]]
+    if program in _DATA_PROGRAMS:
+        blocked = _DATA_PROGRAM_EXEC_OPTIONS.get(program, ())
+        short = _DATA_PROGRAM_EXEC_SHORT.get(program, "")
+        for arg in args:
+            folded = arg.casefold()
+            name = folded.split("=", 1)[0]
+            if blocked and name.startswith("--") and len(name) > 2 and any(
+                    name.startswith(option) or option.startswith(name) for option in blocked):
+                return False
+            if short and folded.startswith("-") and not folded.startswith("--") and short in folded:
+                return False
+        return True
+    if program in _PYTHON_PROGRAMS:
+        for index, arg in enumerate(args):
+            if arg == "-c":
+                if index + 1 >= len(args):
+                    return False
+                # What follows the code is sys.argv: data, and `sys` is not reachable.
+                return _inert_python_code(args[index + 1])
+            if not _PYTHON_SAFE_FLAG.fullmatch(arg):
+                return False
+        return False
+    return False
+
+
+def inert_delete_mentions(command: str) -> bool:
+    """True only when every delete word in `command` is provably data.
+
+    The command must split into the same segments whether its shell is bash, PowerShell or cmd
+    (both quoting rules are tried), use nothing that could run or expand a quoted part, and every
+    segment must be a program named bare that never runs its arguments, or `python -c` whose code
+    passes the structural allowlist (`_inert_python_code`). A delete word in a program position, a
+    wrapper (`bash -c`, `cmd /c`, `sudo`, `xargs`), a pipe into an interpreter, or any unknown
+    program keeps the delete flag.
+    """
+    text = str(command or "").strip()
+    if not text:
+        return False
+    for single_quotes in (True, False):
+        segments = _shell_segments_for(text, single_quotes)
+        if not segments or not all(_inert_segment(words) for words in segments):
+            return False
+    return True
 
 
 _SHELL_WORD = re.compile(r"""[0-9]*(?:>>|>\||>|<)(?:&[0-9]+)?|[;&|()]|"""
