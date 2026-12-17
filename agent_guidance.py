@@ -14,10 +14,14 @@ WAIT_HANDLE_HINT = (
     "Waiting: spawn/send/resume/respond return wait_url at once, one URL per session/group, all turns, no "
     "cursor/session params; timeout GET = state=waiting (states: waiting/ask/undelivered/done/failed). Default "
     "with any background shell, even auto-backgrounding after 10 s (AGY): ONE background "
-    f'command python "{HUB_WAIT_CLI}" <wait_url> [--max-seconds N]: 0 = JSON (ask/undelivered/done/failed); 2 = '
-    "still waiting at N s (default 3000, a heartbeat: run it again); 3 = non-retryable 4xx (report, no retry), "
-    "or after the 300 s budget on 5xx, disconnect, unreachable hub, superseded poll. Do not call wait_for_hub "
-    "instead. Ask with tasks unfinished: prefer ONE-command respond-and-wait python "
+    f'command python "{HUB_WAIT_CLI}" <wait_url|wh_handle> [...] [--watch-absent path] '
+    "[--watch-exists path] [--watch-cmd cmd]: 0 = JSON (ask/undelivered/done/failed/blocker_cleared); 3 = "
+    "non-retryable 4xx (report, no retry), or 300 s budget out on 5xx/disconnect/unreachable/superseded; "
+    "4 = stall_detected (no session progress for --stall-seconds, default 1800), 5 = hard_cap_reached "
+    "(--hard-cap-seconds, default 10800). Re-waits internally; several handles wait concurrently (first "
+    "settle prints other_wait_urls); --watch-* wakes with blocker_cleared + other_wait_urls; explicit "
+    "--max-seconds N / --no-auto-rewait = legacy single window, exit 2 still waiting. Do not call "
+    "wait_for_hub instead. Ask with tasks unfinished: prefer ONE-command respond-and-wait python "
     f'"{HUB_WAIT_CLI}" --respond-session <session_id> --request-id <request_id> --decision '
     "<approve|approve_session|deny> (or --option-index N, --answer TEXT, --custom-input TEXT); free text/several "
     'asks: --respond-file <json_file> ("-" stdin) / --respond-json <json> (object, list or {"responses":[...]}, '

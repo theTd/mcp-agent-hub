@@ -5,9 +5,12 @@ only then wait on the confirmed wait_url.
 """
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -67,6 +70,102 @@ def make_receipt(accepted=True, handle=None, url=None, **extra):
 
 def http_error(code, body="{}"):
     return urllib.error.HTTPError(URL, code, "error", {}, io.BytesIO(body.encode("utf-8")))
+
+
+SCRIPT = Path(__file__).parent / "tools" / "hub_wait.py"
+
+
+class MockHubServer:
+    """Small real HTTP hub for the smart waiter CLI tests (wait handles, sessions, respond)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.wait_calls = {}
+        self.wait_behaviors = {}
+        self.session_calls = 0
+        self.session_provider = None
+        self.post_calls = []
+        self.respond_receipt = None
+        self.server = None
+        self.base_url = ""
+
+    def start(self):
+        hub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _json(self, code, payload):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if path == "/api/sessions":
+                    with hub.lock:
+                        hub.session_calls += 1
+                        provider = hub.session_provider
+                        call_no = hub.session_calls
+                    payload = provider(call_no) if provider else {"sessions": []}
+                    self._json(200, payload)
+                    return
+                if path.startswith("/api/wait/"):
+                    handle = path.rsplit("/", 1)[-1]
+                    with hub.lock:
+                        count = hub.wait_calls.get(handle, 0) + 1
+                        hub.wait_calls[handle] = count
+                        behavior = hub.wait_behaviors.get(handle)
+                    if callable(behavior):
+                        status, payload, delay = behavior(count)
+                    else:
+                        status, payload, delay = 200, {"state": "waiting"}, 0.05
+                    if delay:
+                        time.sleep(delay)
+                    self._json(status, payload)
+                    return
+                self._json(404, {"detail": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else None
+                with hub.lock:
+                    hub.post_calls.append({
+                        "path": self.path,
+                        "body": body,
+                        "headers": {k.lower(): v for k, v in self.headers.items()},
+                    })
+                    receipt = hub.respond_receipt
+                if callable(receipt):
+                    receipt = receipt()
+                if receipt is None:
+                    receipt = {
+                        "accepted": True, "session_id": "s1", "turn_id": "turn-1",
+                        "wait_handle": "wh_respond",
+                        "wait_url": f"{hub.base_url}/api/wait/wh_respond",
+                    }
+                if isinstance(receipt, tuple):
+                    status, payload = receipt
+                else:
+                    status, payload = 200, receipt
+                self._json(status, payload)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
 
 
 class ScriptedTransport:
@@ -536,6 +635,288 @@ class RespondAndWaitTests(unittest.TestCase):
                          {"request_id": "r1", "decision": "approve", "agent_entry": True})
         self.assertEqual(seen[1][0], "GET")
         self.assertTrue(seen[1][1].startswith("/api/wait/wh_live?timeout="), seen[1][1])
+
+
+class SmartWaitCliTests(unittest.TestCase):
+    """Auto re-wait, liveness stall/hard cap, multi-handle, blocker watches and respond idempotency."""
+
+    def setUp(self):
+        self.hub = MockHubServer().start()
+        self.addCleanup(self.hub.stop)
+        self.hub.session_provider = lambda call_no: {"active_sessions": []}
+
+    def run_cli(self, *args, timeout=15):
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        )
+
+    def live_waiter_threads(self):
+        return [thread.name for thread in threading.enumerate()
+                if thread.name.startswith("hub-wait") and thread.is_alive()]
+
+    def test_internal_rewait_keeps_waiting_while_sessions_progress_then_settles(self):
+        url = f"{self.hub.base_url}/api/wait/wh_progress"
+        first_poll = {"at": None}
+
+        def wait_progress(count):
+            if first_poll["at"] is None:
+                first_poll["at"] = time.monotonic()
+            if time.monotonic() - first_poll["at"] >= 0.6:
+                return 200, {"state": "done", "session_id": "sess-1",
+                             "results": [{"session_id": "sess-1"}]}, 0.02
+            return 200, {"state": "waiting"}, 0.05
+
+        self.hub.wait_behaviors["wh_progress"] = wait_progress
+
+        def sessions(call_no):
+            # Real HTTP /api/sessions shape: sessions + last_output_at + wait_handle auto-discovery.
+            return {"sessions": [{
+                "session_id": "sess-1", "status": "running", "step_count": call_no,
+                "last_output_at": 1000 + call_no, "current_activity": f"step {call_no}",
+                "wait_handle": "wh_progress",
+            }]}
+
+        self.hub.session_provider = sessions
+        proc = self.run_cli(url, "--slice-seconds", "0.15", "--stall-seconds", "0.5",
+                            "--hard-cap-seconds", "6", "--poll-seconds", "0.2")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], "done")
+        self.assertEqual(payload["session_id"], "sess-1")
+        self.assertGreaterEqual(self.hub.session_calls, 3,
+                                "internal re-wait crossed slices with silent liveness checks")
+        self.assertGreaterEqual(self.hub.wait_calls.get("wh_progress", 0), 3)
+
+    def test_stall_detected_exits_4(self):
+        url = f"{self.hub.base_url}/api/wait/wh_stall"
+        self.hub.wait_behaviors["wh_stall"] = lambda count: (200, {"state": "waiting"}, 0.05)
+        self.hub.session_provider = lambda call_no: {
+            "active_sessions": [{
+                "session_id": "sess-1", "status": "running", "step_count": 7,
+                "updated_at": 1000, "current_activity": "frozen", "wait_handle": "wh_stall",
+            }]
+        }
+        proc = self.run_cli(url, "--sessions", "sess-1", "--slice-seconds", "0.1",
+                            "--liveness-interval", "0.1", "--stall-seconds", "0.35",
+                            "--hard-cap-seconds", "6", "--poll-seconds", "0.2")
+        self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], "stall_detected")
+        self.assertEqual(payload["wait_urls"], [url])
+        self.assertIn("sess-1", payload["tracked_sessions"])
+        self.assertGreaterEqual(payload["stalled_seconds"], 0.3)
+
+    def test_hard_cap_reached_exits_5(self):
+        url = f"{self.hub.base_url}/api/wait/wh_cap"
+        self.hub.wait_behaviors["wh_cap"] = lambda count: (200, {"state": "waiting"}, 0.05)
+        proc = self.run_cli(url, "--slice-seconds", "0.1", "--stall-seconds", "100",
+                            "--hard-cap-seconds", "0.45", "--poll-seconds", "0.2")
+        self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], "hard_cap_reached")
+        self.assertEqual(payload["wait_urls"], [url])
+        self.assertGreaterEqual(payload["elapsed_seconds"], 0.4)
+
+    def test_multi_handle_first_settled_reports_other_urls_and_stops_pollers(self):
+        url_a = f"{self.hub.base_url}/api/wait/wh_a"
+        url_b = f"{self.hub.base_url}/api/wait/wh_b"
+        self.hub.wait_behaviors["wh_a"] = lambda count: (200, {"state": "waiting"}, 0.2)
+
+        def wait_b(count):
+            if count >= 2:
+                return 200, {"state": "done", "session_id": "sess-b"}, 0.02
+            return 200, {"state": "waiting"}, 0.02
+
+        self.hub.wait_behaviors["wh_b"] = wait_b
+        out = io.StringIO()
+        started = time.monotonic()
+        with redirect_stdout(out):
+            code = hub_wait.main([
+                "wh_a", "wh_b", "--hub", self.hub.base_url,
+                "--poll-seconds", "0.2", "--slice-seconds", "5", "--hard-cap-seconds", "5",
+            ])
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 0, out.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["state"], "done")
+        self.assertEqual(payload["session_id"], "sess-b")
+        self.assertEqual(payload["wait_url"], url_b)
+        self.assertEqual(payload["other_wait_urls"], [url_a])
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(self.live_waiter_threads(), [])
+
+    def test_watch_absent_wakes_alongside_handle_and_stops_pollers(self):
+        directory = tempfile.TemporaryDirectory(prefix="hub-wait-absent-")
+        self.addCleanup(directory.cleanup)
+        lock_path = Path(directory.name) / "lock"
+        lock_path.write_text("held", encoding="utf-8")
+        url = f"{self.hub.base_url}/api/wait/wh_hold"
+        self.hub.wait_behaviors["wh_hold"] = lambda count: (200, {"state": "waiting"}, 0.2)
+
+        def release():
+            time.sleep(0.3)
+            lock_path.unlink(missing_ok=True)
+
+        threading.Thread(target=release, daemon=True).start()
+        out = io.StringIO()
+        started = time.monotonic()
+        with redirect_stdout(out):
+            code = hub_wait.main([
+                url, "--hub", self.hub.base_url, "--poll-seconds", "0.2",
+                "--slice-seconds", "5", "--hard-cap-seconds", "5",
+                "--watch-absent", str(lock_path), "--watch-poll-seconds", "0.05",
+            ])
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 0, out.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["state"], "blocker_cleared")
+        self.assertEqual(payload["kind"], "path_absent")
+        self.assertEqual(payload["path"], str(lock_path))
+        self.assertEqual(payload["other_wait_urls"], [url])
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(self.live_waiter_threads(), [])
+
+    def test_watch_exists_standalone_wakes_without_a_wait_url(self):
+        directory = tempfile.TemporaryDirectory(prefix="hub-wait-exists-")
+        self.addCleanup(directory.cleanup)
+        target = Path(directory.name) / "ready.flag"
+
+        def create():
+            time.sleep(0.25)
+            target.write_text("ready", encoding="utf-8")
+
+        threading.Thread(target=create, daemon=True).start()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = hub_wait.main([
+                "--watch-exists", str(target), "--watch-poll-seconds", "0.05",
+                "--hard-cap-seconds", "5",
+            ])
+        self.assertEqual(code, 0, out.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["state"], "blocker_cleared")
+        self.assertEqual(payload["kind"], "path_exists")
+        self.assertEqual(payload["path"], str(target))
+        self.assertNotIn("other_wait_urls", payload)
+        self.assertEqual(self.live_waiter_threads(), [])
+
+    def test_watch_cmd_wakes_alongside_handle_and_runs_hidden(self):
+        directory = tempfile.TemporaryDirectory(prefix="hub-wait-cmd-")
+        self.addCleanup(directory.cleanup)
+        marker = Path(directory.name) / "clear.flag"
+        probe = Path(directory.name) / "probe.py"
+        probe.write_text("import os, sys\nsys.exit(0 if os.path.exists(sys.argv[1]) else 1)\n",
+                         encoding="utf-8")
+        cmd = f'"{sys.executable}" "{probe}" "{marker}"'
+        url = f"{self.hub.base_url}/api/wait/wh_cmd"
+        self.hub.wait_behaviors["wh_cmd"] = lambda count: (200, {"state": "waiting"}, 0.2)
+
+        def create():
+            time.sleep(0.3)
+            marker.write_text("go", encoding="utf-8")
+
+        threading.Thread(target=create, daemon=True).start()
+        out = io.StringIO()
+        started = time.monotonic()
+        with redirect_stdout(out):
+            code = hub_wait.main([
+                url, "--hub", self.hub.base_url, "--poll-seconds", "0.2",
+                "--slice-seconds", "5", "--hard-cap-seconds", "5",
+                "--watch-cmd", cmd, "--watch-poll-seconds", "0.05",
+            ])
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 0, out.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["state"], "blocker_cleared")
+        self.assertEqual(payload["kind"], "cmd_zero")
+        self.assertEqual(payload["cmd"], cmd)
+        self.assertEqual(payload["other_wait_urls"], [url])
+        self.assertLess(elapsed, 4.0)
+        self.assertEqual(self.live_waiter_threads(), [])
+
+    def test_respond_and_wait_posts_once_across_internal_rewait(self):
+        self.hub.respond_receipt = lambda: {
+            "accepted": True, "session_id": "s1", "turn_id": "turn-1",
+            "wait_handle": "wh_r", "wait_url": f"{self.hub.base_url}/api/wait/wh_r",
+            "response": {"resolved_request_id": "r1", "approval_action": "approve"},
+        }
+        first_poll = {"at": None}
+
+        def wait_r(count):
+            if first_poll["at"] is None:
+                first_poll["at"] = time.monotonic()
+            if time.monotonic() - first_poll["at"] >= 0.45:
+                return 200, {"state": "done",
+                             "results": [{"session_id": "s1", "outcome": "answered"}]}, 0.02
+            return 200, {"state": "waiting"}, 0.05
+
+        self.hub.wait_behaviors["wh_r"] = wait_r
+        self.hub.session_provider = lambda call_no: {
+            "active_sessions": [{
+                "session_id": "s1", "status": "running", "step_count": call_no,
+                "updated_at": 2000 + call_no, "current_activity": f"work {call_no}",
+            }]
+        }
+        proc = self.run_cli(
+            "--respond-session", "s1", "--request-id", "r1", "--decision", "approve",
+            "--hub", self.hub.base_url, "--slice-seconds", "0.1",
+            "--stall-seconds", "5", "--hard-cap-seconds", "6", "--poll-seconds", "0.2",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], "done")
+        self.assertEqual(len(self.hub.post_calls), 1,
+                         "respond must execute exactly once across internal re-waits")
+        self.assertEqual(self.hub.post_calls[0]["path"], "/api/sessions/s1/respond")
+        self.assertEqual(self.hub.post_calls[0]["body"],
+                         {"request_id": "r1", "decision": "approve", "agent_entry": True})
+        self.assertGreaterEqual(self.hub.wait_calls.get("wh_r", 0), 3)
+
+    def test_smart_respond_through_scripted_transport_posts_once(self):
+        clock = FakeClock()
+        transport = ScriptedTransport(clock, [
+            make_receipt(handle="wh_smart"),
+            {"state": "waiting"},
+            {"state": "done", "results": [{"session_id": "s1", "outcome": "answered"}]},
+        ])
+        out = io.StringIO()
+        with patch.object(hub_wait.urllib.request, "build_opener", lambda *a, **k: transport), \
+                redirect_stdout(out):
+            code = hub_wait.main(["--respond-session", "s1", "--request-id", "r1",
+                                  "--decision", "approve"])
+        self.assertEqual(code, 0, out.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["state"], "done")
+        self.assertEqual(len(transport.posts), 1, "the answer is never replayed by re-waits")
+        self.assertEqual(transport.posts[0]["body"],
+                         {"request_id": "r1", "decision": "approve", "agent_entry": True})
+        wait_gets = [call["url"] for call in transport.gets if "/api/wait/" in call["url"]]
+        self.assertEqual(len(wait_gets), 2, transport.gets)
+        self.assertTrue(all(url.startswith(f"{HUB}/api/wait/wh_smart?timeout=") for url in wait_gets))
+
+    def test_respond_error_in_smart_mode_posts_once_and_starts_no_waiter(self):
+        self.hub.respond_receipt = (400, {"error": "principle_required",
+                                          "message": "give approval_principle"})
+        proc = self.run_cli(
+            "--respond-session", "s1", "--request-id", "r1", "--answer", "approve",
+            "--hub", self.hub.base_url, "--hard-cap-seconds", "5",
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], "respond_error")
+        self.assertEqual(len(self.hub.post_calls), 1)
+        self.assertEqual(self.hub.wait_calls, {})
+
+    def test_explicit_max_seconds_keeps_legacy_single_window_exit_2(self):
+        url = f"{self.hub.base_url}/api/wait/wh_legacy"
+        self.hub.wait_behaviors["wh_legacy"] = lambda count: (200, {"state": "waiting"}, 0.05)
+        proc = self.run_cli(url, "--hub", self.hub.base_url, "--max-seconds", "1",
+                            "--retry-seconds", "5", timeout=10)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], "waiting")
 
 
 if __name__ == "__main__":
