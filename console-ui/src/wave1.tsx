@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { RoutingSwitcher } from './RoutingSwitcher';
 import { AttentionPill } from './AttentionPill';
+import { DoubaoDegradedBanner } from './DoubaoDegradedBanner';
 import { FleetRail } from './FleetRail';
 import { ReadOnlyWall } from './ReadOnlyWall';
 import { CommandPalette, failureFromStatus, QuickLaunchModal, ShortcutSheet } from './commands';
@@ -156,6 +157,18 @@ export function createGetBudget() {
   };
 }
 
+/**
+ * The Doubao degradation banner's own host, first in `#bannerSlot` so it sits directly under the top
+ * bar above the feedback layer's stack; that stack is created and owned by `feedback.ts`, never here.
+ */
+function mountDoubaoBannerHost(slot: HTMLElement | null): HTMLElement | null {
+  if (!slot) return null;
+  const host = slot.ownerDocument.createElement('div');
+  host.className = 'doubao-banner-host';
+  slot.prepend(host);
+  return host;
+}
+
 export function mountWave1(options: Wave1Options) {
   const doc = options.document ?? document;
   const find = (id: string) => doc.getElementById(id);
@@ -170,6 +183,7 @@ export function mountWave1(options: Wave1Options) {
     settings: find('settingsWorkbenchMount'),
     inspector: find('inspectorDrawerMount'),
     historyComposer: find('historyComposerMount'),
+    doubaoDegraded: mountDoubaoBannerHost(find('bannerSlot')),
   };
   const source = options.api;
   const lifetime = new AbortController();
@@ -886,6 +900,8 @@ export function mountWave1(options: Wave1Options) {
     const queue = sections.attentionQueue.filter(isUnanswered);
     if (roots.fleet) render(<FleetRail snapshot={snapshot} sections={sections} actions={store}
       onNewSession={() => openLaunch()} onOpenArchiveRecord={openArchive} />, roots.fleet);
+    if (roots.doubaoDegraded) render(<DoubaoDegradedBanner degraded={snapshot.doubaoDispatchDegraded ?? null}
+      storage={options.storage ?? null} />, roots.doubaoDegraded);
     if (roots.attention) render(<AttentionPill count={sections.attention.length}
       escalated={sections.attention.some((item) => item.escalated)} onReveal={options.revealFleet}
       onOpenTop={() => focusAttention(store.jumpAttention())} doc={doc} />, roots.attention);
@@ -1086,6 +1102,7 @@ export function mountWave1(options: Wave1Options) {
       transcriptPoller.destroy();
       runtime.stop();
       for (const root of Object.values(roots)) if (root) render(null, root);
+      roots.doubaoDegraded?.remove();
       lifetime.abort();
       terminals.disposeAll();
       doc.documentElement.removeEventListener('hub:themechange', updateTheme);

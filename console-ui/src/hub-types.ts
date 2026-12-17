@@ -277,6 +277,29 @@ export interface RestartResult {
   failed_sessions: readonly { session_id: string; code: string }[];
 }
 
+/**
+ * Doubao's one shared `doubao.exe --type=service` lost its dispatch/WS push and the CLIs fell back to
+ * polling. `/api/sessions` carries it as `doubao_dispatch_degraded`, `null` while healthy (and again
+ * as soon as the service logs `stage == "ready"`). The hub only reports it: `recovery_command` is a
+ * string for a person to run when no Doubao task is active, never something the console executes.
+ */
+export interface DoubaoDispatchDegraded {
+  degraded: true;
+  /** `dispatch_lifecycle` (a native `cli_dispatch_lifecycle` event) or `objective_fallback`. */
+  source: string;
+  /** Epoch seconds, like every other hub timestamp; the console's per-incident dismissal key. */
+  detected_at: number | null;
+  detected_at_text: string;
+  /** `stopped` / `failed` / `cleanup_failed` / `disabled` / `objective_fallback`. */
+  stage: string;
+  reason: string;
+  worker: string;
+  /** Live Doubao sessions (starting/running/waiting/recovering) that ride the shared service now. */
+  affected_sessions: number;
+  affected_session_ids: readonly string[];
+  recovery_command: string;
+}
+
 /** `/api/sessions`: one envelope holds the whole console snapshot. */
 export interface SessionsSnapshotEnvelope {
   global_seq: number;
@@ -288,6 +311,8 @@ export interface SessionsSnapshotEnvelope {
   default_cwd: string;
   hub_port: number | null;
   concurrency: ConcurrencySnapshot | null;
+  /** `null` when the hub is healthy or predates the field. */
+  doubao_dispatch_degraded: DoubaoDispatchDegraded | null;
 }
 
 /** One archived session, as `/api/archive` and the Fleet archive list read it. */
@@ -909,6 +934,28 @@ function normalizeRestartResult(raw: unknown): RestartResult | null {
   };
 }
 
+/** `null` unless the hub reports `degraded: true`; every other field falls back to a neutral value. */
+export function normalizeDoubaoDispatchDegraded(raw: unknown): DoubaoDispatchDegraded | null {
+  const row = record(raw);
+  if (!row || row.degraded !== true) return null;
+  const ids = Array.isArray(row.affected_session_ids)
+    ? row.affected_session_ids.filter((id): id is string => typeof id === 'string' && id !== '')
+    : [];
+  const count = num(row.affected_sessions);
+  return {
+    degraded: true,
+    source: str(row.source) ?? 'dispatch_lifecycle',
+    detected_at: num(row.detected_at),
+    detected_at_text: str(row.detected_at_text) ?? '',
+    stage: str(row.stage) ?? '',
+    reason: str(row.reason) ?? '',
+    worker: str(row.worker) ?? '',
+    affected_sessions: Math.max(0, Math.floor(count ?? ids.length)),
+    affected_session_ids: ids,
+    recovery_command: str(row.recovery_command) ?? '',
+  };
+}
+
 /**
  * `/api/sessions`. Live views come first, then persisted rows that are not already in the list (a
  * persisted row for a running session would otherwise shadow it and hide its live status).
@@ -937,6 +984,7 @@ export function normalizeSessionsSnapshot(raw: unknown): SessionsSnapshotEnvelop
     default_cwd: str(row.default_cwd) ?? '',
     hub_port: num(row.hub_port),
     concurrency: record(row.concurrency),
+    doubao_dispatch_degraded: normalizeDoubaoDispatchDegraded(row.doubao_dispatch_degraded),
   };
 }
 

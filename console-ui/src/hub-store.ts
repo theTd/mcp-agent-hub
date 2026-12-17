@@ -33,6 +33,7 @@ import {
 import type {
   ArchiveRecord,
   AttentionItem,
+  DoubaoDispatchDegraded,
   FleetDensity,
   GroupByMode,
   HubSession,
@@ -131,6 +132,11 @@ export interface HubSnapshot {
   defaultCwd: string;
   hubPort: number | null;
   concurrency: Readonly<Record<string, unknown>> | null;
+  /**
+   * Doubao's shared service degradation, `null` while healthy. An unchanged poll keeps the previous
+   * object, so the banner does not re-render every 2.5 s for the same incident.
+   */
+  doubaoDispatchDegraded?: DoubaoDispatchDegraded | null;
   /** Epoch milliseconds of the last applied snapshot (the wall's 快照 HH:MM). */
   fetchedAt: number | null;
 
@@ -416,6 +422,15 @@ function normalizeLayout(layout: SlotLayout): SlotLayout {
   return { splitEnabled, activeSlot, splitSlots, slotViews };
 }
 
+/** The previous degradation object when the new poll reports the very same thing, else the new one. */
+function sameDegraded(
+  previous: DoubaoDispatchDegraded | null,
+  next: DoubaoDispatchDegraded | null,
+): DoubaoDispatchDegraded | null {
+  if (!previous || !next) return next;
+  return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+}
+
 function oppositeView(view: SlotView): SlotView {
   return view === 'terminal' ? 'transcript' : 'terminal';
 }
@@ -545,6 +560,7 @@ export function createHubStore(options: HubStoreOptions): HubStore {
     defaultCwd: '',
     hubPort: null,
     concurrency: null,
+    doubaoDispatchDegraded: null,
     fetchedAt: null,
 
     openTabs: [],
@@ -775,6 +791,7 @@ export function createHubStore(options: HubStoreOptions): HubStore {
       defaultCwd: envelope.default_cwd,
       hubPort: envelope.hub_port,
       concurrency: envelope.concurrency,
+      doubaoDispatchDegraded: sameDegraded(snapshot.doubaoDispatchDegraded ?? null, envelope.doubao_dispatch_degraded),
       restartResult: envelope.restart_result && !ackedRestarts.has(envelope.restart_result.restart_id)
         ? envelope.restart_result : null,
       fetchedAt: clock(),

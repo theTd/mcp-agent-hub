@@ -57,6 +57,7 @@ from session_manager import (
     QueuedLaunch,
     SteerDelivery,
     SteerInteractionPending,
+    DOUBAO_DEGRADED_WARNING_SUFFIX,
     console_spawned_by,
     default_profiles_path,
     extract_model_group,
@@ -2710,7 +2711,8 @@ async def api_mailbox_events(
 @app.get("/api/telemetry/snapshot")
 async def api_telemetry_snapshot():
     """Console-only snapshot; it never advances a parent wait handle."""
-    return {"global_seq": hub.global_seq, "events": hub.worker_events[-200:], "sessions": [s.to_dict() for s in hub.sessions.values()]}
+    return {"global_seq": hub.global_seq, "events": hub.worker_events[-200:], "sessions": [s.to_dict() for s in hub.sessions.values()],
+            "doubao_dispatch_degraded": doubao_dispatch_degraded_payload()}
 
 
 @app.post("/api/sessions/{session_id}/respond")
@@ -3050,6 +3052,115 @@ async def api_toggle_engine(engine: str, req: Request):
     return payload
 
 
+# ---------------------------------------------------------------------------
+# Doubao shared-service degradation, as one read-only object the console banner renders.
+# The hub only reports it: nothing here (and no endpoint) ever stops `doubao.exe --type=service`.
+# The console copies `recovery_command` for a person to run once no Doubao task is active.
+# ---------------------------------------------------------------------------
+DOUBAO_SERVICE_RECOVERY_COMMAND = (
+    "Get-CimInstance Win32_Process -Filter \"Name='doubao.exe'\" | "
+    "Where-Object CommandLine -like '*--type=service*' | "
+    "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+)
+# The statuses in which a Doubao session holds (or is about to hold) a turn on the shared service.
+DOUBAO_AFFECTED_STATUSES = frozenset({"starting", "recovering", "running", "waiting_parent", "resumed"})
+# First time this hub process saw a lifecycle record that carried no native timestamp, by record.
+_doubao_degraded_first_seen: Dict[tuple, float] = {}
+
+
+def _is_doubao_session(session: Any) -> bool:
+    return str(getattr(session, "engine", "") or "").strip().lower() == "doubao"
+
+
+def _doubao_objective_fallback(session: Any) -> Optional[Dict[str, Any]]:
+    """The per-session objective fallback warning, only while the watcher still shows it.
+
+    The watcher writes `_doubao_ws_degraded_warning` once per warn key and never clears it, so the
+    record alone is history. What is live is the hint suffix on `current_activity`: the watcher adds
+    it while the warning is active and strips it on the next update after it clears, and a session
+    that stopped running is not degraded any more.
+    """
+    if not _is_doubao_session(session) or str(getattr(session, "status", "") or "") != "running":
+        return None
+    warning = getattr(session, "_doubao_ws_degraded_warning", None)
+    if not isinstance(warning, dict) or not warning.get("objective_signal"):
+        return None
+    if not str(getattr(session, "current_activity", "") or "").endswith(DOUBAO_DEGRADED_WARNING_SUFFIX):
+        return None
+    return warning
+
+
+def doubao_dispatch_degraded_payload() -> Optional[Dict[str, Any]]:
+    """`null` while Doubao's shared service is healthy, else one structured degradation object.
+
+    Two sources, one shape: the shared `cli_dispatch_lifecycle` record (stopped / failed /
+    cleanup_failed / enabled=false, cleared by `stage == "ready"`) wins; without it, a running
+    session's objective fallback (`Running tool` held past the threshold with no trajectory write
+    and no lifecycle event) reports `stage == "objective_fallback"`. `detected_at` is epoch
+    seconds like every other console timestamp; `affected_sessions` counts the live Doubao sessions
+    that ride on the one shared service right now.
+    """
+    sessions = [s for s in list(hub.sessions.values()) if _is_doubao_session(s)]
+    affected = [
+        s.session_id for s in sessions
+        if str(getattr(s, "status", "") or "") in DOUBAO_AFFECTED_STATUSES
+    ]
+    record = getattr(hub, "doubao_dispatch_degraded", None) or {}
+    if isinstance(record, dict) and record.get("degraded"):
+        stage = str(record.get("stage") or "")
+        reason = str(record.get("reason") or "")
+        worker = str(record.get("worker") or "")
+        stamp = record.get("timestamp")
+        detected_text = str(record.get("timestamp_text") or "")
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(stamp):
+            detected_at = float(stamp)
+        else:
+            key = (stage, reason, worker, detected_text)
+            detected_at = _doubao_degraded_first_seen.setdefault(key, time.time())
+            if len(_doubao_degraded_first_seen) > 32:
+                for old in list(_doubao_degraded_first_seen)[:-32]:
+                    _doubao_degraded_first_seen.pop(old, None)
+        enabled = record.get("enabled")
+        source = "dispatch_lifecycle"
+        if not stage and (enabled is False or enabled == 0):
+            stage = "disabled"
+    else:
+        fallbacks = [
+            (s, w) for s in sessions for w in (_doubao_objective_fallback(s),) if w is not None
+        ]
+        if not fallbacks:
+            return None
+        session, warning = min(fallbacks, key=lambda pair: float(pair[1].get("at") or 0.0))
+        stage = "objective_fallback"
+        sustained = float(warning.get("sustained_sec") or 0.0)
+        reason = (
+            f"Running tool 持续 {sustained:.0f}s 无 trajectory 写入，"
+            f"且未收到 cli_dispatch_lifecycle 事件"
+            if sustained >= 1.0 else "Running tool 持续无 trajectory 写入，且未收到 cli_dispatch_lifecycle 事件"
+        )
+        worker = str(warning.get("worker") or "")
+        detected_at = float(warning.get("at") or time.time())
+        detected_text = ""
+        source = "objective_fallback"
+    if not detected_text:
+        try:
+            detected_text = datetime.fromtimestamp(detected_at).astimezone().isoformat(timespec="seconds")
+        except (OverflowError, OSError, ValueError):
+            detected_text = ""
+    return {
+        "degraded": True,
+        "source": source,
+        "detected_at": detected_at,
+        "detected_at_text": detected_text,
+        "stage": stage,
+        "reason": reason,
+        "worker": worker,
+        "affected_sessions": len(affected),
+        "affected_session_ids": affected,
+        "recovery_command": DOUBAO_SERVICE_RECOVERY_COMMAND,
+    }
+
+
 def _with_git_identity(view: Dict[str, Any]) -> Dict[str, Any]:
     identity = git_identity_cache.lookup(view.get("cwd"))
     root, worktree, label = identity
@@ -3087,6 +3198,8 @@ async def api_list_sessions(request: Optional[Request] = None, response: Optiona
         "hub_port": hub_port(),
         # The poll is the console's concurrency feed: saved caps, live counts, queue depth.
         "concurrency": hub.concurrency_payload(),
+        # Doubao's shared service degraded to polling fallback, or null; the console banner reads it.
+        "doubao_dispatch_degraded": doubao_dispatch_degraded_payload(),
     }
     if request is not None and _is_direct_local_request(request):
         if response is not None:
@@ -3529,6 +3642,7 @@ async def api_health():
         "started_at": HUB_STARTED_AT,
         "persistence": hub.db.status(),
         "terminal_ws": terminal_ws,
+        "doubao_dispatch_degraded": doubao_dispatch_degraded_payload(),
     }
 
 

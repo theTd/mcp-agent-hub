@@ -16,6 +16,7 @@ import './approval-deck.css';
 import './transcript-diff.css';
 import './steer-composer.css';
 import './inspector-drawer.css';
+import './doubao-banner.css';
 
 export { createGetBudget, mountWave1 } from './wave1';
 export { hubConnectionState } from './hub-store';
