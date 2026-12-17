@@ -352,9 +352,61 @@ def _run_daemon_cli(
         raise CodexDaemonError("daemon_cli_unavailable", f"cannot run {codex_exe}: {exc}")
 
 
-def _first_line(text: Any, limit: int = 200) -> str:
-    line = str(text or "").strip().splitlines()
-    return (line[0] if line else "")[:limit]
+_CAUSED_BY_HEADER = re.compile(r"^\s*Caused by:\s*$", re.IGNORECASE)
+_CAUSE_NUMBER_PREFIX = re.compile(r"^\s*\d+\s*:\s+(.*)$")
+_BACKTRACE_HEADERS = ("stack backtrace:", "backtrace (most recent call last):")
+_CAUSED_BY_SEPARATOR = " | Caused by: "
+
+
+def _summarize_cli_error(text: Any, *, limit: int = 320) -> str:
+    """A CLI failure's headline plus its ``anyhow`` ``Caused by:`` chain, bounded to ``limit``.
+
+    Rust binaries print ``Error: <headline>``, a blank line and then ``Caused by:`` with indented
+    (sometimes numbered) cause lines. Keeping only the first line drops the root cause, which is
+    usually the actionable part. Cause lines are un-numbered, de-duplicated and joined with
+    `` | ``; backtrace frames after them are ignored. When the headline is long, the cause chain
+    keeps its place and the headline is clipped instead.
+    """
+    lines = str(text or "").splitlines()
+    head = ""
+    head_index = 0
+    for index, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if stripped:
+            head = stripped
+            head_index = index
+            break
+    if not head:
+        return ""
+    causes: List[str] = []
+    for header_index in range(head_index + 1, len(lines)):
+        if _CAUSED_BY_HEADER.match(lines[header_index]):
+            for raw_line in lines[header_index + 1 :]:
+                stripped = raw_line.strip()
+                if not stripped:
+                    if causes:
+                        break
+                    continue
+                if stripped.lower().startswith(_BACKTRACE_HEADERS):
+                    break
+                if _CAUSED_BY_HEADER.match(stripped):
+                    continue
+                numbered = _CAUSE_NUMBER_PREFIX.match(stripped)
+                if numbered:
+                    stripped = numbered.group(1).strip()
+                    if not stripped:
+                        continue
+                if stripped != head and stripped not in causes:
+                    causes.append(stripped)
+            break
+    tail = f"{_CAUSED_BY_SEPARATOR}{' | '.join(causes)}" if causes else ""
+    if len(head) + len(tail) <= limit:
+        return head + tail
+    if tail and len(tail) < limit - 24:
+        room = limit - len(tail)
+        clipped = head[: max(room - 3, 1)].rstrip()
+        return f"{clipped}...{tail}"
+    return (head + tail)[:limit]
 
 
 def _parse_json_output(text: Any) -> Optional[Any]:
@@ -407,6 +459,113 @@ def sanitize_daemon_detail(detail: Any, *, limit: int = 200) -> str:
     return text[:limit]
 
 
+# Codex refuses to use a daemon state/control directory that other Windows users can reach (a
+# DACL that is not "private to the current user", e.g. after a cross-volume move or junction).
+# The CLI prints that root cause only in the `Caused by:` tail; these helpers lift it into a
+# dedicated, sanitized error with a concrete repair hint. The hub never edits ACLs itself.
+CONTROL_DIR_NAME = "app-server-control"
+_DAEMON_DIR_NOT_PRIVATE_MARKERS = (
+    "socket directory is not private",
+    "untrusted socket directory",
+)
+_DAEMON_DIR_NOT_PRIVATE_DEFAULT_CAUSE = "socket directory is not private to the current user"
+_DAEMON_DIR_ACL_PATH_RE = re.compile(
+    r"""((?:[A-Za-z]:[\\/]|/)[^\r\n"'<>|]*?[\\/](?:app-server-daemon|app-server-control))"""
+)
+_DAEMON_DIR_ANY_PATH_RE = re.compile(r"""(?:[A-Za-z]:[\\/]|/)[^\s"'<>|,;)]+""")
+_DAEMON_DIR_NAMED_PATH_RE = re.compile(
+    r"""(?i)(?:directory|path)\s+["']?((?:[A-Za-z]:[\\/]|/)[^\s"'<>|]+)"""
+)
+_DAEMON_DIR_NOT_PRIVATE_DETAIL_LIMIT = 400
+_DAEMON_DIR_QUOTED_CAUSE_PREFIX = re.compile(r"(?i)^caused by\s*:\s*")
+
+
+def _daemon_dir_not_private_cause(text: Any) -> Optional[str]:
+    """The matched ACL root-cause line when ``text`` reports a non-private daemon directory."""
+    raw = str(text or "")
+    lowered = raw.lower()
+    for marker in _DAEMON_DIR_NOT_PRIVATE_MARKERS:
+        if marker not in lowered:
+            continue
+        for line in raw.splitlines():
+            cleaned = " ".join(line.split())
+            if marker not in cleaned.lower():
+                continue
+            cleaned = _DAEMON_DIR_QUOTED_CAUSE_PREFIX.sub("", cleaned).strip()
+            numbered = _CAUSE_NUMBER_PREFIX.match(cleaned)
+            if numbered:
+                cleaned = numbered.group(1).strip()
+            if cleaned:
+                return cleaned
+        return _DAEMON_DIR_NOT_PRIVATE_DEFAULT_CAUSE
+    return None
+
+
+def _extract_daemon_dir_from_error(text: Any) -> str:
+    """The offending ``app-server-daemon`` / ``app-server-control`` directory named by an error."""
+    raw = str(text or "")
+    match = _DAEMON_DIR_ACL_PATH_RE.search(raw)
+    if match:
+        return strip_extended_path_prefix(match.group(1).rstrip(".,;:"))
+    for line in raw.splitlines():
+        if any(marker in line.lower() for marker in _DAEMON_DIR_NOT_PRIVATE_MARKERS):
+            named = _DAEMON_DIR_ANY_PATH_RE.search(line)
+            if named:
+                return strip_extended_path_prefix(named.group(0).rstrip(".,;:"))
+    named = _DAEMON_DIR_NAMED_PATH_RE.search(raw)
+    if named:
+        return strip_extended_path_prefix(named.group(1).rstrip(".,;:"))
+    return ""
+
+
+def _fallback_daemon_dir(codex_home: Any, env: Optional[Mapping[str, str]]) -> str:
+    """``<codex_home>\\app-server-daemon`` when the home is known, else a readable placeholder."""
+    home = strip_extended_path_prefix(codex_home) if codex_home else ""
+    if not home:
+        home = strip_extended_path_prefix((env or {}).get("CODEX_HOME"))
+    if not home:
+        home = strip_extended_path_prefix(os.environ.get("CODEX_HOME"))
+    if not home:
+        home = "<codex_home>"
+    return os.path.join(home, DAEMON_DIR_NAME)
+
+
+def _daemon_dir_repair_hint(directory: str) -> str:
+    both = f"{DAEMON_DIR_NAME} and {CONTROL_DIR_NAME}"
+    if os.name == "nt":
+        return (
+            f'repair: icacls "{directory}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" '
+            f"(apply to both {both}), or delete both runtime dirs so Codex recreates them"
+        )
+    return (
+        f'repair: chmod 700 "{directory}" '
+        f"(apply to both {both}), or delete the runtime dirs so Codex recreates them"
+    )
+
+
+def _daemon_dir_not_private_detail(
+    text: Any, *, codex_home: Any = None, env: Optional[Mapping[str, str]] = None
+) -> str:
+    """Sanitized detail for ``daemon_dir_not_private``: path, root cause and repair hint."""
+    cause = _daemon_dir_not_private_cause(text) or _DAEMON_DIR_NOT_PRIVATE_DEFAULT_CAUSE
+    directory = _extract_daemon_dir_from_error(text) or _fallback_daemon_dir(codex_home, env)
+    if len(directory) > 100:
+        directory = directory[:97] + "..."
+    cause = " ".join(cause.split())
+    if directory and directory in cause:
+        cause = " ".join(cause.replace(directory, "").split()).strip(" :;,-")
+    if len(cause) > 120:
+        cause = cause[:117] + "..."
+    hint = _daemon_dir_repair_hint(directory)
+    head = f"{cause}: {directory}" if cause else directory
+    # Keep the repair hint intact even for pathologically long paths/causes.
+    budget = _DAEMON_DIR_NOT_PRIVATE_DETAIL_LIMIT - 20
+    if len(head) + 2 + len(hint) > budget:
+        head = head[: max(budget - len(hint) - 2, 24)].rstrip()
+    detail = f"{head}; {hint}"
+    return sanitize_daemon_detail(detail, limit=_DAEMON_DIR_NOT_PRIVATE_DETAIL_LIMIT)
+
+
 def inspect_daemon_status(
     codex_exe: Any,
     *,
@@ -430,26 +589,26 @@ def inspect_daemon_status(
                 f"the app-server control socket is unreachable ({unreachable}); "
                 "a stale socket is replaced by `codex app-server daemon start`",
             )
-        detail = _first_line(completed.stderr) or _first_line(completed.stdout)
+        detail = _summarize_cli_error(completed.stderr) or _summarize_cli_error(completed.stdout)
         raise CodexDaemonError(
             "daemon_status_unreadable",
             f"`codex app-server daemon version` did not print JSON:"
-            f" {sanitize_daemon_detail(detail, limit=200) or 'no output'}",
+            f" {sanitize_daemon_detail(detail, limit=320) or 'no output'}",
         )
     status = str(payload.get("status") or "").strip().lower()
     if status != "running":
-        detail = _first_line(completed.stderr)
+        detail = _summarize_cli_error(completed.stderr)
         raise CodexDaemonError(
             "daemon_not_running",
             f"the global app-server daemon is not running (status={status or 'missing'}"
-            + (f", {sanitize_daemon_detail(detail, limit=120)}" if detail else "")
+            + (f", {sanitize_daemon_detail(detail, limit=240)}" if detail else "")
             + ")",
         )
     if completed.returncode not in (0, None) and not payload.get("socketPath"):
         raise CodexDaemonError(
             "daemon_status_failed",
             f"`codex app-server daemon version` exited {completed.returncode}:"
-            f" {sanitize_daemon_detail(_first_line(completed.stderr))}",
+            f" {sanitize_daemon_detail(_summarize_cli_error(completed.stderr), limit=320)}",
         )
     socket_path = strip_extended_path_prefix(payload.get("socketPath"))
     if not socket_path:
@@ -549,14 +708,25 @@ def resolve_daemon_tui_command(
 
 
 def _start_daemon(
-    codex_exe: Any, *, env: Optional[Mapping[str, str]] = None, timeout_sec: float = 15.0
+    codex_exe: Any,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    timeout_sec: float = 15.0,
+    codex_home: Any = None,
 ) -> None:
     completed = _run_daemon_cli(codex_exe, DAEMON_START_ARGS, env=env, timeout_sec=timeout_sec)
+    output = f"{completed.stderr or ''}\n{completed.stdout or ''}"
+    if _daemon_dir_not_private_cause(output):
+        raise CodexDaemonError(
+            "daemon_dir_not_private",
+            _daemon_dir_not_private_detail(output, codex_home=codex_home, env=env),
+        )
     if completed.returncode not in (0, None):
+        summary = _summarize_cli_error(completed.stderr) or _summarize_cli_error(completed.stdout)
         raise CodexDaemonError(
             "daemon_start_failed",
             f"`codex app-server daemon start` exited {completed.returncode}: "
-            f"{sanitize_daemon_detail(_first_line(completed.stderr) or _first_line(completed.stdout))}",
+            f"{sanitize_daemon_detail(summary, limit=320)}",
         )
 
 
@@ -585,7 +755,9 @@ def ensure_daemon_ready(
         if exc.code != "daemon_not_running":
             raise
     if info is None:
-        _start_daemon(codex_exe, env=env, timeout_sec=_bounded(timeout_sec, 15.0))
+        _start_daemon(
+            codex_exe, env=env, timeout_sec=_bounded(timeout_sec, 15.0), codex_home=codex_home
+        )
         last_error: Optional[CodexDaemonError] = None
         while time.monotonic() < deadline:
             try:

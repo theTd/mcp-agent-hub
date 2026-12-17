@@ -811,6 +811,237 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertIn("line two", cleaned)
         self.assertLessEqual(len(cdc.sanitize_daemon_detail("x" * 500)), 200)
 
+    def test_summarize_cli_error_joins_numbered_causes_and_skips_backtrace(self):
+        summary = cdc._summarize_cli_error(
+            "Error: failed to prepare the daemon\n\n"
+            "Caused by:\n"
+            "    0: outer cause\n"
+            "    1: inner cause\n"
+            "    1: inner cause\n\n"
+            "Stack backtrace:\n"
+            "   0: std::backtrace_rs::backtrace::libunwind::trace\n"
+        )
+        self.assertEqual(summary, "Error: failed to prepare the daemon | Caused by: outer cause | inner cause")
+        clipped = cdc._summarize_cli_error(
+            "Error: " + "x" * 300 + "\n\nCaused by:\n    root cause", limit=80
+        )
+        self.assertLessEqual(len(clipped), 80)
+        self.assertTrue(clipped.endswith("| Caused by: root cause"))
+
+    def test_start_failure_keeps_the_caused_by_chain_in_the_detail(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            joined = " ".join(str(part) for part in command)
+            calls.append(joined)
+            if joined.endswith("version"):
+                return CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)
+            return CompletedRun(
+                returncode=1,
+                stderr=(
+                    "Error: failed to bind the daemon control socket\n\n"
+                    "Caused by:\n"
+                    "    0: permission check refused the socket\n"
+                    "    1: access is denied (os error 5)\n\n"
+                    "Stack backtrace:\n"
+                    "   0: std::backtrace_rs::backtrace::libunwind::trace\n"
+                ),
+            )
+
+        with patch.object(cdc.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.ensure_daemon_ready("codex.exe", timeout_sec=1.0)
+        detail = caught.exception.detail
+        self.assertEqual(caught.exception.code, "daemon_start_failed")
+        self.assertIn("failed to bind the daemon control socket", detail)
+        self.assertIn(
+            "Caused by: permission check refused the socket | access is denied (os error 5)", detail
+        )
+        self.assertNotIn("std::backtrace_rs", detail)
+        self.assertEqual(sum(1 for call in calls if call.endswith("start")), 1)
+
+    def test_inspect_failure_paths_keep_the_caused_by_chain(self):
+        unreadable = CompletedRun(
+            returncode=1,
+            stderr=(
+                "Error: daemon version probe exploded\n\n"
+                "Caused by:\n"
+                "    schema cache is corrupt\n"
+            ),
+        )
+        with patch.object(cdc.subprocess, "run", return_value=unreadable):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.inspect_daemon_status("codex.exe")
+        self.assertEqual(caught.exception.code, "daemon_status_unreadable")
+        self.assertIn("daemon version probe exploded", caught.exception.detail)
+        self.assertIn("Caused by: schema cache is corrupt", caught.exception.detail)
+
+        failed = CompletedRun(
+            returncode=1,
+            stdout=json.dumps({"status": "running", "cliVersion": "0.172.0"}),
+            stderr=(
+                "Error: malformed manifest\n\n"
+                "Caused by:\n"
+                "    unexpected end of JSON\n"
+            ),
+        )
+        with patch.object(cdc.subprocess, "run", return_value=failed):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.inspect_daemon_status("codex.exe")
+        self.assertEqual(caught.exception.code, "daemon_status_failed")
+        self.assertIn("malformed manifest", caught.exception.detail)
+        self.assertIn("Caused by: unexpected end of JSON", caught.exception.detail)
+
+    def test_multiline_caused_by_chain_with_secrets_is_redacted(self):
+        secret_token = "9f8e7d0c1b2a"
+        secret_key = "sk-live-0123456789abcdef"
+        completed = CompletedRun(
+            returncode=1,
+            stderr=(
+                f"Error: daemon start rejected Authorization: Bearer {secret_token}\n\n"
+                "Caused by:\n"
+                f"    api_key: {secret_key}\n"
+                "    upstream handshake was rejected\n"
+            ),
+        )
+        with patch.object(cdc.subprocess, "run", return_value=completed):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc._start_daemon("codex.exe")
+        detail = caught.exception.detail
+        self.assertEqual(caught.exception.code, "daemon_start_failed")
+        for secret in (secret_token, secret_key):
+            self.assertNotIn(secret, detail)
+        self.assertIn("<redacted>", detail)
+        self.assertIn("Caused by: api_key=<redacted> | upstream handshake was rejected", detail)
+
+    def test_start_reports_non_private_daemon_directory_with_repair_hint(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            joined = " ".join(str(part) for part in command)
+            calls.append(joined)
+            if joined.endswith("version"):
+                return CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)
+            return CompletedRun(
+                returncode=1,
+                stderr=(
+                    "Error: failed to create daemon state directory "
+                    "E:\\Moved\\Users\\alice\\.codex\\app-server-daemon\n\n"
+                    "Caused by:\n"
+                    "    socket directory is not private to the current user\n"
+                ),
+            )
+
+        with patch.object(cdc.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.ensure_daemon_ready(
+                    "codex.exe", codex_home="E:\\Moved\\Users\\alice\\.codex", timeout_sec=1.0
+                )
+        exc = caught.exception
+        detail = exc.detail
+        self.assertEqual(exc.code, "daemon_dir_not_private")
+        self.assertIn("E:\\Moved\\Users\\alice\\.codex\\app-server-daemon", detail)
+        self.assertIn("socket directory is not private to the current user", detail)
+        self.assertIn("app-server-control", detail)
+        if os.name == "nt":
+            self.assertIn("icacls", detail)
+            self.assertIn("/inheritance:r", detail)
+            self.assertIn('/grant:r "%USERNAME%:(OI)(CI)F"', detail)
+        else:
+            self.assertIn("chmod 700", detail)
+        self.assertLessEqual(len(detail), 400)
+        # Fail-closed: a single start attempt, never retried as a transient daemon_not_running.
+        self.assertEqual(sum(1 for call in calls if call.endswith("start")), 1)
+        self.assertEqual(sum(1 for call in calls if call.endswith("version")), 1)
+
+    def test_start_reports_untrusted_socket_directory_with_path_from_error(self):
+        completed = CompletedRun(
+            returncode=1,
+            stderr=(
+                "Error: failed to prepare the control socket\n\n"
+                "Caused by:\n"
+                "    untrusted socket directory: E:\\Moved\\alice\\.codex\\app-server-control\n"
+            ),
+        )
+        with patch.object(cdc.subprocess, "run", return_value=completed):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc._start_daemon("codex.exe")
+        exc = caught.exception
+        self.assertEqual(exc.code, "daemon_dir_not_private")
+        self.assertIn("untrusted socket directory", exc.detail)
+        self.assertIn("E:\\Moved\\alice\\.codex\\app-server-control", exc.detail)
+        self.assertIn("app-server-daemon and app-server-control", exc.detail)
+        if os.name == "nt":
+            self.assertIn("icacls", exc.detail)
+        else:
+            self.assertIn("chmod 700", exc.detail)
+
+    def test_start_falls_back_to_known_codex_home_for_the_offending_directory(self):
+        completed = CompletedRun(
+            returncode=1,
+            stderr=(
+                "Error: failed to prepare the control socket\n\n"
+                "Caused by:\n"
+                "    untrusted socket directory\n"
+            ),
+        )
+        with patch.object(cdc.subprocess, "run", return_value=completed):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc._start_daemon(
+                    "codex.exe",
+                    env={"CODEX_HOME": "C:\\Users\\alice\\.codex"},
+                    codex_home="C:\\Users\\alice\\.codex",
+                )
+        exc = caught.exception
+        self.assertEqual(exc.code, "daemon_dir_not_private")
+        expected_dir = os.path.join("C:\\Users\\alice\\.codex", "app-server-daemon")
+        self.assertIn(expected_dir, exc.detail)
+        self.assertTrue("icacls" in exc.detail or "chmod 700" in exc.detail)
+
+    def test_non_private_directory_detail_sanitizes_secrets_from_the_cause(self):
+        secret = "sk-live-0123456789abcdef"
+        completed = CompletedRun(
+            returncode=1,
+            stderr=(
+                "Error: failed to create daemon state directory "
+                "E:\\Moved\\.codex\\app-server-daemon\n\n"
+                "Caused by:\n"
+                f"    socket directory is not private to the current user api_key: {secret}\n"
+            ),
+        )
+        with patch.object(cdc.subprocess, "run", return_value=completed):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc._start_daemon("codex.exe")
+        exc = caught.exception
+        self.assertEqual(exc.code, "daemon_dir_not_private")
+        self.assertNotIn(secret, exc.detail)
+        self.assertIn("<redacted>", exc.detail)
+        self.assertIn("socket directory is not private to the current user", exc.detail)
+        if os.name == "nt":
+            self.assertIn("icacls", exc.detail)
+        else:
+            self.assertIn("chmod 700", exc.detail)
+
+    def test_non_windows_repair_hint_uses_chmod_700(self):
+        completed = CompletedRun(
+            returncode=1,
+            stderr=(
+                "Error: failed to create daemon state directory "
+                "/home/alice/.codex/app-server-daemon\n\n"
+                "Caused by:\n"
+                "    socket directory is not private to the current user\n"
+            ),
+        )
+        with patch.object(cdc.os, "name", "posix"):
+            with patch.object(cdc.subprocess, "run", return_value=completed):
+                with self.assertRaises(cdc.CodexDaemonError) as caught:
+                    cdc._start_daemon("codex.exe", codex_home="/home/alice/.codex")
+        exc = caught.exception
+        self.assertEqual(exc.code, "daemon_dir_not_private")
+        self.assertIn("/home/alice/.codex/app-server-daemon", exc.detail)
+        self.assertIn('chmod 700 "/home/alice/.codex/app-server-daemon"', exc.detail)
+        self.assertNotIn("icacls", exc.detail)
+
 
 # --------------------------------------------------------------------------------------------
 # PID identities

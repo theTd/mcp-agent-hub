@@ -6578,8 +6578,9 @@ class HubSessionManager:
             daemon_config = await client.config_read(session.cwd)
         except CodexDaemonError as exc:
             # A failed bind used to say only the code, which hid a stale socket or a refused
-            # connection. Log the sanitized detail, and keep the same bounded tail in the message.
-            detail = sanitize_daemon_detail(exc.detail, limit=160)
+            # connection. Log the sanitized detail, and keep the same bounded tail in the message;
+            # the 400-char cap leaves room for a `Caused by:` root cause and repair hint.
+            detail = sanitize_daemon_detail(exc.detail, limit=400)
             logger.warning("Shared Codex daemon unavailable (%s)%s", exc.code,
                            f": {detail}" if detail else "")
             suffix = f"：{detail}" if detail else ""

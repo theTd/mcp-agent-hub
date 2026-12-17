@@ -234,6 +234,31 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, diagnostic)
         self.assertEqual(self.hub.sessions, {})
 
+    async def test_bind_failure_surfaces_daemon_dir_not_private_hint_without_truncating(self):
+        detail = (
+            "socket directory is not private to the current user: "
+            "E:\\Moved\\Users\\alice\\.codex\\app-server-daemon; "
+            'repair: icacls "E:\\Moved\\Users\\alice\\.codex\\app-server-daemon" '
+            '/inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" '
+            "(apply to both app-server-daemon and app-server-control), "
+            "or delete both runtime dirs so Codex recreates them"
+        )
+        self.assertGreater(len(detail), 160)
+        self.assertLessEqual(len(detail), 400)
+        self.ready.side_effect = CodexDaemonError("daemon_dir_not_private", detail)
+        with self.assertLogs("mcp-agent-hub.session_manager", level="WARNING") as logs:
+            with self.assertRaises(ValueError) as error:
+                await self.spawn()
+        logged = "\n".join(logs.output)
+        for diagnostic in (str(error.exception), logged):
+            self.assertIn("daemon_dir_not_private", diagnostic)
+            self.assertIn("E:\\Moved\\Users\\alice\\.codex\\app-server-daemon", diagnostic)
+            self.assertIn("socket directory is not private to the current user", diagnostic)
+            self.assertIn("/inheritance:r", diagnostic)
+            self.assertIn("%USERNAME%:(OI)(CI)F", diagnostic)
+            self.assertIn("so Codex recreates them", diagnostic)
+        self.assertEqual(self.hub.sessions, {})
+
     async def test_switches_tui_to_managed_binary_when_daemon_auto_updates(self):
         managed_173 = self.root / "packages" / "app-server-daemon" / "releases" / "0.173.0" / "bin" / "codex.exe"
         managed_173.parent.mkdir(parents=True, exist_ok=True)
