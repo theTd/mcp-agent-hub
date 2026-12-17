@@ -18,10 +18,13 @@ from unittest.mock import Mock, patch
 from context_window_usage import SUPPORTED_CONTEXT_ENGINES, resolve_native_transcript_path
 from doubao_session_record import (
     detect_doubao_error,
+    doubao_activity_elapsed_seconds,
     doubao_card_submitting,
+    doubao_dispatch_lifecycle_transition,
     doubao_has_idle_composer,
     doubao_screen_reply_after_user_prompt,
     export_doubao_session,
+    extract_doubao_screen_activity,
     extract_doubao_screen_reply,
     find_doubao_conversation_dir,
     find_doubao_conversation_from_native_log,
@@ -32,6 +35,7 @@ from doubao_session_record import (
     parse_doubao_prompt,
     parse_doubao_status_session_id,
     parse_doubao_trajectory_record,
+    poll_doubao_dispatch_lifecycle,
     resolve_doubao_binary,
 )
 from fake_terminal_core import FakeTerminal
@@ -330,6 +334,17 @@ def native_log_path(root, stamp):
     return path
 
 
+def dispatch_lifecycle_row(pid, stamp, *, stage="", enabled=None, reason="", worker=""):
+    payload = {"eventName": "cli_dispatch_lifecycle", "stage": stage, "reason": reason,
+               "worker": worker}
+    if enabled is not None:
+        payload["enabled"] = enabled
+    body = json.dumps(payload)
+    timestamp = stamp.strftime("%m%d/%H%M%S.%f")[:-3]
+    return (f"[{pid}:116924:{timestamp}:INFO:aha\\doubao_cli\\runtime_console_delegate.cc:83]"
+            f" [JS worker={worker or '...'}] [info] [cli-chat] {body}\n").encode()
+
+
 class TempCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="hub-doubao-")
@@ -587,6 +602,113 @@ class DoubaoSessionRecordTests(TempCase):
         self.assertEqual(extract_doubao_screen_reply("\n".join(lines)), "第一段\n第二段")
         self.assertEqual(extract_doubao_screen_reply(["DOUBAO CLI", "❯  Ask Doubao"]), "")
         self.assertEqual(extract_doubao_screen_reply(["◆", "below"]), "below")
+
+    def test_screen_reply_strips_tui_process_flow_and_keeps_legit_prose(self):
+        polluted = [
+            "◆ 读取文件内容",
+            "已查找文件内容",
+            "◇ 继续处理任务中 · Running",
+            "◈ Running tool… (425s • esc to interrupt)",
+            "读取文件内容",
+            "已查找文件内容",
+            "最终答案：42",
+            "第二行正文",
+        ]
+        self.assertEqual(extract_doubao_screen_reply(polluted), "最终答案：42\n第二行正文")
+        self.assertEqual(
+            extract_doubao_screen_reply([
+                "◆ Processing is complete",
+                "◇ 读取文件内容 · Running",
+                "细节保留",
+            ]),
+            "Processing is complete\n细节保留",
+        )
+
+    def test_screen_activity_extracts_busy_status_and_tool_line_ignoring_blocks(self):
+        self.assertIsNone(extract_doubao_screen_activity(idle_screen("完成：见 a.txt")))
+        self.assertIsNone(extract_doubao_screen_activity(
+            "▍ ◇ 读取文件内容 · Running\n❯  Ask Doubao to do anything\n"
+        ))
+        self.assertIsNone(extract_doubao_screen_activity(
+            "▍ first line\nRunning tool… (999s • esc to interrupt)\n\n"
+            "❯  Ask Doubao to do anything\n"
+        ))
+        self.assertIsNone(extract_doubao_screen_activity(
+            "◆ 我在解释\nRunning tool… (999s • esc to interrupt)\n继续处理任务中 · Running\n\n"
+            "❯  Ask Doubao to do anything\n"
+        ))
+        self.assertEqual(
+            extract_doubao_screen_activity(
+                "DOUBAO CLI\n✦ Responding… (8s • esc to interrupt)\n❯ Ask"),
+            "Responding… (8s)",
+        )
+        self.assertEqual(
+            extract_doubao_screen_activity("DOUBAO CLI\n◇ Processing\n"), "Processing"
+        )
+        self.assertEqual(
+            extract_doubao_screen_activity("DOUBAO CLI\n◇ 读取文件内容 · Running\n"),
+            "读取文件内容 · Running",
+        )
+        screen = (
+            "DOUBAO CLI\n"
+            "▍ 请读取文件\n"
+            "◆ 好的，我先读取文件内容。\n"
+            "◇ Processing\n"
+            "◇ 读取文件内容 · Running\n"
+            "◈ Running tool… (425s • esc to interrupt)\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work\n"
+        )
+        activity = extract_doubao_screen_activity(screen)
+        self.assertIn("读取文件内容 · Running", activity)
+        self.assertIn("Running tool… (425s)", activity)
+        self.assertNotIn("esc to interrupt", activity)
+        self.assertEqual(doubao_activity_elapsed_seconds(activity), 425.0)
+
+    def test_cli_dispatch_lifecycle_reads_incrementally_and_classifies_degraded_and_ready(self):
+        stamp = datetime(2026, 12, 11, 4, 47, 59)
+        path = native_log_path(self.root, stamp)
+        path.write_bytes(dispatch_lifecycle_row(
+            86244, stamp, stage="failed", enabled=False, reason="ws closed", worker="w1",
+        ))
+        offsets = {}
+        events = poll_doubao_dispatch_lifecycle(
+            data_root=self.root, created_at=stamp.timestamp(), now=stamp.timestamp(), offsets=offsets,
+        )
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["stage"], "failed")
+        self.assertEqual(event["reason"], "ws closed")
+        self.assertEqual(event["worker"], "w1")
+        self.assertIsNotNone(event["timestamp"])
+        self.assertEqual(doubao_dispatch_lifecycle_transition(event), "degraded")
+        self.assertEqual(poll_doubao_dispatch_lifecycle(
+            data_root=self.root, created_at=stamp.timestamp(), now=stamp.timestamp(), offsets=offsets,
+        ), [])
+        with path.open("ab") as stream:
+            stream.write(dispatch_lifecycle_row(86244, stamp, stage="ready"))
+        events = poll_doubao_dispatch_lifecycle(
+            data_root=self.root, created_at=stamp.timestamp(), now=stamp.timestamp(), offsets=offsets,
+        )
+        self.assertEqual([e["stage"] for e in events], ["ready"])
+        self.assertEqual(doubao_dispatch_lifecycle_transition(events[0]), "ready")
+        for payload, expected in (
+            ({"stage": "stopped"}, "degraded"),
+            ({"stage": "cleanup_failed"}, "degraded"),
+            ({"stage": "", "enabled": False}, "degraded"),
+            ({"stage": "running", "enabled": True}, None),
+            ({"stage": "ready", "enabled": False}, "ready"),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(doubao_dispatch_lifecycle_transition(payload), expected)
+
+    def test_dispatch_lifecycle_tail_is_bounded(self):
+        stamp = datetime(2026, 12, 11, 4, 47, 59)
+        path = native_log_path(self.root, stamp)
+        path.write_bytes(dispatch_lifecycle_row(86244, stamp, stage="failed") + b"noise\n" * 90_000)
+        self.assertEqual(poll_doubao_dispatch_lifecycle(
+            data_root=self.root, created_at=stamp.timestamp(), now=stamp.timestamp(), offsets={},
+        ), [])
 
     def test_error_codes_classify_to_the_engine_error_kinds(self):
         cases = {
@@ -1798,6 +1920,139 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
             {"role": "assistant", "content": "完成：见 a.txt"},
         )
         self.fake.set_screen(sess.session_id, idle_screen("完成：见 a.txt"))
+
+    async def test_busy_screen_updates_live_activity_without_fabricating_step_or_persisting(self):
+        sess = self.session("-activity")
+        sess.current_activity = "Running initial task: 检查目录"
+        self.fake.set_screen(
+            sess.session_id,
+            "DOUBAO CLI\n"
+            "◇ 读取文件内容 · Running\n"
+            "◈ Running tool… (425s • esc to interrupt)\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work",
+        )
+        with patch.object(self.hub, "persist_session", wraps=self.hub.persist_session) as persist:
+            self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+            await self.until(lambda: "Running tool… (425s)" in sess.current_activity)
+            await asyncio.sleep(0.7)
+        self.assertIn("读取文件内容", sess.current_activity)
+        self.assertNotIn("Step ", sess.current_activity)
+        self.assertEqual(sess.step_count, 0)
+        self.assertEqual(persist.call_count, 0)
+        self.assertEqual(
+            [event for event in self.hub.worker_events
+             if event.get("session_id") == sess.session_id
+             and event.get("type") in ("tool_call", "tool_result")],
+            [],
+        )
+
+    async def test_activity_refresh_respects_pending_steering_and_recovery_guards(self):
+        sess = self.session("-activity-guards")
+        sess.current_activity = "Running initial task: keep"
+        busy = (
+            "DOUBAO CLI\n"
+            "✦ Responding… (8s • esc to interrupt)\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work"
+        )
+        self.fake.set_screen(sess.session_id, busy)
+        sess.pending_interaction = {"request_id": "req-1", "kind": "approval_request"}
+        self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+        await asyncio.sleep(0.9)
+        self.assertEqual(sess.current_activity, "Running initial task: keep")
+        sess.pending_interaction = None
+        sess.current_activity = "Steering message from parent: hi"
+        sess.last_injection = {"ok": None, "reason": "submitting", "pending": True,
+                               "mode": "parent_message"}
+        await asyncio.sleep(0.9)
+        self.assertEqual(sess.current_activity, "Steering message from parent: hi")
+        sess.last_injection = {"ok": True, "reason": "confirmed", "mode": "parent_message"}
+        sess.current_activity = "豆包共享服务断开，正在自动恢复（第 1/3 次）..."
+        await asyncio.sleep(0.9)
+        self.assertEqual(sess.current_activity, "豆包共享服务断开，正在自动恢复（第 1/3 次）...")
+        sess.current_activity = "Reconnecting — waiting for the network"
+        await asyncio.sleep(0.9)
+        self.assertEqual(sess.current_activity, "Reconnecting — waiting for the network")
+        sess.current_activity = "交互空闲"
+        await self.until(lambda: "Responding… (8s)" in sess.current_activity)
+
+    async def test_trajectory_step_activity_is_preserved_until_stalled_then_timer_appended(self):
+        sess = self.session("-activity-stall")
+        trajectory = self.conversation(sess)
+        sess.resume_attach = True
+        sess.conversation_ref = {
+            "session_id": "777", "cwd": str(self.root), "transcript_path": str(trajectory),
+        }
+        self.fake.set_screen(
+            sess.session_id,
+            "DOUBAO CLI\n"
+            "◇ 继续处理任务中 · Running\n"
+            "◈ Running tool… (425s • esc to interrupt)\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work",
+        )
+        elapsed = 0.0
+        with patch("session_manager.time", wraps=time) as clock:
+            clock.time.side_effect = lambda: time.time() + elapsed
+            self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+            await self.until(lambda: sess.transcript_path == trajectory)
+            self.append(trajectory, {
+                "role": "assistant",
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "read_file",
+                                             "arguments": "{\"path\":\"a.txt\"}"}}],
+            })
+            await self.until(
+                lambda: sess.step_count == 1
+                and sess.current_activity.startswith("Step 1: Executing tool [read_file]")
+            )
+            await asyncio.sleep(0.7)
+            self.assertTrue(sess.current_activity.startswith("Step 1: Executing tool [read_file]"))
+            self.assertNotIn("Running tool…", sess.current_activity)
+            self.assertNotIn("继续处理任务中", sess.current_activity)
+            elapsed = 6.0
+            await self.until(lambda: "Running tool… (425s)" in sess.current_activity)
+        self.assertTrue(sess.current_activity.startswith("Step 1: Executing tool [read_file]"))
+        self.assertNotIn("继续处理任务中", sess.current_activity)
+
+    async def test_dispatch_lifecycle_degradation_warns_without_restarting_service(self):
+        sess = self.session("-dispatch-degraded")
+        sess.resume_attach = True
+        sess.conversation_ref = {
+            "session_id": "missing-conversation", "cwd": str(self.root), "export_rows": 1,
+        }
+        sess._doubao_export_rows = 1
+        sess.last_injection = {"ok": True, "mode": "startup_task", "reason": "confirmed"}
+        sess._turn_submitted_for_turn_id = sess.turn_id
+        self.fake.set_screen(
+            sess.session_id,
+            "DOUBAO CLI\n"
+            "◈ Running tool… (425s • esc to interrupt)\n"
+            "❯  Ask Doubao to do anything\n"
+            "Auto · high · E:\\work",
+        )
+        stamp = datetime.now()
+        log = native_log_path(self.data_root, stamp)
+        log.write_bytes(dispatch_lifecycle_row(
+            86244, stamp, stage="failed", enabled=False, reason="ws closed", worker="w9",
+        ))
+        self.tasks.append(self.hub._schedule(self.hub._watch_doubao_session(sess, self.data_root)))
+        await self.until(lambda: "WS 推送可能已降级" in sess.current_activity)
+        degraded = self.hub.doubao_dispatch_degraded
+        self.assertTrue(degraded.get("degraded"))
+        self.assertEqual(degraded.get("reason"), "ws closed")
+        self.assertEqual(degraded.get("worker"), "w9")
+        self.assertIsNotNone(degraded.get("timestamp"))
+        self.assertIn("Running tool… (425s)", sess.current_activity)
+        self.assertIn("doubao.exe --type=service", sess.current_activity)
+        self.assertEqual(self.fake.kill_calls, [])
+        self.assertIsNotNone(getattr(sess, "_doubao_ws_degraded_warning", None))
+        with log.open("ab") as stream:
+            stream.write(dispatch_lifecycle_row(86244, stamp, stage="ready"))
+        await self.until(lambda: not self.hub.doubao_dispatch_degraded)
+        await self.until(lambda: "WS 推送可能已降级" not in sess.current_activity)
+        self.assertIn("Running tool… (425s)", sess.current_activity)
 
     async def test_native_id_attaches_delayed_main_and_subagent_trajectories_after_five_minutes(self):
         sess = self.session("-delayed-files")

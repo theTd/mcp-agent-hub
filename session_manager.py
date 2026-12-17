@@ -112,11 +112,15 @@ from doubao_session_record import (
     classify_doubao_option,
     detect_doubao_error,
     detect_doubao_service_link_loss,
+    doubao_activity_elapsed_seconds,
     doubao_card_submitting,
+    doubao_conversation_has_trajectory_data,
     doubao_data_root,
+    doubao_dispatch_lifecycle_transition,
     doubao_has_idle_composer,
     doubao_stop_row_index,
     export_doubao_session,
+    extract_doubao_screen_activity_details,
     extract_doubao_screen_reply,
     find_doubao_conversation_dir,
     find_doubao_session_by_marker,
@@ -124,6 +128,7 @@ from doubao_session_record import (
     parse_doubao_prompt,
     parse_doubao_status_session_id,
     parse_doubao_trajectory_record,
+    poll_doubao_dispatch_lifecycle,
     resolve_doubao_binary,
 )
 from doubao_recovery import (
@@ -1225,6 +1230,21 @@ DOUBAO_TURN_BUSY_RE = re.compile(
 # trajectory rows right around the last spinner frame, and a pure-text turn writes nothing at all.
 DOUBAO_IDLE_SETTLE_SEC = 1.2
 DOUBAO_SCREEN_POLL_SEC = 0.5
+# Live TUI activity refresh: update at most this often when only the timer moved (a changed main
+# text updates at once); a trajectory-written Step line is kept untouched until it has stalled.
+DOUBAO_ACTIVITY_REFRESH_SEC = 2.0
+DOUBAO_ACTIVITY_STALL_SEC = 5.0
+# P1: `cli_dispatch_lifecycle` native-log degradation detection / non-blocking WS warning.
+DOUBAO_DISPATCH_LOG_POLL_SEC = 2.0
+DOUBAO_RUNNING_TOOL_DEGRADED_SEC = 60.0
+DOUBAO_DEGRADED_WARN_INTERVAL_SEC = 60.0
+DOUBAO_DEGRADED_WARNING_SUFFIX = (
+    " · 提示：豆包共享服务 WS 推送可能已降级为轮询兜底，空闲时重启 doubao.exe --type=service 可恢复"
+)
+# The initial activity of a freshly created AgentSession, before start_pty assigns the live one.
+INITIAL_SESSION_ACTIVITY = "Initializing session..."
+_DOUBAO_STEP_ACTIVITY_RE = re.compile(r"^Step\s+\d+:")
+_DOUBAO_TIMER_IN_ACTIVITY_RE = re.compile(r"\(\d+(?:\.\d+)?\s*[smh]?\)")
 # A live turn whose `--export` row count may have moved without a busy frame: probe the cloud view
 # at this cadence while the composer is idle, so a fast text turn still has native evidence.
 DOUBAO_EXPORT_PROBE_SEC = 3.0
@@ -1294,6 +1314,21 @@ def _doubao_bottom_is_busy(screen_text: str) -> bool:
     """
     rows = str(screen_text or "").splitlines()[-12:]
     return any(DOUBAO_TURN_BUSY_RE.search(row) for row in rows)
+
+
+def _doubao_activity_main_key(text: str) -> str:
+    """The timer-normalized activity text used to detect a real main-text change."""
+    return _DOUBAO_TIMER_IN_ACTIVITY_RE.sub("(…)", str(text or ""))
+
+
+def _doubao_with_degraded_suffix(activity: str, active: bool) -> str:
+    """Attach or strip the non-blocking WS-degraded hint without duplicating it."""
+    base = str(activity or "")
+    if base.endswith(DOUBAO_DEGRADED_WARNING_SUFFIX):
+        base = base[:-len(DOUBAO_DEGRADED_WARNING_SUFFIX)].rstrip()
+    if not active:
+        return base
+    return f"{base}{DOUBAO_DEGRADED_WARNING_SUFFIX}" if base else DOUBAO_DEGRADED_WARNING_SUFFIX.lstrip(" ·")
 
 
 def _doubao_composer_is_idle(input_line: Optional[str]) -> bool:
@@ -4387,7 +4422,7 @@ class AgentSession:
 
         # Rich Telemetry & Lifecycle State
         self.step_count: int = 0
-        self.current_activity: str = "Initializing session..."
+        self.current_activity: str = INITIAL_SESSION_ACTIVITY
         self.final_response: Optional[str] = None
         self.final_response_source: Optional[str] = None
         # D2: True while the stored answer belongs to the turn that ended (set by begin_new_turn on
@@ -4633,7 +4668,9 @@ class AgentSession:
 
     def _wants_tool_line_scan(self) -> bool:
         """Only a generic terminal has no native transcript watcher (design §4, §5.6)."""
-        return (self.engine or "").strip().lower() not in ("claude", "codex", "omp", "kimi", "agy")
+        return (self.engine or "").strip().lower() not in (
+            "claude", "codex", "omp", "kimi", "agy", "doubao",
+        )
 
     def start_pty(
         self,
@@ -4655,8 +4692,23 @@ class AgentSession:
         env.pop("PYTHONHOME", None)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
+        # Every subagent child defaults to no .pyc writes (merge order: os.environ -> default "1"
+        # -> caller/session env_overrides, where an explicit "0" wins; Windows names case-insensitive).
+        env = {
+            key: value for key, value in env.items()
+            if not (isinstance(key, str) and key.upper() == "PYTHONDONTWRITEBYTECODE")
+        }
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         if env_overrides:
+            explicit_bytecode = [
+                (key, value) for key, value in env_overrides.items()
+                if isinstance(key, str) and key.upper() == "PYTHONDONTWRITEBYTECODE"
+            ]
             env.update(env_overrides)
+            for key, _value in explicit_bytecode:
+                env.pop(key, None)
+            if explicit_bytecode:
+                env["PYTHONDONTWRITEBYTECODE"] = explicit_bytecode[-1][1]
         blocked = getattr(self, "_reviewer_env_names", BackendConfig().protected_env_names) | {
             "HUB_DESKTOP_APP_DIR", "HUB_DESKTOP_APP_BRIDGE_ID",
             "HUB_API_V2_TOKENS",
@@ -4683,7 +4735,11 @@ class AgentSession:
         self._pid = int(reply.get("pid") or 0) or None
         self._alive = True
         self.status = "running"
-        self.current_activity = "Interactive session running"
+        # Keep a pre-set initial task / resume / recovery label; only a blank or untouched default
+        # placeholder becomes the generic interactive label.
+        current_activity = str(self.current_activity or "").strip()
+        if not current_activity or current_activity == INITIAL_SESSION_ACTIVITY:
+            self.current_activity = "Interactive session running"
         self.last_output_at = time.time()
         self._watch_rows()
 
@@ -5646,6 +5702,13 @@ class HubSessionManager:
         # set by a graceful restart or a stop: nothing may spawn a recovered CLI after that.
         self._recovery_tasks: Dict[str, asyncio.Task] = {}
         self._doubao_recovery: Dict[str, Dict[str, Any]] = {}
+        # P1: the last `cli_dispatch_lifecycle` degradation of Doubao's shared service dispatch/WS
+        # (timestamp, stage, reason, worker), cleared by a `stage == "ready"` event. Shared by
+        # every Doubao session because one `doubao.exe --type=service` serves them all.
+        self.doubao_dispatch_degraded: Dict[str, Any] = {}
+        # When the shared service last logged `stage == "ready"`: an objective fallback warning is
+        # suppressed for the settled window after it, so a ready event really clears the warning.
+        self.doubao_dispatch_ready_at: float = 0.0
         self._recovery_frozen: bool = False
         # The session ids whose pre-kill cloud cancel is running right now: a second close for the
         # same id (a console close racing a parent terminate) must not type a second cancel.
@@ -20077,6 +20140,150 @@ class HubSessionManager:
                 fresh.append(path)
         return fresh
 
+    def _apply_doubao_dispatch_lifecycle_event(self, session: AgentSession, event: Dict[str, Any]) -> None:
+        """Apply one parsed `cli_dispatch_lifecycle` event to the shared degradation state."""
+        transition = doubao_dispatch_lifecycle_transition(event)
+        if transition is None:
+            return
+        if transition == "degraded":
+            record = {
+                "degraded": True,
+                "timestamp": event.get("timestamp"),
+                "timestamp_text": str(event.get("timestamp_text") or ""),
+                "stage": str(event.get("stage") or ""),
+                "reason": str(event.get("reason") or ""),
+                "worker": str(event.get("worker") or ""),
+                "enabled": event.get("enabled"),
+            }
+            previous = self.doubao_dispatch_degraded or {}
+            self.doubao_dispatch_degraded = record
+            session._doubao_dispatch_degraded = dict(record)
+            if (
+                not previous.get("degraded")
+                or previous.get("stage") != record["stage"]
+                or previous.get("reason") != record["reason"]
+                or previous.get("worker") != record["worker"]
+            ):
+                logger.warning(
+                    "[%s] Doubao shared service dispatch/WS degraded (stage=%s enabled=%s worker=%s reason=%s at=%s); "
+                    "WS push may be degraded to polling fallback -- restarting doubao.exe --type=service when idle recovers it",
+                    session.session_id, record["stage"] or "?", event.get("enabled"),
+                    record["worker"] or "-", record["reason"] or "-",
+                    record["timestamp_text"] or record["timestamp"],
+                )
+        elif transition == "ready":
+            was_degraded = bool((self.doubao_dispatch_degraded or {}).get("degraded"))
+            self.doubao_dispatch_degraded = {}
+            self.doubao_dispatch_ready_at = time.time()
+            session._doubao_dispatch_degraded = {}
+            if was_degraded:
+                logger.info(
+                    "[%s] Doubao shared service dispatch/WS ready again (stage=ready)",
+                    session.session_id,
+                )
+
+    def _doubao_activity_update_allowed(self, session: AgentSession) -> bool:
+        """True only while a plain running turn with no card, injection or recovery owns the line."""
+        if session.status != "running" or session.pending_interaction is not None:
+            return False
+        if getattr(session, "_recovery_abandoned", False):
+            return False
+        task = self._recovery_tasks.get(session.session_id)
+        if task is not None and not task.done():
+            return False
+        if getattr(session, "_doubao_link_loss", None) is not None:
+            return False
+        current = str(session.current_activity or "").strip()
+        if current.startswith(("豆包共享服务断开", "豆包自动恢复", "Reconnecting", "Retrying", "Session recovering")):
+            return False
+        steers = list(getattr(session, "steer_deliveries", ()) or ())
+        unresolved_steer = any(
+            getattr(item, "state", "") in ("pending", "landed") for item in steers
+        )
+        injection = getattr(session, "last_injection", None)
+        submitting = isinstance(injection, dict) and (
+            injection.get("pending") is True or str(injection.get("reason") or "") == "submitting"
+        )
+        if submitting or unresolved_steer:
+            return False
+        if current.startswith(("Steering message from parent", "Message from the console")):
+            # A steering label left after the submit was proved is stale and may be replaced; while
+            # it is in flight (no ok:true injection, or a steer still pending/landed) it is kept.
+            inj_ok = isinstance(injection, dict) and injection.get("ok") is True
+            if not inj_ok or unresolved_steer:
+                return False
+        return True
+
+    def _doubao_activity_desired(
+        self,
+        session: AgentSession,
+        details: Dict[str, Any],
+        since_trajectory_sec: float,
+        previous_step_suffix: str = "",
+    ) -> Tuple[str, Optional[str]]:
+        """The next `current_activity` base from live screen details, or "" to leave it alone.
+
+        `step_count == 0` replaces the initial placeholder with screen activity without inventing a
+        Step. A trajectory-written `Step N: ...` line is preserved in full; only after the
+        trajectory has stalled for `DOUBAO_ACTIVITY_STALL_SEC` is a live screen status/timer
+        appended, and a generic `继续处理任务中` tool line never replaces the precise tool info.
+        """
+        activity = str(details.get("activity") or "").strip()
+        if not activity:
+            return "", None
+        current = str(session.current_activity or "").strip()
+        if current.endswith(DOUBAO_DEGRADED_WARNING_SUFFIX):
+            current = current[:-len(DOUBAO_DEGRADED_WARNING_SUFFIX)].rstrip()
+        steps = int(getattr(session, "step_count", 0) or 0)
+        if steps <= 0:
+            return activity, None
+        if current.startswith(f"Step {steps}:"):
+            base = current
+            if previous_step_suffix and base.endswith(previous_step_suffix):
+                base = base[:-len(previous_step_suffix)].rstrip()
+            if since_trajectory_sec < DOUBAO_ACTIVITY_STALL_SEC:
+                return "", None
+            tool = str(details.get("tool") or "").strip()
+            status = str(details.get("status") or "").strip()
+            generic = bool(details.get("generic"))
+            if status:
+                suffix = status
+            elif tool and not generic:
+                suffix = tool
+            else:
+                return "", None
+            appended = f" · {suffix}"
+            return f"{base}{appended}", appended
+        if (
+            not current
+            or current.startswith(
+                ("Running initial task:", "Initializing session...", "Interactive session running")
+            )
+        ):
+            return activity, None
+        return "", None
+
+    async def _doubao_conversation_trajectory_missing(
+        self,
+        conversation_id: str,
+        data_root: Path,
+        transcript_paths: List[Path],
+    ) -> bool:
+        """True while `.sessions/<cid>` / every tracked `trajectory.jsonl` is missing or 0 bytes."""
+        for path in transcript_paths or []:
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    return False
+            except OSError:
+                continue
+        if transcript_paths:
+            return True
+        if not conversation_id:
+            return True
+        return not await asyncio.to_thread(
+            doubao_conversation_has_trajectory_data, conversation_id, data_root=data_root,
+        )
+
     async def _watch_doubao_session(self, session: AgentSession, root: Optional[Path] = None):
         """Follow one Doubao CLI conversation and detect turn completion.
 
@@ -20092,6 +20299,15 @@ class HubSessionManager:
         transcript_paths: List[Path] = []
         offsets: Dict[str, int] = {}
         native_log_offsets: DoubaoLogOffsets = {}
+        dispatch_log_offsets: DoubaoLogOffsets = {}
+        last_dispatch_poll = 0.0
+        last_trajectory_at = time.time()
+        last_activity_emit = 0.0
+        last_activity_main = ""
+        last_step_screen_suffix = ""
+        running_tool_since = 0.0
+        last_degraded_warn_key = ""
+        last_degraded_warn_at = 0.0
 
         if session.resume_attach and session.conversation_ref:
             conversation_id = str(session.conversation_ref.get("session_id") or "").strip()
@@ -20147,6 +20363,7 @@ class HubSessionManager:
                 seen_turn_id = session.turn_id
                 turn_text = None
                 turn_evidence = False
+                running_tool_since = 0.0
             elapsed = now - scan_start
             interval = (self._transcript_scan_interval(elapsed) if elapsed < DOUBAO_DISCOVERY_WINDOW_SEC
                         else TRANSCRIPT_SCAN_SLOW_INTERVAL_SEC)
@@ -20251,7 +20468,9 @@ class HubSessionManager:
                         except Exception:
                             continue
                         self._observe_context_record(session, obj)
-                        for event in parse_doubao_trajectory_record(obj):
+                        last_trajectory_at = now
+                        events = parse_doubao_trajectory_record(obj)
+                        for event in events:
                             kind = event.get("kind")
                             if kind == "user_text":
                                 await self.note_native_user_prompt(session, str(event.get("text") or ""))
@@ -20345,6 +20564,21 @@ class HubSessionManager:
             except Exception:
                 pass
 
+            if now - last_dispatch_poll >= DOUBAO_DISPATCH_LOG_POLL_SEC:
+                last_dispatch_poll = now
+                try:
+                    lifecycle_events = await asyncio.to_thread(
+                        poll_doubao_dispatch_lifecycle,
+                        data_root=data_root,
+                        created_at=getattr(session, "created_at", None),
+                        now=now,
+                        offsets=dispatch_log_offsets,
+                    )
+                    for lifecycle_event in lifecycle_events:
+                        self._apply_doubao_dispatch_lifecycle_event(session, lifecycle_event)
+                except Exception:
+                    pass
+
             if now - last_screen_at >= DOUBAO_SCREEN_POLL_SEC:
                 last_screen_at = now
                 screen_text = session.read_screen(max_lines=max(40, int(getattr(session, "rows", 38) or 38))).text
@@ -20366,6 +20600,8 @@ class HubSessionManager:
                     idle_since = 0.0
                     await asyncio.sleep(TRANSCRIPT_TAIL_INTERVAL_SEC)
                     continue
+                if not busy:
+                    running_tool_since = 0.0
                 if busy:
                     idle_since = 0.0
                     if baseline_reply is None:
@@ -20379,6 +20615,77 @@ class HubSessionManager:
                             await self.persist_session(session)
                             turn_text = None
                             turn_evidence = False
+                    # Live screen activity: only a plain running, busy turn with no card,
+                    # injection or recovery may update `current_activity`; never persists here.
+                    allowed = self._doubao_activity_update_allowed(session)
+                    details = extract_doubao_screen_activity_details(screen_text)
+                    screen_activity = str(details.get("activity") or "").strip()
+                    status_text = str(details.get("status") or "").strip()
+                    if "running tool" in status_text.lower() or "running tool" in screen_activity.lower():
+                        if running_tool_since <= 0.0:
+                            running_tool_since = now
+                    else:
+                        running_tool_since = 0.0
+                    timer_sec = max(
+                        doubao_activity_elapsed_seconds(status_text),
+                        doubao_activity_elapsed_seconds(screen_activity),
+                    )
+                    sustained_sec = max(
+                        (now - running_tool_since) if running_tool_since > 0.0 else 0.0,
+                        timer_sec,
+                    )
+                    delivery_confirmed = self._doubao_turn_was_submitted(session)
+                    dispatch_degraded = bool((self.doubao_dispatch_degraded or {}).get("degraded"))
+                    objective_signal = False
+                    ready_at = float(getattr(self, "doubao_dispatch_ready_at", 0.0) or 0.0)
+                    ready_grace_over = ready_at <= 0.0 or (now - ready_at) >= DOUBAO_RUNNING_TOOL_DEGRADED_SEC
+                    if delivery_confirmed and sustained_sec >= DOUBAO_RUNNING_TOOL_DEGRADED_SEC and ready_grace_over:
+                        objective_signal = await self._doubao_conversation_trajectory_missing(
+                            conversation_id, data_root, list(transcript_paths),
+                        )
+                    warning_active = bool(dispatch_degraded or objective_signal)
+                    if warning_active:
+                        warn_key = f"{session.turn_id}:{dispatch_degraded}:{objective_signal}"
+                        if (
+                            warn_key != last_degraded_warn_key
+                            and now - last_degraded_warn_at >= DOUBAO_DEGRADED_WARN_INTERVAL_SEC
+                        ):
+                            last_degraded_warn_key = warn_key
+                            last_degraded_warn_at = now
+                            degraded = self.doubao_dispatch_degraded or {}
+                            logger.warning(
+                                "[%s] Doubao shared service WS push may be degraded to polling fallback "
+                                "(dispatch_degraded=%s, objective_signal=%s, running_tool=%.0fs, worker=%s, "
+                                "reason=%s); restarting doubao.exe --type=service when idle recovers it",
+                                session.session_id, dispatch_degraded, objective_signal, sustained_sec,
+                                degraded.get("worker") or "-", degraded.get("reason") or "-",
+                            )
+                            session._doubao_ws_degraded_warning = {
+                                "at": now,
+                                "dispatch_degraded": dispatch_degraded,
+                                "objective_signal": objective_signal,
+                                "sustained_sec": sustained_sec,
+                                "worker": degraded.get("worker") or "",
+                                "reason": degraded.get("reason") or "",
+                            }
+                    if allowed and screen_activity:
+                        desired_base, new_step_suffix = self._doubao_activity_desired(
+                            session, details, now - last_trajectory_at, last_step_screen_suffix,
+                        )
+                        if desired_base:
+                            desired = _doubao_with_degraded_suffix(desired_base, warning_active)
+                            main_key = _doubao_activity_main_key(desired_base) + (
+                                "|ws-degraded" if warning_active else ""
+                            )
+                            if (
+                                main_key != last_activity_main
+                                or now - last_activity_emit >= DOUBAO_ACTIVITY_REFRESH_SEC
+                            ):
+                                session.current_activity = desired
+                                last_activity_main = main_key
+                                last_activity_emit = now
+                                if new_step_suffix is not None:
+                                    last_step_screen_suffix = new_step_suffix
                 elif not composer_idle:
                     # Text still sits on the composer: a draft, never an idle prompt.
                     idle_since = 0.0

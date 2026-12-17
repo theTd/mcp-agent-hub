@@ -128,6 +128,49 @@ class SessionLaunchArgsTests(unittest.IsolatedAsyncioTestCase):
                          & {name.upper() for name in child_env})
         self.assertEqual(child_env["FIXTURE_LAUNCH_ENV"], "kept")
 
+    async def test_start_pty_defaults_python_dont_write_bytecode_and_caller_env_overrides(self):
+        with patch.dict(os.environ, {"PYTHONDONTWRITEBYTECODE": "0"}), \
+                patch.object(self.hub.core, "spawn", wraps=self.hub.core.spawn) as spawn, \
+                patch.object(self.hub, "_schedule", lambda coro: coro.close()):
+            await self.hub.create_session("pwsh", cwd=str(self.root))
+            first = spawn.call_args.kwargs["env"]
+            self.assertEqual(first.get("PYTHONDONTWRITEBYTECODE"), "1")
+            await self.hub.create_session("pwsh", cwd=str(self.root), env={
+                "PYTHONDONTWRITEBYTECODE": "0",
+            })
+            second = spawn.call_args.kwargs["env"]
+            self.assertEqual(second.get("PYTHONDONTWRITEBYTECODE"), "0")
+            await self.hub.create_session("pwsh", cwd=str(self.root), env={
+                "pythondontwritebytecode": "0",
+            })
+            third = spawn.call_args.kwargs["env"]
+            self.assertEqual(third.get("PYTHONDONTWRITEBYTECODE"), "0")
+
+    async def test_start_pty_preserves_pre_set_activity_and_labels_interactive_sessions(self):
+        with patch.object(self.hub, "_schedule", lambda coro: coro.close()):
+            interactive = await self.hub.create_session("pwsh", cwd=str(self.root))
+            self.assertEqual(interactive.current_activity, "Interactive session running")
+            tasked = await self.hub.create_session("pwsh", task="do the thing", cwd=str(self.root))
+            self.assertEqual(tasked.current_activity, "Running initial task: do the thing")
+        resumed = AgentSession("resume-label", "doubao", "Doubao", "tui", "t", str(self.root),
+                               "cmd.exe", [], core=self.hub.core)
+        resumed.current_activity = "已恢复（空闲，未开启轮次）"
+        resumed.start_pty(asyncio.get_running_loop())
+        self.assertEqual(resumed.current_activity, "已恢复（空闲，未开启轮次）")
+        recovered = AgentSession("recovery-label", "doubao", "Doubao", "tui", "t", str(self.root),
+                                 "cmd.exe", [], core=self.hub.core)
+        recovered.current_activity = "豆包共享服务断开，正在自动恢复（第 1/3 次）..."
+        recovered.start_pty(asyncio.get_running_loop())
+        self.assertEqual(recovered.current_activity, "豆包共享服务断开，正在自动恢复（第 1/3 次）...")
+
+    async def test_doubao_is_excluded_from_generic_tool_line_scan(self):
+        sess = AgentSession("scan-doubao", "doubao", "Doubao", "tui", "t", str(self.root),
+                            "cmd.exe", [], core=self.hub.core)
+        sess.engine = "doubao"
+        self.assertFalse(sess._wants_tool_line_scan())
+        sess.engine = "pwsh"
+        self.assertTrue(sess._wants_tool_line_scan())
+
     async def test_http_and_mcp_forward_same_argv(self):
         extra = ["-c", "mcp_servers.hidden.enabled=false"]
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app), base_url="http://127.0.0.1:4444") as client:

@@ -43,6 +43,9 @@ MAX_ASSIGNMENT_BYTES = 1024 * 1024
 MAX_TRAJECTORY_MARKER_BYTES = 64_000
 NATIVE_LOG_READ_BYTES = 512_000
 NATIVE_LOG_SPAWN_SLACK_SEC = 10.0
+# `cli_dispatch_lifecycle` stages that mean the shared service's dispatch/WS is not healthy;
+# `stage == "ready"` clears the degraded flag.
+DOUBAO_DISPATCH_DEGRADED_STAGES = frozenset({"stopped", "failed", "cleanup_failed"})
 DoubaoLogOffsets = Dict[Path, Tuple[Tuple[int, int], int, bytes]]
 
 HUB_SESSION_MARKER_RE = re.compile(r"\[Hub Session:\s*session_id=([^\]\s]+)\s*\]")
@@ -228,6 +231,38 @@ _FINISHED_TOOL_SUFFIX_RE = re.compile(
 )
 # Tools whose card names a raw command right under the tool badge (module-5501 layout).
 _DOUBAO_SHELL_TOOL_NAMES = frozenset({"powershell", "bash", "shell", "terminal", "cmd"})
+# Doubao TUI process-flow rows and status glyphs. A `◆` reply block can carry these at its start
+# (tool echoes, spinner/status rows) and they must never become part of `final_response`.
+_DOUBAO_STATUS_GLYPH_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✦✧⋄◈"
+_DOUBAO_STATUS_GLYPH_START_RE = re.compile(r"^[\u2800-\u28FF✦✧⋄◈]")
+_DOUBAO_PROCESS_NOISE_RES = (
+    re.compile(r"^Processing(?:\s+command)?(?:…|\.\.\.)?\s*$", re.IGNORECASE),
+    re.compile(r"^Running tool(?:…|\.\.\.|\b).*$", re.IGNORECASE),
+    re.compile(r"^Running a command(?:\s*\([^)]*\))?\s*$", re.IGNORECASE),
+    re.compile(r"^Responding(?:…|\.\.\.)(?:\s*\([^)]*\))?\s*$"),
+    re.compile(r"^Worked for\s+\d+(?:\.\d+)?s\s*$", re.IGNORECASE),
+    re.compile(r"^(?:Loading|Thinking)(?:…|\.\.\.)\s*$"),
+    re.compile(r"^(?:已)?(?:读取|查找|搜索|查看|列出|打开)(?:文件内容|目录内容|文件|目录)(?:\s*[·•]\s*(?:Running|Done))?$"),
+    re.compile(r"^继续处理任务中(?:\s*[·•]\s*Running)?$"),
+    re.compile(
+        r"^正在(?:执行代码|执行命令|执行操作|处理任务|读取文件|查找文件|搜索文件|查看文件|修改文件|"
+        r"写入文件|编辑文件|运行命令)[^\n]{0,160}$"
+    ),
+    re.compile(r"^(?:执行|运行|请求执行)(?:删除操作指令?|命令|代码|终端命令)$"),
+    re.compile(r"^(?:已)?(?:修改|编辑|写入|创建|删除)(?:文件|目录)(?:内容)?(?:\s*[·•]\s*(?:Running|Done))?$"),
+    re.compile(r"^(?:已)?(?:执行|运行)(?:命令|代码|操作)(?:完成|完毕)?(?:\s*[·•]\s*(?:Running|Done))?$"),
+    re.compile(r"^已查找文件内容$"),
+    re.compile(r"^读取文件内容$"),
+)
+# Live-activity markers. Kept in step with `session_manager.DOUBAO_TURN_BUSY_RE` (this module
+# cannot import session_manager: session_manager imports this module), plus the tool-row verb.
+_DOUBAO_ACTIVITY_BUSY_RE = re.compile(
+    r"Responding…|Responding\.\.\.|esc to interrupt|Running a command"
+    r"|Running tool…|Running tool\.\.\.|Running tool\b"
+    r"|^\s*[◇⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✦✧⋄◈]\s+Processing\b"
+)
+_DOUBAO_ACTIVITY_GLYPH_RE = re.compile(r"^[\s\u2800-\u28FF✦✧⋄◇◈]+")
+_DOUBAO_PROCESSING_RE = re.compile(r"^Processing\b", re.IGNORECASE)
 
 
 def doubao_data_root() -> Path:
@@ -264,6 +299,187 @@ def _trajectories_in(conversation_dir: Path) -> List[Path]:
     except OSError:
         return []
     return [path for path in paths if path.is_file()]
+
+
+def parse_doubao_dispatch_lifecycle_row(
+    row: bytes, *, year: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """The `cli_dispatch_lifecycle` event payload on one native-log row, or None.
+
+    Reads the JSON envelope after `[cli-chat]` when present and otherwise scans only the JSON
+    objects on this one already-bounded row, so a lifecycle row logged under another tag is still
+    read. No credential path is ever opened here.
+    """
+    try:
+        text = row.decode("utf-8", "replace") if isinstance(row, (bytes, bytearray)) else str(row or "")
+    except Exception:
+        return None
+    if "cli_dispatch_lifecycle" not in text:
+        return None
+    payload: Optional[Dict[str, Any]] = None
+    stamp_epoch: Optional[float] = None
+    stamp_text = ""
+    row_bytes = row if isinstance(row, (bytes, bytearray)) else text.encode("utf-8", "replace")
+    match = _NATIVE_CHAT_LOG_RE.match(row_bytes)
+    if match:
+        try:
+            candidate = json.loads(match[4])
+        except Exception:
+            candidate = None
+        if isinstance(candidate, dict):
+            payload = candidate
+        try:
+            stamp = datetime.strptime(
+                f"{int(year) if year is not None else datetime.now().year}{match[2].decode()}{match[3].decode()}",
+                "%Y%m%d%H%M%S.%f",
+            )
+            stamp_epoch = stamp.timestamp()
+            stamp_text = stamp.isoformat(timespec="milliseconds")
+        except (ValueError, OverflowError, OSError):
+            pass
+    if payload is None:
+        decoder = json.JSONDecoder()
+        pos = text.find("{")
+        while pos != -1:
+            try:
+                candidate, end = decoder.raw_decode(text, pos)
+            except ValueError:
+                pos = text.find("{", pos + 1)
+                continue
+            if isinstance(candidate, dict):
+                if candidate.get("eventName") == "cli_dispatch_lifecycle":
+                    payload = candidate
+                    break
+                for nested_key in ("event", "data", "payload"):
+                    nested = candidate.get(nested_key)
+                    if isinstance(nested, dict) and nested.get("eventName") == "cli_dispatch_lifecycle":
+                        payload = nested
+                        break
+                if payload is not None:
+                    break
+            pos = text.find("{", end)
+    elif payload.get("eventName") != "cli_dispatch_lifecycle":
+        for nested_key in ("event", "data", "payload"):
+            nested = payload.get(nested_key)
+            if isinstance(nested, dict) and nested.get("eventName") == "cli_dispatch_lifecycle":
+                payload = nested
+                break
+    if not isinstance(payload, dict) or payload.get("eventName") != "cli_dispatch_lifecycle":
+        return None
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    def pick(key: str) -> Any:
+        for source in (payload, meta, data):
+            value = source.get(key)
+            if value is not None:
+                return value
+        return None
+
+    stage = str(pick("stage") or "").strip().lower()
+    enabled = pick("enabled")
+    reason = ""
+    for key in ("reason", "error", "message", "detail"):
+        value = pick(key)
+        if value not in (None, ""):
+            reason = str(value)
+            break
+    worker = ""
+    for key in ("worker", "worker_id", "workerId", "worker_name", "name"):
+        value = pick(key)
+        if value not in (None, ""):
+            worker = str(value)
+            break
+    if stamp_epoch is None:
+        for source in (payload, meta, data):
+            for key in ("timestamp", "ts", "time", "at"):
+                value = source.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    stamp_epoch = float(value) / 1000.0 if value > 1e12 else float(value)
+                    stamp_text = str(value)
+                    break
+            if stamp_epoch is not None:
+                break
+    return {
+        "eventName": "cli_dispatch_lifecycle",
+        "stage": stage,
+        "enabled": enabled,
+        "reason": reason,
+        "worker": worker,
+        "timestamp": stamp_epoch,
+        "timestamp_text": stamp_text,
+    }
+
+
+def doubao_dispatch_lifecycle_transition(event: Dict[str, Any]) -> Optional[str]:
+    """`degraded`, `ready`, or None for one parsed `cli_dispatch_lifecycle` event.
+
+    `stage == "ready"` clears a degraded flag; `stage` in stopped/failed/cleanup_failed or
+    `enabled == False` marks the shared service dispatch/WS degraded.
+    """
+    if not isinstance(event, dict):
+        return None
+    stage = str(event.get("stage") or "").strip().lower()
+    if stage == "ready":
+        return "ready"
+    enabled = event.get("enabled")
+    disabled = enabled is False or (
+        isinstance(enabled, int) and not isinstance(enabled, bool) and enabled == 0
+    ) or (
+        isinstance(enabled, str) and enabled.strip().lower() in ("false", "0", "off", "no")
+    )
+    if stage in DOUBAO_DISPATCH_DEGRADED_STAGES or disabled:
+        return "degraded"
+    return None
+
+
+def poll_doubao_dispatch_lifecycle(
+    *,
+    data_root: Optional[Path] = None,
+    created_at: Optional[float] = None,
+    now: Optional[float] = None,
+    offsets: DoubaoLogOffsets,
+) -> List[Dict[str, Any]]:
+    """Incrementally read `cli_dispatch_lifecycle` rows appended to the native logs.
+
+    Uses `_read_native_chat_rows`'s bounded recent-tail start, saved offsets, copy-truncate reset
+    and partial-line handling; it never scans a whole log and never reads `doubao-cli-pc-login/`.
+    """
+    root = Path(data_root) if data_root is not None else doubao_data_root()
+    dates = set()
+    if created_at:
+        floor = float(created_at) - NATIVE_LOG_SPAWN_SLACK_SEC
+        dates.add(datetime.fromtimestamp(floor).date())
+        dates.add(datetime.fromtimestamp(float(created_at)).date())
+    dates.add((datetime.now() if now is None else datetime.fromtimestamp(now)).date())
+    events: List[Dict[str, Any]] = []
+    for date in sorted(dates):
+        path = root / "logs" / "native" / f"doubao-{date:%Y%m%d}.log"
+        if "doubao-cli-pc-login" in path.parts:
+            continue
+        for row in _read_native_chat_rows(path, offsets):
+            event = parse_doubao_dispatch_lifecycle_row(row, year=date.year)
+            if event is not None:
+                events.append(event)
+    return events
+
+
+def doubao_conversation_has_trajectory_data(
+    conversation_id: str, *, data_root: Optional[Path] = None,
+) -> bool:
+    """True when the conversation has at least one non-empty `trajectory.jsonl`."""
+    if not conversation_id:
+        return False
+    directory = find_doubao_conversation_dir(conversation_id, data_root=data_root)
+    if directory is None:
+        return False
+    for path in _trajectories_in(directory):
+        try:
+            if path.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def find_doubao_conversation_dir(
@@ -612,8 +828,25 @@ def _is_chrome(line: str) -> bool:
     return any(needle in text for needle in _CHROME_SUBSTRINGS)
 
 
+def _is_doubao_process_noise(line: str) -> bool:
+    """True for a Doubao TUI process-flow row (tool echo / spinner / status), never reply prose."""
+    text = str(line or "").strip()
+    if not text:
+        return False
+    if text[0] == TOOL_GLYPH or text[0] in "◈✦✧⋄" or _DOUBAO_STATUS_GLYPH_START_RE.match(text):
+        return True
+    if _RUNNING_SUFFIX_RE.search(text) or _FINISHED_TOOL_SUFFIX_RE.search(text):
+        return True
+    return any(pattern.match(text) for pattern in _DOUBAO_PROCESS_NOISE_RES)
+
+
 def extract_doubao_screen_reply(lines: Any) -> str:
-    """The latest assistant (`◆`) block from sanitized TUI rows, chrome and status rows dropped."""
+    """The latest assistant (`◆`) block from sanitized TUI rows, chrome and process noise dropped.
+
+    Doubao's terminal draws tool calls, spinner/status rows and process-flow echoes (`读取文件内容`,
+    `已查找文件内容`, `继续处理任务中 · Running`, `◇ ...`, `◈ Running tool…`) around the answer; those
+    rows never belong in `final_response`.
+    """
     rows = _screen_lines(lines)
     start = None
     for index in range(len(rows) - 1, -1, -1):
@@ -624,7 +857,7 @@ def extract_doubao_screen_reply(lines: Any) -> str:
         return ""
     parts: List[str] = []
     first = rows[start].strip()[len(ASSISTANT_GLYPH):].strip()
-    if first:
+    if first and not _is_doubao_process_noise(first):
         parts.append(first)
     for row in rows[start + 1:]:
         text = row.strip()
@@ -632,7 +865,11 @@ def extract_doubao_screen_reply(lines: Any) -> str:
             if parts:
                 break
             continue
-        if text.startswith(ASSISTANT_GLYPH) or _is_chrome(row):
+        if text.startswith(ASSISTANT_GLYPH):
+            break
+        if _is_doubao_process_noise(text):
+            continue
+        if _is_chrome(row):
             break
         parts.append(text)
     return "\n".join(parts).strip()
@@ -663,6 +900,142 @@ def _non_assistant_rows(text: str) -> List[str]:
             continue
         rows.append(row)
     return rows
+
+
+def _without_doubao_user_blocks(text: str) -> str:
+    """Drop `▍` user prompt echo blocks (their wrapped rows included) from screen lines.
+
+    A blank row, a rule row, an assistant/tool row or a spinner/status row closes the echo block, so
+    a real status line drawn directly under a user prompt is never swallowed.
+    """
+    kept: List[str] = []
+    in_user = False
+    for raw in str(text or "").splitlines():
+        row = raw.strip()
+        if not row or _RULE_ROW_RE.match(row):
+            in_user = False
+            kept.append(raw)
+            continue
+        if (
+            row.startswith(ASSISTANT_GLYPH)
+            or row.startswith(TOOL_GLYPH)
+            or _DOUBAO_STATUS_GLYPH_START_RE.match(row)
+        ):
+            in_user = False
+            kept.append(raw)
+            continue
+        if row.startswith(USER_GLYPH):
+            in_user = True
+            continue
+        if in_user:
+            continue
+        kept.append(raw)
+    return "\n".join(kept)
+
+
+def _doubao_activity_rows(text: str) -> List[str]:
+    """Non-empty rows outside `◆` assistant blocks and `▍` user prompt echo blocks."""
+    return _non_assistant_rows(_without_doubao_user_blocks(text))
+
+
+def _clean_doubao_busy_status(row: str) -> str:
+    """A TUI busy row with its spinner glyph and `• esc to interrupt` suffix stripped."""
+    status = _DOUBAO_ACTIVITY_GLYPH_RE.sub("", str(row or "").strip(), count=1).strip()
+    status = re.sub(r"\s*[•·]?\s*esc to interrupt\s*\)", ")", status)
+    status = re.sub(r"\s*[•·]?\s*esc to interrupt.*$", "", status)
+    status = re.sub(r"\(\s*\)", "", status)
+    status = re.sub(r"\s+\)", ")", status)
+    status = re.sub(r"\s{2,}", " ", status).strip(" \t•·-—")
+    return status
+
+
+def doubao_activity_elapsed_seconds(text: str) -> float:
+    """Elapsed seconds from a Doubao `(425s)` / `(2m)` style timer, or 0.0 when absent."""
+    match = re.search(r"\((\d+(?:\.\d+)?)\s*(ms|s|m|h)?\b", str(text or ""), re.IGNORECASE)
+    if not match:
+        return 0.0
+    value = float(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    if unit == "ms":
+        return value / 1000.0
+    if unit == "m":
+        return value * 60.0
+    if unit == "h":
+        return value * 3600.0
+    return value
+
+
+def extract_doubao_screen_activity_details(screen_text: str) -> Dict[str, Any]:
+    """Split the live Doubao TUI activity out of one screen read.
+
+    Returns `{busy, status, tool, activity, timer, generic, running_tool}`. The bottom busy status
+    row (in the bottom ~12 non-empty non-blocked rows) is compacted (`Running tool… (425s)`); the
+    latest `◇` tool/phase row is taken (preferring `· Running`, else the latest non-`Processing`
+    line). Text inside `◆` reply blocks and `▍` user prompt echoes is ignored. Idle screens return
+    `activity: None`. Pure: never touches a session, never bumps a step counter, never records
+    telemetry.
+    """
+    text = _ANSI_RE.sub("", str(screen_text or ""))
+    rows = _doubao_activity_rows(text)
+    tail = rows[-12:]
+    busy = False
+    status = ""
+    for row in reversed(tail):
+        if _DOUBAO_ACTIVITY_BUSY_RE.search(row):
+            busy = True
+            cleaned = _clean_doubao_busy_status(row)
+            if cleaned:
+                status = cleaned
+                break
+    payloads: List[str] = []
+    for row in rows:
+        stripped = row.strip()
+        if not stripped.startswith(TOOL_GLYPH):
+            continue
+        payload = stripped[len(TOOL_GLYPH):].strip()
+        if not payload or payload.endswith(("?", "？")):
+            continue
+        if _DOUBAO_PROCESSING_RE.match(payload):
+            continue
+        payloads.append(payload)
+    running_payloads = [payload for payload in payloads if _RUNNING_SUFFIX_RE.search(payload)]
+    if running_payloads:
+        tool = running_payloads[-1]
+    elif payloads:
+        tool = payloads[-1]
+    else:
+        tool = ""
+    if not busy and not running_payloads:
+        return {
+            "busy": False, "status": "", "tool": "", "activity": None,
+            "timer": "", "generic": False, "running_tool": False,
+        }
+    generic = bool(tool and "继续处理任务中" in tool)
+    if tool and status:
+        activity = f"{tool} — {status}"
+    else:
+        activity = tool or status
+    timer_match = re.search(r"\((\d+(?:\.\d+)?\s*(?:ms|s|m|h)?)\)", status or activity, re.IGNORECASE)
+    timer = timer_match.group(1).strip() if timer_match else ""
+    return {
+        "busy": True,
+        "status": status,
+        "tool": tool,
+        "activity": activity or None,
+        "timer": timer,
+        "generic": generic,
+        "running_tool": "running tool" in (status or activity or "").lower(),
+    }
+
+
+def extract_doubao_screen_activity(screen_text: str) -> Optional[str]:
+    """The compact live Doubao TUI activity string, or None when the screen is idle.
+
+    Pure screen reading: a `◆` assistant reply or `▍` user echo never becomes activity, an idle
+    screen (`❯ Ask Doubao to do anything` with no busy line) returns None, and screen text never
+    fabricates a `Step N` or records telemetry.
+    """
+    return extract_doubao_screen_activity_details(screen_text).get("activity")
 
 
 def detect_doubao_error(text: Any) -> Optional[Dict[str, Any]]:
