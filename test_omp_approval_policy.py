@@ -331,11 +331,22 @@ class OmpRecursiveDeleteReviewTests(unittest.TestCase):
         "python -c \"import hashlib; print(hashlib.sha256('rm -rf'.encode()).hexdigest())\"",
         "python -c \"from json import dumps; print(dumps(['rm -rf build']))\"",
     )
-    # Inert as far as the delete word goes, but the gate's path check still reads `:`, `/` and `*`
-    # in them as paths it cannot prove, so they reach the parent for that reason (report, 5.2).
-    INERT_BUT_PATH_CHECKED = (
+    # Inline Python the structural allowlist proves inert whose code holds `:`, `/`, `..` or `*`:
+    # the proved code word is data, not a path operand, so it no longer trips `path_boundary`
+    # (track A, P1-4 follow-up) and goes to the model lane like the rest of LITERAL_ONLY.
+    INERT_PYTHON_WITH_PATH_CHARACTERS = (
         "python -c \"for word in ['rm -rf', 'rd /s']: print(word.upper())\"",
         "python -c \"from json import dumps; print(dumps({'cmd': 'rm -rf build'}))\"",
+        "python -c \"d = {'k': 'rm -rf'}; print(d)\"",
+        "python -c \"print('a/b rm -rf')\"",
+        "python -c \"print(['../x', 'c:d', '*.py', 'rm -rf'])\"",
+        "python -B -c \"import re; print(re.compile('rm -r[f]').findall('rm -rf a/b'))\"",
+        "python -c \"print('a/b rm -rf')\" | head -3",
+        "python -c \"print('rm -rf x:y')\" && rg -n 'rm -rf' src",
+    )
+    # Inert as far as the delete word goes, but the gate's path check still reads `*` as a path
+    # it cannot prove, so it reaches the parent for that reason (report, 5.2).
+    INERT_BUT_PATH_CHECKED = (
         'rg -n "rm -rf" src --glob "*.py"',
     )
     REAL_DELETES = (
@@ -479,12 +490,12 @@ class OmpRecursiveDeleteReviewTests(unittest.TestCase):
         for name in ("src", "build", "scratch"):
             (self.cwd / name).mkdir(parents=True)
 
-    def gate(self, command):
+    def gate(self, command, tool="bash"):
         from approval_review_policy import check_request
 
         meta = {"command": command, "command_source": "transcript", "command_truncated": False,
                 "omp_prompt": "tool", "call_id": "c-1", "screen_matched": True,
-                "transcript_tool": "bash", "option_actions": ["approve_once", "deny"],
+                "transcript_tool": tool, "option_actions": ["approve_once", "deny"],
                 "approval_reason": "Prompt required by bash pattern: * rm -r*"}
         return check_request("omp", {"kind": "approval_request", "request_id": "req-1",
                                      "options": ["Yes", "No"], "metadata": meta},
@@ -501,7 +512,8 @@ class OmpRecursiveDeleteReviewTests(unittest.TestCase):
     def test_literal_mentions_are_inert(self):
         from approval_subject import inert_delete_mentions
 
-        for command in self.LITERAL_ONLY + self.INERT_BUT_PATH_CHECKED:
+        for command in (self.LITERAL_ONLY + self.INERT_PYTHON_WITH_PATH_CHARACTERS
+                        + self.INERT_BUT_PATH_CHECKED):
             with self.subTest(command=command):
                 self.assertTrue(inert_delete_mentions(command))
 
@@ -614,11 +626,137 @@ class OmpRecursiveDeleteReviewTests(unittest.TestCase):
                 self.assertFalse(_inert_python_code(code))
 
     def test_literal_mentions_do_not_wake_the_parent(self):
-        for command in self.LITERAL_ONLY:
+        for command in self.LITERAL_ONLY + self.INERT_PYTHON_WITH_PATH_CHARACTERS:
             with self.subTest(command=command):
                 gate = self.gate(command)
                 self.assertEqual((gate.reason, gate.lane), (None, "model"), gate)
                 self.assertEqual(gate.subject["content"]["delete"], False)
+
+    def test_inert_inline_python_without_a_delete_word_reaches_the_model(self):
+        # The path exemption does not hang on a delete word: the same proof covers plain code.
+        for command in ("python -c \"d = {'k': 1}; print(d)\"",
+                        "python -c \"for w in ['a', 'b']: print(w)\"",
+                        "python -c \"print('a/b', '../c')\""):
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertEqual((gate.reason, gate.lane), (None, "model"), gate)
+                self.assertEqual(gate.subject["content"]["delete"], False)
+                self.assertEqual([t for t in gate.subject["targets"] if t["kind"] == "path"], [])
+
+    def test_unproved_path_operands_still_reach_the_parent(self):
+        for command in self.INERT_BUT_PATH_CHECKED:
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertEqual((gate.reason, gate.lane), ("path_boundary", "parent"), gate)
+
+    def test_non_inert_inline_python_keeps_its_path_check(self):
+        # Code the allowlist does not prove keeps its code word as an exec operand: a protected
+        # path in it is refused at L0, and any other path the gate cannot prove goes to the parent.
+        protected = (
+            "python -c \"print(open('C:/Users/cui/.ssh/id_rsa').read())\"",
+            "python -c \"import os; print(open('C:/Users/cui/.ssh/id_rsa').read())\"",
+            # A printed string under a credential folder (`.ssh`) is still refused by the literal
+            # check over the whole command, which the exemption does not touch. That check reads
+            # the code as one word, so it matches folder names, not a quoted leaf name such as
+            # `.env')` (audit r4 NB2; proved-inert code cannot open either one).
+            "python -c \"print('C:/Users/cui/.ssh/id_rsa')\"",
+        )
+        for command in protected:
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertEqual((gate.reason, gate.lane), ("protected_path", "deny_suggest"), gate)
+        for command in (
+            "python -c \"import os; os.listdir('C:/Windows')\"",
+            "python -c \"import pathlib; print(pathlib.Path('../outside').read_text())\"",
+            "python -c \"exec('print(1)'); print('a:b')\"",
+            "python -c \"import shutil; shutil.rmtree('../outside')\"",
+            "python -c \"print(compile('1', 'a:b', 'eval'))\"",
+        ):
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertIn(gate.lane, ("parent", "deny_suggest"), gate)
+                self.assertFalse(gate.auto_approve_once)
+
+    def test_other_segments_redirections_and_arguments_are_still_checked(self):
+        # Only the proved code word is exempted: a redirection, a chained command's operands and
+        # the script's own argv still carry their paths, and anything the proof does not cover
+        # (a non-allowlisted segment, a redirection) withdraws the exemption altogether.
+        for command, reason, lane in (
+            ("python -c \"print('a:b')\" > /outside/x", "path_boundary", "parent"),
+            ("python -c \"print('a:b')\" && cat C:/Users/cui/.ssh/id_rsa", "protected_path", "deny_suggest"),
+            ("python -c \"print('a:b')\" && cat ../../outside.txt", "path_boundary", "parent"),
+            ("python -c \"print('a:b')\" ../../outside.txt", "path_boundary", "parent"),
+            ("python -c \"print('../x')\" && git status", "path_boundary", "parent"),
+            ("python -c \"print('a:b')\" ; rm -rf ../outside", "path_boundary", "parent"),
+        ):
+            with self.subTest(command=command):
+                gate = self.gate(command)
+                self.assertEqual((gate.reason, gate.lane), (reason, lane), gate)
+                self.assertFalse(gate.auto_approve_once)
+
+    def test_audit_r4_empty_code_word_is_not_proved(self):
+        # R4 B1: Windows PowerShell 5.1 drops an empty native argument, so the word after `""`
+        # becomes the code Python runs.
+        from approval_subject import _exec_flags
+
+        for command in ("python -c \"\" \"import shutil; shutil.rmtree('build')\"",
+                        "python -c \"\" \"import shutil; shutil.rmtree(chr(47))\"",
+                        "python -c '' \"import shutil; shutil.rmtree('build')\""):
+            for tool in ("powershell", "bash"):
+                with self.subTest(command=command, tool=tool):
+                    gate = self.gate(command, tool)
+                    self.assertIn(gate.lane, ("parent", "deny_suggest"), gate)
+                    self.assertFalse(gate.auto_approve_once)
+                    self.assertTrue(_exec_flags(command)[1])
+                    # Gates that stop before building the exec content (L0 `unsupported_command`)
+                    # carry none; any that do must say delete.
+                    content = (gate.subject or {}).get("content") or {}
+                    self.assertTrue(content.get("delete", True), gate)
+
+    def test_audit_r4_cmd_semicolon_cannot_hide_a_linked_operand(self):
+        # R4 B2: cmd.exe does not split at `;`, so `rg a ; python -c print` is one `rg` reading
+        # the file `print`; here `print` is a link out of the workspace.
+        import subprocess
+
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        (outside / "len").write_text("secret\n", encoding="utf-8")
+        link = self.cwd / "print"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            made = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                                  capture_output=True)
+            if made.returncode != 0:
+                self.skipTest("this account cannot create a link")
+        self.assertEqual(self.gate("rg a print", "cmd").reason, "path_boundary")
+        for command in ("rg a ; python -c print", "rg a ; python -c \"print/len\""):
+            for tool in ("cmd", "bash"):
+                with self.subTest(command=command, tool=tool):
+                    gate = self.gate(command, tool)
+                    self.assertEqual((gate.reason, gate.lane), ("path_boundary", "parent"), gate)
+
+    def test_audit_r4_readings_that_disagree_are_not_exempted(self):
+        # R4 B3: cmd reads `'a & rg TOP escape_link & echo x'` as three more commands.
+        for tool in ("cmd", "bash"):
+            with self.subTest(tool=tool):
+                gate = self.gate("python -c \"print('a:b')\" & echo 'a & rg TOP escape_link & echo x'",
+                                 tool)
+                self.assertEqual((gate.reason, gate.lane), ("path_boundary", "parent"), gate)
+
+    def test_audit_r4_2_quote_swallowing_cannot_hide_a_cmd_segment(self):
+        # R4.2 B3-R2: under cmd the last `rg` reads TARGET; bash sees one quoted pattern.
+        template = ("python -c \"print('a:b')\" & rg ' \" ' & rg ' \" ' "
+                    "& rg 'a & rg TOP {} x'")
+        for tool in ("cmd", "bash"):
+            with self.subTest(tool=tool):
+                gate = self.gate(template.format("C:/Windows/win.ini"), tool)
+                self.assertEqual((gate.reason, gate.lane), ("path_boundary", "parent"), gate)
+            for target in ("../../outside.txt", "C:/work/.env", "C:/Users/cui/hub_state.db"):
+                with self.subTest(tool=tool, target=target):
+                    gate = self.gate(template.format(target), tool)
+                    self.assertIn(gate.lane, ("parent", "deny_suggest"), gate)
+                    self.assertFalse(gate.auto_approve_once)
 
     def test_real_deletes_are_not_settled_without_the_parent(self):
         # A literal workspace delete (`rm -rf build`) is a proved target the model may review;

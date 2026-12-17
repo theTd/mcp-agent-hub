@@ -22,6 +22,7 @@ from approval_assets import L0_CLASSES, PROTECTED_CLASSES, classify, descendant_
 from approval_reviewer_config import ENGINES
 from approval_subject import (FILE_KINDS, PYTHON_EVAL_LANGUAGE, SCRIPT_SUFFIXES, _arg, _mapping,
                               canonical_eval_language, canonical_family, file_change_preview,
+                              inert_inline_python_code_words, inline_python_code_index,
                               scan_script_file, shell_words, subject_from_interaction)
 from spawn_extra_roots import root_refusal
 from windows_paths import (display_path_matches, is_display_truncated, normalize_windows_tool_path,
@@ -815,9 +816,17 @@ def _shell_program(word):
 
 
 def shell_path_operands(command, tool):
-    """Literal path operands, including extensionless grammar operands and redirections."""
+    """Literal path operands, including extensionless grammar operands and redirections.
+
+    The one word left out is the code of a `python -c CODE` that `inert_inline_python_code_words`
+    proved inert for the whole command, at the segment and word position it proved: it is data
+    Python only computes on and prints. Every other word, and every other segment, is read as
+    before. (When the proof holds, `_shell_segments` / `shell_words` split the command exactly as
+    its bash reading does: everything on which they could differ is refused by the proof.)
+    """
     shell = tool.rsplit(":", 1)[-1]
-    for segment in _shell_segments(command):
+    inert_codes = inert_inline_python_code_words(command)
+    for position, segment in enumerate(_shell_segments(command)):
         redirects = ""
         words = []
         for raw, word in shell_words(segment):
@@ -831,6 +840,9 @@ def shell_path_operands(command, tool):
                 words.append(word)
         if not words:
             continue
+        inert_code = inline_python_code_index(words) if position in inert_codes else None
+        if inert_code is None or (inert_code, words[inert_code]) != inert_codes[position]:
+            inert_code = None
         program = _shell_program(words[0])
         if (any(separator in words[0] for separator in ("/", "\\"))
                 or PureWindowsPath(words[0]).suffix.casefold() in SCRIPT_SUFFIXES):
@@ -847,7 +859,8 @@ def shell_path_operands(command, tool):
             for word in parsed.paths:
                 yield word, "delete" if "delete" in parsed.tags else "stage"
             continue
-        operands = [word for word in words[1:] if word and not word.startswith("-")]
+        operands = [word for index, word in enumerate(words[1:], 1)
+                    if word and not word.startswith("-") and index != inert_code]
         for index, word in enumerate(operands):
             if "=" in word and not _URL_SHAPE.match(word):
                 word = word.split("=", 1)[1]

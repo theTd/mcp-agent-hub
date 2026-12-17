@@ -798,8 +798,10 @@ _HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
 def _shell_segments_for(command: str, single_quotes: bool):
-    """Segments of words, each word a list of (char, quoted) pairs; None when anything in the text
-    could run, expand or re-split a part of it in some shell.
+    """(segments, spans): segments of words, each word a list of (char, quoted) pairs, and for each
+    segment the (start, end) offsets in `command` from its first word's first character to its
+    last word's last; None when anything in the text could run, expand or re-split a part of it in
+    some shell.
 
     `single_quotes=False` reads the text as cmd.exe and the C runtime's argv parser do (a `'` is
     an ordinary character); `True` as bash and PowerShell do. Rejected everywhere:
@@ -815,6 +817,12 @@ def _shell_segments_for(command: str, single_quotes: bool):
     - a quote that opens anywhere but at the start of a word, or closes anywhere but at its end:
       `""` inside "..." is an escaped quote to PowerShell and the C runtime but two quotes to bash,
       `''` inside '...' is one quote to PowerShell, and `a"b"` / `"a"b` are joined differently;
+    - an empty quoted word (`""`, `''`): Windows PowerShell 5.1 drops it from a native command
+      line, so `python -c "" "CODE"` runs CODE;
+    - a `"` inside '...': bash and PowerShell read it as text, cmd.exe as a quote that hides the
+      `&` / `|` after it, so the two readings would split in different places;
+    - in the cmd reading, an unquoted `;`: cmd.exe does not split there (`rg a ; python -c x` is
+      one `rg` with `;`, `python`, `-c`, `x` as arguments), bash and PowerShell do;
     - unquoted `( ) { } < > ^ @ # * ? [ ] ,` (subshells, script blocks, redirects, cmd escapes,
       splatting, comments, globs that could expand to a file named `--pre=rm`, PowerShell's array
       comma that passes `src,--pre=rm` as two arguments), PowerShell's
@@ -824,7 +832,8 @@ def _shell_segments_for(command: str, single_quotes: bool):
             or command.count("!") >= 2
             or any(ch != "\t" and unicodedata.category(ch) in _HIDDEN_CATEGORIES for ch in command)):
         return None
-    segments, words, word = [], [], []
+    segments, spans, words, word = [], [], [], []
+    start = end = None  # the current segment's span
     quote = None
     i = 0
     while i < len(command):
@@ -834,7 +843,12 @@ def _shell_segments_for(command: str, single_quotes: bool):
             if ch == quote:
                 if nxt and nxt not in " \t;&|":
                     return None  # `""`, `''` or a quote glued to more text
+                if word == [("", True)]:
+                    return None  # an empty argument: Windows PowerShell 5.1 drops it
                 quote = None
+                end = i + 1
+            elif quote == "'" and ch == '"':
+                return None  # a quote to cmd.exe, text to bash and PowerShell
             elif quote == '"' and ch == "$" and single_quotes:
                 return None
             elif ch == "\\" and (not nxt or nxt in "\"'\\$"):
@@ -853,11 +867,15 @@ def _shell_segments_for(command: str, single_quotes: bool):
             if word:
                 return None  # a quote in the middle of a word
             quote = ch
-            word.append(("", True))  # an empty quoted word is still a word
+            word.append(("", True))  # marks the word as quoted; an empty one is refused above
+            if start is None:
+                start = i
             i += 1
             continue
         if ch in "(){}<>^@#*?[],":
             return None
+        if ch == ";" and not single_quotes:
+            return None  # cmd.exe passes `;` on as an argument; bash and PowerShell split there
         if ch in " \t;&|":
             if word:
                 words.append(word)
@@ -865,10 +883,15 @@ def _shell_segments_for(command: str, single_quotes: bool):
             if ch in ";&|":
                 if words:
                     segments.append(words)
+                    spans.append((start, end))
                 words = []
+                start = None
             i += 1
             continue
         word.append((ch, False))
+        if start is None:
+            start = i
+        end = i + 1
         i += 1
     if quote is not None:
         return None
@@ -876,9 +899,10 @@ def _shell_segments_for(command: str, single_quotes: bool):
         words.append(word)
     if words:
         segments.append(words)
+        spans.append((start, end))
     if any(_word_text(item) == "--%" for segment in segments for item in segment):
         return None
-    return segments
+    return segments, spans
 
 
 def _word_text(word) -> str:
@@ -1160,12 +1184,14 @@ class _InertPythonCheck:
                                                 and func.id not in self.functions):
                 return False
         elif isinstance(func, ast.Attribute):
-            if not self.identifier(func.attr):
-                return False
             if isinstance(func.value, ast.Name) and func.value.id in self.modules:
+                # An exact entry of the imported module's own list. An attribute is never looked
+                # up in the builtins, so `re.compile` is the module's function, not the builtin
+                # `compile` (which stays refused as a name in every role).
                 if func.attr not in _PY_MODULE_FUNCTIONS[self.modules[func.value.id]]:
                     return False
-            elif func.attr not in _PY_METHODS or not self.expr(func.value, scope):
+            elif (not self.identifier(func.attr) or func.attr not in _PY_METHODS
+                  or not self.expr(func.value, scope)):
                 return False
         else:
             return False  # a call of a subscript, of a call result, ...
@@ -1200,20 +1226,43 @@ def _inert_python_code(code: str) -> bool:
         tree = ast.parse(code, mode="exec")
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
+    if not tree.body:
+        return False  # empty or comment-only: nothing that could be the code a shell passed on
     try:
         return _InertPythonCheck().module(tree)
     except RecursionError:
         return False
 
 
-def _inert_segment(words) -> bool:
-    head = _word_text(words[0])
-    if any(quoted for _, quoted in words[0]) or any(sep in head for sep in "/\\:"):
-        return False  # only a bare program name: `./rg` or `tools\rg.exe` can be anything
+def _bare_program(head: str) -> str:
+    """The program a bare head word names (`rg`, `python.exe` -> `python`); "" for a path."""
+    if not head or any(sep in head for sep in "/\\:"):
+        return ""  # only a bare program name: `./rg` or `tools\rg.exe` can be anything
     program = head.casefold()
-    if program.endswith(".exe"):
-        program = program[:-4]
-    args = [_word_text(word) for word in words[1:]]
+    return program[:-4] if program.endswith(".exe") else program
+
+
+def inline_python_code_index(words):
+    """The index of CODE in `python [safe flags] -c CODE ...` (a list of word texts, the program
+    named bare), or None for any other shape."""
+    if not words or _bare_program(words[0]) not in _PYTHON_PROGRAMS:
+        return None
+    for index, arg in enumerate(words[1:], 1):
+        if arg == "-c":
+            return index + 1 if index + 1 < len(words) else None
+        if not _PYTHON_SAFE_FLAG.fullmatch(arg):
+            return None
+    return None
+
+
+def _inert_segment(words) -> bool:
+    if any(quoted for _, quoted in words[0]):
+        return False
+    texts = [_word_text(word) for word in words]
+    program = _bare_program(texts[0])
+    if not program:
+        return False
+    args = texts[1:]
     if program in _DATA_PROGRAMS:
         blocked = _DATA_PROGRAM_EXEC_OPTIONS.get(program, ())
         short = _DATA_PROGRAM_EXEC_SHORT.get(program, "")
@@ -1227,16 +1276,70 @@ def _inert_segment(words) -> bool:
                 return False
         return True
     if program in _PYTHON_PROGRAMS:
-        for index, arg in enumerate(args):
-            if arg == "-c":
-                if index + 1 >= len(args):
-                    return False
-                # What follows the code is sys.argv: data, and `sys` is not reachable.
-                return _inert_python_code(args[index + 1])
-            if not _PYTHON_SAFE_FLAG.fullmatch(arg):
-                return False
-        return False
+        code = inline_python_code_index(texts)
+        # What follows the code is sys.argv: data, and `sys` is not reachable.
+        return code is not None and _inert_python_code(texts[code])
     return False
+
+
+def _proved_readings(command: str):
+    """The command's segments under both quoting rules (bash/PowerShell, then cmd) when every
+    segment of both readings is an allowlisted program and the two readings agree; None otherwise.
+
+    Agreement means segments over exactly the same character spans of the text (so both readings
+    split at the same separators, checked directly rather than inferred from a count), the same
+    program at each position, and for a `python` segment the very same words.
+    """
+    text = str(command or "").strip(" \t")
+    if not text:
+        return None
+    readings, boundaries = [], []
+    for single_quotes in (True, False):
+        split = _shell_segments_for(text, single_quotes)
+        if split is None:
+            return None
+        segments, spans = split
+        if not segments or not all(_inert_segment(words) for words in segments):
+            return None
+        readings.append([[_word_text(word) for word in words] for words in segments])
+        boundaries.append(spans)
+    if boundaries[0] != boundaries[1]:
+        return None  # bash and cmd would run different commands from the same text
+    first, second = readings
+    for left, right in zip(first, second):
+        program = _bare_program(left[0])
+        if program != _bare_program(right[0]):
+            return None
+        if program in _PYTHON_PROGRAMS and left != right:
+            return None  # Python would get different code or argv from bash and from cmd
+    return first
+
+
+def inert_inline_python_code_words(command: str) -> dict:
+    """{segment index: (word index, code)} for every `python -c` whose code is proved inert.
+
+    Empty unless the whole command passes the same proof as `inert_delete_mentions`: every
+    segment an allowlisted program under both shells' quoting, nothing that could run, expand,
+    redirect or re-split a part of it, and both readings agreeing segment by segment, with the
+    very same words for each `python` segment. Such a code word only computes and prints
+    (`_InertPythonCheck` admits no file, OS, environment, import-machinery or I/O primitive
+    besides `print` to stdout), so the `/`, `:`, `..` or `*` inside it are data, not path
+    operands. The positions bind the exemption to that one word of that one segment.
+    """
+    segments = _proved_readings(command)
+    if segments is None:
+        return {}
+    found = {}
+    for position, words in enumerate(segments):
+        index = inline_python_code_index(words)
+        if index is not None:
+            found[position] = (index, words[index])
+    return found
+
+
+def inert_inline_python_codes(command: str) -> frozenset:
+    """The proved-inert code texts of `inert_inline_python_code_words`, without positions."""
+    return frozenset(code for _, code in inert_inline_python_code_words(command).values())
 
 
 def inert_delete_mentions(command: str) -> bool:
@@ -1249,14 +1352,7 @@ def inert_delete_mentions(command: str) -> bool:
     wrapper (`bash -c`, `cmd /c`, `sudo`, `xargs`), a pipe into an interpreter, or any unknown
     program keeps the delete flag.
     """
-    text = str(command or "").strip()
-    if not text:
-        return False
-    for single_quotes in (True, False):
-        segments = _shell_segments_for(text, single_quotes)
-        if not segments or not all(_inert_segment(words) for words in segments):
-            return False
-    return True
+    return _proved_readings(command) is not None
 
 
 _SHELL_WORD = re.compile(r"""[0-9]*(?:>>|>\||>|<)(?:&[0-9]+)?|[;&|()]|"""

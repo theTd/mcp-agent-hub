@@ -652,5 +652,197 @@ class FamilyKeyTests(unittest.TestCase):
         self.assertEqual(family_key(Subject(**base)), family_key(Subject(**other)))
 
 
+class InlinePythonPathExemptionTests(unittest.TestCase):
+    """Which `python -c` code words are proved inert for the whole command (P1-4 follow-up)."""
+
+    def test_the_code_word_is_found_only_after_safe_flags(self):
+        from approval_subject import inline_python_code_index
+
+        self.assertEqual(inline_python_code_index(["python", "-c", "print(1)"]), 2)
+        self.assertEqual(inline_python_code_index(["py", "-3", "-B", "-c", "x", "arg"]), 4)
+        self.assertEqual(inline_python_code_index(["python.exe", "-c", "x"]), 2)
+        for words in (["python", "-c"], ["python", "-m", "json", "-c", "x"], ["python", "x.py", "-c", "x"],
+                      ["./python", "-c", "x"], ["C:/py/python.exe", "-c", "x"], ["node", "-c", "x"],
+                      ["python"], []):
+            with self.subTest(words=words):
+                self.assertIsNone(inline_python_code_index(words))
+
+    def test_proved_codes_are_the_text_python_receives(self):
+        from approval_subject import inert_inline_python_codes
+
+        self.assertEqual(inert_inline_python_codes("python -c \"print('a/b')\""), {"print('a/b')"})
+        self.assertEqual(inert_inline_python_codes("python -c \"d = {'k': 1}; print(d)\" | head -3"),
+                         {"d = {'k': 1}; print(d)"})
+        self.assertEqual(
+            inert_inline_python_codes("python -c \"print('a:b')\" && python -B -c \"print('../c')\""),
+            {"print('a:b')", "print('../c')"})
+
+    def test_nothing_is_proved_unless_the_whole_command_is(self):
+        from approval_subject import inert_inline_python_codes
+
+        for command in (
+            # code the allowlist refuses
+            "python -c \"print(open('C:/Users/cui/.ssh/id_rsa').read())\"",
+            "python -c \"import os; os.listdir('C:/Windows')\"",
+            "python -c \"import pathlib; print(pathlib.Path('a/b'))\"",
+            "python -c \"exec('print(1)')\"",
+            "python -c \"print(compile('1', 'a:b', 'eval'))\"",
+            # another segment, a redirection or shell syntax the proof does not cover
+            "python -c \"print('a:b')\" > /outside/x",
+            "python -c \"print('a:b')\" && git status",
+            "python -c \"print('a:b')\" ; rm -rf ../outside",
+            "python -c \"print('a:b')\" ; python -c \"import os; os.listdir('C:/')\"",
+            "python -c \"print('$HOME/a')\"",
+            "python -c \"print(\"\"a:b\"\")\"",
+            "python -c \"print('a:b')\" `rm -rf x`",
+            "python -c \"print('%USERPROFILE%/a')\"",
+            "python -c \"print('a\\\\b')\"",
+            # a program named by a path, a quoted program, an interpreter flag that runs code
+            "./python -c \"print('a:b')\"",
+            "\"python\" -c \"print('a:b')\"",
+            "python -m json.tool -c \"print('a:b')\"",
+            "python -X importtime -c \"print('a:b')\"",
+            # single-quoted code is not the same text to bash and to cmd
+            "python -c 'print(1)'",
+            "",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(inert_inline_python_codes(command), frozenset())
+
+
+class InlinePythonProofAuditR4Tests(unittest.TestCase):
+    """Security audit r4 (.task_reports/ta_security_audit_r4.md, section 4), red before the fix."""
+
+    def test_b1_an_empty_quoted_code_word_is_never_proved(self):
+        from approval_subject import _inert_python_code, inert_delete_mentions, inert_inline_python_codes
+
+        for command in ("python -c \"\" \"import shutil; shutil.rmtree('build')\"",
+                        "python -c '' \"import shutil; shutil.rmtree('build')\"",
+                        "python -c \"\" \"print(1)\"", "rg \"\" src", "echo '' rm -rf"):
+            with self.subTest(command=command):
+                self.assertFalse(inert_delete_mentions(command))
+                self.assertEqual(inert_inline_python_codes(command), frozenset())
+        for code in ("", "   ", "   # comment", "\n\n# rm -rf\n"):
+            with self.subTest(code=code):
+                self.assertFalse(_inert_python_code(code))
+
+    def test_b2_cmd_does_not_split_at_a_semicolon(self):
+        from approval_subject import inert_delete_mentions, inert_inline_python_codes
+
+        self.assertEqual(inert_inline_python_codes("rg a ; python -c print"), frozenset())
+        self.assertEqual(inert_inline_python_codes("rg a ; python -c \"print/len\""), frozenset())
+        self.assertFalse(inert_delete_mentions("rg a ; echo --pre=rm"))
+        self.assertFalse(inert_delete_mentions("cd src ; rg 'rm -rf' ."))
+        # A quoted `;` is data to every shell.
+        self.assertEqual(inert_inline_python_codes("python -c \"x = 1; print('a:b', x)\""),
+                         {"x = 1; print('a:b', x)"})
+
+    def test_b3_both_readings_must_agree_segment_by_segment(self):
+        from approval_subject import inert_delete_mentions, inert_inline_python_codes
+
+        for command in ("python -c \"1/2\" && python -c \"'1/2'\" && python -c '1/2'",
+                        "python -c \"print('a:b')\" & echo 'a & rg TOP escape_link & echo x'",
+                        "python -c \"print('a:b')\" 'x y'"):
+            with self.subTest(command=command):
+                self.assertEqual(inert_inline_python_codes(command), frozenset())
+        self.assertFalse(inert_delete_mentions("echo 'a & rm -rf x' && echo rm"))
+        self.assertFalse(inert_delete_mentions("echo 'a & rg TOP x & echo' rm -rf"))
+        # Single quotes in a non-Python segment that split no differently still pass.
+        self.assertTrue(inert_delete_mentions("python -c \"print('rm -rf x:y')\" && rg -n 'rm -rf' src"))
+
+    def test_b3_r2_a_double_quote_inside_single_quotes_cannot_rebalance_the_split(self):
+        # Audit r4.2 B3-R2: cmd reads `"` inside '...' as a quote that hides the next `&`; paired
+        # with an `&` inside another '...', the counts match while the boundaries do not.
+        from approval_subject import (_shell_segments_for, inert_delete_mentions,
+                                      inert_inline_python_code_words)
+
+        hidden = "rg ' \" ' & rg ' \" ' & rg 'a & rg TOP {} x'"
+        self.assertEqual(inert_inline_python_code_words(
+            "rg 'a & python -c 1/2 & rg \" ' & python -c 1/2 & rg ' \" '"), {})
+        for target in ("C:/Windows/win.ini", "../../outside.txt", "C:/work/.env",
+                       "C:/Users/cui/hub_state.db", "escape_link"):
+            with self.subTest(target=target):
+                tail = hidden.format(target)
+                self.assertEqual(inert_inline_python_code_words(
+                    "python -c \"print('a:b')\" & " + tail), {})
+                self.assertFalse(inert_delete_mentions("python -c \"print('rm -rf a:b')\" & " + tail))
+        # The guard itself: a `"` inside '...' is refused by the bash/PowerShell reading.
+        for text in ("rg ' \" ' src", "echo 'say \"hi\"'", "rg 'a\"' src"):
+            with self.subTest(text=text):
+                self.assertIsNone(_shell_segments_for(text, True))
+        # `'` inside "..." is text to every shell and stays allowed.
+        self.assertIsNotNone(_shell_segments_for("python -c \"print('a')\"", True))
+
+    def test_segment_spans_are_character_offsets_shared_by_both_readings(self):
+        from approval_subject import _shell_segments_for
+
+        command = "rg -n 'rm -rf' src && python -c \"print(1)\" | head"
+        for single_quotes in (True, False):
+            with self.subTest(single_quotes=single_quotes):
+                segments, spans = _shell_segments_for(command, single_quotes)
+                self.assertEqual(spans, [(0, 18), (22, 42), (45, 49)])
+                self.assertEqual([command[a:b] for a, b in spans],
+                                 ["rg -n 'rm -rf' src", "python -c \"print(1)\"", "head"])
+        # cmd also splits inside '...': same text, different spans.
+        _, bash_spans = _shell_segments_for("echo 'a & b'", True)
+        _, cmd_spans = _shell_segments_for("echo 'a & b'", False)
+        self.assertEqual(bash_spans, [(0, 12)])
+        self.assertEqual(cmd_spans, [(0, 7), (10, 12)])
+
+    def test_the_exemption_is_bound_to_its_segment_and_word(self):
+        from approval_subject import inert_inline_python_code_words
+
+        self.assertEqual(
+            inert_inline_python_code_words("rg -n 'rm -rf' src && python -B -c \"print('a:b')\" | head"),
+            {1: (3, "print('a:b')")})
+        self.assertEqual(inert_inline_python_code_words("python -c \"print('a/b')\" && cat x"),
+                         {0: (2, "print('a/b')")})
+
+    def test_nb1_only_spaces_and_tabs_are_stripped(self):
+        from approval_subject import inert_delete_mentions, inert_inline_python_codes
+
+        self.assertEqual(inert_inline_python_codes("\npython -c \"print('a:b')\"\n"), frozenset())
+        for command in ("\u2028python -c \"print('rm -rf')\"", "\x0bpython -c \"print('rm -rf')\"",
+                        "\u00a0python -c \"print('rm -rf')\"", "python -c \"print('rm -rf')\"\r\n"):
+            with self.subTest(command=command):
+                self.assertFalse(inert_delete_mentions(command))
+        self.assertTrue(inert_delete_mentions(" \tpython -c \"print('rm -rf')\" \t"))
+
+
+class InlinePythonReCompileTests(unittest.TestCase):
+    """`re.compile` is the module's own function; the builtin `compile` stays refused."""
+
+    def test_re_compile_is_allowed_as_a_module_function(self):
+        from approval_subject import _inert_python_code
+
+        for code in ("import re; print(re.compile('a+').findall('aaa'))",
+                     "import re; p = re.compile('x', re.I); print(p.sub('y', 'X'))",
+                     "import re as r; print(r.compile('a').split('bab'))",
+                     "import re; m = re.compile('(a)').search('a'); print(m.group(1), m.span())",
+                     "from re import compile as rc; print(rc('a').fullmatch('a'))"):
+            with self.subTest(code=code):
+                self.assertTrue(_inert_python_code(code))
+
+    def test_the_builtin_compile_and_pattern_internals_stay_refused(self):
+        from approval_subject import _inert_python_code
+
+        for code in (
+            "compile('1', 'x', 'eval')", "print(compile)", "compile = 1",
+            "from re import compile", "from re import compile; print(compile('a'))",
+            "import re as compile", "for compile in [1]:\n pass", "print([0 for compile in [1]])",
+            "import json; json.compile('a')", "import re; x = re.compile; print(x)",
+            # re.Pattern / re.Match attributes and methods off the method list
+            "import re; print(re.compile('x').pattern)", "import re; print(re.compile('x').flags)",
+            "import re; re.compile('x').scanner('x').match()",
+            "import re; print(re.compile('x').__class__)",
+            "import re; print(re.compile('(x)').search('x').expand('a'))",
+            "import re; print(re.compile('x').search('x').re)",
+            "import re; print(re.compile('x').search('x').string)",
+            "import re; re.compile('x').__copy__()",
+        ):
+            with self.subTest(code=code):
+                self.assertFalse(_inert_python_code(code))
+
+
 if __name__ == "__main__":
     unittest.main()
