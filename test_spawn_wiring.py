@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -191,6 +192,74 @@ class SpawnParameterTests(SpawnWiringCase):
             schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
         self.assertIn("auto_approve_once_prefixes", schema["properties"])
         self.assertIn("brief_markdown", schema["properties"])
+
+
+class ReusableSessionHintTests(SpawnWiringCase):
+    def register_session(self, session_id, *, engine="omp", profile_id=None, status="running",
+                         cwd=None, title=None, ended_at=None, last_output_at=None):
+        profile = profile_id or engine
+        sess = AgentSession(session_id, profile, profile, "tui", title or session_id,
+                            str(cwd if cwd is not None else self.root), "unused", [],
+                            core=self.fake)
+        sess.engine = engine
+        sess.status = status
+        sess.ended_at = ended_at
+        if last_output_at is not None:
+            sess.last_output_at = last_output_at
+        sess._loop = asyncio.get_running_loop()
+        self.hub.sessions[session_id] = sess
+        return sess
+
+    async def test_spawn_subagent_suggests_warm_reusable_sessions(self):
+        proj = self.root / "ProjectA"
+        proj.mkdir()
+        other = self.root / "ProjectB"
+        other.mkdir()
+        now = time.time()
+        self.register_session("active-newest", status="running", cwd=proj, title="Active",
+                              last_output_at=now - 5)
+        self.register_session("ended-10", status="completed", title="Ended 10",
+                              cwd=str(proj).upper().replace("\\", "/"), ended_at=now - 10)
+        self.register_session("ended-20", profile_id="omp-alt", status="completed", cwd=proj,
+                              title="Ended 20", ended_at=now - 20)
+        self.register_session("ended-30", status="completed", cwd=proj, title="Ended 30",
+                              ended_at=now - 30)
+        self.register_session("ended-40", status="completed", cwd=proj, title="Ended 40",
+                              ended_at=now - 40)
+        self.register_session("ended-old", status="completed", cwd=proj, title="Old",
+                              ended_at=now - 601)
+        self.register_session("other-cwd", status="running", cwd=other, title="Other cwd",
+                              last_output_at=now)
+        self.register_session("other-engine", engine="codex", status="running", cwd=proj,
+                              title="Other engine", last_output_at=now)
+        data = await self.spawn_via_mcp(cwd=str(proj))
+        reusable = data["reusable_sessions"]
+        ids = [item["session_id"] for item in reusable]
+        self.assertEqual(len(reusable), 3)
+        self.assertEqual(ids, ["active-newest", "ended-10", "ended-20"])
+        self.assertNotIn(data["session_id"], ids)
+        self.assertEqual(set(reusable[0]), {"session_id", "title", "engine", "status", "ended_ago_s"})
+        self.assertEqual(reusable[0]["title"], "Active")
+        self.assertEqual(reusable[0]["engine"], "omp")
+        self.assertEqual(reusable[0]["status"], "running")
+        self.assertIsNone(reusable[0]["ended_ago_s"])
+        self.assertEqual(reusable[1]["title"], "Ended 10")
+        self.assertTrue(10 <= reusable[1]["ended_ago_s"] <= 12)
+        self.assertEqual(reusable[2]["title"], "Ended 20")
+        self.assertTrue(20 <= reusable[2]["ended_ago_s"] <= 22)
+
+    async def test_spawn_subagent_omits_reusable_sessions_when_none_match(self):
+        proj = self.root / "ProjectEmpty"
+        proj.mkdir()
+        other = self.root / "ProjectOther"
+        other.mkdir()
+        now = time.time()
+        self.register_session("old", status="completed", cwd=proj, ended_at=now - 700)
+        self.register_session("elsewhere", status="running", cwd=other, last_output_at=now)
+        self.register_session("foreign", engine="codex", status="running", cwd=proj,
+                              last_output_at=now)
+        data = await self.spawn_via_mcp(cwd=str(proj))
+        self.assertNotIn("reusable_sessions", data)
 
 
 class ParentInteractionViewTests(SpawnWiringCase):

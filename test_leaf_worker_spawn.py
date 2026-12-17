@@ -172,6 +172,42 @@ class LeafWorkerSpawnTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(sess.profile_snapshot["leaf_worker"], False)
         self.assertNotIn(LEAF_WORKER_NOTE, sess.args[-1])
 
+    async def test_group_spawn_schema_types_each_spec(self):
+        async with Client(self.server.mcp) as client:
+            tool = next(t for t in await client.list_tools() if t.name == "spawn_subagents")
+            schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
+        specs_schema = schema["properties"]["specs"]
+        self.assertEqual(specs_schema["type"], "array")
+        item = specs_schema["items"]
+        self.assertEqual(item["type"], "object")
+        self.assertEqual(item["additionalProperties"], False)
+        props = item["properties"]
+        for field in (
+            "agent_type", "leaf_worker", "task", "brief_markdown", "cwd", "title", "model",
+            "thinking_level", "extra_roots", "env", "extra_args", "approval_mode",
+            "bypass_approvals", "approval_reviewer", "auto_approval_rules",
+            "auto_approve_once_prefixes", "compaction_threshold", "mcp_servers",
+            "strict_mcp_config", "disabled_mcp_servers", "routing_reason", "user_directive",
+            "wait_seconds", "scope_refs", "owner_ref", "parent_task_id", "responder_ref",
+        ):
+            self.assertIn(field, props)
+        self.assertEqual(props["leaf_worker"]["type"], "boolean")
+        self.assertEqual(props["agent_type"]["type"], "string")
+        self.assertIn("agent_type", item["required"])
+        self.assertIn("leaf_worker", item["required"])
+
+    async def test_group_spawn_rejects_non_object_specs_with_a_clear_error(self):
+        for bad in ([0, 1], [None], [False]):
+            async with Client(self.server.mcp) as client:
+                with self.assertRaises(Exception) as caught:
+                    await client.call_tool("spawn_subagents", {"specs": bad})
+            self.assertIn("JSON object", str(caught.exception))
+            self.assertIn("spawn_subagent fields", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            await self.server.spawn_subagents([0, 1])
+        self.assertIn("JSON object", str(caught.exception))
+        self.assertEqual(self.hub.sessions, {})
+
 
 if __name__ == "__main__":
     unittest.main()

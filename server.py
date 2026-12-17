@@ -5,13 +5,17 @@ import json
 import logging
 import math
 import os
+import re
 import signal
+import tempfile
 import time
 from datetime import datetime
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Annotated, Any, Dict, List, Optional, Union
 from collections.abc import Mapping
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, StrictBool, StrictInt, field_validator, model_validator
 
 from contextlib import AsyncExitStack, asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -71,6 +75,7 @@ from agent_guidance import SERVER_INSTRUCTIONS
 from codex_daemon_client import daemon_protected_pids
 from mcp_caller_identity import peer_pid, resolve_caller, same_caller
 import windows_accept_guard
+from windows_paths import windows_path_key
 from hub_v2_reads import error as v2_error
 import hub_v2_commands as v2_commands
 
@@ -637,6 +642,179 @@ def _spawn_review(session):
     return result
 
 
+REUSABLE_SESSION_MAX_AGE_SECONDS = 600
+_REUSABLE_SESSION_LIMIT = 3
+_SESSION_DONE_STATUSES = frozenset({
+    "completed", "failed", "ended", "exited", "crashed", "terminated", "interrupted", "cancelled",
+})
+
+
+def _normalized_engine_name(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _cwd_compare_key(value: Any) -> str:
+    """Windows-safe cwd key: absolute, separator-folded and case-insensitive on every platform."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    try:
+        expanded = os.path.expanduser(os.path.expandvars(text))
+        return windows_path_key(os.path.normpath(os.path.abspath(expanded))).casefold()
+    except (OSError, ValueError):
+        return ""
+
+
+def _session_engine_name(session: Any) -> str:
+    engine = _normalized_engine_name(getattr(session, "engine", None))
+    snapshot = getattr(session, "profile_snapshot", None)
+    snapshot_engine = (
+        _normalized_engine_name(snapshot.get("engine")) if isinstance(snapshot, Mapping) else ""
+    )
+    if engine and engine != "generic":
+        return engine
+    if snapshot_engine:
+        return snapshot_engine
+    profile_id = str(getattr(session, "profile_id", "") or "").strip()
+    profiles = getattr(hub, "profiles", None)
+    if profile_id and isinstance(profiles, Mapping):
+        profile = profiles.get(profile_id)
+        if isinstance(profile, Mapping):
+            configured = _normalized_engine_name(profile.get("engine"))
+            if configured:
+                return configured
+    return engine
+
+
+def _live_reusable_candidate(session: Any, now: float) -> Optional[tuple]:
+    session_id = str(getattr(session, "session_id", "") or "")
+    if not session_id:
+        return None
+    status = str(getattr(session, "status", "") or "")
+    ended_at = getattr(session, "ended_at", None)
+    alive = False
+    is_alive = getattr(session, "is_process_alive", None)
+    if callable(is_alive):
+        try:
+            alive = bool(is_alive())
+        except Exception:
+            alive = False
+    active = ended_at is None and status != "queued" and (
+        alive or status not in _SESSION_DONE_STATUSES
+    )
+    if active:
+        ended_ago_s = None
+        sort_ts = getattr(session, "last_output_at", None)
+        if sort_ts is None:
+            sort_ts = getattr(session, "created_at", None) or 0.0
+    else:
+        ended_ts = ended_at
+        if ended_ts is None:
+            ended_ts = getattr(session, "last_output_at", None) or getattr(session, "created_at", None)
+        if ended_ts is None:
+            return None
+        try:
+            sort_ts = float(ended_ts)
+        except (TypeError, ValueError):
+            return None
+        ended_ago_s = max(0, int(round(now - sort_ts)))
+        if ended_ago_s > REUSABLE_SESSION_MAX_AGE_SECONDS:
+            return None
+    engine = _session_engine_name(session)
+    cwd = getattr(session, "cwd", None)
+    if not engine or not cwd:
+        return None
+    entry = {
+        "session_id": session_id,
+        "title": getattr(session, "title", None),
+        "engine": engine,
+        "status": status,
+        "ended_ago_s": ended_ago_s,
+    }
+    try:
+        sort_value = float(sort_ts)
+    except (TypeError, ValueError):
+        sort_value = 0.0
+    return sort_value, cwd, entry
+
+
+def _persisted_reusable_candidate(record: Mapping, now: float) -> Optional[tuple]:
+    session_id = str(record.get("session_id") or "")
+    status = str(record.get("status") or "")
+    if not session_id or status not in _SESSION_DONE_STATUSES:
+        return None
+    ended_ts = record.get("ended_at")
+    if ended_ts is None:
+        ended_ts = record.get("updated_at") or record.get("created_at")
+    if ended_ts is None:
+        return None
+    try:
+        sort_ts = float(ended_ts)
+    except (TypeError, ValueError):
+        return None
+    ended_ago_s = max(0, int(round(now - sort_ts)))
+    if ended_ago_s > REUSABLE_SESSION_MAX_AGE_SECONDS:
+        return None
+    engine = _normalized_engine_name(record.get("engine"))
+    cwd = record.get("cwd")
+    if not engine or not cwd:
+        return None
+    entry = {
+        "session_id": session_id,
+        "title": record.get("title"),
+        "engine": engine,
+        "status": status,
+        "ended_ago_s": ended_ago_s,
+    }
+    return sort_ts, cwd, entry
+
+
+async def _reusable_sessions_hint(session: Any, cwd: Any = None) -> List[Dict[str, Any]]:
+    """Warm sessions with the same cwd and engine: alive now or ended at most 10 minutes ago."""
+    session_id = str(getattr(session, "session_id", "") or "")
+    engine = _session_engine_name(session)
+    target_cwd = _cwd_compare_key(cwd if cwd is not None else getattr(session, "cwd", None))
+    if not session_id or not engine or not target_cwd:
+        return []
+    now = time.time()
+    matches = []
+    seen = set()
+    for other in list(getattr(hub, "sessions", {}).values()):
+        other_id = str(getattr(other, "session_id", "") or "")
+        if not other_id or other_id == session_id or other_id in seen:
+            continue
+        seen.add(other_id)
+        if _session_engine_name(other) != engine:
+            continue
+        if _cwd_compare_key(getattr(other, "cwd", None)) != target_cwd:
+            continue
+        candidate = _live_reusable_candidate(other, now)
+        if candidate is not None:
+            matches.append(candidate)
+    try:
+        rows = await hub.db.list_persisted_sessions(limit=50, include_archived=True, consistent=False)
+    except Exception:
+        rows = []
+    for row in rows or []:
+        if not isinstance(row, Mapping):
+            continue
+        other_id = str(row.get("session_id") or "")
+        if not other_id or other_id == session_id or other_id in seen:
+            continue
+        seen.add(other_id)
+        if _normalized_engine_name(row.get("engine")) != engine:
+            continue
+        if _cwd_compare_key(row.get("cwd")) != target_cwd:
+            continue
+        candidate = _persisted_reusable_candidate(row, now)
+        if candidate is not None:
+            matches.append(candidate)
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return [entry for _, _, entry in matches[:_REUSABLE_SESSION_LIMIT]]
+
+
 async def _persisted_turns(ids):
     if not ids or not hub.may_have_routing_reviews:
         return {}
@@ -793,7 +971,8 @@ async def spawn_subagent(
         # about delivery: nothing has been delivered, because no worker exists yet.
         wait = await _wait_contract([session.session_id], turn_ids={session.session_id: session.turn_id})
         hub.set_queued_wait_handle(session.session_id, wait["wait_handle"])
-        return {
+        reusable = await _reusable_sessions_hint(session, session.cwd)
+        payload = {
             **_queued_control_status(session),
             **_routing_notice(caller, session.cwd),
             **_spawn_review(session),
@@ -805,21 +984,115 @@ async def spawn_subagent(
             "effective_model": session.effective_model,
             "effective_thinking_level": session.effective_thinking_level,
         }
+        if reusable:
+            payload["reusable_sessions"] = reusable
+        return payload
     wait = await _wait_contract([session.session_id], turn_ids={session.session_id: session.turn_id})
     # A Doubao recovery may have replaced the object while the contract was being read; the handle
     # belongs to whoever owns the id now, never to the corpse the spawn returned.
     current = hub.sessions.get(session.session_id) or session
     current.wait_handle = wait["wait_handle"]
     await hub.persist_session(current)
-    return {**_control_status(current), **wait, **_routing_notice(caller, getattr(current, "cwd", cwd)), **_spawn_review(current), "title": current.title,
-            "agent_type": current.profile_id,
-            "engine": current.engine, "effective_model": current.effective_model,
-            "effective_thinking_level": current.effective_thinking_level,
-            "delivery": {"accepted": True, "state": "queued"}}
+    reusable = await _reusable_sessions_hint(current, getattr(current, "cwd", cwd))
+    payload = {
+        **_control_status(current), **wait,
+        **_routing_notice(caller, getattr(current, "cwd", cwd)), **_spawn_review(current),
+        "title": current.title,
+        "agent_type": current.profile_id,
+        "engine": current.engine, "effective_model": current.effective_model,
+        "effective_thinking_level": current.effective_thinking_level,
+        "delivery": {"accepted": True, "state": "queued"},
+    }
+    if reusable:
+        payload["reusable_sessions"] = reusable
+    return payload
+
+
+LEAF_WORKER_SPEC_ERROR = (
+    "each spec requires leaf_worker (true or false): true tells the worker to do the task "
+    "itself and never spawn subagents; false sends the task unchanged"
+)
+
+
+class SubagentSpawnSpec(BaseModel):
+    """One spawn_subagents() entry: spawn_subagent's fields as one typed object."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_type: str
+    leaf_worker: StrictBool
+    task: Optional[str] = None
+    model: Optional[str] = None
+    thinking_level: Optional[str] = None
+    cwd: Optional[str] = None
+    title: Optional[str] = None
+    env: Optional[Dict[str, Any]] = None
+    bypass_approvals: Optional[StrictBool] = None
+    extra_args: Optional[List[str]] = None
+    mcp_servers: Optional[Dict[str, Any]] = None
+    disabled_mcp_servers: Optional[List[str]] = None
+    strict_mcp_config: StrictBool = False
+    auto_approval_rules: Optional[List[Dict[str, Any]]] = None
+    auto_approve_once_prefixes: Optional[List[str]] = None
+    approval_reviewer: Optional[Union[StrictBool, Dict[str, Any]]] = None
+    brief_markdown: Optional[str] = None
+    wait_seconds: float = 5.0  # deprecated compatibility field; accepted and ignored
+    approval_mode: Optional[str] = None
+    compaction_threshold: Optional[Union[StrictInt, str]] = None
+    extra_roots: Optional[List[str]] = None
+    scope_refs: Optional[List[str]] = None
+    owner_ref: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    responder_ref: Optional[str] = None
+    routing_reason: Optional[str] = None
+    user_directive: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _prepare_raw_spec(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        raw = dict(data)
+        if any(isinstance(key, str) and key.startswith("_") for key in raw):
+            raise ValueError("Private launch fields are not allowed")
+        raw.pop("spawned_by", None)  # the hub records the caller itself; a spec cannot name one
+        if "profile_id" in raw:
+            profile_id = raw.pop("profile_id")
+            if "agent_type" not in raw:
+                raw["agent_type"] = profile_id
+        agent_type = raw.get("agent_type")
+        if not isinstance(agent_type, str) or not agent_type.strip():
+            raise ValueError("each spec requires agent_type")
+        if type(raw.get("leaf_worker")) is not bool:
+            raise ValueError(LEAF_WORKER_SPEC_ERROR)
+        return raw
+
+    @field_validator("routing_reason", "user_directive")
+    @classmethod
+    def _validate_optional_text(cls, value: Any, info: Any) -> Optional[str]:
+        if value is None:
+            return None
+        return normalize_optional_text(value, field_name=info.field_name)
+
+
+def _spawn_spec_object_error(value: Any) -> str:
+    return (
+        "each spec must be a JSON object with spawn_subagent fields (agent_type, leaf_worker, ...); "
+        f"got {type(value).__name__}"
+    )
+
+
+def _require_spawn_spec_object(value: Any) -> Any:
+    if isinstance(value, (SubagentSpawnSpec, Mapping)):
+        return value
+    raise ValueError(_spawn_spec_object_error(value))
+
+
+SubagentSpawnSpecInput = Annotated[SubagentSpawnSpec, BeforeValidator(_require_spawn_spec_object)]
 
 
 @mcp.tool()
-async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True) -> Dict[str, Any]:
+async def spawn_subagents(specs: List[SubagentSpawnSpecInput], all_settled: bool = True) -> Dict[str, Any]:
     """Start several subagents and return one group wait handle (all_settled by default).
 
     Each spec takes spawn_subagent's fields, leaf_worker (true or false) required in every spec;
@@ -839,25 +1112,24 @@ async def spawn_subagents(specs: List[Dict[str, Any]], all_settled: bool = True)
     batch; when no spec can be accepted at all this raises, and no handle is minted."""
     if not specs:
         raise ValueError("specs must contain at least one subagent")
-    for spec in specs:
-        if any(key.startswith("_") for key in spec):
-            raise ValueError("Private launch fields are not allowed")
-        for field in ("routing_reason", "user_directive"):
-            normalize_optional_text(spec.get(field), field_name=field)
-        if type(spec.get("leaf_worker")) is not bool:
-            raise ValueError(
-                "each spec requires leaf_worker (true or false): true tells the worker to do the task "
-                "itself and never spawn subagents; false sends the task unchanged"
-            )
+    normalized_specs: List[SubagentSpawnSpec] = []
+    for index, raw_spec in enumerate(specs):
+        if isinstance(raw_spec, SubagentSpawnSpec):
+            spec = raw_spec
+        elif isinstance(raw_spec, Mapping):
+            try:
+                spec = SubagentSpawnSpec.model_validate(raw_spec)
+            except ValueError as exc:
+                raise ValueError(f"specs[{index}]: {exc}") from exc
+        else:
+            raise ValueError(f"specs[{index}]: {_spawn_spec_object_error(raw_spec)}")
+        normalized_specs.append(spec)
     sessions = []
     rejected = []
     caller = await _spawn_caller()
-    for index, spec in enumerate(specs):
-        item = dict(spec)
-        item.pop("spawned_by", None)  # the hub records the caller itself; a spec cannot name one
-        agent_type = item.pop("agent_type", item.pop("profile_id", None))
-        if not agent_type:
-            raise ValueError("each spec requires agent_type")
+    for index, spec in enumerate(normalized_specs):
+        item = spec.model_dump(exclude={"wait_seconds"})
+        agent_type = item.pop("agent_type")
         try:
             sessions.append(await hub.create_session(profile_id=agent_type, launch_source="agent",
                                                      spawned_by=caller, **item))
@@ -1651,6 +1923,89 @@ async def list_active_sessions(
     return result
 
 
+COLLECTED_FINALS_DIRNAME = "collected_finals"
+_COLLECTED_FINAL_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_COLLECT_PREVIEW_HEAD_WEIGHT = 1200
+_COLLECT_PREVIEW_TOTAL_WEIGHT = 2800
+
+
+def _hub_data_root() -> Path:
+    current_hub = globals().get("hub")
+    data_dir = getattr(current_hub, "data_dir", None) if current_hub is not None else None
+    return Path(data_dir if data_dir is not None else DATA_DIR).resolve()
+
+
+def _collected_final_filename(session_id: str) -> str:
+    raw = str(session_id or "")
+    safe = _COLLECTED_FINAL_UNSAFE_RE.sub("_", raw).strip(".")
+    if not safe:
+        safe = "session"
+    if safe != raw or len(safe) > 120:
+        digest = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        safe = f"{safe[:100]}_{digest}"
+    return f"{safe}.md"
+
+
+def _atomic_write_collected_final(session_id: str, text: str) -> Path:
+    directory = (_hub_data_root() / COLLECTED_FINALS_DIRNAME).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = (directory / _collected_final_filename(session_id)).resolve()
+    if target.parent != directory:
+        raise ValueError("collected final path escapes the data folder")
+    fd, tmp_name = tempfile.mkstemp(prefix=".collected-", suffix=".tmp", dir=str(directory))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _truncated_final_preview(full: str, full_path: Path, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    path_text = str(full_path)
+
+    def marker(omitted: int) -> str:
+        return f"\n...[truncated {omitted} chars; full text at {path_text}]...\n"
+
+    omitted = max(0, len(full) - max_chars)
+    head = tail = 0
+    for _ in range(4):
+        banner = marker(omitted)
+        budget = max_chars - len(banner)
+        if budget <= 0:
+            return full[:max_chars]
+        head = (budget * _COLLECT_PREVIEW_HEAD_WEIGHT) // _COLLECT_PREVIEW_TOTAL_WEIGHT
+        tail = budget - head
+        new_omitted = max(0, len(full) - head - tail)
+        if new_omitted == omitted:
+            break
+        omitted = new_omitted
+    banner = marker(max(0, len(full) - head - tail))
+    if head + len(banner) + tail > max_chars:
+        overflow = head + len(banner) + tail - max_chars
+        if tail >= overflow:
+            tail -= overflow
+        else:
+            head = max(0, head - (overflow - tail))
+            tail = 0
+        banner = marker(max(0, len(full) - head - tail))
+    preview = full[:head] + banner + (full[-tail:] if tail > 0 else "")
+    if len(preview) > max_chars:
+        return preview[:max_chars]
+    return preview
+
+
 @mcp.tool()
 async def collect_and_terminate(
     wait_handle: Optional[str] = None,
@@ -1693,8 +2048,7 @@ async def collect_and_terminate(
     # `cancelled` is a done state: a queue ticket this call cancelled (or that expired) ends its
     # turn without an answer, and `only_completed` must treat it as finished rather than as a member
     # still waiting for one.
-    done_states = {"completed", "failed", "ended", "exited", "crashed", "terminated", "interrupted",
-                   "cancelled"}
+    done_states = _SESSION_DONE_STATUSES
     for sid in ids:
         try:
             queued = hub.queued_launches.get(sid)
@@ -1740,10 +2094,24 @@ async def collect_and_terminate(
                 await hub.close_session(sid, source="mcp")
             if rec.get("cwd"):
                 cwd_dirs.add(str(rec["cwd"]))
-            entry = {"session_id": sid, "status": status, "final_response": full[:max_chars], "full_length": len(full), "truncated": len(full) > max_chars, "already_closed": already_closed}
-            entry.update(parent_turn_outcome_fields(rec))
-            if entry["truncated"]:
+            if len(full) > max_chars:
+                entry = {"session_id": sid, "status": status, "final_response": "",
+                         "full_length": len(full), "truncated": True,
+                         "already_closed": already_closed}
+                try:
+                    full_path = _atomic_write_collected_final(sid, full)
+                except (OSError, UnicodeError) as exc:
+                    logger.warning("could not write full final response for %s: %s", sid, exc)
+                    entry["final_response"] = full[:max_chars]
+                else:
+                    entry["full_path"] = str(full_path)
+                    entry["final_response"] = _truncated_final_preview(full, full_path, max_chars)
                 entry["hint"] = "Call get_subagent_final_response for the rest."
+            else:
+                entry = {"session_id": sid, "status": status, "final_response": full,
+                         "full_length": len(full), "truncated": False,
+                         "already_closed": already_closed}
+            entry.update(parent_turn_outcome_fields(rec))
             collected.append(entry)
         except Exception as exc:
             collected.append({"session_id": sid, "error": str(exc)})

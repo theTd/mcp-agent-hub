@@ -6,12 +6,13 @@ agy: a turn that ended only to wait for its own background task was reported "co
 "I have launched ..." line as the final answer, and the task's callback then started a new step.
 """
 import asyncio
+import importlib
 import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from session_manager import AgentSession, HubSessionManager
 from fake_terminal_core import FakeTerminal
@@ -321,6 +322,101 @@ class CompletionStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(done[0]["data"]), ["approval_review_digest"])
         self.assertEqual(done[0]["data"]["approval_review_digest"],
                          {"approved": 0, "escalated": 0, "review_ids": []})
+
+    # ---- collect_and_terminate full dump + head/tail preview ------------------------------
+
+    def collect_server(self):
+        with patch("session_manager.HubSessionManager", return_value=self.hub):
+            return importlib.import_module("server")
+
+    def completed_fixture(self, sid, final):
+        sess = AgentSession(sid, "omp", "omp", "tui", "Collect fixture", str(self.root), "unused", [],
+                            core=self.fake)
+        sess.engine = "omp"
+        sess.status = "completed"
+        sess.final_response = final
+        sess.ended_at = time.time()
+        sess._loop = asyncio.get_running_loop()
+        self.fake.spawn(sid, ["fixture"])
+        self.hub.sessions[sid] = sess
+        self.hub._on_core_tick()
+        return sess
+
+    async def test_collect_and_terminate_dumps_full_text_and_previews_head_and_tail(self):
+        server = self.collect_server()
+        full_id, short_id = "omp-collect-full", "omp-collect-short"
+        conclusion = "\n\n=== FINAL VERDICT ===\nAll 7 verification checks passed.\n"
+        prefix = "BEGIN-OF-ANSWER " + "x" * 97
+        middle_len = 5000 - len(prefix) - len(conclusion)
+        padding = "y" * middle_len
+        mid_index = middle_len // 2
+        middle = "MIDDLE-SENTINEL"
+        middle_section = (padding[:mid_index] + middle + padding[mid_index:])[:middle_len]
+        full = prefix + middle_section + conclusion
+        self.assertEqual(len(full), 5000)
+        short = "Short answer: done."
+        self.completed_fixture(full_id, full)
+        self.completed_fixture(short_id, short)
+        finals = {full_id: full, short_id: short}
+
+        async def fake_final(session_id):
+            return {"final_response": finals[session_id]}
+
+        with patch.object(server, "hub", self.hub), \
+                patch.object(self.hub, "get_subagent_final_response", new=AsyncMock(side_effect=fake_final)), \
+                patch.object(self.hub, "close_session", new=AsyncMock(return_value={"ok": True})):
+            result = await server.collect_and_terminate(session_ids=[full_id, short_id])
+            scaled = await server.collect_and_terminate(session_ids=[full_id], max_chars=900)
+        entries = {item["session_id"]: item for item in result["collected"]}
+        entry = entries[full_id]
+        self.assertTrue(entry["truncated"])
+        self.assertEqual(entry["full_length"], 5000)
+        expected_path = (self.root / "collected_finals" / f"{full_id}.md").resolve()
+        self.assertEqual(Path(entry["full_path"]), expected_path)
+        self.assertTrue(expected_path.is_file())
+        self.assertEqual(expected_path.read_text(encoding="utf-8"), full)
+        preview = entry["final_response"]
+        self.assertLessEqual(len(preview), 3000)
+        self.assertIn("BEGIN-OF-ANSWER", preview)
+        self.assertIn("=== FINAL VERDICT ===", preview)
+        self.assertIn("All 7 verification checks passed.", preview)
+        self.assertIn("[truncated ", preview)
+        self.assertIn(str(expected_path), preview)
+        self.assertNotIn("MIDDLE-SENTINEL", preview)
+        short_entry = entries[short_id]
+        self.assertFalse(short_entry["truncated"])
+        self.assertNotIn("full_path", short_entry)
+        self.assertEqual(short_entry["final_response"], short)
+        self.assertFalse((self.root / "collected_finals" / f"{short_id}.md").exists())
+        scaled_entry = scaled["collected"][0]
+        self.assertLessEqual(len(scaled_entry["final_response"]), 900)
+        self.assertIn("BEGIN-OF-ANSWER", scaled_entry["final_response"])
+        self.assertIn("All 7 verification checks passed.", scaled_entry["final_response"])
+
+    async def test_collect_preview_stays_bounded_and_sanitizes_session_id(self):
+        server = self.collect_server()
+        sid = "..\\..\\escape/evil"
+        full = "HEAD-" + "z" * 600 + "-TAIL"
+        self.completed_fixture(sid, full)
+
+        async def fake_final(_session_id):
+            return {"final_response": full}
+
+        with patch.object(server, "hub", self.hub), \
+                patch.object(self.hub, "get_subagent_final_response", new=AsyncMock(side_effect=fake_final)), \
+                patch.object(self.hub, "close_session", new=AsyncMock(return_value={"ok": True})):
+            tiny = await server.collect_and_terminate(session_ids=[sid], max_chars=12)
+            zero = await server.collect_and_terminate(session_ids=[sid], max_chars=0)
+        tiny_entry = tiny["collected"][0]
+        self.assertTrue(tiny_entry["truncated"])
+        self.assertLessEqual(len(tiny_entry["final_response"]), 12)
+        full_path = Path(tiny_entry["full_path"])
+        collected_dir = (self.root / "collected_finals").resolve()
+        self.assertEqual(full_path.parent, collected_dir)
+        self.assertEqual(full_path.read_text(encoding="utf-8"), full)
+        zero_entry = zero["collected"][0]
+        self.assertEqual(zero_entry["final_response"], "")
+        self.assertTrue(zero_entry["truncated"])
 
 
 if __name__ == "__main__":
