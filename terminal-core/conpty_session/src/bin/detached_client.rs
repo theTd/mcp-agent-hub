@@ -29,6 +29,21 @@ use conpty_session::handles::OwnedHandle;
 /// data, so it is spelled here.
 const DETACHED_PROCESS: PROCESS_CREATION_FLAGS = PROCESS_CREATION_FLAGS(0x0000_0008);
 
+fn child_creation_flags() -> PROCESS_CREATION_FLAGS {
+    match std::env::var("CONPTY_TEST_CHILD_FLAGS") {
+        Ok(value) => {
+            let text = value.trim();
+            let parsed = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16)
+            } else {
+                text.parse::<u32>()
+            };
+            PROCESS_CREATION_FLAGS(parsed.unwrap_or(DETACHED_PROCESS.0))
+        }
+        Err(_) => DETACHED_PROCESS,
+    }
+}
+
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -77,6 +92,7 @@ fn main() {
     // SAFETY: both wide buffers live for the call; the startup info is the plain `STARTUPINFOW` (no
     // attribute list), the environment and the working directory are inherited, and the returned handles
     // are owned by the wrappers below.
+    let creation_flags = child_creation_flags();
     let created = unsafe {
         CreateProcessW(
             PCWSTR(app_wide.as_ptr()),
@@ -84,7 +100,7 @@ fn main() {
             None,
             None,
             false,
-            DETACHED_PROCESS,
+            creation_flags,
             None,
             PCWSTR::null(),
             &startup,
@@ -108,6 +124,25 @@ fn main() {
     // instead of waiting for the buffer to fill or for the process to exit.
     println!("detached-pid {}", process_info.dwProcessId);
     let _ = std::io::stdout().flush();
+
+    // Optional wrapper mode: leave the child running after its parent (the session's client) exits.
+    if std::env::var("CONPTY_TEST_EXIT_AFTER_SPAWN").ok().as_deref() == Some("1") {
+        if let Ok(ms) = std::env::var("CONPTY_TEST_EXIT_AFTER_MS")
+            .unwrap_or_default()
+            .trim()
+            .parse::<u64>()
+        {
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
+        let code = std::env::var("CONPTY_TEST_EXIT_CODE")
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        drop(process);
+        std::process::exit(code);
+    }
 
     // Stay alive while the child runs: the session's client must be a live process when the case kills it,
     // exactly as the real client is while its service runs.

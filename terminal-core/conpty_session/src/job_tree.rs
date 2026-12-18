@@ -10,6 +10,7 @@
 //! of the kill. The match is the recorded creation time, never a command-line substring: a pid the OS has
 //! since reused is a different process and stays killable.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{FILETIME, HANDLE};
@@ -22,6 +23,23 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::handles::OwnedHandle;
+
+const PROCESS_CONSOLE_HOST_PROCESS: u32 = 49;
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: HANDLE,
+        process_information_class: u32,
+        process_information: *mut core::ffi::c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+fn is_conhost_image(name: &str) -> bool {
+    name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe")
+}
 
 /// Live `(pid, parent pid)` pairs from one snapshot; the exit code is not consulted here.
 fn process_snapshot() -> Vec<(u32, u32)> {
@@ -308,20 +326,24 @@ pub fn process_name(pid: u32) -> Option<String> {
         .map(|(_, _, exe)| exe)
 }
 
-/// `(pid, parent pid, executable name)` for every process in one snapshot.
-fn process_snapshot_entries() -> Vec<(u32, u32, String)> {
+/// `HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES)`: `Process32NextW`'s normal "enumeration finished" answer.
+const HRESULT_NO_MORE_FILES: u32 = 0x8007_0012;
+
+/// `(pid, parent pid, executable name)` for every process in one snapshot, or `None` when the
+/// snapshot could not be taken completely (creation failed, the first/next call failed for any
+/// reason other than end-of-enumeration). Callers that must tell "known none" from "unknown" use
+/// this; the diagnostic counters below only ever under-count and read `None` as empty.
+fn try_process_snapshot_entries() -> Option<Vec<(u32, u32, String)>> {
     // SAFETY: a system-wide process snapshot; the handle is closed by the wrapper.
-    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
-        Ok(handle) => OwnedHandle::new(handle),
-        Err(_) => return Vec::new(),
-    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let snapshot = OwnedHandle::new(snapshot);
     // SAFETY: PROCESSENTRY32W is a plain-old-data struct; dwSize must be set before the first call.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     let mut entries = Vec::new();
     // SAFETY: `entry` is a valid out pointer with dwSize set.
     if unsafe { Process32FirstW(snapshot.get(), &mut entry) }.is_err() {
-        return entries;
+        return None;
     }
     loop {
         let end = entry
@@ -335,11 +357,19 @@ fn process_snapshot_entries() -> Vec<(u32, u32, String)> {
             String::from_utf16_lossy(&entry.szExeFile[..end]),
         ));
         // SAFETY: same struct, same size, as Process32FirstW requires.
-        if unsafe { Process32NextW(snapshot.get(), &mut entry) }.is_err() {
-            break;
+        match unsafe { Process32NextW(snapshot.get(), &mut entry) } {
+            Ok(()) => {}
+            Err(error) if error.code().0 as u32 == HRESULT_NO_MORE_FILES => break,
+            Err(_) => return None,
         }
     }
-    entries
+    Some(entries)
+}
+
+/// `(pid, parent pid, executable name)` for every process in one snapshot; an incomplete snapshot
+/// reads as empty for the callers that only count or look a name up.
+fn process_snapshot_entries() -> Vec<(u32, u32, String)> {
+    try_process_snapshot_entries().unwrap_or_default()
 }
 
 /// Open handles of this process. A failed spawn must not raise it: the error path closed the console,
@@ -378,6 +408,339 @@ pub fn process_alive(pid: u32) -> bool {
     match unsafe { GetExitCodeProcess(process.get(), &mut code) } {
         Ok(()) => code == STILL_ACTIVE,
         Err(_) => false,
+    }
+}
+
+// ---- ConPTY console-host ownership ------------------------------------------------------------
+
+/// The console-host association NtQueryInformationProcess(ProcessConsoleHostProcess=49) reports for
+/// `handle`: `(host_pid, flags)`. The low two bits are flags; bit 0 marks a process attached to a
+/// pseudoconsole whose host is `host_pid`. A dead process keeps a zombie Q49 answer, so callers must
+/// verify liveness before trusting it.
+pub fn console_host_process_of(handle: HANDLE) -> Option<(u32, u8)> {
+    let mut raw: usize = 0;
+    let mut returned = 0u32;
+    // SAFETY: `handle` is a valid process handle with query rights; raw/returned are valid out pointers
+    // and the requested class writes one pointer-sized value.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            PROCESS_CONSOLE_HOST_PROCESS,
+            &mut raw as *mut usize as *mut core::ffi::c_void,
+            std::mem::size_of::<usize>() as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    Some(((raw & !3usize) as u32, (raw & 3) as u8))
+}
+
+/// Direct conhost/OpenConsole children of `parent_pid`, with their creation times from one
+/// snapshot. `Some(vec![])` is a known-empty answer; `None` means the snapshot was incomplete or a
+/// matching child's creation time could not be read, so the result must never be read as "no
+/// hosts" by a spawn diff that then claims a singleton.
+pub fn try_conhost_children_of(parent_pid: u32) -> Option<Vec<(u32, u64)>> {
+    let entries = try_process_snapshot_entries()?;
+    let mut hosts = Vec::new();
+    for (pid, parent, exe) in entries {
+        if pid != 0 && parent == parent_pid && is_conhost_image(&exe) {
+            let created = process_creation_time(pid)?;
+            hosts.push((pid, created));
+        }
+    }
+    Some(hosts)
+}
+
+/// A ConPTY console host validated against the process table and pinned by an open query handle.
+///
+/// The open handle keeps the kernel process object alive, so `pid` cannot be reused by an
+/// unrelated process for as long as the host is held, and `creation_time` names the exact
+/// instance. `is_still_live` re-checks both on every call, so a host that exited (or anything that
+/// could have replaced it) is caught before any candidate is terminated.
+pub struct ValidatedConsoleHost {
+    pid: u32,
+    creation_time: u64,
+    handle: OwnedHandle,
+}
+
+impl ValidatedConsoleHost {
+    /// Opens and validates `pid` as a live conhost/OpenConsole child of `expected_parent`: refuses
+    /// `pid == 0`, a process that has exited (an open handle keeps a dead process answering
+    /// `GetExitCodeProcess`), a creation time other than `expected_created`, a different parent
+    /// image or a different executable. Any failure returns `None` (unknown), never a guess.
+    pub fn open(pid: u32, expected_created: Option<u64>, expected_parent: u32) -> Option<Self> {
+        const STILL_ACTIVE: u32 = 259;
+        if pid == 0 {
+            return None;
+        }
+        let handle = open_for_query(pid)?;
+        let mut code = 0u32;
+        // SAFETY: `handle` carries query rights and `code` is a valid out pointer.
+        if unsafe { GetExitCodeProcess(handle.get(), &mut code) }.is_err() || code != STILL_ACTIVE {
+            return None;
+        }
+        let creation_time = creation_time_of(handle.get())?;
+        if expected_created.is_some_and(|expected| creation_time != expected) {
+            return None;
+        }
+        let entries = try_process_snapshot_entries()?;
+        let (parent, exe) = entries
+            .into_iter()
+            .find(|(entry_pid, _, _)| *entry_pid == pid)
+            .map(|(_, parent, exe)| (parent, exe))?;
+        if parent != expected_parent || !is_conhost_image(&exe) {
+            return None;
+        }
+        Some(Self {
+            pid,
+            creation_time,
+            handle,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn creation_time(&self) -> u64 {
+        self.creation_time
+    }
+
+    /// True while the pinned host is still the same live instance: `GetExitCodeProcess` reports
+    /// `STILL_ACTIVE` and its creation time still equals the pinned one.
+    pub fn is_still_live(&self) -> bool {
+        const STILL_ACTIVE: u32 = 259;
+        let mut code = 0u32;
+        // SAFETY: the handle is open for query and `code` is a valid out pointer.
+        match unsafe { GetExitCodeProcess(self.handle.get(), &mut code) } {
+            Ok(()) => {
+                code == STILL_ACTIVE
+                    && creation_time_of(self.handle.get()) == Some(self.creation_time)
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// True while `conhost_pid` is the same live conhost/OpenConsole child of `expected_parent`.
+pub fn is_live_session_conhost(
+    conhost_pid: u32,
+    expected_created: Option<u64>,
+    expected_parent: u32,
+) -> bool {
+    ValidatedConsoleHost::open(conhost_pid, expected_created, expected_parent).is_some()
+}
+
+/// What one pinned candidate handle reports: its creation time and its Q49 console-host answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateProbe {
+    pub created: u64,
+    pub console_host: (u32, u8),
+}
+
+fn probe_candidate(handle: HANDLE) -> Option<CandidateProbe> {
+    let console_host = console_host_process_of(handle)?;
+    let created = creation_time_of(handle)?;
+    Some(CandidateProbe {
+        created,
+        console_host,
+    })
+}
+
+/// True while a candidate collected against `host_pid` may be terminated: the host pid is a real
+/// one (a zero host pid never targets anything), the collected probe showed the candidate attached
+/// to that host (`(host_pid, 1)`), and the re-probe of the same pinned handle still reports the
+/// same creation time AND the same console attachment (`(host_pid, 1)`). A candidate that detached
+/// (`(0, 1)`), switched to another console or was replaced by a reused pid is spared.
+pub fn candidate_still_targetable(
+    host_pid: u32,
+    collected: CandidateProbe,
+    now: Option<CandidateProbe>,
+) -> bool {
+    if host_pid == 0 || collected.console_host != (host_pid, 1) {
+        return false;
+    }
+    matches!(now, Some(current) if current.created == collected.created && current.console_host == (host_pid, 1))
+}
+
+/// The console-attached sweep, over abstract process operations so its identity rules are testable
+/// deterministically without a real ConPTY host:
+/// - `host_live` re-validates the pinned host identity; it is checked before every pass and right
+///   before every destructive call, and losing it aborts the sweep immediately;
+/// - `snapshot` lists candidate pids (an incomplete snapshot is an empty list: nothing is targeted);
+/// - `inspect` opens a pinned candidate handle and probes it; only `(host_pid, 1)` attachments are
+///   collected;
+/// - `recheck` probes the same pinned handle again right before termination;
+/// - `terminate` ends the candidate through that handle.
+/// At most three passes run; a pass that ends nothing (or an abort) stops the sweep.
+fn sweep_console_candidates<H>(
+    host_pid: u32,
+    self_pid: u32,
+    root_pid: u32,
+    mut attempted: HashSet<u32>,
+    host_live: &dyn Fn() -> bool,
+    mut snapshot: impl FnMut() -> Vec<u32>,
+    mut inspect: impl FnMut(u32) -> Option<(H, CandidateProbe)>,
+    recheck: &dyn Fn(&H) -> Option<CandidateProbe>,
+    mut terminate: impl FnMut(&H) -> bool,
+) -> Vec<u32> {
+    let mut killed = Vec::new();
+    if host_pid == 0 {
+        // A zero host pid is never a console host: do not even enumerate, target nothing.
+        return killed;
+    }
+    for _pass in 0..3 {
+        if !host_live() {
+            break;
+        }
+        let mut candidates: Vec<(u32, H, CandidateProbe)> = Vec::new();
+        for pid in snapshot() {
+            if pid == 0
+                || pid == 4
+                || pid == self_pid
+                || pid == host_pid
+                || pid == root_pid
+                || attempted.contains(&pid)
+            {
+                continue;
+            }
+            if let Some((handle, probe)) = inspect(pid) {
+                if probe.console_host == (host_pid, 1) {
+                    candidates.push((pid, handle, probe));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        candidates.sort_by_key(|(pid, _, probe)| (probe.created, *pid));
+        let mut pass_killed = 0usize;
+        let mut aborted = false;
+        for (pid, handle, collected) in candidates {
+            if attempted.contains(&pid) {
+                continue;
+            }
+            // Re-check the pinned host right before the destructive call: a host that died or was
+            // replaced mid-sweep aborts the sweep immediately.
+            if !host_live() {
+                aborted = true;
+                break;
+            }
+            let now = recheck(&handle);
+            if !candidate_still_targetable(host_pid, collected, now) {
+                continue;
+            }
+            attempted.insert(pid);
+            if terminate(&handle) {
+                killed.push(pid);
+                pass_killed += 1;
+            }
+        }
+        if aborted || pass_killed == 0 {
+            break;
+        }
+    }
+    killed
+}
+
+/// How terminating the session's root process went, so the caller can log the difference between an
+/// already-exited root and a failed `TerminateProcess` on a live one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootTermination {
+    /// `TerminateProcess` accepted the root handle.
+    Terminated,
+    /// `TerminateProcess` failed and the root was already dead (already-exited root).
+    AlreadyExited,
+    /// `TerminateProcess` failed while the root was still `STILL_ACTIVE` (a real failure).
+    StillAlive,
+    /// No root pid was supplied.
+    Skipped,
+}
+
+/// What a console sweep did: `killed` holds the pids `TerminateProcess` accepted (the root first
+/// when it was terminated), `root` says how the root ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleSweepOutcome {
+    pub killed: Vec<u32>,
+    pub root: RootTermination,
+}
+
+fn handle_process_alive(handle: HANDLE) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    let mut code = 0u32;
+    // SAFETY: the handle is open for query and `code` is a valid out pointer.
+    matches!(unsafe { GetExitCodeProcess(handle, &mut code) }, Ok(()) if code == STILL_ACTIVE)
+}
+
+/// Ends the client root and every process still attached to `host`'s ConPTY console. The host was
+/// validated and pinned by the caller (`ValidatedConsoleHost`), so its pid cannot be reused while
+/// the sweep runs; `is_still_live()` is re-checked before every pass and right before every
+/// `TerminateProcess(candidate)`, and each candidate is re-verified on its own pinned handle
+/// (creation time AND Q49 `(host.pid, 1)`) right before it is ended. `host.pid() == 0` never
+/// sweeps; only the root is terminated.
+pub fn terminate_console_processes(
+    host: &ValidatedConsoleHost,
+    root_pid: u32,
+    root: HANDLE,
+) -> ConsoleSweepOutcome {
+    let mut killed = Vec::new();
+    let mut attempted = HashSet::new();
+    let mut root_termination = RootTermination::Skipped;
+    if root_pid != 0 {
+        attempted.insert(root_pid);
+        // SAFETY: `root` is the session's process handle with PROCESS_TERMINATE.
+        if unsafe { TerminateProcess(root, 1) }.is_ok() {
+            killed.push(root_pid);
+            root_termination = RootTermination::Terminated;
+        } else if handle_process_alive(root) {
+            // The root is still running: this is a failed termination, not an already-exited root.
+            root_termination = RootTermination::StillAlive;
+        } else {
+            root_termination = RootTermination::AlreadyExited;
+        }
+    }
+    let host_pid = host.pid();
+    if host_pid == 0 {
+        // Defensive: a zero host pid is never a console host; never sweep against it.
+        return ConsoleSweepOutcome {
+            killed,
+            root: root_termination,
+        };
+    }
+    let self_pid = std::process::id();
+    let swept = sweep_console_candidates(
+        host_pid,
+        self_pid,
+        root_pid,
+        attempted,
+        &|| host.is_still_live(),
+        || {
+            try_process_snapshot_entries()
+                .map(|entries| entries.into_iter().map(|(pid, _, _)| pid).collect())
+                .unwrap_or_default()
+        },
+        |pid| {
+            // SAFETY: no inheritance; the handle is owned by the wrapper.
+            let raw = unsafe {
+                OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            }
+            .ok()?;
+            let handle = OwnedHandle::new(raw);
+            let probe = probe_candidate(handle.get())?;
+            Some((handle, probe))
+        },
+        &|handle: &OwnedHandle| probe_candidate(handle.get()),
+        |handle| {
+            // SAFETY: the pinned handle carries PROCESS_TERMINATE and was re-verified right before.
+            unsafe { TerminateProcess(handle.get(), 1) }.is_ok()
+        },
+    );
+    killed.extend(swept);
+    ConsoleSweepOutcome {
+        killed,
+        root: root_termination,
     }
 }
 
@@ -553,5 +916,154 @@ mod tests {
         assert!(!is_protected(200, &protected, &created));
         let matching = |_pid: u32| Some(42u64);
         assert!(is_protected(200, &protected, &matching));
+    }
+
+    // ---- ConPTY console sweep identity rules (deterministic, no real ConPTY host needed) --------
+
+    fn probe(created: u64, host_pid: u32, flags: u8) -> CandidateProbe {
+        CandidateProbe {
+            created,
+            console_host: (host_pid, flags),
+        }
+    }
+
+    /// B2: the host's pinned identity goes away between collection and the destructive call (its
+    /// `is_still_live` flips false): the sweep aborts before terminating anything, even though the
+    /// candidates themselves still look attached to the old host pid.
+    #[test]
+    fn host_identity_lost_before_termination_targets_no_candidates() {
+        use std::cell::{Cell, RefCell};
+        let host_pid = 700u32;
+        let live_checks = Cell::new(0usize);
+        // Pass-start check says live; the check right before TerminateProcess finds the host gone.
+        let host_live = || {
+            let call = live_checks.get();
+            live_checks.set(call + 1);
+            call == 0
+        };
+        let terminated: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+        let killed = sweep_console_candidates(
+            host_pid,
+            1,
+            100,
+            HashSet::new(),
+            &host_live,
+            || vec![500, 501],
+            |pid| match pid {
+                500 => Some((500u32, probe(11, host_pid, 1))),
+                501 => Some((501u32, probe(22, host_pid, 1))),
+                _ => None,
+            },
+            &|handle: &u32| Some(if *handle == 500 { probe(11, host_pid, 1) } else { probe(22, host_pid, 1) }),
+            |handle| {
+                terminated.borrow_mut().push(*handle);
+                true
+            },
+        );
+        assert!(killed.is_empty(), "a host that is no longer live must target zero candidates: {killed:?}");
+        assert!(terminated.borrow().is_empty(), "no TerminateProcess may run after the host is lost");
+        assert_eq!(live_checks.get(), 2, "checked at pass start and again right before termination");
+    }
+
+    /// B2: a candidate whose Q49 answer changed between collection and termination — same creation
+    /// time, but detached `(0, 1)` or switched to another console — is spared; only the candidate
+    /// still reporting `(host_pid, 1)` on its pinned handle is terminated.
+    #[test]
+    fn candidate_whose_console_attachment_changed_is_spared() {
+        use std::cell::RefCell;
+        let host_pid = 700u32;
+        let terminated: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+        let killed = sweep_console_candidates(
+            host_pid,
+            1,
+            100,
+            HashSet::new(),
+            &|| true,
+            || vec![500, 501, 502],
+            |pid| match pid {
+                500 => Some((500u32, probe(11, host_pid, 1))),
+                501 => Some((501u32, probe(22, host_pid, 1))),
+                502 => Some((502u32, probe(33, host_pid, 1))),
+                _ => None,
+            },
+            &|handle: &u32| match *handle {
+                // Detached from the console, creation time unchanged.
+                500 => Some(CandidateProbe {
+                    created: 11,
+                    console_host: (0, 1),
+                }),
+                // Still attached, but to a different console host.
+                501 => Some(probe(22, 900, 1)),
+                // Unchanged: same instance on the same console (the control).
+                _ => Some(probe(33, host_pid, 1)),
+            },
+            |handle| {
+                terminated.borrow_mut().push(*handle);
+                true
+            },
+        );
+        assert_eq!(killed, vec![502], "only the still-attached candidate may be terminated");
+        assert_eq!(*terminated.borrow(), vec![502], "detached/switched candidates are never passed to TerminateProcess");
+    }
+
+    /// B2: a candidate pid whose creation time changed (the pid was reused or replaced during the
+    /// sweep) is spared even though Q49 now reports the same host pid.
+    #[test]
+    fn candidate_with_a_changed_creation_time_is_spared() {
+        use std::cell::RefCell;
+        let host_pid = 700u32;
+        let terminated: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+        let killed = sweep_console_candidates(
+            host_pid,
+            1,
+            100,
+            HashSet::new(),
+            &|| true,
+            || vec![500],
+            |_pid| Some((500u32, probe(11, host_pid, 1))),
+            &|_handle: &u32| Some(probe(12, host_pid, 1)),
+            |handle| {
+                terminated.borrow_mut().push(*handle);
+                true
+            },
+        );
+        assert!(killed.is_empty());
+        assert!(terminated.borrow().is_empty());
+    }
+
+    /// B2: `conhost_pid == 0` with detached candidates `(0, 1)` targets nothing and does not even
+    /// enumerate; the pure predicate refuses a zero host pid and any non-attached probe.
+    #[test]
+    fn zero_console_host_never_targets_detached_candidates() {
+        use std::cell::Cell;
+        let snapshot_called = Cell::new(false);
+        let terminated = Cell::new(false);
+        let killed = sweep_console_candidates(
+            0,
+            1,
+            100,
+            HashSet::new(),
+            &|| true,
+            || {
+                snapshot_called.set(true);
+                vec![500]
+            },
+            |pid| Some((pid, probe(7, 0, 1))),
+            &|_handle: &u32| Some(probe(7, 0, 1)),
+            |_handle| {
+                terminated.set(true);
+                true
+            },
+        );
+        assert!(killed.is_empty());
+        assert!(!snapshot_called.get(), "a zero host pid must not even enumerate candidates");
+        assert!(!terminated.get());
+        let detached = probe(7, 0, 1);
+        assert!(!candidate_still_targetable(0, detached, Some(detached)));
+        assert!(!candidate_still_targetable(700, detached, Some(probe(7, 700, 1))));
+        assert!(!candidate_still_targetable(700, detached, Some(detached)));
+        // A candidate attached to a real host but reporting flags != 1 is not an attachment either.
+        assert!(!candidate_still_targetable(700, probe(7, 700, 2), Some(probe(7, 700, 2))));
+        assert!(candidate_still_targetable(700, probe(7, 700, 1), Some(probe(7, 700, 1))));
     }
 }

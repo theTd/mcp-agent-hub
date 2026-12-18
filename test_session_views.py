@@ -141,7 +141,8 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
              patch.object(hub, "global_routing_instructions", "Primary routing table\n- X → omp", create=True):
             routing = await self.server.list_agent_profiles(view="routing")
             compact = await self.server.list_agent_profiles()
-        self.assertEqual(set(routing), {"routing_guide_markdown"})
+        self.assertEqual(set(routing), {"routing_guide_markdown", "routing_preset"})
+        self.assertIsInstance(routing["routing_preset"], dict)
         text = routing["routing_guide_markdown"]
         self.assertIn("Primary routing table\n- X → omp", text)
         self.assertIn("`omp` (flash / high)", text)

@@ -74,10 +74,10 @@ pub struct SessionFlags {
     pub history_rows: usize,
     pub raw_cap_bytes: usize,
     pub raw_slack_bytes: usize,
-    /// What the session's job owns (`job.rs`): the whole tree (the default, and the behaviour every
-    /// session had before) or the client alone. A client that starts a machine-wide singleton — a shared
-    /// `--type=service` process other sessions also use — needs `ClientOnly`, or closing this session
-    /// terminates that singleton and every other session dies with it.
+    /// What the session's job owns (`job.rs`). `ConPtyConsole` (the default) pins only the client in
+    /// the job and sweeps processes attached to this session's ConPTY console host at teardown, sparing
+    /// detached background daemons. `ClientOnly` and the two kill-tree policies remain for backward
+    /// compatibility.
     pub job_policy: JobPolicy,
 }
 
@@ -156,26 +156,62 @@ pub struct DrainRecord {
     pub socket_drops: Vec<(u64, u64)>,
 }
 
-/// The pseudoconsole's single close point. Three states, because "somebody took the handle" and "the
-/// console is closed" are different answers (B1): the thread that takes the handle flips the slot to
-/// `Closing`, the helper that finishes `ClosePseudoConsole` flips it to `Closed` and wakes every waiter,
-/// so a second closer can wait for the completion instead of publishing a death over a live read.
+/// How long a console sweep waits to take the slot's sweep gate before giving up (root-only kill).
+const CONSOLE_SWEEP_BEGIN_WAIT: Duration = Duration::from_millis(100);
+
+/// The pseudoconsole's single close point and its sweep gate. Three states, because "somebody took
+/// the handle" and "the console is closed" are different answers (B1): the thread that takes the
+/// handle flips the slot to `Closing`, the helper that finishes `ClosePseudoConsole` flips it to
+/// `Closed` and wakes every waiter, so a second closer can wait for the completion instead of
+/// publishing a death over a live read.
+///
+/// The slot is also the exclusive gate between a console sweep and the close (B1): a sweep runs
+/// only under a [`ConsoleSweepGuard`] (obtainable only while the slot is `Open`, no close has been
+/// requested and no other guard exists); a closer latches `close_requested` first — from then on no
+/// new sweep can start — and waits on `changed` (bounded by its deadline) for the active guard to
+/// drop before it takes the handle and runs `ClosePseudoConsole`. The mutex is never held across a
+/// Win32 syscall or a logging callback.
 struct ConsoleSlot {
     state: Mutex<ConsoleState>,
-    /// Signalled when `state` becomes `Closed`.
-    done: Condvar,
+    /// Signalled on every transition a waiter cares about: a sweep guard dropping (`sweeping`
+    /// cleared), a close request being latched, or the slot reaching `Closed`.
+    changed: Condvar,
     /// The core's panic counter, so a close-helper panic is counted like every other one (nit 1).
     panics: Arc<AtomicU64>,
 }
 
 enum ConsoleState {
-    /// The handle is here; nobody has started the close.
-    Open(OwnedPseudoConsole),
+    /// The handle is here; nobody has taken it out for closing yet. `sweeping` is true while one
+    /// exclusive [`ConsoleSweepGuard`] exists; `close_requested` latches once a closer asked for
+    /// the handle, so no new sweep can begin while that closer waits for the active sweep.
+    Open {
+        console: OwnedPseudoConsole,
+        sweeping: bool,
+        close_requested: bool,
+    },
     /// A helper is inside `ClosePseudoConsole` (or the handle was leaked because that helper could not
     /// start, in which case the state never leaves `Closing`).
     Closing,
     /// `ClosePseudoConsole` returned: the reader's pending read has been released.
     Closed,
+}
+
+/// Exclusive sweep ownership of an open console (B1). While it exists `begin_close` waits instead
+/// of calling `ClosePseudoConsole` under a live sweep, and once a close has been requested no new
+/// guard can be created. Dropping it clears `sweeping` and wakes any closer. It holds no lock.
+struct ConsoleSweepGuard<'a> {
+    slot: &'a ConsoleSlot,
+}
+
+impl Drop for ConsoleSweepGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let ConsoleState::Open { sweeping, .. } = &mut *state {
+            *sweeping = false;
+        }
+        drop(state);
+        self.slot.changed.notify_all();
+    }
 }
 
 /// What closing the console did, so the callers can log the one case that needs a reason (nit 2).
@@ -185,7 +221,8 @@ enum CloseProgress {
     Closed,
     /// Still inside `ClosePseudoConsole` at the deadline (this call's helper, or a peer's).
     Pending,
-    /// The slot lock itself was busy at the deadline, so nothing was attempted.
+    /// The slot lock itself was busy, or an active sweep still owned the console at the deadline, so
+    /// nothing was taken and no close was attempted.
     Busy,
     /// The helper thread could not be spawned; the handle was leaked rather than closed on a thread
     /// that may be the reader (§12.7).
@@ -195,29 +232,90 @@ enum CloseProgress {
 impl ConsoleSlot {
     fn new(console: OwnedPseudoConsole, panics: Arc<AtomicU64>) -> Self {
         Self {
-            state: Mutex::new(ConsoleState::Open(console)),
-            done: Condvar::new(),
+            state: Mutex::new(ConsoleState::Open {
+                console,
+                sweeping: false,
+                close_requested: false,
+            }),
+            changed: Condvar::new(),
             panics,
         }
     }
 
+    /// Begins an exclusive console sweep, or `None` when no sweep may run: the slot is `Closing`,
+    /// `Closed`, a close has already been requested, another sweep owns it, or the lock stayed busy
+    /// for `wait`. A contended or transitioned slot is never treated as open; without a guard the
+    /// caller must not enumerate or terminate any console process.
+    fn try_begin_sweep(&self, wait: Duration) -> Option<ConsoleSweepGuard<'_>> {
+        let mut state = lock_deadline(&self.state, wait)?;
+        let begun = match &mut *state {
+            ConsoleState::Open {
+                sweeping,
+                close_requested,
+                ..
+            } => {
+                if *sweeping || *close_requested {
+                    false
+                } else {
+                    *sweeping = true;
+                    true
+                }
+            }
+            ConsoleState::Closing | ConsoleState::Closed => false,
+        };
+        drop(state);
+        if begun {
+            Some(ConsoleSweepGuard { slot: self })
+        } else {
+            None
+        }
+    }
+
     /// Starts the close if nobody did: `Ok(Some(handle))` to close on a helper, `Ok(None)` when a peer
-    /// already owns it (or it is done), `Err(Busy)` when the slot lock missed `deadline` (SF1: never an
-    /// unbounded wait, so the caller's deadline path still publishes).
+    /// already owns it (or it is done), `Err(Busy)` when the slot lock missed `deadline` or an active
+    /// sweep still owned the console at the deadline (SF1: never an unbounded wait, so the caller's
+    /// deadline path still publishes).
+    ///
+    /// Asking for the handle latches `close_requested` first: from that moment `try_begin_sweep`
+    /// returns `None`, and if a sweep guard is active this call waits on `changed` (up to
+    /// `deadline`) for it to drop before taking the handle.
     fn begin_close(&self, deadline: Duration) -> Result<Option<OwnedPseudoConsole>, CloseProgress> {
+        let end = Instant::now() + deadline;
         let mut state = match lock_deadline(&self.state, deadline) {
             Some(state) => state,
             None => return Err(CloseProgress::Busy),
         };
-        match std::mem::replace(&mut *state, ConsoleState::Closed) {
-            ConsoleState::Open(console) => {
-                *state = ConsoleState::Closing;
-                Ok(Some(console))
-            }
-            // Put the state back: `Closed` stays closed, `Closing` stays closing.
-            other => {
-                *state = other;
-                Ok(None)
+        loop {
+            match &mut *state {
+                ConsoleState::Open {
+                    sweeping,
+                    close_requested,
+                    ..
+                } => {
+                    *close_requested = true;
+                    if *sweeping {
+                        let remaining = end.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            // The sweep still owns the console at the deadline: do NOT take the
+                            // handle out from under it. The slot stays `Open` with
+                            // `close_requested` latched, so no new sweep can start and a later
+                            // closer may still claim the handle once the guard drops.
+                            return Err(CloseProgress::Busy);
+                        }
+                        let (guard, _) = self
+                            .changed
+                            .wait_timeout(state, remaining)
+                            .unwrap_or_else(|error| error.into_inner());
+                        state = guard;
+                        continue;
+                    }
+                    let previous = std::mem::replace(&mut *state, ConsoleState::Closing);
+                    return match previous {
+                        ConsoleState::Open { console, .. } => Ok(Some(console)),
+                        _ => unreachable!("the slot is Open under the same lock"),
+                    };
+                }
+                ConsoleState::Closing | ConsoleState::Closed => return Ok(None),
             }
         }
     }
@@ -238,7 +336,7 @@ impl ConsoleSlot {
                 return false;
             }
             let (guard, _) = self
-                .done
+                .changed
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(|error| error.into_inner());
             state = guard;
@@ -256,7 +354,7 @@ impl ConsoleSlot {
         if let Some(mut state) = lock_deadline(&self.state, CONSOLE_CLOSE_DEADLINE) {
             *state = ConsoleState::Closed;
         }
-        self.done.notify_all();
+        self.changed.notify_all();
     }
 }
 
@@ -268,17 +366,23 @@ struct Resources {
     job: Arc<JobObject>,
     job_assigned: bool,
     console: Arc<ConsoleSlot>,
+    /// The ConPTY host pinned around `CreatePseudoConsole`, or learned lazily through Q49.
+    console_host: Mutex<Option<(u32, u64)>>,
 }
 
 impl Drop for Resources {
     fn drop(&mut self) {
         // Never wait on the slot here: this can run on the Python GC thread, and a blocked drop stalls
         // the interpreter. `try_lock` separates "nobody is closing it" from "a peer is"; the peer owns
-        // the close in that case, and on any other miss the HPCON is leaked instead of closed on this
-        // thread (§12.7, SF1).
+        // the close in that case, and on any other miss (including an active sweep guard) the HPCON is
+        // leaked instead of closed on this thread (§12.7, SF1).
         let console = match self.console.state.try_lock() {
             Ok(mut state) => match std::mem::replace(&mut *state, ConsoleState::Closing) {
-                ConsoleState::Open(console) => Some(console),
+                ConsoleState::Open {
+                    console,
+                    sweeping: false,
+                    ..
+                } => Some(console),
                 other => {
                     *state = other;
                     None
@@ -289,6 +393,65 @@ impl Drop for Resources {
         if let Some(console) = console {
             let _ = close_console_off_thread(console, CONSOLE_CLOSE_DEADLINE, &self.console);
         }
+    }
+}
+
+/// What `session_console_host` found: a validated pinned host, a conflict between the spawn-time
+/// snapshot and Q49 (never swept), or nothing usable (root-only kill).
+enum ConsoleHostLookup {
+    Host(job_tree::ValidatedConsoleHost),
+    Conflict { cached_pid: u32, q49_pid: u32 },
+    Unknown,
+}
+
+/// How the console host is chosen from the spawn-time cached host `(pid, creation_time)` and
+/// Q49's answer `(pid, flags)` on the root process handle. Pure, so the corroboration rule is
+/// unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleHostChoice {
+    /// Use this exact cached instance if it is still live (creation time must match).
+    Cached(u32, u64),
+    /// Validate and pin the host Q49 named (no spawn-time cache).
+    FromQ49(u32),
+    /// Q49 contradicts the cached spawn-time host (a different non-zero host pid): never sweep.
+    Conflict { cached: u32, q49: u32 },
+    /// No usable host: root-only kill.
+    None,
+}
+
+/// `Q49(root)` is the kernel's live association of the root process with its console host and is
+/// always consulted first when available:
+/// - attached `(q49_pid, 1)` with `q49_pid != 0`: same pid as the cache -> validate that cached
+///   instance; different pid -> `Conflict` (never sweep either host); no cache -> `FromQ49`;
+/// - `q49_pid != 0` with another flag (e.g. `flags == 2`, not yet attached): still a named host
+///   pid, so a cache with a different pid is a `Conflict`; the same pid keeps the cached instance;
+/// - `q49_pid == 0` (e.g. `raw == 0x1`, root detached), `flags == 2` with pid 0, or Q49 failed:
+///   no contradiction, so the cached spawn-time host may be used if still live;
+/// - nothing cached and Q49 does not name an attached host: `None`.
+fn choose_console_host(cached: Option<(u32, u64)>, q49: Option<(u32, u8)>) -> ConsoleHostChoice {
+    match q49 {
+        Some((q49_pid, flags)) if q49_pid != 0 && flags == 1 => match cached {
+            Some((cached_pid, created)) if cached_pid == q49_pid => {
+                ConsoleHostChoice::Cached(cached_pid, created)
+            }
+            Some((cached_pid, _)) => ConsoleHostChoice::Conflict {
+                cached: cached_pid,
+                q49: q49_pid,
+            },
+            None => ConsoleHostChoice::FromQ49(q49_pid),
+        },
+        Some((q49_pid, _)) if q49_pid != 0 => match cached {
+            Some((cached_pid, _)) if cached_pid != q49_pid => ConsoleHostChoice::Conflict {
+                cached: cached_pid,
+                q49: q49_pid,
+            },
+            Some((cached_pid, created)) => ConsoleHostChoice::Cached(cached_pid, created),
+            None => ConsoleHostChoice::None,
+        },
+        _ => match cached {
+            Some((cached_pid, created)) => ConsoleHostChoice::Cached(cached_pid, created),
+            None => ConsoleHostChoice::None,
+        },
     }
 }
 
@@ -791,6 +954,7 @@ impl Session {
             input,
             output,
             console,
+            console_host,
             job,
             job_assigned,
             job_error,
@@ -801,6 +965,9 @@ impl Session {
             // only ever a `KillTree` fallback (`terminate_processes`).
             let fallback = match job.policy() {
                 JobPolicy::ClientOnly => "kill will terminate the client process only",
+                JobPolicy::ConPtyConsole => {
+                    "kill will sweep this session's ConPTY console members and spare detached processes"
+                }
                 JobPolicy::KillTree => "kill will walk the tree with ToolHelp",
                 JobPolicy::KillTreeAllowBreakaway => {
                     "kill will walk the tree with ToolHelp, sparing the Codex daemon and its updater"
@@ -825,6 +992,7 @@ impl Session {
                 job,
                 job_assigned,
                 console: Arc::new(ConsoleSlot::new(console, Arc::clone(&panics))),
+                console_host: Mutex::new(console_host),
             })),
             cols,
             rows,
@@ -1525,7 +1693,7 @@ impl Session {
             }
         };
         let console = match &*console {
-            ConsoleState::Open(console) => console,
+            ConsoleState::Open { console, .. } => console,
             // A dead session's resize is a refused call, not an internal failure (nit 5, §5.1).
             ConsoleState::Closing | ConsoleState::Closed => {
                 return Err(ResizeError::Closed(format!(
@@ -1600,6 +1768,11 @@ impl Session {
     /// [`job_tree::terminate_tree_excluding_protected`], which cuts the instances named in
     /// `daemon.pid`/`daemon-updater.pid` and every process they started out of the kill.
     ///
+    /// `ConPtyConsole` uses console ownership instead of the job: sweep the client root plus every process
+    /// still attached to this session's ConPTY host. The host comes from the spawn-time snapshot when one
+    /// unambiguous new conhost/OpenConsole child appeared, else from Q49 on the client handle. After the
+    /// pseudoconsole starts closing Q49 keeps a zombie answer, so a closed console never sweeps.
+    ///
     /// `ClientOnly` never walks the tree. Its descendants are outside the job by design
     /// (`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` in `job.rs`), and `job_tree::terminate_tree` selects by
     /// parent pid regardless of job membership, so the walk would still terminate the client's children —
@@ -1608,6 +1781,9 @@ impl Session {
     /// fallback: not even "`job_assigned == false`" or "`TerminateJobObject` failed" is a reason to walk.
     fn terminate_processes(&self, resources: &Resources) -> (&'static str, std::io::Result<()>) {
         let policy = resources.job.policy();
+        if policy == JobPolicy::ConPtyConsole {
+            return self.terminate_conpty_console(resources);
+        }
         if policy == JobPolicy::ClientOnly {
             if resources.job_assigned {
                 // Only the client is in the job (its children broke away when they were created), so
@@ -1645,9 +1821,131 @@ impl Session {
         }
     }
 
+    /// `ConPtyConsole`'s teardown. Exclusive sweep ownership is acquired FIRST (before any host
+    /// lookup or enumeration): without a guard — console closing/closed, a close already requested,
+    /// another sweep owning it, or a contended lock — nothing is enumerated and the root process
+    /// alone is terminated. With a guard, the session's host is validated and pinned (Q49
+    /// corroborated against the spawn-time snapshot), the sweep runs against that pinned host, and
+    /// the guard is dropped BEFORE any logging callback runs.
+    fn terminate_conpty_console(&self, resources: &Resources) -> (&'static str, std::io::Result<()>) {
+        let Some(sweep_guard) = resources
+            .console
+            .try_begin_sweep(CONSOLE_SWEEP_BEGIN_WAIT)
+        else {
+            self.log(&format!(
+                "session {}: ConPTY console closing, closed, close requested or already being swept; \
+                 terminating the root process only",
+                self.id
+            ));
+            return (
+                "conpty-console root-only TerminateProcess",
+                terminate_client(&resources.process, self.pid),
+            );
+        };
+        let host = match self.session_console_host(resources) {
+            ConsoleHostLookup::Host(host) => host,
+            ConsoleHostLookup::Conflict {
+                cached_pid,
+                q49_pid,
+            } => {
+                drop(sweep_guard);
+                self.log(&format!(
+                    "session {}: ConPTY console host conflict (spawn-time host pid {} vs Q49 host pid {}); \
+                     refusing to sweep either, terminating the root process only",
+                    self.id, cached_pid, q49_pid
+                ));
+                return (
+                    "conpty-console root-only TerminateProcess",
+                    terminate_client(&resources.process, self.pid),
+                );
+            }
+            ConsoleHostLookup::Unknown => {
+                drop(sweep_guard);
+                self.log(&format!(
+                    "session {}: ConPTY console host unknown, detached, closed or not validated; \
+                     terminating the root process only",
+                    self.id
+                ));
+                return (
+                    "conpty-console root-only TerminateProcess",
+                    terminate_client(&resources.process, self.pid),
+                );
+            }
+        };
+        let conhost_pid = host.pid();
+        let outcome = job_tree::terminate_console_processes(&host, self.pid, resources.process.get());
+        // The pinned host handle lives until here; the guard is released before any logging callback.
+        drop(host);
+        drop(sweep_guard);
+        match outcome.root {
+            job_tree::RootTermination::StillAlive => self.log(&format!(
+                "session {}: TerminateProcess failed on the live root pid {} (still running after \
+                 the ConPTY console sweep)",
+                self.id, self.pid
+            )),
+            job_tree::RootTermination::AlreadyExited => self.log(&format!(
+                "session {}: root pid {} had already exited before the ConPTY console sweep",
+                self.id, self.pid
+            )),
+            job_tree::RootTermination::Terminated | job_tree::RootTermination::Skipped => {}
+        }
+        self.log(&format!(
+            "session {}: ConPTY console sweep via conhost {} ended {} processes: {:?}",
+            self.id,
+            conhost_pid,
+            outcome.killed.len(),
+            outcome.killed
+        ));
+        ("ConPTY console sweep", Ok(()))
+    }
+
+    /// The live ConPTY host that belongs to this session, validated and pinned by
+    /// [`job_tree::ValidatedConsoleHost`] (see [`choose_console_host`] for the decision rules).
+    ///
+    /// Q49 on the root process handle is always consulted when available, because it is the
+    /// kernel's live association of the root with its console host:
+    /// - attached `(q49_pid, 1)` with a non-zero pid: a cached spawn-time host with the SAME pid is
+    ///   re-validated as that exact instance (creation time); a cached host with a DIFFERENT pid is
+    ///   a conflict and nothing is swept; with no cache, Q49's host is validated and cached;
+    /// - not attached (`flags != 1`, e.g. `flags == 2`, or `pid == 0`, e.g. `raw == 0x1` after the
+    ///   root detached) or Q49 unavailable: a cached spawn-time host is still usable while that
+    ///   exact instance is alive, UNLESS Q49 names a different non-zero host pid (a conflict).
+    fn session_console_host(&self, resources: &Resources) -> ConsoleHostLookup {
+        let cached = *resources
+            .console_host
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let q49 = job_tree::console_host_process_of(resources.process.get());
+        let self_pid = std::process::id();
+        match choose_console_host(cached, q49) {
+            ConsoleHostChoice::Conflict { cached, q49 } => ConsoleHostLookup::Conflict {
+                cached_pid: cached,
+                q49_pid: q49,
+            },
+            ConsoleHostChoice::Cached(pid, created) => {
+                match job_tree::ValidatedConsoleHost::open(pid, Some(created), self_pid) {
+                    Some(host) => ConsoleHostLookup::Host(host),
+                    None => ConsoleHostLookup::Unknown,
+                }
+            }
+            ConsoleHostChoice::FromQ49(pid) => {
+                let Some(host) = job_tree::ValidatedConsoleHost::open(pid, None, self_pid) else {
+                    return ConsoleHostLookup::Unknown;
+                };
+                *resources
+                    .console_host
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some((host.pid(), host.creation_time()));
+                ConsoleHostLookup::Host(host)
+            }
+            ConsoleHostChoice::None => ConsoleHostLookup::Unknown,
+        }
+    }
+
     /// The ToolHelp fallback of the two kill-tree policies: `KillTree` ends the whole subtree, while
     /// `KillTreeAllowBreakaway` does the same except for the verified Codex daemon/updater roots and
-    /// everything under them. `ClientOnly` never gets here.
+    /// everything under them. `ClientOnly` and `ConPtyConsole` never get here.
     fn walk_tree_fallback(&self, policy: JobPolicy) {
         if policy == JobPolicy::KillTreeAllowBreakaway {
             let killed = job_tree::terminate_tree_excluding_protected(self.pid);
@@ -1683,8 +1981,8 @@ impl Session {
         // `KillTreeAllowBreakaway` uses the guarded one (see `terminate_processes`).
         let (method, result) = self.terminate_processes(&resources);
         if let Err(error) = &result {
-            // Only a `ClientOnly` session can reach this line: its fallback is the client itself, and a
-            // tree walk here is exactly what the policy forbids.
+            // Only a `ClientOnly` or `ConPtyConsole` session can reach this line: its fallback is the client
+            // itself, and a tree walk here is exactly what the policy forbids.
             self.log(&format!(
                 "session {}: {} failed ({}), the client process is still running",
                 self.id, method, error
@@ -2340,6 +2638,170 @@ mod tests {
             Err(WriteError::Closed)
         );
         assert!(queue.pop().is_none());
+    }
+
+    // ---- ConsoleSlot sweep/close lifecycle (B1) --------------------------------------------------
+
+    fn inert_slot() -> Arc<ConsoleSlot> {
+        Arc::new(ConsoleSlot::new(
+            OwnedPseudoConsole::inert_for_test(),
+            Arc::new(AtomicU64::new(0)),
+        ))
+    }
+
+    /// B1: while a `ConsoleSweepGuard` is held, `begin_close` blocks (respecting its deadline)
+    /// until the guard is dropped, instead of taking the handle and calling `ClosePseudoConsole`
+    /// under a live sweep; once the close has been requested no new sweep can begin; a second
+    /// sweep cannot start while the first guard exists; once closing/closed no sweep can begin.
+    #[test]
+    fn close_waits_for_an_active_sweep_and_no_sweep_starts_after_close_is_requested() {
+        let slot = inert_slot();
+        let guard = slot
+            .try_begin_sweep(Duration::from_millis(50))
+            .expect("an open, unrequested slot grants the sweep");
+        // Exclusive: a second sweep is refused while the guard exists.
+        assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
+
+        // A closer asks for the handle: it latches close_requested and waits for the guard.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closer_slot = Arc::clone(&slot);
+        let closer = thread::spawn(move || {
+            let started = Instant::now();
+            let result = closer_slot.begin_close(Duration::from_secs(5));
+            let outcome = result.map(|taken| taken.is_some()).map_err(|p| format!("{p:?}"));
+            let _ = tx.send((outcome, started.elapsed()));
+        });
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            rx.try_recv().is_err(),
+            "begin_close returned while the sweep guard was still held"
+        );
+        // close_requested is latched: no new sweep may begin even before the guard is dropped.
+        assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
+
+        drop(guard);
+        let (outcome, elapsed) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the closer finishes once the guard drops");
+        assert_eq!(outcome, Ok(true), "the closer took the handle after the sweep ended");
+        assert!(
+            elapsed >= Duration::from_millis(70),
+            "begin_close was not blocked by the active sweep: {elapsed:?}"
+        );
+
+        // Closing: no sweep. Closed: no sweep.
+        assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
+        slot.mark_closed();
+        assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
+        closer.join().expect("closer thread");
+    }
+
+    /// B1: `begin_close` respects its deadline while a sweep guard is active — it never takes the
+    /// handle out from under the sweep — but `close_requested` stays latched so no new sweep can
+    /// start; a later closer can claim the handle once the guard is gone.
+    #[test]
+    fn close_respects_its_deadline_while_a_sweep_is_active_and_stays_requested() {
+        let slot = inert_slot();
+        let guard = slot.try_begin_sweep(Duration::from_millis(50)).expect("sweep");
+        let started = Instant::now();
+        let outcome = slot.begin_close(Duration::from_millis(60));
+        assert!(
+            matches!(&outcome, Err(CloseProgress::Busy)),
+            "a sweep still active at the deadline must yield Busy: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "begin_close ignored its deadline: {:?}",
+            started.elapsed()
+        );
+        {
+            let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                matches!(
+                    &*state,
+                    ConsoleState::Open {
+                        sweeping: true,
+                        close_requested: true,
+                        ..
+                    }
+                ),
+                "the handle must stay in the slot while the sweep is active and stay close-requested"
+            );
+        }
+        drop(guard);
+        // The earlier request is latched: a new sweep is refused even though the guard is gone.
+        assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
+        // A later closer (e.g. the teardown deadline path) can now take the handle.
+        let taken = slot.begin_close(Duration::from_secs(1)).expect("close after sweep");
+        assert!(taken.is_some(), "the later closer takes the handle after the guard dropped");
+        assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
+    }
+
+    /// B1: a contended slot lock is never read as "open": `try_begin_sweep` waits its bounded time
+    /// and returns `None` instead of granting a sweep.
+    #[test]
+    fn contended_slot_lock_never_grants_a_sweep() {
+        let slot = inert_slot();
+        let held = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        assert!(slot.try_begin_sweep(Duration::from_millis(30)).is_none());
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "try_begin_sweep did not wait briefly on the contended lock: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        let guard = slot
+            .try_begin_sweep(Duration::from_millis(30))
+            .expect("the lock is free again");
+        drop(guard);
+    }
+
+    // ---- Console host corroboration (B3) ---------------------------------------------------------
+
+    /// B3: a spawn-time cached host and a non-zero host pid from `Q49(root)` that disagree are a
+    /// conflict: never sweep either host. Agreement, Q49-only and non-contradicting Q49 answers
+    /// are decided as documented.
+    #[test]
+    fn conflicting_spawn_time_and_q49_console_hosts_are_refused() {
+        // Spawn-time snapshot says pid 111; the root's live Q49 says pid 222 -> conflict.
+        assert_eq!(
+            choose_console_host(Some((111, 9)), Some((222, 1))),
+            ConsoleHostChoice::Conflict { cached: 111, q49: 222 }
+        );
+        // A different non-zero host pid contradicts even without the attached flag.
+        assert_eq!(
+            choose_console_host(Some((111, 9)), Some((222, 2))),
+            ConsoleHostChoice::Conflict { cached: 111, q49: 222 }
+        );
+        // Agreement (Q49 attaches the root to the cached pid): validate that cached instance.
+        assert_eq!(
+            choose_console_host(Some((111, 9)), Some((111, 1))),
+            ConsoleHostChoice::Cached(111, 9)
+        );
+        // No cache: Q49's attached host is validated and pinned.
+        assert_eq!(
+            choose_console_host(None, Some((222, 1))),
+            ConsoleHostChoice::FromQ49(222)
+        );
+        // Q49 detached (`raw == 0x1` -> (0, 1)), not yet attached (flags 2, pid 0) or failed: the
+        // cached serialized spawn-time host is not contradicted and may be used while still live.
+        assert_eq!(
+            choose_console_host(Some((111, 9)), Some((0, 1))),
+            ConsoleHostChoice::Cached(111, 9)
+        );
+        assert_eq!(
+            choose_console_host(Some((111, 9)), Some((0, 2))),
+            ConsoleHostChoice::Cached(111, 9)
+        );
+        assert_eq!(
+            choose_console_host(Some((111, 9)), None),
+            ConsoleHostChoice::Cached(111, 9)
+        );
+        // Nothing to go on: root-only kill.
+        assert_eq!(choose_console_host(None, Some((0, 1))), ConsoleHostChoice::None);
+        assert_eq!(choose_console_host(None, Some((0, 2))), ConsoleHostChoice::None);
+        assert_eq!(choose_console_host(None, None), ConsoleHostChoice::None);
     }
 }
 

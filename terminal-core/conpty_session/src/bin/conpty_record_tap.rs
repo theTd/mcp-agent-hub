@@ -45,6 +45,7 @@ use conpty_session::conpty::{spawn, ConPtyProcess, SpawnSpec};
 use conpty_session::handles::OwnedPseudoConsole;
 use conpty_session::job_tree;
 use conpty_session::session::{SessionFlags, IO_CHUNK};
+use conpty_session::JobPolicy;
 
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Console::{ResizePseudoConsole, COORD};
@@ -219,7 +220,13 @@ fn run() -> i32 {
         env: &env,
         cols: args.cols,
         rows: args.rows,
-        flags: SessionFlags::default(),
+        flags: SessionFlags {
+            // The tap terminates the child with `control_job.terminate(1)` and owns the job handle
+            // (kill-on-close), so the recorded CLI's children must stay inside the tap's job and die
+            // with it on `FRAME_KILL`/stdin EOF (same policy as the legacy lifecycle sessions).
+            job_policy: JobPolicy::KillTree,
+            ..SessionFlags::default()
+        },
     };
     let process = match spawn(&spec) {
         Ok(process) => process,
@@ -238,6 +245,7 @@ fn run() -> i32 {
         job,
         job_assigned,
         job_error,
+        console_host: _,
     } = process;
 
     let mut spawned = Vec::with_capacity(8);

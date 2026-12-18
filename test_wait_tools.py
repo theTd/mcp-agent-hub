@@ -63,6 +63,33 @@ class WaitToolContractTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await server.respond_to_subagents([{}] * 51)
 
+    async def test_batch_response_keeps_the_typed_refusal_fields(self):
+        # Non-blocking #3: a typed refusal in a batch keeps the same machine-readable fields the
+        # single HTTP respond path returns (code / reason_code / detail / message).
+        data_dir = tempfile.TemporaryDirectory(prefix="wait-tools-batch-typed-")
+        self.addCleanup(data_dir.cleanup)
+        os.environ["HUB_DATA_DIR"] = data_dir.name
+        server = importlib.import_module("server")
+        refusal = server.ApprovalPrincipleRequired(
+            "incomplete_command_cannot_approve: clipped",
+            reason_code="incomplete_command", detail="command_truncated",
+            code="incomplete_command_cannot_approve")
+        with patch.object(server, "_respond_to_subagent_impl",
+                          new=AsyncMock(side_effect=[{"wait_handle": "wh_good"}, refusal])):
+            result = await server.respond_to_subagents([
+                {"session_id": "good", "request_id": "r1", "answer": "yes"},
+                {"session_id": "bad", "request_id": "r2", "decision": "approve"},
+            ])
+        ok_entry, failed = result["responses"]
+        self.assertTrue(ok_entry["ok"])
+        self.assertEqual(result["wait_handles"], ["wh_good"])
+        self.assertEqual(failed["ok"], False)
+        self.assertEqual(failed["error"], "incomplete_command_cannot_approve")
+        self.assertEqual(failed["code"], "incomplete_command_cannot_approve")
+        self.assertEqual(failed["reason_code"], "incomplete_command")
+        self.assertEqual(failed["detail"], "command_truncated")
+        self.assertIn("incomplete_command_cannot_approve", failed["message"])
+
     async def test_wait_tool_timeout_and_validation(self):
         data_dir = tempfile.TemporaryDirectory(prefix="wait-tools-timeout-")
         self.addCleanup(data_dir.cleanup)
