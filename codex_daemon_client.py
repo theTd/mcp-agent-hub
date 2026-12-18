@@ -309,7 +309,10 @@ class DaemonEndpointInfo:
 
 
 def _merged_env(env: Optional[Mapping[str, str]]) -> Dict[str, str]:
-    return child_env({str(key): str(value) for key, value in (env or {}).items()})
+    # Explicit None means remove an inherited variable (e.g. for isolated browser logins).
+    omitted = frozenset(str(key) for key, value in (env or {}).items() if value is None)
+    return child_env({str(key): str(value) for key, value in (env or {}).items() if value is not None},
+                     additional=omitted)
 
 
 def _subprocess_kwargs() -> Dict[str, Any]:
@@ -705,6 +708,43 @@ def resolve_daemon_tui_command(
             return managed_path
 
     raise CodexDaemonError("version_incompatible", f"CLI {cli_version} != daemon {app_version}")
+
+
+def retire_private_login_daemon(codex_exe, *, home, env) -> None:
+    """Only for an idle, Hub-owned account before interactive reauthentication."""
+    from pathlib import Path
+    from session_mcp_config import codex_home_dir
+
+    home = Path(home)
+    if (not home.is_absolute() or home.resolve() == codex_home_dir().resolve()
+            or not codex_paths_equal(env.get("CODEX_HOME"), home)
+            or not re.fullmatch(r"[0-9a-f]{20}", home.name)
+            or home.parent != Path.home() / ".hub-accounts"):
+        raise ValueError("无法确认独立 Codex 账号目录。")
+    control = home / "app-server-control"
+    if not control.is_dir():
+        return
+    try:
+        endpoint = inspect_daemon_status(codex_exe, env=env)
+    except CodexDaemonError as exc:
+        if exc.code == "daemon_not_running":
+            return
+        raise ValueError("无法确认独立 Codex 服务状态，未开始重新登录。") from None
+    if (not codex_paths_equal(endpoint.socket_path, control / "app-server-control.sock")
+            or not path_belongs_to_codex_home(endpoint.socket_path, home, verify_realpath=True)):
+        raise ValueError("后台服务不属于该 Codex 账号，未开始重新登录。")
+    # An existing app-server may keep using the previous login after auth.json changes.
+    try:
+        stopped = _run_daemon_cli(codex_exe, ("app-server", "daemon", "stop"), env=env, timeout_sec=15)
+        if stopped.returncode == 0:
+            try:
+                inspect_daemon_status(codex_exe, env=env)
+            except CodexDaemonError as exc:
+                if exc.code == "daemon_not_running":
+                    return
+    except CodexDaemonError:
+        pass
+    raise ValueError("无法确认此账号的旧 Codex 服务已退出，请稍后重试。")
 
 
 def _start_daemon(

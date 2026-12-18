@@ -51,6 +51,7 @@ from concurrency_policy import (
 # §5.1: the hub's one terminal core. The wrapper turns a missing build into the build command, and
 # there is no Python PTY or parser behind it after step 3b.
 from terminal_core import Core
+from engine_accounts import AGY_HOME, AUTH_ENV, EngineAccounts
 from codex_daemon_client import (
     CodexDaemonClient, CodexDaemonError, ensure_daemon_ready, format_codex_remote_unix_url,
     normalize_codex_path, resolve_daemon_tui_command, sanitize_daemon_detail,
@@ -4870,6 +4871,8 @@ class AgentSession:
             "HUB_DESKTOP_APP_DIR", "HUB_DESKTOP_APP_BRIDGE_ID",
             "HUB_API_V2_TOKENS",
         }
+        if self.profile_snapshot.get("account_id"):
+            blocked = blocked | AUTH_ENV[self.engine]
         env = scrub_env(env, additional=blocked)
 
         # `cmd-shim-stays-python`: argv preparation is the hub's, once per spawn, off the output path.
@@ -5789,6 +5792,9 @@ class HubSessionManager:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.profiles_path = (profiles_path or default_profiles_path(self.base_dir)).resolve()
         self.profiles_path.parent.mkdir(parents=True, exist_ok=True)
+        self.engine_accounts = EngineAccounts(self.data_dir)
+        self._starting_accounts: Dict[str, str] = {}
+        self._account_logins: Set[str] = set()
         self.runtime_configs_dir = self.data_dir / ".runtime_mcp_configs"
         self.runtime_configs_dir.mkdir(exist_ok=True)
         # Scheme B: the Hub itself holds one MCP connection per (session, server) for engines that
@@ -6682,6 +6688,27 @@ class HubSessionManager:
         remote = _codex_remote_url(args).lower()
         return not _is_fake_terminal_core(self.core) and not remote.startswith(("ws://", "wss://"))
 
+    async def change_engine_account(self, **body):
+        if body["action"] != "login":
+            return await asyncio.to_thread(self.engine_accounts.change, **body)
+        account = body.get("account", "")
+        sessions = (*self.sessions.values(), *self.queued_launches.values(), *self._launching_queued.values())
+        if (not account or account in self._account_logins or account in self._starting_accounts.values()
+                or any((s.profile_snapshot or {}).get("account_id") == account
+                       and (not hasattr(s, "is_process_alive") or s.is_process_alive()) for s in sessions)):
+            raise ValueError("此账号正在使用或有排队中的会话，请结束后再重新登录。")
+        # Cover the interval before the worker registers its pending CLI process,
+        # including a disconnected HTTP client while the worker is still running.
+        self._account_logins.add(account)
+        task = asyncio.create_task(asyncio.to_thread(self.engine_accounts.change, **body))
+        task.add_done_callback(lambda _: self._account_logins.discard(account))
+        return await asyncio.shield(task)
+
+    def _begin_account_launch(self, session_id, account):
+        if account in self._account_logins:
+            raise ValueError("该账号正在登录，请稍后重试。")
+        self._starting_accounts[session_id] = account
+
     async def _connect_codex_daemon(
         self, command: str, env: Dict[str, str]
     ) -> Tuple[str, CodexDaemonClient, str]:
@@ -6689,6 +6716,9 @@ class HubSessionManager:
         # Serialize daemon startup and connection setup, then multiplex requests on the socket.
         async with self._codex_daemon_connect_lock:
             cli_env = {"CODEX_HOME": str(home)}
+            # A dedicated daemon is a separate child from the TUI, with its own inherited env.
+            if home.parent == self.engine_accounts.root.resolve():
+                cli_env.update({name: None for name in AUTH_ENV["codex"]})
             executable = shutil.which(command, path=env.get("PATH")) or command
             endpoint = await asyncio.to_thread(ensure_daemon_ready, executable, env=cli_env, codex_home=home)
             tui_command = resolve_daemon_tui_command(endpoint, command, codex_home=home)
@@ -7744,6 +7774,11 @@ class HubSessionManager:
         self, session: AgentSession, path: Path, check_cwd: bool = True
     ) -> str:
         """Verify a Codex rollout's session metadata before it can drive Hub state."""
+        snapshot = getattr(session, "profile_snapshot", None) or {}
+        if snapshot.get("account_id"):
+            home = codex_home_dir(snapshot["env"])
+            if not Path(path).resolve().is_relative_to((home / "sessions").resolve()):
+                return "account_home_mismatch"
         meta = self._codex_session_meta(Path(path))
         if not meta:
             return "missing_session_meta"
@@ -10296,6 +10331,7 @@ class HubSessionManager:
             "spawned_by": dict(spawned_by) if isinstance(spawned_by, dict) else None,
             "bypass_approvals": bool(launch.get("bypass_approvals")),
             "queued": True,
+            "account_id": launch.get("account_id", ""),
             "v2_context": dict(v2_context, queue_ticket=v2_uid("ticket")),
             **resolve_session_approval_fields(launch),
         }
@@ -11173,6 +11209,8 @@ class HubSessionManager:
         sess.step_count = int(record.get("step_count") or 0)
         sess.created_at = float(record.get("created_at") or time.time())
         sess.profile_snapshot = dict(snapshot)
+        if snapshot.get("account_id"):
+            sess.profile_snapshot["env"] = dict(built["env"])
         sess.profile_snapshot["args"] = strip_legacy_worker_bridge_args(
             list(snapshot.get("args") or []), self.runtime_configs_dir
         )
@@ -11390,9 +11428,16 @@ class HubSessionManager:
         if auto_approval_rules is not None:
             record["profile_snapshot"] = dict(record.get("profile_snapshot") or {})
             record["profile_snapshot"]["auto_approval_rules"] = auto_approval_rules
-        return await self._resume_process_session(sid, record, text, over_capacity=over_capacity,
-                                                  **({"source": source} if source == "hub_v2" else {}),
-                                                  **({"steer": steer} if steer else {}))
+        account = (record.get("profile_snapshot") or {}).get("account_id")
+        if account:
+            self._begin_account_launch(sid, account)
+        try:
+            return await self._resume_process_session(sid, record, text, over_capacity=over_capacity,
+                                                      **({"source": source} if source == "hub_v2" else {}),
+                                                      **({"steer": steer} if steer else {}))
+        finally:
+            if account:
+                self._starting_accounts.pop(sid, None)
 
     @staticmethod
     def _task_with_session_marker(session_id: str, task: str) -> str:
@@ -11717,6 +11762,9 @@ class HubSessionManager:
         ref = record.get("conversation_ref") or {}
         engine = str(snapshot.get("engine") or record.get("engine") or "").strip().lower()
         built = self.build_resume_launch(record)
+        if snapshot.get("account_id"):
+            await asyncio.to_thread(self.engine_accounts.prepare, engine, snapshot["account_id"],
+                                    built["args"], built["env"], ref, built["command"])
         built["attach_offset"] = self._resume_attach_offset(engine, ref)
         codex_resume_args = built["args"][4:] if engine == "codex" else []
         message = str(text) if text is not None and str(text).strip() else None
@@ -17968,7 +18016,8 @@ class HubSessionManager:
         ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl.
         """
         codex_root = Path(root) if root is not None else codex_sessions_root()
-        if root is None and session.codex_thread_id and not os.environ.get("HUB_CODEX_SESSIONS_ROOT"):
+        if root is None and ((getattr(session, "profile_snapshot", None) or {}).get("account_id")
+                             or (session.codex_thread_id and not os.environ.get("HUB_CODEX_SESSIONS_ROOT"))):
             codex_root = codex_home_dir(session.profile_snapshot.get("env")) / "sessions"
 
         target_file: Optional[Path] = None
@@ -19374,6 +19423,9 @@ class HubSessionManager:
         ~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl (V3).
         """
         brain_root = Path(root) if root is not None else agy_brain_root()
+        snapshot = getattr(session, "profile_snapshot", None) or {}
+        if root is None and snapshot.get("account_id"):
+            brain_root = Path(snapshot["env"]["USERPROFILE"]) / AGY_HOME / "brain"
         if not brain_root.exists():
             return
 
@@ -25934,6 +25986,11 @@ class HubSessionManager:
         session_id = str(_session_id or f'{profile_id}-{uuid.uuid4().hex[:8]}')
         turn_id = str(_turn_id or f"turn-{uuid.uuid4().hex[:12]}")
         ticket = self._launching_queued.get(session_id)
+        # Pin the resolved account (including system default) at admission, not at dequeue.
+        if engine in ("agy", "codex"):
+            base = split_agy_model_id(launch["model"])[0] if engine == "agy" else launch["model"]
+            launch["account_id"] = (ticket.profile_snapshot.get("account_id", "") if ticket else
+                                    await asyncio.to_thread(self.engine_accounts.lookup, engine, base))
         dispatch_context = (ticket.profile_snapshot or {}).get("v2_context") if ticket else None
         if not dispatch_context:
             dispatch_context = v2_events.dispatch(
@@ -26043,6 +26100,12 @@ class HubSessionManager:
         bridge_created = False
         sess: Optional[AgentSession] = None
         try:
+            if launch.get("account_id"):
+                self._begin_account_launch(session_id, launch["account_id"])
+                await asyncio.to_thread(self.engine_accounts.prepare, engine, launch["account_id"],
+                                        args, env_overrides, command=launch["command"])
+                launch["env"] = dict(env_overrides)
+                launch_args = list(args)
             # From the bridge to the registration the launch may still fail: a DB/scrollback
             # read, a broken snapshot, a brief that cannot be written, a spawn that raises.
             # Any of those must undo the pool, its bridge folder and the brief file, exactly
@@ -26117,6 +26180,7 @@ class HubSessionManager:
             sess.profile_snapshot = {
                 "v2_context": dispatch_context,
                 "routing_preset": route_metadata(route),
+                "account_id": launch.get("account_id", ""),
                 "launch_source": launch_source,
                 "profile_id": profile_id,
                 "engine": engine,
@@ -26223,6 +26287,9 @@ class HubSessionManager:
                 self._delete_session_brief(session_id)
             self._release_reservation(reservation_id)
             raise
+        finally:
+            if launch.get("account_id"):
+                self._starting_accounts.pop(session_id, None)
         if has_work and self.routing_critic.config.enabled:
             try:
                 if not _skip_admission:

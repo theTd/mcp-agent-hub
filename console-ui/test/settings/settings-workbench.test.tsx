@@ -10,10 +10,11 @@ import { SettingsWorkbench } from '../../src/settings/SettingsWorkbench';
 import {
   SETTINGS_PAGES,
   SETTINGS_PAGE_STORAGE_KEY,
+  type AccountRequest, type AccountState,
   type SettingsPageId,
   type SettingsPorts,
 } from '../../src/settings/types';
-import { harness, updateSnapshot } from './fixtures';
+import { baseSnapshot, engineInfo, harness, updateSnapshot } from './fixtures';
 import { switchInput, text, toggle } from './dom';
 
 async function flush(): Promise<void> {
@@ -77,13 +78,54 @@ function press(key: string, init: KeyboardEventInit = {}): void {
   document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...init }));
 }
 
+describe('登录账号', () => {
+  it('offers only the engine’s signed-in accounts and keeps the confirmed binding on failure', async () => {
+    let reject = false;
+    const accounts = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
+      if (reject) throw new Error('账号不可用');
+      return {
+        accounts: [
+          { id: 'one', name: '工作', engine: 'agy', status: 'ready' },
+          { id: 'two', name: '个人', engine: 'codex', status: 'ready' },
+          { id: 'three', name: '新账号', engine: 'agy', status: 'new' },
+        ],
+        bindings: { agy: op?.account ? { helium: op.account } : {}, codex: {} },
+      };
+    });
+    const load = async () => baseSnapshot({ engines: { agy: engineInfo({
+      name: 'Antigravity', installed: true,
+      models: [{ id: 'helium', enabled: true }],
+    }) } });
+    mount({ page: 'engines', overrides: { accounts, load } });
+    await flush();
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+    expect([...field.options].map(o => o.textContent)).toEqual(['系统默认', '工作', '管理账号…']);
+    field.value = 'one';
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush();
+    expect(accounts).toHaveBeenCalledWith({ action: 'bind', engine: 'agy', model: 'helium', account: 'one' });
+    expect(field.value).toBe('one');
+    reject = true;
+    field.value = '';
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush();
+    expect(field.value).toBe('one');
+    expect(host.querySelector('#swb-panel-engines [role=alert]')?.textContent).toContain('账号不可用');
+    field.value = 'manage';
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush();
+    expect(host.querySelector<HTMLElement>('#swb-panel-accounts')?.hidden).toBe(false);
+    expect(host.querySelector('#swb-panel-accounts')?.textContent).toContain('新账号');
+  });
+});
+
 describe('SettingsWorkbench · rail and deep links', () => {
-  it('renders the eight pages as a vertical tablist and shows only the active panel', async () => {
+  it('renders all settings pages as a vertical tablist and shows only the active panel', async () => {
     const h = mount();
     await flush();
 
     const tabs = [...host.querySelectorAll<HTMLElement>('.swb-nav [role="tab"]')];
-    expect(tabs).toHaveLength(8);
+    expect(tabs).toHaveLength(9);
     expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(SETTINGS_PAGES.map((meta) => meta.label));
     expect(tabs[0].getAttribute('aria-selected')).toBe('true');
     expect(tabs[0].getAttribute('tabindex')).toBe('0');

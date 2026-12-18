@@ -1,7 +1,7 @@
 /**
  * The settings workbench shell.
  *
- * One fullscreen takeover inside `.app-body`: a vertical rail of the eight pages, a head that morphs
+ * One fullscreen takeover inside `.app-body`: a vertical rail of the settings pages, a head that morphs
  * in place into the unsaved-changes guard, and a sticky-foot contract every page shares. The shell
  * owns *chrome and data* (load, dirty aggregation, Ctrl+S dispatch, Esc, focus); each page owns its
  * own draft. That split is why `Foot`/`FormError`/`useFlash` are exported from here: pages import
@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import './settings-workbench.css';
 
 import { ConcurrencyPage } from './ConcurrencyPage';
+import { AccountsPage, useAccounts } from './AccountsPage';
 import { EnginesPage } from './EnginesPage';
 import { McpPage } from './McpPage';
 import { ProfilesPage } from './ProfilesPage';
@@ -483,6 +484,7 @@ export function SettingsWorkbench({
       setActive(active);
     }
   }
+  const accounts = useAccounts(ports.accounts, open && (active === 'accounts' || active === 'engines'));
   const [snapshot, setSnapshot] = useState<SettingsSnapshot | null>(null);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -1024,6 +1026,8 @@ export function SettingsWorkbench({
               hidden={active !== 'engines'}
             >
               <EnginesPage
+                accounts={ports.accounts ? accounts : undefined}
+                manageAccounts={() => selectPage('accounts')}
                 data={enginesData}
                 loading={loading}
                 error={loadError}
@@ -1034,6 +1038,11 @@ export function SettingsWorkbench({
                 bridge={bridges.engines}
                 rescan={() => load({ rescan: true })}
               />
+            </section>
+
+            <section class="swb-page" data-page="accounts" role="tabpanel"
+              id="swb-panel-accounts" aria-labelledby="swb-tab-accounts" hidden={active !== 'accounts'}>
+              <AccountsPage accounts={accounts} models={() => selectPage('engines')} />
             </section>
 
             <section

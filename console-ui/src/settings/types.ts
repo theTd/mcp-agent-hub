@@ -25,6 +25,7 @@ import type {
 export type SettingsPageId =
   | 'profiles'
   | 'engines'
+  | 'accounts'
   | 'concurrency'
   | 'routing'
   | 'routing-critic'
@@ -40,10 +41,11 @@ export interface SettingsPageMeta {
   icon: string;
 }
 
-/** The 8 pages, in rail order. Labels double as the breadcrumb tail and the guard's page list. */
+/** Settings pages, in rail order. Labels double as the breadcrumb tail and the guard's page list. */
 export const SETTINGS_PAGES: readonly SettingsPageMeta[] = [
   { id: 'profiles', label: 'Profile', icon: '#i-layers' },
   { id: 'engines', label: '引擎与模型', icon: '#i-cpu' },
+  { id: 'accounts', label: '登录账号', icon: '#i-account' },
   { id: 'concurrency', label: '并发', icon: '#i-gauge' },
   { id: 'routing', label: '路由总则', icon: '#i-compass' },
   { id: 'routing-critic', label: '路由审查', icon: '#i-search' },
@@ -1664,6 +1666,25 @@ export interface ReviewerPayloadWire {
   engines_meta?: readonly ReviewerEngineMeta[] | null;
 }
 
+export type AccountEngine = 'agy' | 'codex';
+export interface EngineAccount {
+  id: string;
+  engine: AccountEngine;
+  name: string;
+  status: 'new' | 'ready' | 'pending' | 'failed' | 'disabled' | 'missing';
+}
+export interface AccountState {
+  accounts: EngineAccount[];
+  bindings: Record<AccountEngine, Record<string, string>>;
+}
+export interface AccountRequest {
+  action: 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable';
+  engine: AccountEngine;
+  account?: string;
+  name?: string;
+  model?: string;
+}
+
 /**
  * The seam Slice 3C-Wire plugs the live Hub into.
  *
@@ -1673,6 +1694,7 @@ export interface ReviewerPayloadWire {
  * is what the page shows inline; a 409 from `saveProfile` must reach the page as a profile-id error.
  */
 export interface SettingsPorts {
+  accounts?(op?: AccountRequest): Promise<AccountState>;
   /** `GET /api/profiles` (+ concurrency document). */
   load(): Promise<SettingsSnapshot>;
   /** `GET /api/profiles?refresh=true`. */

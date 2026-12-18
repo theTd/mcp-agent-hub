@@ -86,6 +86,7 @@ export function errorText(err) {
 }
 
 export const hubApi = {
+  engineAccounts: (op) => request(op ? 'POST' : 'GET', '/api/engine-accounts', op),
   listProfiles: (refresh = false) => request('GET', refresh ? '/api/profiles?refresh=true' : '/api/profiles'),
   saveProfile: (profile, { createOnly } = {}) =>
     request('POST', '/api/profiles', createOnly ? { ...profile, create_only: true } : profile),

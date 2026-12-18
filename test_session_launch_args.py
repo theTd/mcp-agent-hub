@@ -61,6 +61,31 @@ class SessionLaunchArgsTests(unittest.IsolatedAsyncioTestCase):
         await self.hub.archive_all_sessions_on_shutdown()
         self.temp.cleanup()
 
+    async def test_agy_account_applies_to_effort_variants_and_only_the_bound_model(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, home = ready(store, "agy")
+        system = str(self.root / "profile")
+        store.change("bind", "agy", account=key, model="helium")
+        options = [{"id": name, "enabled": True, "thinking_levels": ["high", "low"]}
+                   for name in ("helium", "other")]
+        self.hub.profiles["agy"]["command"] = str(Path(__file__).resolve())
+        with patch.dict(os.environ, {"USERPROFILE": system, "HOME": system}), \
+                patch("engine_accounts._check_agy"), \
+                patch("engine_accounts.shutil.which", return_value=str(Path(__file__).resolve())), \
+                patch.object(self.hub, "engine_model_options", return_value=options):
+            for effort in ("high", "low"):
+                sess = await self.hub.create_session("agy", cwd=str(self.root), model="helium",
+                                                     thinking_level=effort, env={"USERPROFILE": "wrong"})
+                self.assertEqual(sess.profile_snapshot["account_id"], key)
+                self.assertEqual(sess.profile_snapshot["env"]["USERPROFILE"], str(home))
+                self.assertIn("--no-server", sess.args)
+            other = await self.hub.create_session("agy", cwd=str(self.root), model="other")
+            self.assertNotIn("--no-server", other.args)
+            self.assertNotIn("USERPROFILE", other.profile_snapshot["env"])
+            self.assertEqual(os.environ["USERPROFILE"], system)
+
     async def test_preview_order_policy_and_no_profile_mutation(self):
         extra = ["-c", "mcp_servers.hidden.enabled=false", "--dangerously-bypass-approvals-and-sandbox"]
         launch = self.hub.resolve_launch("codex", cwd=str(self.root), extra_args=extra)

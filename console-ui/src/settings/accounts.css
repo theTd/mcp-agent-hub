@@ -1,0 +1,47 @@
+.swb-account-list { display: grid; gap: var(--sp-4); flex-shrink: 0; }
+.swb-account-field, .swb-account-renew {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-3);
+  font-size: var(--fs-dense);
+}
+.swb-account-field { margin-left: auto; }
+.swb-account-renew { flex-wrap: wrap; padding-top: var(--sp-2); color: var(--text-2); }
+.swb-agy-info { margin-bottom: var(--sp-3); }
+.swb-accounts { gap: 0; }
+.swb-accounts .swb-card-head { padding-bottom: var(--sp-3); }
+.swb-account-line, .swb-account-edit, .swb-account-bindings {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.swb-account-entry, .swb-accounts > .swb-account-line, .swb-accounts > .swb-account-edit {
+  border-top: 1px solid var(--line-1);
+  padding: var(--sp-3) 0;
+}
+.swb-accounts > :last-child { padding-bottom: 0; }
+.swb-account-name {
+  color: var(--text-1);
+  font-weight: var(--fw-strong);
+  overflow-wrap: anywhere;
+}
+.swb-account-edit input { flex: 1 1 180px; min-width: 0; }
+.swb-account-bindings, .swb-account-entry > .swb-card-sub { margin-top: var(--sp-2); }
+.swb-account-bindings .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.swb-model .swb-account-select {
+  flex: 0 1 150px;
+  width: 150px;
+  min-width: 102px;
+  height: 28px;
+  padding: 2px 6px;
+  font-size: var(--fs-dense);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
+  background-color: var(--bg-1);
+  color: var(--text-1);
+}
+.swb-model:has(.swb-account-select) { flex-wrap: wrap; align-items: center; }
+.swb-model:has(.swb-account-select) > .switch { min-width: 0; overflow-wrap: anywhere; }

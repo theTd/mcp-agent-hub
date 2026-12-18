@@ -170,6 +170,36 @@ Three user-facing CLI helpers live under `tools/`:
 
 ## Configuration
 
+### Model accounts on Windows
+
+In **Settings → 登录账号**, add a named Antigravity or Codex account. Choose **打开登录终端**
+and complete sign-in in the official CLI on the Hub computer. Under **引擎与模型**, choose a
+saved account next to a model, or leave **系统默认** to use the normal system login.
+One Antigravity selection covers all effort levels of that model. The selection is captured
+when a session is requested, including queued sessions. Resuming a session reuses its saved
+selection. Existing sessions using the system default continue to follow that default.
+
+* An extra account uses a private home under `~/.hub-accounts/<id>`. The official CLI owns
+  its local login, token renewal and conversation history. Keep this directory private.
+  Hub stores labels and bindings in `engine_accounts.json` under `HUB_DATA_DIR`.
+  The settings API never returns tokens. The local status indicates a completed CLI login
+  and the presence of its file. It does not check the remote session or quota.
+* New launches and resumes copy the system CLI configuration, MCP configuration, and
+  instruction files from an allowlist. Edit the originals. Changes to an account's local
+  copies can be overwritten. Skills and selected rule directories link to the originals,
+  so edits there affect all accounts. Workspace settings still come from the project.
+  Third-party MCP servers may require separate authorization.
+* Codex requires file-based CLI login and uses a separate `CODEX_HOME` and daemon per
+  account. Before a new login, Hub checks for running and queued sessions and stops
+  only that account's idle daemon to prevent reusing an old login. Antigravity uses an independent `USERPROFILE`, `--no-server` and
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. Additional agy accounts are gated to the
+  verified 1.6.1 runtime. Other versions can use the system account. Child tools that
+  use Windows profile paths may require explicit settings. The Hub preserves common
+  Cargo, rustup, npm and Go locations and expands home-relative MCP program paths.
+* To pause an account, unbind its models first, then choose **停用**. The local files remain
+  available for reactivation. Missing or disabled accounts block launch and resume.
+  This feature does not provide an OS sandbox between processes running as the same user.
+
 **Server (`server.py`)**
 
 | Variable | Default | Meaning |

@@ -97,6 +97,8 @@ class NormalizeExtraRootsTests(unittest.TestCase):
         self.refused(self.home, "home folder")
         self.refused(self.base, "home folder")  # it holds the home folder
         self.refused(self.home / ".ssh" / "keys", ".ssh")
+        (self.home / ".hub-accounts" / "private").mkdir(parents=True, exist_ok=True)
+        self.refused(self.home / ".hub-accounts" / "private", ".hub-accounts")
         self.refused(self.data, "data folder")
         self.refused(self.data / "briefs", "data folder")
         system = os.environ.get("SystemRoot") or os.environ.get("ProgramData")

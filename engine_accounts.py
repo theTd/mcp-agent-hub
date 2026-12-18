@@ -1,0 +1,420 @@
+"""Per-user CLI homes. Only the native clients handle login secrets."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import tomllib
+import uuid
+
+from routing_critic_env import child_env
+from session_mcp_config import codex_home_dir
+from subprocess_no_window import hidden_window_kwargs
+
+
+ENGINES = ("agy", "codex")
+AGY_HOME = Path(".gemini/antigravity-cli")
+AGY_FILE_MODE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+_ID = re.compile(r"[0-9a-f]{20}")
+# The native file login wins even if the Hub itself was started from an authenticated shell.
+AUTH_ENV = {
+    "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_TOKEN"}),
+    "agy": frozenset({"AGY_ADC_AUTH", "AGY_CLI_TOKEN_SEEDED", "AGY_LLM_GATEWAY_API_KEY",
+                      "ANTIGRAVITY_CREDENTIAL_SCOPE", "GOOGLE_APPLICATION_CREDENTIALS"}),
+}
+_FILES = {
+    "agy": (".gemini/config/mcp_config.json", ".gemini/GEMINI.md",
+            ".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/mcp_config.json",
+            ".gemini/antigravity/GEMINI.md", ".gemini/antigravity/mcp_config.json"),
+    "codex": ("config.toml", "AGENTS.md", "AGENTS.override.md", "instructions.md", "hooks.json"),
+}
+# Link only named configuration trees, never the whole parent, token store or history.
+_DIRS = {
+    "agy": (".agents/skills", ".gemini/skills", ".gemini/antigravity/skills",
+            ".gemini/antigravity-cli/skills", ".gemini/antigravity/workflows",
+            ".gemini/antigravity-cli/workflows", ".gemini/antigravity-cli/agents"),
+    "codex": ("skills", "agents", "rules", "prompts", "themes"),
+}
+
+
+def _atomic(path: Path, data: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _plain(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("账号目录中存在意外的链接，已停止操作。")
+
+
+def _ensure(root: Path, folder: Path) -> None:
+    _plain(root)
+    current = root
+    for name in folder.relative_to(root).parts:
+        current /= name
+        _plain(current)
+        current.mkdir(mode=0o700, exist_ok=True)
+
+
+def _mcp_defaults(data: bytes, system: Path) -> bytes:
+    """Resolve user-relative program paths before handing this config to an isolated CLI."""
+    try:
+        doc = json.loads(data.decode("utf-8-sig"))
+    except (ValueError, UnicodeError):
+        return data  # Leave native extensions such as comments to agy.
+    servers = doc.get("mcpServers") if isinstance(doc, dict) else None
+    if not isinstance(servers, dict):
+        return data
+    changed = False
+
+    def expand(value):
+        nonlocal changed
+        if isinstance(value, str) and value.startswith(("~/", "~\\")):
+            changed = True
+            return str(system / value[2:])
+        return value
+
+    for server in servers.values():
+        if not isinstance(server, dict) or not server.get("command"):
+            continue
+        for key in ("command", "cwd"):
+            if key in server:
+                server[key] = expand(server[key])
+        if isinstance(server.get("args"), list):
+            server["args"] = [expand(arg) for arg in server["args"]]
+    return json.dumps(doc, ensure_ascii=False).encode() if changed else data
+
+
+def _sync(engine: str, home: Path, system: Path) -> None:
+    """Refresh allowlisted files on launch. Links keep large skill collections current."""
+    if system == home or system.is_relative_to(home) or home.is_relative_to(system / 'skills'):
+        raise ValueError("系统配置目录和独立账号目录冲突。")
+    names = set(_FILES[engine])
+    if engine == "codex":
+        names.update(p.name for p in system.glob("*.config.toml"))
+        names.update(p.name for p in home.glob("*.config.toml"))
+    for name in sorted(names):
+        src, dst = system / name, home / name
+        _ensure(home, dst.parent)
+        _plain(dst)
+        if not src.is_file():
+            # These are managed mirrors in a dedicated CLI home.
+            if dst.is_file():
+                dst.unlink()
+            continue
+        data = src.read_bytes()
+        if engine == "agy" and name.endswith("/mcp_config.json"):
+            data = _mcp_defaults(data, system)
+        if engine == "codex" and name.endswith(".toml"):
+            try:
+                config = tomllib.loads(data.decode("utf-8-sig"))
+            except (UnicodeError, ValueError):
+                raise ValueError("系统 Codex 配置无法解析，请先检查 TOML。") from None
+            if config.get("cli_auth_credentials_store", "file") != "file":
+                raise ValueError("独立 Codex 账号需要文件登录模式，系统配置使用了其他凭据库。")
+        if not dst.is_file() or dst.read_bytes() != data:
+            _atomic(dst, data)
+    for name in _DIRS[engine]:
+        src, dst = system / name, home / name
+        if not src.is_dir():
+            continue
+        _ensure(home, dst.parent)
+        if os.path.lexists(dst):
+            if not dst.samefile(src):
+                raise ValueError(f"独立目录中已有不同的 {name}，未覆盖。")
+            continue
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(src), str(dst))
+        else:
+            dst.symlink_to(src, target_is_directory=True)
+
+
+def _auth_path(engine: str, home: Path) -> Path:
+    return home / (AGY_HOME / "antigravity-oauth-token" if engine == "agy" else "auth.json")
+
+
+def _login_stamp(path: Path):
+    """Compare only filesystem metadata, never read the native login."""
+    _plain(path)
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _env(engine: str, home: Path) -> dict:
+    if engine == "codex":
+        return {"CODEX_HOME": str(home)}
+    # Windows agy reads USERPROFILE. Preserve explicit tool locations without
+    # mounting the whole system profile or copying credentials into the new one.
+    user = Path.home()
+    env = {"USERPROFILE": str(home), AGY_FILE_MODE: "true"}
+    for key, path in (("HOME", user), ("CARGO_HOME", user / ".cargo"),
+                      ("RUSTUP_HOME", user / ".rustup"), ("NPM_CONFIG_USERCONFIG", user / ".npmrc"),
+                      ("GOPATH", user / "go")):
+        if key not in os.environ and (path.is_dir() or path.is_file()):
+            env[key] = str(path)
+    return env
+
+
+def _check_agy(exe: str, home: Path) -> None:
+    # agy has no documented per-account switch. Refuse unknown CLI versions before
+    # invoking their login or TUI with an unconfirmed file-storage implementation.
+    env = child_env(_env("agy", home), additional=AUTH_ENV["agy"])
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    try:
+        result = subprocess.run([exe, "--version"], env=env, cwd=home, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15, **hidden_window_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("无法确认 agy 版本，未启动独立账号。") from None
+    if result.returncode or result.stdout.strip() != b"1.6.1":
+        raise ValueError("此版本的 agy 尚未验证独立凭据存储。额外账号当前支持 1.6.1，系统默认不受影响。")
+
+
+def _start_login(engine: str, home: Path):
+    if os.name != "nt":
+        raise ValueError("当前仅支持在本机 Windows 桌面打开官方登录终端。")
+    # Resolve an installed CLI, never run a shell command or path supplied by the web client.
+    exe = shutil.which(engine + ".exe") if engine == "agy" else shutil.which("codex.cmd")
+    if engine == "codex":
+        npm = Path(exe).parent / "node_modules/@openai/codex/node_modules/@openai" if exe else None
+        binaries = list(npm.glob("codex-win32-*/vendor/*/bin/codex.exe")) if npm else []
+        exe = str(binaries[0]) if len(binaries) == 1 else shutil.which("codex.exe")
+    if not exe or not Path(exe).is_absolute():
+        raise ValueError(f"找不到已安装的 {engine} 命令。")
+    env = child_env(_env(engine, home), additional=AUTH_ENV[engine] | {
+        "HUB_API_V2_TOKENS", "HUB_DESKTOP_APP_BRIDGE_ID", "HUB_DESKTOP_APP_DIR",
+    })
+    if engine == "agy":
+        _check_agy(exe, home)
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    else:
+        from codex_daemon_client import retire_private_login_daemon
+        cli_env = {"CODEX_HOME": str(home), **dict.fromkeys(AUTH_ENV["codex"])}
+        retire_private_login_daemon(exe, home=home, env=cli_env)
+    return subprocess.Popen([exe, "login"], cwd=home, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
+class EngineAccounts:
+    """A single Hub owns the index. No token data goes into this file or HTTP responses."""
+
+    def __init__(self, data_dir: Path, *, root=None, launch_login=_start_login):
+        self.index = data_dir / "engine_accounts.json"
+        # Windows AF_UNIX has just 107 bytes for the complete daemon socket path.
+        self.root = Path(root) if root else Path.home() / ".hub-accounts"
+        self.launch_login = launch_login
+        self.lock = threading.RLock()
+        self.pending = {}
+
+    def _read(self):
+        try:
+            value = json.loads(self.index.read_text("utf-8"))
+            if value["version"] != 1 or not isinstance(value["accounts"], dict):
+                raise ValueError
+            for key, row in value["accounts"].items():
+                if (not _ID.fullmatch(key) or row["engine"] not in ENGINES
+                        or not isinstance(row["name"], str)
+                        or type(row["enabled"]) is not bool or type(row["verified"]) is not bool):
+                    raise ValueError
+            for engine in ENGINES:
+                for model, key in value["bindings"][engine].items():
+                    if not model or value["accounts"][key]["engine"] != engine:
+                        raise ValueError
+            return value
+        except FileNotFoundError:
+            return {"version": 1, "accounts": {}, "bindings": {e: {} for e in ENGINES}}
+        except (ValueError, KeyError, AttributeError, TypeError, OSError):
+            raise ValueError("账号索引损坏或无法读取，未回退到系统账号。") from None
+
+    def _save(self, doc):
+        _atomic(self.index, json.dumps(doc, ensure_ascii=False, indent=2).encode())
+
+    def _status(self, key, row):
+        if not row["enabled"]:
+            return "disabled"
+        if key in self.pending:
+            return "pending"
+        if row.get("failed"):
+            return "failed"
+        if row["verified"]:
+            path = _auth_path(row["engine"], self.root / key)
+            if _login_stamp(path) is not None:
+                return "ready"
+            return "missing"
+        return "new"
+
+    def view(self):
+        with self.lock:
+            doc = self._read()
+            return {"accounts": [
+                {"id": key, "name": row["name"], "engine": row["engine"], "status": self._status(key, row)}
+                for key, row in doc["accounts"].items()
+            ], "bindings": doc["bindings"]}
+
+    def _watch(self, key, process, before):
+        try:
+            ok = process.wait() == 0
+        except OSError:
+            ok = False
+        with self.lock:
+            self.pending.pop(key, None)
+            doc = self._read()
+            row = doc["accounts"][key]
+            path = _auth_path(row["engine"], self.root / key)
+            after = _login_stamp(path)
+            # Cancelling an unchanged, previously verified login keeps it usable.
+            # A partially replaced login stays blocked, including after Hub restart.
+            if after is not None and (ok or before == after):
+                row["verified"] = True
+                row.pop("failed", None)
+                self._save(doc)
+
+    def _prepare(self, engine, key):
+        home = self.root / key
+        if not home.is_absolute():
+            raise ValueError("需要绝对路径的本机账号目录。")
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _ensure(self.root, _auth_path(engine, home).parent)
+        _plain(_auth_path(engine, home))
+        _plain(home / ("sessions" if engine == "codex" else AGY_HOME / "brain"))
+        if engine == "codex":
+            _plain(home / "app-server-control")
+            _plain(home / "app-server-daemon")
+        system = codex_home_dir() if engine == "codex" else Path.home()
+        _sync(engine, home, system.resolve())
+        return home
+
+    def change(self, action, engine, *, account="", name="", model=""):
+        if engine not in ENGINES or not all(isinstance(x, str) for x in (action, account, name, model)):
+            raise ValueError("账号参数无效。")
+        with self.lock:
+            doc = self._read()
+            rows = doc["accounts"]
+            row = rows.get(account)
+            if action != "add" and not (action == "bind" and not account):
+                if row is None or row["engine"] != engine:
+                    raise ValueError("找不到该引擎的账号。")
+            if action in ("add", "rename"):
+                name = name.strip()
+                if not name or len(name) > 48 or not name.isprintable():
+                    raise ValueError("请填写 1 至 48 个字符的账号名称。")
+                if name in ("系统默认", "管理账号…", "读取账号…"):
+                    raise ValueError("请选择与系统选项不同的名称。")
+                if any((action == "add" or k != account) and r["engine"] == engine and r["name"].casefold() == name.casefold()
+                       for k, r in rows.items()):
+                    raise ValueError("该引擎已有同名账号。")
+                if action == "add":
+                    key = uuid.uuid4().hex[:20]
+                    if key in rows or os.path.lexists(self.root / key):
+                        raise ValueError("账号目录冲突，请重新添加。")
+                    rows[key] = dict(engine=engine, name=name, enabled=True, verified=False)
+                else:
+                    row["name"] = name
+            elif action == "bind":
+                if not model or len(model) > 250 or not model.isprintable():
+                    raise ValueError("模型名称无效。")
+                if account:
+                    if self._status(account, row) != "ready":
+                        raise ValueError("请先完成该账号的登录。")
+                    doc["bindings"][engine][model] = account
+                else:
+                    doc["bindings"][engine].pop(model, None)
+            elif account in self.pending:
+                raise ValueError("请先完成或取消已打开的登录。")
+            elif action in ("disable", "enable"):
+                if action == "disable" and account in doc["bindings"][engine].values():
+                    raise ValueError("请先解除该账号的模型绑定。")
+                row["enabled"] = action == "enable"
+            elif action == "login":
+                if not row["enabled"]:
+                    raise ValueError("请先启用账号。")
+                home = self._prepare(engine, account)
+                before = _login_stamp(_auth_path(engine, home)) if row["verified"] else None
+                old = row.copy()
+                # Fail closed even if Hub is restarted before the terminal exits.
+                row.update(verified=False, failed=True)
+                self._save(doc)
+                try:
+                    process = self.launch_login(engine, home)
+                except Exception:
+                    rows[account] = old
+                    self._save(doc)
+                    raise
+                self.pending[account] = process
+                threading.Thread(target=self._watch, args=(account, process, before), daemon=True).start()
+                return self.view()
+            else:
+                raise ValueError("未知账号操作。")
+            self._save(doc)
+            return self.view()
+
+    def lookup(self, engine, model):
+        if engine not in ENGINES:
+            return ""
+        with self.lock:
+            return self._read()["bindings"][engine].get(model, "")
+
+    def prepare(self, engine, key, args, env, ref=None, command=None):
+        if not key:
+            return
+        with self.lock:
+            row = self._read()["accounts"].get(key)
+            if not row or row["engine"] != engine or self._status(key, row) != "ready":
+                raise ValueError("会话绑定的账号不可用，已停止启动。请在设置中检查登录账号。")
+            try:
+                home = self._prepare(engine, key)
+            except OSError:
+                raise ValueError("无法同步系统配置到账号目录，已停止启动。") from None
+            if ref:
+                source = ref.get("brain_dir" if engine == "agy" else "rollout_path")
+                root = home / AGY_HOME / "brain" if engine == "agy" else home / "sessions"
+                if source and not Path(source).resolve().is_relative_to(root.resolve()):
+                    raise ValueError("原会话记录不属于绑定账号，无法恢复。")
+            protected = _env(engine, home)
+            for name in list(env):
+                if name.upper() in AUTH_ENV[engine] or (
+                    name.upper() in protected and name.upper() in {"CODEX_HOME", "USERPROFILE", AGY_FILE_MODE}
+                ):
+                    del env[name]
+            for k, value in protected.items():
+                env.setdefault(k, value)
+            if engine == "agy":
+                env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+                if command is not None:
+                    exe = shutil.which("agy.exe")
+                    if not exe or not Path(exe).is_absolute() or not Path(exe).samefile(shutil.which(command) or command):
+                        raise ValueError("独立账号需要使用本机安装的 agy.exe。")
+                    _check_agy(exe, home)
+                if any(a.split("=")[0] in ("--server", "--remote-agent", "--remote-control")
+                       or a.startswith("--no-server=") for a in args):
+                    raise ValueError("独立账号不能连接共享或远程 agy 服务。")
+                if "--no-server" not in args:
+                    args.insert(0, "--no-server")
+            elif any(arg.split("=")[0] == "--remote" or "cli_auth_credentials_store" in arg for arg in args):
+                raise ValueError("独立账号不能覆盖 Codex 后端或凭据库。")

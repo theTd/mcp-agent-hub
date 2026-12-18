@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .runtime_mcp_configs/
 agent_profiles.json
+engine_accounts.json
 approval_reviewer_secret.json
 approval_reviewer_secret.json.tmp*
 routing_critic_secret.json

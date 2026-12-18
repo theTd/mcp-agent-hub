@@ -15,7 +15,7 @@ EXTRA_ROOT_ENGINES = ("claude", "codex", "omp", "kimi", "agy")
 EXTRA_ROOTS_MAX = 8
 # Credential and engine-config folders directly under the user's home: never a root, nor inside one.
 HOME_PRIVATE_FOLDERS = (
-    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config",
+    ".hub-accounts", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config",
     ".codex", ".claude", ".kimi", ".kimi-code", ".omp", ".gemini", ".antigravity", "AppData",
 )
 # System and per-user application folders: never a root, inside one, or a folder holding one.

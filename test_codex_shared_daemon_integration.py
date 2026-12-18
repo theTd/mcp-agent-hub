@@ -136,6 +136,37 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hub.core.session(sess.session_id).flags["job_policy"],
                          "conpty_console")
 
+    async def test_account_pinned_for_queue_and_resume(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, home = ready(store, "codex")
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "defaults")}))
+        self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1})
+        self.daemon.root = home / "sessions"
+        self.daemon.root.mkdir()
+        self.daemon.socket = str(home / "test.sock")
+        self.ready.return_value = DaemonEndpointInfo(self.daemon.socket, "1", "1")
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+        store.change("bind", "codex", account=key, model="fixture")
+        first = await self.spawn(task="active", model="fixture")
+        self.assertEqual(self.daemon.calls[0][2], home.resolve())
+        queued = await self.spawn(task="waiting", model="fixture", launch_source="agent")
+        self.assertIsInstance(queued, QueuedLaunch)
+        self.assertEqual(queued.profile_snapshot["account_id"], key)
+        store.change("bind", "codex", account="", model="fixture")
+        self.append(self.daemon.paths[first.codex_thread_id], "session_meta", id=first.codex_thread_id)
+        await self.hub.close_session(first.session_id)
+        await self.until(lambda: queued.session_id in self.hub.sessions)
+        live = self.hub.sessions[queued.session_id]
+        self.assertEqual(live.profile_snapshot["env"]["CODEX_HOME"], str(home))
+        await self.hub.close_session(live.session_id)
+        result = await self.hub.resume_subagent(first.session_id, text="revive")
+        self.assertTrue(result["resumed"])
+        self.assertEqual(self.hub.sessions[first.session_id].profile_snapshot["account_id"], key)
+        self.assertEqual(self.ready.call_args.kwargs["codex_home"], home.resolve())
+
     async def test_fresh_blank_queued_and_resume_over_one_socket(self):
         self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1})
         with patch.object(self.hub, "engine_model_options", return_value=[{

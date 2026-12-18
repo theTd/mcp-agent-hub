@@ -56,6 +56,7 @@ class LaunchTests(unittest.TestCase):
         root = Path(__file__).parent
         payload = (root / "desktop/portable/payload.txt").read_text(encoding="utf-8").splitlines()
         self.assertIn("native_session_launch.py", payload)
+        self.assertIn("engine_accounts.py", payload)
         self.assertIn("doubao_session_record.py", payload)
         for name in ("hub_worker.py", "worker_bridge_mcp.py"):
             self.assertNotIn(name, payload)

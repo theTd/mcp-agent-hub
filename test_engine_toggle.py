@@ -176,6 +176,54 @@ class EngineToggleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(info["enabled"], False)
         self.assertEqual(self._read_profiles()["engine_policies"]["codex"]["disabled_models"], ["gpt-4"])
 
+    async def test_local_account_boundary_and_binding(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, _ = ready(store, "codex")
+        endpoint = "/api/engine-accounts"
+        url = "http://127.0.0.1:4444"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app), base_url=url) as cli:
+            payload = dict(action="bind", engine="codex", model="gpt-5", account=key)
+            self.assertEqual((await cli.post(endpoint, json=payload)).status_code, 403)
+            cli.headers["Origin"] = url
+            for invalid in (dict(token="bogus"), dict(model="missing"), dict(engine="agy"), dict(command="whoami")):
+                self.assertEqual((await cli.post(endpoint, json={**payload, **invalid})).status_code, 400)
+            saved = await cli.post(endpoint, json=payload)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["bindings"]["codex"]["gpt-5"], key)
+            self.assertNotIn("local-test-marker", saved.text)
+            self.assertEqual((await cli.get(endpoint)).headers["cache-control"], "no-store")
+            cli.headers["X-Forwarded-For"] = "127.0.0.1"
+            self.assertEqual((await cli.get(endpoint)).status_code, 403)
+
+    async def test_account_renewal_respects_queued_and_running_sessions(self):
+        from types import SimpleNamespace
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, _ = ready(store, "codex")
+        url = "http://127.0.0.1:4444"
+        payload = dict(action="login", engine="codex", account=key)
+        item = SimpleNamespace(profile_snapshot={"account_id": key})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app),
+                                     base_url=url, headers={"Origin": url}) as cli:
+            with patch.object(store, "change", return_value=store.view()) as change:
+                for queue in (self.hub.queued_launches, self.hub._launching_queued, self.hub.sessions):
+                    with patch.dict(queue, {"test": item}):
+                        response = await cli.post("/api/engine-accounts", json=payload)
+                        self.assertEqual(response.status_code, 400, response.text)
+                with patch.dict(self.hub._starting_accounts, {"launch": key}):
+                    self.assertEqual((await cli.post("/api/engine-accounts", json=payload)).status_code, 400)
+                self.hub._account_logins.add(key)
+                with self.assertRaises(ValueError):
+                    self.hub._begin_account_launch("other", key)
+                self.hub._account_logins.clear()
+                change.assert_not_called()
+                response = await cli.post("/api/engine-accounts", json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                change.assert_called_once_with(**payload)
+
     async def test_toggle_api_rejects_bad_input_and_accepts_bool(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app),
                                      base_url="http://127.0.0.1:4444") as client:

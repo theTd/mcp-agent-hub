@@ -38,6 +38,7 @@ import { createTranscriptPoller } from './transcript-poller';
 import type { TranscriptData, TranscriptRegistration, TranscriptTransport } from './transcript-poller';
 
 interface ConsoleApi {
+  engineAccounts?: SettingsPorts['accounts'];
   listProfiles(refresh?: boolean): Promise<ProfilesPayload>;
   getRoutingCriticConfig(): Promise<RoutingCriticPayload>;
   getApprovalReviewerConfig(): Promise<ReviewerPayload>;
@@ -498,6 +499,7 @@ export function mountWave1(options: Wave1Options) {
 
   const settingsPorts: Omit<SettingsPorts, 'mcp'> = {
     load: () => loadSettings(),
+    accounts: source.engineAccounts,
     rescanEngines: () => loadSettings(true),
     async saveProfile(payload, options) {
       const data = await updateCatalog(source.saveProfile(payload, options));

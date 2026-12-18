@@ -143,7 +143,8 @@ class HubApprovalReviewHost:
         if isinstance(declared, (list, tuple)):
             return [str(item) for item in declared if str(item or "").strip()]
         if str(session.engine or "").casefold() == "agy":
-            home = os.path.expanduser("~")
+            snapshot = session.profile_snapshot or {}
+            home = snapshot["env"]["USERPROFILE"] if snapshot.get("account_id") else os.path.expanduser("~")
             return [os.path.join(home, ".gemini", "antigravity-cli", "brain"),
                     os.path.join(home, ".gemini", "cli", "brain")]
         return []

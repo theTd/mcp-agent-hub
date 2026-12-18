@@ -17,6 +17,7 @@
  * touches the fold, and folding never touches the switch — the two live in separate controls.
  */
 import type { JSX } from 'preact';
+import { AccountSelect, type Accounts } from './AccountsPage';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 
 import { Card, Icon, Switch, errorText } from './SettingsWorkbench';
@@ -45,6 +46,8 @@ export interface EnginesPageData {
 }
 
 export interface EnginesPageProps extends SettingsPageProps<EnginesPageData> {
+  accounts?: Accounts;
+  manageAccounts?: () => void;
   rescan: () => Promise<SettingsSnapshot | null>;
 }
 
@@ -108,7 +111,7 @@ function hitsQuery(query: string, ...fields: readonly (string | null | undefined
 }
 
 export function EnginesPage({
-  data, loading, error, onRetry, active, anchor, ports, bridge, rescan,
+  data, loading, error, onRetry, active, anchor, ports, bridge, rescan, accounts, manageAccounts,
 }: EnginesPageProps): JSX.Element {
   const dataRef = useRef(data);
   dataRef.current = data;
@@ -525,6 +528,9 @@ export function EnginesPage({
           {loading && ' 正在刷新目录…'}
         </p>
 
+        {accounts?.error && <div class="swb-inline-note is-danger" role="alert">
+          {accounts.error} <button class="btn btn-sm" type="button" onClick={() => { void accounts.apply(); }}>重新读取账号</button>
+        </div>}
         {!ids.length && !loading && (
           <div class="list-empty">还没有发现任何引擎。安装后点「重新扫描」，或检查 PATH。</div>
         )}
@@ -585,6 +591,8 @@ export function EnginesPage({
                   {isDefault && <span class="swb-badge is-accent">默认</span>}
                   {model.note && <span class="swb-model-note"><span class="swb-model-note-text">{model.note}</span></span>}
                   <span class="swb-spacer" />
+                  {accounts && manageAccounts && (engine === 'agy' || engine === 'codex') &&
+                    <AccountSelect accounts={accounts} manage={manageAccounts} engine={engine} model={model.id} />}
                   <button
                     type="button"
                     class="btn btn-sm btn-ghost"

@@ -2967,6 +2967,36 @@ async def api_set_engine_concurrency(engine: str, req: Request):
     return payload
 
 
+@app.get("/api/engine-accounts")
+@app.post("/api/engine-accounts")
+async def api_engine_accounts(req: Request):
+    """Local settings only. Never accept a home, executable, credential or arbitrary argv."""
+    if not _is_direct_local_request(req, require_origin=req.method == "POST"):
+        raise HTTPException(403, "请从本机 Hub 设置中管理登录账号。")
+    store = hub.engine_accounts
+    try:
+        if req.method == "GET":
+            result = await asyncio.to_thread(store.view)
+        else:
+            body = await _json_object_body(req)
+            fields = {"engine", "action", "name", "account", "model"}
+            if (not body or set(body) - fields or not all(isinstance(v, str) for v in body.values())
+                    or body.get("engine") not in ("agy", "codex") or not body.get("action")):
+                return bad_request("无效的账号操作。")
+            if body["action"] == "bind" and "account" not in body:
+                return bad_request("请选择登录账号或系统默认。")
+            if body["action"] == "bind" and body.get("account"):
+                catalog = hub.engines_catalog.get(body["engine"], {})
+                if not any(m.get("id") == body.get("model") for m in catalog.get("models", [])):
+                    return bad_request("模型目录已变化，请刷新后重试。")
+            result = await hub.change_engine_account(**body)
+    except ValueError as exc:
+        return bad_request(str(exc))
+    except OSError:
+        return bad_request("无法访问本机账号目录或启动登录终端，请检查权限及 CLI 安装。")
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/engines/{engine}/models/toggle")
 async def api_toggle_engine_model(engine: str, req: Request):
     body = await _json_object_body(req)

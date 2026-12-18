@@ -36,10 +36,9 @@ _HELPER_CALLS = frozenset({"hidden_window_kwargs", "hidden_window_flags"})
 _SCAN_PATTERNS = ("*.py", "tools/*.py", "engine_policies/*.py")
 
 # Intentionally visible/detached call sites belong here as `"relative/path.py:<call_name>": reason`.
-# It is empty on purpose: every runtime subprocess is a hidden background probe. The only
-# intentional visible/detached launches (tools/hub_graceful_restart.py relaunch_via_explorer and
-# shell_execute_helper) use ctypes ShellExecuteW, not the subprocess module.
-ALLOWED_UNGUARDED: dict[str, str] = {}
+ALLOWED_UNGUARDED: dict[str, str] = {
+    "engine_accounts.py:subprocess.Popen": "Explicit Open login terminal action needs the native interactive CLI.",
+}
 
 
 def unguarded_process_calls(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
