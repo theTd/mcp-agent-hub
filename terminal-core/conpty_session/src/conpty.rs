@@ -3,7 +3,7 @@
 //! resumed. No bundled `conpty.dll`, no `OpenConsole.exe`: these are the `kernel32` imports.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
@@ -42,13 +42,16 @@ pub struct ConPtyProcess {
     pub input: OwnedHandle,
     pub output: OwnedHandle,
     pub console: OwnedPseudoConsole,
+    /// The ConPTY host (conhost.exe/OpenConsole.exe) that appeared under this process during
+    /// `CreatePseudoConsole`, with its creation time, when exactly one new child appeared.
+    pub console_host: Option<(u32, u64)>,
     pub job: Arc<JobObject>,
     /// False when `AssignProcessToJobObject` was refused (nested jobs, §12.8). What `kill` then does
     /// depends on the policy the job was created with: under `JobPolicy::KillTree` it falls back to the
     /// ToolHelp tree walk, under `KillTreeAllowBreakaway` to the same walk with the Codex daemon's verified
-    /// subtree pruned, while under `JobPolicy::ClientOnly` it terminates the client process only (it
-    /// reopens the single pid with `PROCESS_TERMINATE`) and never walks descendants, because a walk would
-    /// reach the client's children that deliberately live outside the job.
+    /// subtree pruned, while under `JobPolicy::ClientOnly` and `JobPolicy::ConPtyConsole` it terminates the
+    /// client process only (it reopens the single pid with `PROCESS_TERMINATE`) and never walks descendants,
+    /// because a walk would reach the client's children that deliberately live outside the job.
     pub job_assigned: bool,
     /// Set when the assignment failed, for the spawn log line.
     pub job_error: Option<String>,
@@ -77,8 +80,8 @@ fn terminate_suspended(process: &OwnedHandle, pid: u32, policy: JobPolicy) {
         JobPolicy::KillTreeAllowBreakaway => {
             crate::job_tree::terminate_tree_excluding_protected(pid);
         }
-        // Client-only: reopen this one pid and terminate it; never enumerate, never recurse.
-        JobPolicy::ClientOnly => {
+        // Client-only / ConPTY-console: reopen this one pid and terminate it; never enumerate, never recurse.
+        JobPolicy::ClientOnly | JobPolicy::ConPtyConsole => {
             if pid == 0 {
                 return;
             }
@@ -149,11 +152,25 @@ pub fn spawn(spec: &SpawnSpec<'_>) -> Result<ConPtyProcess, String> {
         X: spec.cols as i16,
         Y: spec.rows as i16,
     };
-    // SAFETY: both pipe ends are open and stay open until the console has them; dwFlags = 0 is the OS
-    // default.
-    let console = unsafe { CreatePseudoConsole(size, input_read.get(), console_output.get(), 0) }
-        .map_err(|e| format!("CreatePseudoConsole: {}", win32_message(&e)))?;
-    let console = OwnedPseudoConsole::new(console);
+    // Pin the ConPTY host this call starts: one snapshot immediately before and one immediately
+    // after `CreatePseudoConsole`, no sleep/poll, and the whole critical section serialized across
+    // concurrent spawns in this process — two sessions spawning at once would otherwise each see two
+    // new conhost children and misattribute (or drop) the other's host. An incomplete snapshot
+    // (failure or an unreadable creation time) or any count other than exactly one new host is
+    // ambiguous: no host is claimed and the session falls back to the Q49 association later.
+    let (console, console_host) = {
+        let _spawn_guard = SPAWN_CONSOLE_HOST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pre_hosts = crate::job_tree::try_conhost_children_of(std::process::id());
+        // SAFETY: both pipe ends are open and stay open until the console has them; dwFlags = 0 is
+        // the OS default.
+        let console = unsafe { CreatePseudoConsole(size, input_read.get(), console_output.get(), 0) }
+            .map_err(|e| format!("CreatePseudoConsole: {}", win32_message(&e)))?;
+        let console = OwnedPseudoConsole::new(console);
+        let post_hosts = crate::job_tree::try_conhost_children_of(std::process::id());
+        (console, pick_spawned_console_host(pre_hosts, post_hosts))
+    };
 
     let (process, thread, pid) = create_process(&app, &command_line, spec, console.get())?;
 
@@ -204,6 +221,7 @@ pub fn spawn(spec: &SpawnSpec<'_>) -> Result<ConPtyProcess, String> {
         input,
         output,
         console,
+        console_host,
         job,
         job_assigned,
         job_error,
@@ -310,4 +328,56 @@ fn create_process(
     let process = OwnedHandle::new(process_info.hProcess);
     let thread = OwnedHandle::new(process_info.hThread);
     Ok((process, thread, process_info.dwProcessId))
+}
+
+/// Serializes the `pre snapshot -> CreatePseudoConsole -> post snapshot` critical section across
+/// concurrent spawns in this process, so a spawn diff only ever contains the host its own
+/// `CreatePseudoConsole` started.
+static SPAWN_CONSOLE_HOST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Picks the one new conhost/OpenConsole child that appeared between the two snapshots taken
+/// around `CreatePseudoConsole`. `None` in either snapshot (incomplete snapshot: failure or an
+/// unreadable creation time) or any count other than exactly one new host is ambiguous — the
+/// session claims no spawn-time host and falls back to Q49 later instead of guessing.
+fn pick_spawned_console_host(
+    pre: Option<Vec<(u32, u64)>>,
+    post: Option<Vec<(u32, u64)>>,
+) -> Option<(u32, u64)> {
+    let pre = pre?;
+    let post = post?;
+    let new_hosts: Vec<(u32, u64)> = post
+        .into_iter()
+        .filter(|(pid, _)| !pre.iter().any(|(pre_pid, _)| pre_pid == pid))
+        .collect();
+    if new_hosts.len() == 1 {
+        Some(new_hosts[0])
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_spawned_console_host;
+
+    /// B3: an incomplete snapshot (`None`) never produces a singleton host claim, and only exactly
+    /// one new host between two complete snapshots is claimed.
+    #[test]
+    fn incomplete_or_ambiguous_spawn_snapshots_claim_no_host() {
+        // Incomplete post-snapshot: would previously have looked like "no new host" or worse.
+        assert_eq!(pick_spawned_console_host(Some(vec![]), None), None);
+        assert_eq!(pick_spawned_console_host(None, Some(vec![(20, 2)])), None);
+        assert_eq!(pick_spawned_console_host(None, None), None);
+        // Complete but ambiguous: two new hosts, zero new hosts.
+        assert_eq!(
+            pick_spawned_console_host(Some(vec![]), Some(vec![(20, 2), (21, 3)])),
+            None
+        );
+        assert_eq!(pick_spawned_console_host(Some(vec![]), Some(vec![])), None);
+        // Exactly one new host among pre-existing siblings: claimed.
+        assert_eq!(
+            pick_spawned_console_host(Some(vec![(10, 1)]), Some(vec![(10, 1), (20, 2)])),
+            Some((20, 2))
+        );
+    }
 }

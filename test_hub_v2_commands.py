@@ -979,3 +979,156 @@ def test_reject_wider_scope_and_stale_options(server_module, tmp_path):
         s.write_input.assert_not_called()
 
     run_isolated(server_module, tmp_path, case)
+
+
+APPROVE_OR_DENY = [
+    dict(label="Allow once", action="approve_once"),
+    dict(label="Reject", action="deny"),
+]
+
+
+@pytest.mark.parametrize("field", ["command_truncated", "screen_command_clipped", "opaque_command"])
+def test_incomplete_command_approval_is_refused_before_any_claim(server_module, tmp_path, field):
+    """B6: an agent approval of an incomplete/clipped/opaque command never claims the answer."""
+
+    async def case(hub, client):
+        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY})
+        s.pending_interaction["metadata"][field] = True
+        payload = dict(request_id="request-1", option_index=0, scope="once",
+                       option_digest=digest(APPROVE_OR_DENY))
+        reply = await client.post(API + "commands", headers=HEADERS,
+                                  json=command("winner", payload=payload))
+        assert reply.status_code == 403, reply.text
+        body = reply.json()
+        assert body["error"] == "incomplete_command_cannot_approve"
+        assert body["reason_code"] == "incomplete_command"
+        assert body["detail"] == field
+        assert field in body["message"]
+        s.write_input.assert_not_called()
+        with sqlite3.connect(hub.db.db_path) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM hub_v2_command_receipts").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
+        # The refusal left nothing durable behind: the very same request can still be denied,
+        # because a denial needs no approval gate.
+        deny = command("winner", command_id="cmd-deny",
+                       payload=dict(payload, option_index=1))
+        reply = await client.post(API + "commands", headers=HEADERS, json=deny)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["state"] == "succeeded"
+        assert reply.json()["result"]["approval_action"] == "deny"
+        s.write_input.assert_called_once_with("n")
+
+    run_isolated(server_module, tmp_path, case)
+
+
+def test_incomplete_command_refusal_precedes_principle_refusal(server_module, tmp_path):
+    """Error precedence: an incomplete command is refused with its typed refusal even when the
+    principle guard would also refuse (same check order as respond_to_interaction)."""
+
+    async def case(hub, client):
+        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY,
+                                     "principles": ["只放行本仓库内的构建命令"]})
+        s.pending_interaction["metadata"]["command_truncated"] = True
+        payload = dict(request_id="request-1", option_index=0, scope="once",
+                       option_digest=digest(APPROVE_OR_DENY),
+                       approval_principle="只放行本仓库内的构建命令")
+        with patch.object(hub, "_principle_refusal",
+                          return_value=ValueError("principle refused")):
+            reply = await client.post(API + "commands", headers=HEADERS,
+                                      json=command("winner", payload=payload))
+        assert reply.status_code == 403, reply.text
+        body = reply.json()
+        assert body["error"] == "incomplete_command_cannot_approve"
+        assert body["reason_code"] == "incomplete_command"
+        assert body["detail"] == "command_truncated"
+        s.write_input.assert_not_called()
+        with sqlite3.connect(hub.db.db_path) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM hub_v2_command_receipts").fetchone() == (0,)
+
+    run_isolated(server_module, tmp_path, case)
+
+
+def test_typed_refusal_after_claim_is_recorded_as_failed_and_releases_the_claim(server_module, tmp_path):
+    """B6: a typed refusal raised by respond_to_interaction still releases the durable claim."""
+    from session_manager import ApprovalPrincipleRequired
+
+    async def case(hub, client):
+        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY})
+
+        async def refuse(*args, **kwargs):
+            raise ApprovalPrincipleRequired(
+                "incomplete_command_cannot_approve: 这条审批请求的命令文本不完整或不可核验",
+                reason_code="incomplete_command",
+                detail="screen_command_clipped",
+                code="incomplete_command_cannot_approve",
+            )
+
+        payload = dict(request_id="request-1", option_index=0, scope="once",
+                       option_digest=digest(APPROVE_OR_DENY))
+        with patch.object(hub, "respond_to_interaction", side_effect=refuse):
+            reply = await client.post(API + "commands", headers=HEADERS,
+                                      json=command("winner", payload=payload))
+        assert reply.status_code == 200, reply.text
+        body = reply.json()
+        assert body["state"] == "failed"
+        assert body["result"] == dict(
+            error="incomplete_command_cannot_approve",
+            code="incomplete_command_cannot_approve",
+            reason_code="incomplete_command",
+            detail="screen_command_clipped",
+            message="incomplete_command_cannot_approve: 这条审批请求的命令文本不完整或不可核验",
+            delivered=False,
+            response_state="undelivered",
+        )
+        s.write_input.assert_not_called()
+        with sqlite3.connect(hub.db.db_path) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
+        # No claim survives: a fresh command id (on the revision the failed receipt left) can
+        # answer the same request.
+        reply = await client.post(API + "commands", headers=HEADERS,
+                                  json=command("winner", command_id="cmd-answer",
+                                               expected_revision=2, payload=payload))
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["state"] == "succeeded"
+        s.write_input.assert_called_once_with("y")
+
+    run_isolated(server_module, tmp_path, case)
+
+
+def test_incomplete_command_appearing_after_admission_races_to_a_typed_refusal(server_module, tmp_path):
+    """B6: the admit snapshot was complete, the interaction turns incomplete before the key press.
+
+    respond_to_interaction's own guard refuses it; the command is recorded as a failed answer
+    with the typed fields, the claim is released and no key is written."""
+
+    async def case(hub, client):
+        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY})
+        original = hub.db.v2_command
+
+        async def begin_then_truncate(operation, *args):
+            result = await original(operation, *args)
+            if operation == "begin":
+                s.pending_interaction["metadata"]["command_truncated"] = True
+            return result
+
+        payload = dict(request_id="request-1", option_index=0, scope="once",
+                       option_digest=digest(APPROVE_OR_DENY))
+        with patch.object(hub.db, "v2_command", begin_then_truncate):
+            reply = await client.post(API + "commands", headers=HEADERS,
+                                      json=command("winner", payload=payload))
+        assert reply.status_code == 200, reply.text
+        body = reply.json()
+        assert body["state"] == "failed"
+        assert body["result"]["error"] == "incomplete_command_cannot_approve"
+        assert body["result"]["reason_code"] == "incomplete_command"
+        assert body["result"]["detail"] == "command_truncated"
+        assert body["result"]["delivered"] is False
+        s.write_input.assert_not_called()
+        with sqlite3.connect(hub.db.db_path) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
+
+    run_isolated(server_module, tmp_path, case)

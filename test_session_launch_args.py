@@ -182,6 +182,33 @@ class SessionLaunchArgsTests(unittest.IsolatedAsyncioTestCase):
             third = spawn.call_args.kwargs["env"]
             self.assertEqual(third.get("PYTHONDONTWRITEBYTECODE"), "0")
 
+    async def test_every_engine_uses_conpty_console_job_policy(self):
+        for engine in ("codex", "claude", "agy", "kimi", "omp", "doubao", "pwsh"):
+            with self.subTest(engine=engine):
+                sess = AgentSession(f"flags-{engine}", engine, engine, "tui", "t",
+                                    str(self.root), "cmd.exe", [], core=self.hub.core)
+                self.assertEqual(sess._spawn_flags()["job_policy"], "conpty_console")
+                with patch.object(self.hub, "_schedule", lambda coro: coro.close()):
+                    created = await self.hub.create_session(engine, cwd=str(self.root))
+                flags = self.hub.core.session(created.session_id).flags
+                self.assertEqual(flags["job_policy"], "conpty_console")
+
+    async def test_old_core_without_conpty_console_fails_closed_before_spawn(self):
+        sess = AgentSession("old-core", "pwsh", "pwsh", "tui", "t", str(self.root),
+                            "cmd.exe", [], core=object())
+        core_module = sys.modules.get("hub_terminal_core")
+        if core_module is not None:
+            with patch.object(core_module, "SUPPORTED_JOB_POLICIES",
+                              ("kill_tree", "client_only", "kill_tree_allow_breakaway"),
+                              create=True):
+                with self.assertRaisesRegex(ValueError, "conpty_console"):
+                    sess.start_pty(asyncio.get_running_loop())
+        else:
+            with patch.dict(sys.modules, {"hub_terminal_core": type("M", (), {
+                    "SUPPORTED_JOB_POLICIES": ("kill_tree",)})()}):
+                with self.assertRaisesRegex(ValueError, "conpty_console"):
+                    sess.start_pty(asyncio.get_running_loop())
+
     async def test_start_pty_preserves_pre_set_activity_and_labels_interactive_sessions(self):
         with patch.object(self.hub, "_schedule", lambda coro: coro.close()):
             interactive = await self.hub.create_session("pwsh", cwd=str(self.root))

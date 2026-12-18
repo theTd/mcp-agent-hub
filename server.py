@@ -584,11 +584,14 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
     if view not in {"compact", "full", "routing"}:
         raise ValueError("view must be compact, full or routing")
     route = _record_route(await _mcp_caller(), cwd)
+    routing_preset = snapshot_route({"routing_preset": route})
     if view == "routing":
-        return {"routing_guide_markdown": _guide(route, brief=True)}
+        return {"routing_guide_markdown": _guide(route, brief=True),
+                "routing_preset": routing_preset}
     base_url = hub_api_base_url()
     payload = {
         "routing_guide_markdown": _guide(route),
+        "routing_preset": routing_preset,
         "global_routing_instructions": route["instructions"],
         "hub_console_url": f"{base_url}/",
         "engines_catalog": hub.get_mcp_engines_catalog(),
@@ -606,6 +609,7 @@ async def list_agent_profiles(refresh_discovery: bool = False, view: str = "comp
         if profile.get("env"):
             profiles[pid]["env"] = profile["env"]
     return {"routing_guide_markdown": payload["routing_guide_markdown"],
+            "routing_preset": payload["routing_preset"],
             "hub_console_url": payload["hub_console_url"], "profiles": profiles,
             "concurrency": payload["concurrency"]}
 
@@ -1428,7 +1432,11 @@ async def send_to_subagent(
         # caller that lost the race gets its text delivered to the now-live session instead of a
         # canned `delivered: true`.
         try:
-            result = await hub.resume_subagent(session_id, text=text)
+            # B5: this is an agent entry point. Text that turns out to answer a pending approval
+            # (also after a lost resume race inside resume_subagent) must pass the agent gate:
+            # escalation principles and the incomplete-command refusal apply exactly as for
+            # respond_to_subagent; a human console call keeps source="console" and is not gated.
+            result = await hub.resume_subagent(session_id, text=text, require_principle=True)
         except CapacityError as exc:
             # A resume that carries text opens a turn, so a full bucket refuses it: report the
             # scene, do not pretend the text went through.
@@ -1463,6 +1471,7 @@ async def send_to_subagent(
             also_write_pty=True,
             press_enter=press_enter,
             clear_input=clear_input,
+            require_principle=True,
         )
 
     if str(delivery.get("reason") or "") == "capacity_full" and delivery.get("delivered") is not True:
@@ -1508,6 +1517,9 @@ async def resume_subagent(
             session_id,
             text=text,
             auto_approval_rules=auto_approval_rules,
+            # B5: agent entry — text delivered to an already-live session is gated like
+            # respond_to_subagent (approval principle / incomplete-command refusal).
+            require_principle=True,
         )
     except CapacityError as exc:
         raise ToolError(_capacity_error_text(exc, "resume_subagent 恢复会话")) from exc
@@ -1717,6 +1729,15 @@ async def respond_to_subagents(
             if result.get("wait_handle"):
                 wait_handles.append(result["wait_handle"])
             outcomes.append({"session_id": session_id, "request_id": request_id, "ok": True, "result": result})
+        except ApprovalPrincipleRequired as exc:
+            # Same typed refusal as the HTTP single-respond path (api_parent_respond): the caller
+            # must be able to tell `incomplete_command_cannot_approve` / `principle_required` from
+            # any other failure by code, not by parsing the sentence.
+            outcomes.append({"session_id": item.get("session_id") if isinstance(item, dict) else None,
+                             "request_id": item.get("request_id") if isinstance(item, dict) else None,
+                             "ok": False, "error": exc.code, "code": exc.code,
+                             "reason_code": exc.reason_code, "detail": exc.detail,
+                             "message": exc.message})
         except Exception as exc:
             outcomes.append({"session_id": item.get("session_id") if isinstance(item, dict) else None,
                              "request_id": item.get("request_id") if isinstance(item, dict) else None,

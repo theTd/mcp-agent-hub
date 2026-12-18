@@ -19,6 +19,11 @@
 //! so a child the client creates *explicitly* with `CREATE_BREAKAWY_FROM_JOB` — the global
 //! `codex.exe app-server --managed-daemon` — can leave and outlive the session. The silent flag is
 //! deliberately absent: with it every child would leave, including the `codex.exe` TUI the session owns.
+//!
+//! `ConPtyConsole` is the default shape: `SILENT_BREAKAWAY_OK` keeps every process the client starts out
+//! of the job, while the ConPTY console host (which is not a client child and was never in the job) is
+//! swept explicitly by `conpty_session` from its console-host association. The job still kills the
+//! direct client on close, but never a machine-wide singleton the client launches.
 
 use std::io;
 
@@ -39,7 +44,6 @@ use crate::handles::OwnedHandle;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JobPolicy {
     /// The client and every descendant it starts (the original behaviour). `kill` ends the whole tree.
-    #[default]
     KillTree,
     /// The client alone: `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` moves every child the client creates out
     /// of the job, so ending the session cannot reach a process the client shares with others (a
@@ -50,6 +54,11 @@ pub enum JobPolicy {
     /// A kill still ends the tree (the `node.exe` -> `codex.exe` TUI pair), but the global Codex daemon
     /// the TUI starts explicitly outlives the session.
     KillTreeAllowBreakaway,
+    /// The default ConPTY shape: the job holds the direct client alone and lets every client child break
+    /// away silently. Session teardown sweeps processes attached to this session's ConPTY console host
+    /// instead, so a machine-wide service singleton started by the client is never touched.
+    #[default]
+    ConPtyConsole,
 }
 
 impl JobPolicy {
@@ -67,6 +76,9 @@ impl JobPolicy {
             Self::KillTreeAllowBreakaway => {
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
             }
+            Self::ConPtyConsole => {
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+            }
         }
     }
 
@@ -76,6 +88,7 @@ impl JobPolicy {
             Self::KillTree => "kill_tree",
             Self::ClientOnly => "client_only",
             Self::KillTreeAllowBreakaway => "kill_tree_allow_breakaway",
+            Self::ConPtyConsole => "conpty_console",
         }
     }
 }
@@ -93,7 +106,8 @@ impl JobObject {
     }
 
     /// CreateJobObjectW with the limit flags of `policy`: kill-on-close always, silent break-away for
-    /// [`JobPolicy::ClientOnly`], explicit-only break-away for [`JobPolicy::KillTreeAllowBreakaway`].
+    /// [`JobPolicy::ClientOnly`] and [`JobPolicy::ConPtyConsole`], explicit-only break-away for
+    /// [`JobPolicy::KillTreeAllowBreakaway`].
     pub fn new_kill_on_close_with(policy: JobPolicy) -> io::Result<Self> {
         // SAFETY: anonymous job with default security; the returned handle is owned by the wrapper.
         let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
@@ -239,8 +253,26 @@ mod tests {
     }
 
     #[test]
-    fn the_policy_default_is_kill_tree() {
-        assert_eq!(JobPolicy::default(), JobPolicy::KillTree);
+    fn the_policy_default_is_conpty_console() {
+        assert_eq!(JobPolicy::default(), JobPolicy::ConPtyConsole);
+        assert_eq!(JobPolicy::ConPtyConsole.as_str(), "conpty_console");
+    }
+
+    #[test]
+    fn conpty_console_sets_kill_on_close_and_silent_breakaway() {
+        let job = JobObject::new_kill_on_close_with(JobPolicy::ConPtyConsole).expect("job");
+        assert_eq!(job.policy(), JobPolicy::ConPtyConsole);
+        assert!(
+            silent_breakaway_set(&job),
+            "ConPtyConsole must let the client's children break away: {:?}",
+            job.limit_flags()
+        );
+        assert!(
+            !breakaway_set(&job),
+            "ConPtyConsole uses silent breakaway only: {:?}",
+            job.limit_flags()
+        );
+        assert!(kill_on_close_set(&job), "ConPtyConsole keeps kill-on-close");
     }
 
     /// The Codex policy, read back from the kernel: kill-on-close plus `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, and

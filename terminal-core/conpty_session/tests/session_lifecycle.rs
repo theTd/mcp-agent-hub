@@ -17,6 +17,13 @@ use conpty_session::{Core, CoreError, CoreOptions, JobPolicy, SessionFlags, Spaw
 /// parallel spawn would otherwise look exactly like the leak these tests exist to catch.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// Diagnostic conhost children of the test process for the leak checks. An incomplete snapshot
+/// (failure or an unreadable creation time) reads as empty here; the production spawn path uses
+/// `try_conhost_children_of` directly and never turns `None` into a host claim.
+fn conhost_children_of(parent_pid: u32) -> Vec<(u32, u64)> {
+    conpty_session::job_tree::try_conhost_children_of(parent_pid).unwrap_or_default()
+}
+
 fn serialized() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -42,7 +49,12 @@ fn request(id: &str, argv: &[&str]) -> SpawnRequest {
         env: std::env::vars().collect(),
         cols: 80,
         rows: 24,
-        flags: conpty_session::SessionFlags::default(),
+        flags: SessionFlags {
+            // The legacy lifecycle cases below test the kill-tree mechanics; ConPtyConsole gets
+            // explicit cases at the end of this file.
+            job_policy: JobPolicy::KillTree,
+            ..SessionFlags::default()
+        },
         seed_history: None,
         ws_prefix: None,
     }
@@ -753,7 +765,7 @@ fn client_only_kills_the_client_and_spares_its_grandchild() {
     );
 }
 
-/// `JobPolicy::KillTree` (the default): the same detached child is inside the session's job, so `kill`
+/// `JobPolicy::KillTree` (the legacy default): the same detached child is inside the session's job, so `kill`
 /// takes it down with the client. Paired with the case above, the two runs differ in nothing but the
 /// policy, which is what pins that the policy — not the console — decides what a kill reaches.
 #[test]
@@ -926,6 +938,289 @@ fn wait_for_breakaway_report(
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("the session's launcher never wrote {}", path.display());
+}
+
+// ---- `ConPtyConsole`: the console-ownership default ----------------------------------------------
+
+fn console_request(id: &str, argv: &[&str], env: &[(&str, &str)]) -> SpawnRequest {
+    let mut request = request_with_policy(id, argv, JobPolicy::ConPtyConsole);
+    for (key, value) in env {
+        request.env.insert((*key).to_string(), (*value).to_string());
+    }
+    request
+}
+
+fn conhost_image(pid: u32) -> Option<String> {
+    conpty_session::job_tree::process_name(pid)
+}
+
+fn assert_client_and_child_dead(_core: &Core, id: &str, client: u32, child: u32) {
+    let end = Instant::now() + Duration::from_secs(4);
+    while (job_tree_alive(client) || job_tree_alive(child)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!job_tree_alive(client), "client {client} survived kill of {id}");
+    assert!(!job_tree_alive(child), "consoles child {child} survived kill of {id}");
+}
+
+/// The new default owns a session's console members, not just its direct client.
+#[test]
+fn conpty_console_kills_the_client_and_its_console_attached_child() {
+    let _serial = serialized();
+    assert_eq!(SessionFlags::default().job_policy, JobPolicy::ConPtyConsole);
+    assert_eq!(JobPolicy::default(), JobPolicy::ConPtyConsole);
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    let request = console_request(
+        "conpty-default",
+        &[DETACHED_CLIENT, DETACHED_CLIENT, "--sleep", "30"],
+        &[("CONPTY_TEST_CHILD_FLAGS", "0")],
+    );
+    let client = core.spawn(request).expect("spawn").pid;
+    let child = detached_child_of(&core, "conpty-default", client);
+    let _guard = KillChild(child);
+    core.kill("conpty-default", Duration::from_millis(2000))
+        .expect("kill");
+    assert_client_and_child_dead(&core, "conpty-default", client, child);
+}
+
+/// A console-less service singleton (the `doubao.exe --type=service` shape) outlives the session.
+#[test]
+fn conpty_console_spares_the_detached_service_grandchild() {
+    let _serial = serialized();
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    let request = console_request("conpty-service", &DETACHED_CLIENT_WITH_A_SERVICE, &[]);
+    let client = core.spawn(request).expect("spawn").pid;
+    let grandchild = detached_child_of(&core, "conpty-service", client);
+    let _guard = KillChild(grandchild);
+    core.kill("conpty-service", Duration::from_millis(2000))
+        .expect("kill");
+    let end = Instant::now() + Duration::from_secs(2);
+    while job_tree_alive(client) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!job_tree_alive(client), "client {client} survived kill");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        job_tree_alive(grandchild),
+        "the detached service {grandchild} was killed with the session"
+    );
+}
+
+/// A child with its own console (`CREATE_NO_WINDOW` or `CREATE_NEW_CONSOLE`) is not a member of this
+/// session's console and survives its teardown.
+#[test]
+fn conpty_console_spares_create_no_window_and_new_console_children() {
+    let _serial = serialized();
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    for (label, flags) in [("no-window", "0x08000000"), ("new-console", "0x00000010")] {
+        let id = format!("conpty-{label}");
+        let request = console_request(
+            &id,
+            &[DETACHED_CLIENT, DETACHED_CLIENT, "--sleep", "30"],
+            &[("CONPTY_TEST_CHILD_FLAGS", flags)],
+        );
+        let client = core.spawn(request).expect("spawn").pid;
+        let child = detached_child_of(&core, &id, client);
+        let _guard = KillChild(child);
+        core.kill(&id, Duration::from_millis(2000)).expect("kill");
+        let end = Instant::now() + Duration::from_secs(2);
+        while job_tree_alive(client) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!job_tree_alive(client), "{id}: client {client} survived kill");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            job_tree_alive(child),
+            "{id}: a child with its own console ({child}) was killed"
+        );
+    }
+}
+
+/// `TerminateProcess(root)` can fail because the wrapper already exited; the console association on the
+/// session handle still finds the attached child and the real exit code (37) is preserved.
+#[test]
+fn conpty_console_kill_survives_a_root_that_exited_first() {
+    let _serial = serialized();
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    let request = console_request(
+        "conpty-exited-root",
+        &[DETACHED_CLIENT, DETACHED_CLIENT, "--sleep", "30"],
+        &[
+            ("CONPTY_TEST_CHILD_FLAGS", "0"),
+            ("CONPTY_TEST_EXIT_AFTER_SPAWN", "1"),
+            ("CONPTY_TEST_EXIT_AFTER_MS", "400"),
+            ("CONPTY_TEST_EXIT_CODE", "37"),
+        ],
+    );
+    let client = core.spawn(request).expect("spawn").pid;
+    let child = detached_child_of(&core, "conpty-exited-root", client);
+    let _guard = KillChild(child);
+    let end = Instant::now() + Duration::from_secs(5);
+    while job_tree_alive(client) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!job_tree_alive(client), "wrapper {client} never exited");
+    let code = core
+        .kill("conpty-exited-root", Duration::from_millis(2000))
+        .expect("kill");
+    let record = wait_dead(&core, "conpty-exited-root", Duration::from_secs(2));
+    let reported = code.or_else(|| record.as_ref().and_then(|row| row.exit_code));
+    assert_eq!(reported, Some(37), "kill={code:?} record={record:?}");
+    let settle = Instant::now() + Duration::from_secs(3);
+    while job_tree_alive(child) && Instant::now() < settle {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!job_tree_alive(child), "attached child {child} survived after the root exited first");
+}
+
+/// Killing immediately after spawn (before waiting for any output) still terminates the root.
+#[test]
+fn conpty_console_immediate_kill_after_spawn_still_ends_the_root() {
+    let _serial = serialized();
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    let reply = core
+        .spawn(console_request("conpty-immediate", &["cmd.exe"], &[]))
+        .expect("spawn");
+    assert_ne!(reply.pid, 0, "the root did not start");
+    core.kill("conpty-immediate", Duration::from_millis(2000))
+        .expect("kill");
+    let end = Instant::now() + Duration::from_secs(4);
+    while job_tree_alive(reply.pid) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !job_tree_alive(reply.pid),
+        "root {} survived an immediate kill",
+        reply.pid
+    );
+}
+
+/// Console ownership is per session: killing B never sweeps A's console members, while killing A ends
+/// both A's client and its attached child.
+#[test]
+fn conpty_console_kill_spares_the_members_of_another_session() {
+    let _serial = serialized();
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    let request_a = console_request(
+        "conpty-a",
+        &[DETACHED_CLIENT, DETACHED_CLIENT, "--sleep", "30"],
+        &[("CONPTY_TEST_CHILD_FLAGS", "0")],
+    );
+    let client_a = core.spawn(request_a).expect("spawn A").pid;
+    let child_a = detached_child_of(&core, "conpty-a", client_a);
+    let _guard = KillChild(child_a);
+    let client_b = core
+        .spawn(console_request("conpty-b", &["cmd.exe"], &[]))
+        .expect("spawn B")
+        .pid;
+    core.kill("conpty-b", Duration::from_millis(2000))
+        .expect("kill B");
+    let end = Instant::now() + Duration::from_secs(2);
+    while job_tree_alive(client_b) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!job_tree_alive(client_b), "session B client survived kill");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(job_tree_alive(client_a), "killing B killed session A's client");
+    assert!(job_tree_alive(child_a), "killing B killed session A's console child");
+    core.kill("conpty-a", Duration::from_millis(2000)).expect("kill A");
+    assert_client_and_child_dead(&core, "conpty-a", client_a, child_a);
+}
+
+/// The helper's conhost liveness check follows the real console host and rejects it once the console
+/// is gone; repeated spawn/kill cycles leave no attached children or consoles behind.
+#[test]
+fn conpty_console_does_not_leak_conhost_or_handles() {
+    let _serial = serialized();
+    let core = core();
+    let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
+    let self_pid = std::process::id();
+    // Warm up lazy imports and console bookkeeping before taking the handle baseline.
+    let warm = core
+        .spawn(console_request("conpty-warm", &["cmd.exe"], &[]))
+        .expect("warm spawn");
+    core.kill("conpty-warm", Duration::from_millis(2000))
+        .expect("warm kill");
+    assert_client_and_child_dead(&core, "conpty-warm", warm.pid, warm.pid);
+    let _ = wait_dead(&core, "conpty-warm", Duration::from_secs(2));
+    core.retire("conpty-warm").expect("retire warm");
+    let settle = Instant::now() + Duration::from_secs(5);
+    while !conhost_children_of(self_pid).is_empty()
+        && Instant::now() < settle
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let conhosts_before = conhost_children_of(self_pid).len();
+    let handles_before = conpty_session::job_tree::current_handle_count();
+    for index in 0..4 {
+        let id = format!("conpty-cycle-{index}");
+        let before_pids: Vec<u32> = conhost_children_of(self_pid)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
+        let request = console_request(
+            &id,
+            &[DETACHED_CLIENT, DETACHED_CLIENT, "--sleep", "30"],
+            &[("CONPTY_TEST_CHILD_FLAGS", "0")],
+        );
+        let client = core.spawn(request).expect("spawn").pid;
+        let child = detached_child_of(&core, &id, client);
+        let _guard = KillChild(child);
+        let new_hosts: Vec<(u32, u64)> = conhost_children_of(self_pid)
+            .into_iter()
+            .filter(|(pid, _)| !before_pids.contains(pid))
+            .collect();
+        assert_eq!(new_hosts.len(), 1, "{id}: expected one new console host, got {new_hosts:?}");
+        let (host_pid, created) = new_hosts[0];
+        assert!(
+            conhost_image(host_pid)
+                .is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe")
+                    || name.eq_ignore_ascii_case("openconsole.exe")),
+            "{id}: host {host_pid} is not conhost/OpenConsole"
+        );
+        assert!(
+            conpty_session::job_tree::is_live_session_conhost(host_pid, Some(created), self_pid),
+            "{id}: the freshly spawned host {host_pid} was not recognized"
+        );
+        core.kill(&id, Duration::from_millis(2000)).expect("kill");
+        assert_client_and_child_dead(&core, &id, client, child);
+        let end = Instant::now() + Duration::from_secs(4);
+        while conpty_session::job_tree::is_live_session_conhost(host_pid, Some(created), self_pid)
+            && Instant::now() < end
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !conpty_session::job_tree::is_live_session_conhost(host_pid, Some(created), self_pid),
+            "{id}: console host {host_pid} stayed live after kill"
+        );
+        let _ = wait_dead(&core, &id, Duration::from_secs(2));
+        core.retire(&id).expect("retire cycle session");
+    }
+    let end = Instant::now() + Duration::from_secs(4);
+    while (conhost_children_of(self_pid).len() > conhosts_before
+        || conpty_session::job_tree::current_handle_count() > handles_before + 4)
+        && Instant::now() < end
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        conhost_children_of(self_pid).len() <= conhosts_before,
+        "console hosts leaked: before={conhosts_before} after={}",
+        conhost_children_of(self_pid).len()
+    );
+    assert!(
+        conpty_session::job_tree::current_handle_count() <= handles_before + 4,
+        "handles leaked: before={handles_before} after={}",
+        conpty_session::job_tree::current_handle_count()
+    );
 }
 
 /// The session behind an id, for the tests that must put it in a state a real thread panic would. A

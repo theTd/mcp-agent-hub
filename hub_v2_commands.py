@@ -655,6 +655,14 @@ def begin(db, c, g, live):
         status, choice = select_answer(p, inter)
         if status != 200:
             return fail(choice) if status == 409 else (status, choice)
+        # B6: an approval of an incomplete / clipped / opaque command is refused BEFORE the durable
+        # claim exists: the same rule respond_to_interaction enforces for agent entries (which checks
+        # it BEFORE the principle guard so the typed `incomplete_command_cannot_approve` refusal wins
+        # over a generic `forbidden`), decided from the admission snapshot so no claim is left
+        # behind and no key can be pressed.
+        refusal = live.get("incomplete_refusal")
+        if refusal:
+            return 403, dict(schema_version=API_VERSION, **refusal)
         if requires_principle(choice["approval_action"]) and live.get(
             "principle_refused"
         ):
@@ -1008,9 +1016,22 @@ async def execute(hub, c, g):
                 state, out = await effect(
                     hub, c, session, inter, binding, choice, live["state"]
                 )
-            except Exception:
-                state = "unknown_outcome"
-                out = dict(outcome=state) if action == "terminate_session" else {}
+            except Exception as exc:
+                refusal = typed_approval_refusal(exc)
+                if refusal is not None:
+                    # B6: respond_to_interaction refused with a typed reason (incomplete command /
+                    # missing principle). Nothing was written to the engine and finish("failed",
+                    # delivered=False) releases the durable claim, so the refusal is recorded as a
+                    # failed answer with its typed fields instead of a dangling unknown_outcome.
+                    state = "failed"
+                    out = refusal
+                else:
+                    state = "unknown_outcome"
+                    out = (
+                        dict(outcome=state)
+                        if action == "terminate_session"
+                        else {}
+                    )
         return await hub.db.v2_command("finish", c, scopes, state, out)
 
     finally:
@@ -1035,8 +1056,48 @@ async def admit_session(hub, c, g, *, recovering=False):
                     True,
                 )
             )
+            # B6: the admission snapshot also carries the incomplete-command refusal, decided here
+            # with the hub's own helpers so `begin` can reject before claiming the answer. The
+            # effect path's respond_to_interaction(require_principle=True) guard stays as the last
+            # line of defence (see typed_approval_refusal below).
+            meta = inter.get("metadata") if isinstance(inter.get("metadata"), dict) else {}
+            kind = str(inter.get("kind") or "approval_request")
+            fields = (
+                list(hub._incomplete_approval_fields(inter, meta))
+                if kind == "approval_request"
+                else []
+            )
+            if fields:
+                refusal = hub._incomplete_command_refusal(fields)
+                live["incomplete_refusal"] = dict(
+                    error=refusal.code,
+                    reason_code=refusal.reason_code,
+                    detail=refusal.detail,
+                    message=refusal.message,
+                )
     result = await hub.db.v2_command("begin", c, g, live)
     return result, session, inter, binding, live
+
+
+def typed_approval_refusal(exc):
+    """B6: the failed-result payload for an `ApprovalPrincipleRequired` raised while answering.
+
+    `session_manager` imports this module at load time, so the exception class is imported lazily.
+    Any other exception is not a typed refusal and keeps the unknown_outcome handling in execute().
+    """
+    from session_manager import ApprovalPrincipleRequired
+
+    if not isinstance(exc, ApprovalPrincipleRequired):
+        return None
+    return dict(
+        error=exc.code,
+        code=exc.code,
+        reason_code=exc.reason_code,
+        detail=exc.detail,
+        message=exc.message,
+        delivered=False,
+        response_state="undelivered",
+    )
 
 
 def interrupt_binding(s):

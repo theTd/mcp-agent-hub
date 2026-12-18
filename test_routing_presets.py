@@ -38,6 +38,20 @@ class PresetApiTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = cleanup.SubagentCleanupTests.asyncSetUp
     asyncTearDown = cleanup.SubagentCleanupTests.asyncTearDown
 
+    async def test_every_view_exposes_routing_preset_stamp(self):
+        caller = {"hub_session_id": "stamp-reader"}
+        expected = self.server.snapshot_route(
+            {"routing_preset": self.server._caller_route(caller, None)})
+        for view in ("routing", "compact", "full"):
+            with self.subTest(view=view):
+                with patch.object(self.server, "_mcp_caller", return_value=caller), \
+                        patch.dict(self.server._routing_reads):
+                    result = await self.server.list_agent_profiles(view=view)
+                self.assertEqual(result["routing_preset"], expected)
+                self.assertEqual(set(result["routing_preset"]),
+                                 {"id", "name", "source", "revision"})
+                self.assertTrue(result["routing_preset"]["id"])
+
     async def test_switch_then_save_old_draft(self):
         caller = {"hub_session_id": "reader"}
         with patch.object(self.server, "_mcp_caller", return_value=caller), patch.dict(self.server._routing_reads):

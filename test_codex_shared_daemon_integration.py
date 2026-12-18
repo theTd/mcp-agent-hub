@@ -134,7 +134,7 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
             "resume", sess.codex_thread_id, "-C", str(self.root),
         ])
         self.assertEqual(self.hub.core.session(sess.session_id).flags["job_policy"],
-                         "kill_tree_allow_breakaway")
+                         "conpty_console")
 
     async def test_fresh_blank_queued_and_resume_over_one_socket(self):
         self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1})

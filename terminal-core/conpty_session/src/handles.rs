@@ -51,6 +51,13 @@ impl OwnedPseudoConsole {
         Self(Some(handle))
     }
 
+    /// An inert placeholder for the slot lifecycle's unit tests: owns no HPCON, so `close` and `Drop`
+    /// have nothing to close. Never used by production code.
+    #[cfg(test)]
+    pub(crate) fn inert_for_test() -> Self {
+        Self(None)
+    }
+
     /// The raw handle. Panics only if called after `close`, which consumes the value.
     pub fn get(&self) -> HPCON {
         self.0.expect("pseudoconsole handle used after close")

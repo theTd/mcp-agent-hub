@@ -127,21 +127,23 @@ fn flags_from_dict<'py>(
     if let Some(value) = flags.get_item("raw_slack_bytes")? {
         out.raw_slack_bytes = value.extract()?;
     }
-    // `job_policy` names what the session's job owns: `"kill_tree"` (the default, the client and every
-    // descendant), `"client_only"` (the client alone, so a service singleton it starts survives the
-    // session), or `"kill_tree_allow_breakaway"` (the client and every child that stays in the job, while a
-    // child created with `CREATE_BREAKAWAY_FROM_JOB` — the global Codex daemon — may leave it). A missing
-    // key keeps the default; anything else is refused rather than guessed, because the policies differ in
+    // `job_policy` names what a session's teardown owns: `"conpty_console"` (the default: the client root
+    // plus every process attached to its ConPTY console host, sparing detached daemons), `"kill_tree"`
+    // (the client and every descendant), `"client_only"` (the client alone), or
+    // `"kill_tree_allow_breakaway"` (the client and every child that stays in the job, while a child
+    // created with `CREATE_BREAKAWAY_FROM_JOB` — the global Codex daemon — may leave it). A missing key
+    // keeps the default; anything else is refused rather than guessed, because the policies differ in
     // what they kill and a typo must not silently pick one.
     if let Some(value) = flags.get_item("job_policy")? {
         let name: Option<String> = value.extract().ok();
         out.job_policy = match name.as_deref() {
+            Some("conpty_console") => JobPolicy::ConPtyConsole,
             Some("kill_tree") => JobPolicy::KillTree,
             Some("client_only") => JobPolicy::ClientOnly,
             Some("kill_tree_allow_breakaway") => JobPolicy::KillTreeAllowBreakaway,
             _ => {
                 return Err(PyValueError::new_err(format!(
-                    "flags[\"job_policy\"] must be \"kill_tree\", \"client_only\" or \
+                    "flags[\"job_policy\"] must be \"conpty_console\", \"kill_tree\", \"client_only\" or \
                      \"kill_tree_allow_breakaway\", not {value}"
                 )));
             }
@@ -706,14 +708,15 @@ fn strip_osc_terminal_replies(text: &str) -> String {
 fn hub_terminal_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Core>()?;
     module.add_function(wrap_pyfunction!(strip_osc_terminal_replies, module)?)?;
-    // The job policies this build understands, so a caller can tell *this* `.pyd` from an older one that
-    // would reject `kill_tree_allow_breakaway` instead of silently falling back to `kill_tree`: the
-    // fallback is what would let a session kill the machine-wide Codex daemon.
+    // The job policies this build understands, so a caller can tell *this* `.pyd` from an older one.
+    // `conpty_console` is the modern console-ownership default; the three legacy names stay listed for
+    // backward compatibility with existing callers.
     module.add(
         "SUPPORTED_JOB_POLICIES",
         PyTuple::new(
             module.py(),
             [
+                JobPolicy::ConPtyConsole.as_str(),
                 JobPolicy::KillTree.as_str(),
                 JobPolicy::ClientOnly.as_str(),
                 JobPolicy::KillTreeAllowBreakaway.as_str(),

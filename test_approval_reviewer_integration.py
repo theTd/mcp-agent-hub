@@ -1598,6 +1598,207 @@ class PrincipleLoopTests(IntegrationCase):
         self.assertIn("rm", bare["principle_recorded"]["text"])
 
 
+class IncompleteApprovalGuardTests(IntegrationCase):
+    """Agent entry must never approve a pending request whose command text is incomplete."""
+
+    async def test_incomplete_flags_block_approve_and_approving_option_index(self):
+        for field in ("command_truncated", "screen_command_clipped", "opaque_command"):
+            sess = self.make_session("omp", sid=f"incomplete-{field}")
+            inter = await self.omp(command="python build.py", call_id=f"call-{field}", session=sess)
+            inter["metadata"][field] = True
+            for kwargs in ({"decision": "approve"}, {"decision": "approve_session"},
+                           {"option_index": 1}):
+                with self.subTest(field=field, **kwargs):
+                    with self.assertRaises(ApprovalPrincipleRequired) as caught:
+                        await self.hub.respond_to_interaction(
+                            sess.session_id, require_principle=True,
+                            approval_principle="只放行本仓库内的构建命令", **kwargs)
+                    self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+                    self.assertEqual(caught.exception.reason_code, "incomplete_command")
+                    self.assertIn(field, caught.exception.message)
+                    self.assertEqual(self.inputs(sess), [])
+                    self.assertIs(sess.pending_interaction, inter)
+
+    async def test_incomplete_escalation_reason_blocks_approval_but_allows_deny(self):
+        sess = self.make_session("omp", sid="incomplete-escalated")
+        inter = await self.omp(command="python build.py", call_id="call-escalated", session=sess)
+        inter["review"] = {
+            "decision": "escalate", "reason_code": "incomplete_command",
+            "stage": "input_review", "detail": "card wrapped a long command",
+            "subject_kind": "command", "subject_family": "shell",
+            "principle_required": False,
+        }
+        with self.assertRaises(ApprovalPrincipleRequired) as caught:
+            await self.hub.respond_to_interaction(
+                sess.session_id, decision="approve", require_principle=True,
+                approval_principle="只放行本仓库内的构建命令")
+        self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+        self.assertEqual(self.inputs(sess), [])
+        result = await self.hub.respond_to_interaction(
+            sess.session_id, decision="deny", require_principle=True)
+        self.assertEqual(result["approval_action"], "deny")
+        await asyncio.sleep(0.8)
+        self.assertTrue(self.inputs(sess))
+
+    async def test_complete_command_is_still_allowed_for_agent_entry(self):
+        sess = self.make_session("omp", sid="complete-agent")
+        inter = await self.omp(command="python build.py", call_id="call-complete", session=sess)
+        for field in ("command_truncated", "screen_command_clipped", "opaque_command"):
+            self.assertFalse(inter["metadata"].get(field))
+        result = await self.hub.respond_to_interaction(
+            sess.session_id, decision="approve", require_principle=True)
+        self.assertEqual(result["approval_action"], "approve_once")
+        await asyncio.sleep(0.8)
+        self.assertTrue(self.inputs(sess))
+
+    async def test_human_call_without_agent_entry_is_not_blocked(self):
+        sess = self.make_session("omp", sid="incomplete-human")
+        inter = await self.omp(command="python build.py", call_id="call-human", session=sess)
+        inter["metadata"]["opaque_command"] = True
+        result = await self.hub.respond_to_interaction(
+            sess.session_id, decision="approve", require_principle=False)
+        self.assertEqual(result["approval_action"], "approve_once")
+        await asyncio.sleep(0.8)
+        self.assertTrue(self.inputs(sess))
+
+    async def test_deny_option_index_clears_both_gates_on_an_escalated_incomplete_request(self):
+        # Non-blocking #1: both guards resolve the option_index to the action it performs. Choosing
+        # the Reject row (option 3) is a denial for the incomplete-command guard AND for the
+        # escalation-principle guard, exactly as `decision="deny"` is.
+        sess = self.make_session("omp", sid="incomplete-deny-option")
+        inter = await self.omp(command="python build.py", call_id="call-deny-option", session=sess)
+        inter["metadata"]["command_truncated"] = True
+        actions = inter["metadata"]["option_actions"]
+        allow_index = actions.index("approve_once") + 1
+        deny_index = actions.index("deny") + 1
+        inter["review"] = {
+            "decision": "escalate", "reason_code": "incomplete_command",
+            "stage": "input_review", "detail": "clipped command",
+            "subject_kind": "command", "subject_family": "shell",
+            "principle_required": True,
+        }
+        with self.assertRaises(ApprovalPrincipleRequired) as caught:
+            await self.hub.respond_to_interaction(
+                sess.session_id, option_index=allow_index, require_principle=True,
+                approval_principle="只放行本仓库内的构建命令")
+        self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertIs(sess.pending_interaction, inter)
+        result = await self.hub.respond_to_interaction(
+            sess.session_id, option_index=deny_index, require_principle=True)
+        self.assertEqual(result["approval_action"], "deny")
+        await asyncio.sleep(0.8)
+        self.assertTrue(self.inputs(sess))
+
+    async def test_a_non_incomplete_reason_never_masks_an_incomplete_escalation(self):
+        # Non-blocking #2: every carrier of the escalation reason is checked on its own; a stale
+        # non-incomplete `meta["escalation_reason"]` must not hide `incomplete_command` recorded on
+        # the interaction or in the reviewer's escalation view.
+        for index, (meta_reason, inter_reason, review) in enumerate((
+            ("sandbox_bypass", "incomplete_command", None),
+            ("sandbox_bypass", None, {
+                "decision": "escalate", "reason_code": "incomplete_command",
+                "stage": "input_review", "detail": "clipped command",
+                "subject_kind": "command", "subject_family": "shell",
+                "principle_required": True,
+            }),
+        )):
+            with self.subTest(index=index):
+                sess = self.make_session("omp", sid=f"incomplete-reason-{index}")
+                inter = await self.omp(command="python build.py", call_id=f"call-r-{index}",
+                                       session=sess)
+                inter["metadata"]["escalation_reason"] = meta_reason
+                if inter_reason:
+                    inter["escalation_reason"] = inter_reason
+                if review:
+                    inter["review"] = review
+                self.assertEqual(
+                    self.hub._incomplete_approval_fields(inter, inter["metadata"]),
+                    ["escalation_reason=incomplete_command"])
+                with self.assertRaises(ApprovalPrincipleRequired) as caught:
+                    await self.hub.respond_to_interaction(
+                        sess.session_id, decision="approve", require_principle=True,
+                        approval_principle="只放行本仓库内的构建命令")
+                self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+                self.assertEqual(caught.exception.reason_code, "incomplete_command")
+                self.assertIn("escalation_reason=incomplete_command", caught.exception.detail)
+                self.assertEqual(self.inputs(sess), [])
+
+
+class AgentEntryDeliveryGateTests(IntegrationCase):
+    """B5: text an agent sends through send_to_subagent / resume_subagent is gated like respond."""
+
+    def _server(self):
+        with patch("session_manager.HubSessionManager", return_value=self.hub):
+            return importlib.import_module("server")
+
+    async def test_send_to_subagent_cannot_approve_a_truncated_command(self):
+        sess = self.make_session("omp", sid="b5-send")
+        inter = await self.omp(command="python build.py", call_id="call-b5-send", session=sess)
+        inter["metadata"]["command_truncated"] = True
+        server = self._server()
+        wait = {"wait_handle": "wh_b5_send", "wait_url": "http://127.0.0.1/api/wait/wh_b5_send"}
+        with patch.object(server, "hub", self.hub), \
+                patch.object(server, "ensure_profiles_loaded", AsyncMock(return_value=None)), \
+                patch.object(server, "_wait_contract", AsyncMock(return_value=wait)):
+            with self.assertRaises(ApprovalPrincipleRequired) as caught:
+                await server.send_to_subagent(sess.session_id, "approve")
+            self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+            self.assertEqual(caught.exception.reason_code, "incomplete_command")
+            self.assertEqual(self.inputs(sess), [], "a refused approval must press nothing")
+            self.assertIs(sess.pending_interaction, inter)
+            # The same agent entry can still deny: denials are never gated.
+            result = await server.send_to_subagent(sess.session_id, "deny")
+            self.assertTrue(result["delivery"]["delivered"])
+        await asyncio.sleep(0.8)
+        self.assertTrue(self.inputs(sess))
+
+    async def test_resume_subagent_tool_gates_text_that_answers_an_incomplete_approval(self):
+        sess = self.make_session("omp", sid="b5-resume")
+        inter = await self.omp(command="python build.py", call_id="call-b5-resume", session=sess)
+        inter["metadata"]["screen_command_clipped"] = True
+        self.assertTrue(sess.is_process_alive())
+        server = self._server()
+        wait = {"wait_handle": "wh_b5_resume", "wait_url": "http://127.0.0.1/api/wait/wh_b5_resume"}
+        with patch.object(server, "hub", self.hub), \
+                patch.object(server, "ensure_profiles_loaded", AsyncMock(return_value=None)), \
+                patch.object(server, "_wait_contract", AsyncMock(return_value=wait)):
+            with self.assertRaises(ApprovalPrincipleRequired) as caught:
+                await server.resume_subagent(sess.session_id, text="approve")
+            self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+            self.assertEqual(caught.exception.reason_code, "incomplete_command")
+            self.assertEqual(caught.exception.detail, "screen_command_clipped")
+            self.assertEqual(self.inputs(sess), [])
+            self.assertIs(sess.pending_interaction, inter)
+            # Provenance: the same text from the human console (source="console") is not gated.
+            result = await self.hub.resume_subagent(
+                sess.session_id, text="approve", source="console")
+            self.assertTrue(result["already_live"])
+            self.assertTrue(result["delivery"]["delivered"])
+        await asyncio.sleep(0.8)
+        self.assertTrue(self.inputs(sess))
+
+    async def test_send_to_subagent_resume_path_carries_the_agent_gate(self):
+        sess = self.make_session("omp", sid="b5-race")
+        server = self._server()
+        refused = ApprovalPrincipleRequired(
+            "incomplete_command_cannot_approve: clipped", reason_code="incomplete_command",
+            detail="command_truncated", code="incomplete_command_cannot_approve")
+        saved = self.hub.sessions.pop(sess.session_id)
+        try:
+            with patch.object(server, "hub", self.hub), \
+                    patch.object(server, "ensure_profiles_loaded", AsyncMock(return_value=None)), \
+                    patch.object(self.hub, "resume_subagent",
+                                 AsyncMock(side_effect=refused)) as resume:
+                with self.assertRaises(ApprovalPrincipleRequired) as caught:
+                    await server.send_to_subagent(sess.session_id, "approve")
+            self.assertIs(caught.exception, refused)
+            self.assertEqual(resume.await_args.args[0], sess.session_id)
+            self.assertIs(resume.await_args.kwargs.get("require_principle"), True)
+        finally:
+            self.hub.sessions[sess.session_id] = saved
+
+
 class DoubaoCardEvidenceTests(IntegrationCase):
     """A doubao card binds the trajectory call only while that call is still waiting for an answer."""
 
@@ -1616,6 +1817,50 @@ class DoubaoCardEvidenceTests(IntegrationCase):
         call = {"tool_name": "shell", "command": command, "call_id": call_id,
                 "args": {"command": command}, "pending": True}
         return (str(path), call_id), call
+
+    async def test_clipped_card_prefix_defers_to_the_full_trajectory_command(self):
+        sess = await self.card_session("doubao-card-clipped")
+        full = "Remove-Item -Recurse -Force .\\build"
+        clipped = "Remove-Item -Recurse -Force .\\bui"
+        self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501.replace(
+            full, clipped)
+        pair, call = self.pending_call(full, "call-card-clipped")
+        sess._doubao_open_calls[pair] = call
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        meta = inter["metadata"]
+        self.assertEqual(meta["command"], full)
+        self.assertEqual(meta["command_source"], "trajectory")
+        self.assertEqual(meta["call_id"], "call-card-clipped")
+        self.assertFalse(meta.get("opaque_command"))
+        self.assertFalse(meta.get("command_truncated"))
+        self.assertFalse(meta.get("screen_command_clipped"))
+        self.assertEqual(meta.get("display_command"), clipped)
+        self.assertTrue(meta.get("command_display_differs"))
+
+    async def test_matching_card_and_trajectory_are_bound_normally(self):
+        sess = await self.card_session("doubao-card-match")
+        full = "Remove-Item -Recurse -Force .\\build"
+        self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501
+        pair, call = self.pending_call(full, "call-card-match")
+        sess._doubao_open_calls[pair] = call
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        meta = inter["metadata"]
+        self.assertEqual(meta["command"], full)
+        self.assertEqual(meta["command_source"], "trajectory")
+        self.assertEqual(meta["call_id"], "call-card-match")
+        self.assertFalse(meta.get("opaque_command"))
+        self.assertFalse(meta.get("command_truncated"))
+        self.assertNotIn("command_display_differs", meta)
+
+    async def test_card_only_command_marks_visible_clipping_without_trajectory(self):
+        sess = await self.card_session("doubao-card-truncated")
+        self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501.replace(
+            ".\\build", ".\\build…")
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        meta = inter["metadata"]
+        self.assertTrue(meta["command_truncated"])
+        self.assertTrue(meta["screen_command_clipped"])
+        self.assertFalse(meta.get("opaque_command"))
 
     async def test_a_card_with_a_pending_call_is_rich(self):
         sess = await self.card_session("doubao-card-rich")
@@ -1669,3 +1914,176 @@ class DoubaoCardEvidenceTests(IntegrationCase):
         self.assertFalse(inter["metadata"]["opaque_command"])
         self.assertEqual(inter["metadata"]["command"], "echo ok")
         self.assertEqual(inter["metadata"]["call_id"], "call-b")
+
+    async def test_unrelated_pending_call_never_replaces_a_visible_card_command(self):
+        # B4: the turn's single open trajectory call is a different call. The card's visible command
+        # must stay authoritative: binding the trajectory's `echo safe` over `Remove-Item example`
+        # would let the reviewer (and an agent approval) judge a harmless command while the card asks
+        # to run a destructive one. The mismatch is recorded and marked incomplete instead.
+        for label, visible, clipped in (
+            ("plain", "Remove-Item example", False),
+            ("ellipsis", "Remove-Item example…", True),
+            ("ascii-ellipsis", "Remove-Item example...", True),
+        ):
+            with self.subTest(label=label):
+                sess = await self.card_session(f"doubao-card-mismatch-{label}")
+                self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501.replace(
+                    "Remove-Item -Recurse -Force .\\build", visible)
+                pair, call = self.pending_call("echo safe", f"call-other-{label}")
+                sess._doubao_open_calls[pair] = call
+                inter = await self.hub.poll_tui_screen_interactions_once(sess)
+                meta = inter["metadata"]
+                self.assertEqual(meta["command"], visible)
+                self.assertEqual(meta["command_source"], "card")
+                self.assertEqual(meta["trajectory_command"], "echo safe")
+                self.assertIsNone(meta.get("call_id"))
+                self.assertNotIn("tool_input_json", meta)
+                self.assertTrue(meta["command_display_differs"])
+                self.assertTrue(meta["command_truncated"])
+                self.assertEqual(bool(meta.get("screen_command_clipped")), clipped)
+                self.assertFalse(meta.get("opaque_command"))
+                # Reviewer escalates on the incomplete/ambiguous command and never presses Enter.
+                await self.finish(sess)
+                self.assertEqual(self.backend.calls, 0)
+                review = self.approvals(sess)[0]["review"]
+                self.assertIn(review["reason_code"], ("incomplete_command", "path_boundary"))
+                self.assertEqual(self.inputs(sess), [])
+                # Agent entry cannot approve a command that is known to be incomplete.
+                with self.assertRaises(ApprovalPrincipleRequired) as caught:
+                    await self.hub.respond_to_interaction(
+                        sess.session_id, decision="approve", require_principle=True,
+                        approval_principle="只放行本仓库内的构建命令")
+                self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+                self.assertEqual(caught.exception.reason_code, "incomplete_command")
+                self.assertIn("command_truncated", caught.exception.message)
+                self.assertEqual(self.inputs(sess), [])
+                await self.hub.clear_pending_interaction(sess)
+
+    async def test_genuine_clipped_prefixes_still_bind_the_trajectory(self):
+        full = "python -c \"print('hello world')\""
+        for index, clipped in enumerate((
+            "python -c \"print('hello wor",
+            "python -c \"print('hello...",
+            "python -c \"print('hello…",
+        )):
+            with self.subTest(clipped=clipped):
+                sess = await self.card_session(f"doubao-card-prefix-{index}")
+                self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501.replace(
+                    "Remove-Item -Recurse -Force .\\build", clipped)
+                pair, call = self.pending_call(full, f"call-prefix-{index}")
+                sess._doubao_open_calls[pair] = call
+                inter = await self.hub.poll_tui_screen_interactions_once(sess)
+                meta = inter["metadata"]
+                self.assertEqual(meta["command"], full)
+                self.assertEqual(meta["command_source"], "trajectory")
+                self.assertEqual(meta["call_id"], f"call-prefix-{index}")
+                self.assertFalse(meta.get("opaque_command"))
+                self.assertFalse(meta.get("command_truncated"))
+                self.assertFalse(meta.get("screen_command_clipped"))
+                self.assertEqual(meta.get("display_command"), clipped)
+                self.assertTrue(meta.get("command_display_differs"))
+
+    async def test_a_different_tool_and_a_shorter_complete_command_never_bind(self):
+        # A pending call outside the shell family is not this card's call even when its command text
+        # happens to match; a complete shorter command (`rm`) is not a clipped rendering of `rm -rf`.
+        from session_manager import _doubao_card_matches_trajectory_command
+        self.assertFalse(_doubao_card_matches_trajectory_command(
+            "git status", "git status", False, card_tool="read", trajectory_tool="shell"))
+        self.assertTrue(_doubao_card_matches_trajectory_command(
+            "git status", "git status", False, card_tool="powershell", trajectory_tool="shell"))
+        self.assertFalse(_doubao_card_matches_trajectory_command("rm", "rm -rf build", False))
+        self.assertTrue(_doubao_card_matches_trajectory_command("rm", "rm -rf build", True))
+        self.assertFalse(_doubao_card_matches_trajectory_command(
+            "python -c \"print('other", "python -c \"print('hello world')\"", True))
+
+        sess = await self.card_session("doubao-card-other-tool")
+        visible = "Remove-Item -Recurse -Force .\\build"
+        self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501
+        call = {"tool_name": "read", "command": visible, "call_id": "call-read-1",
+                "args": {"command": visible}, "pending": True}
+        sess._doubao_open_calls[(str("trajectory.jsonl"), "call-read-1")] = call
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        meta = inter["metadata"]
+        self.assertEqual(meta["command"], visible)
+        self.assertEqual(meta["command_source"], "card")
+        self.assertEqual(meta["trajectory_command"], visible)
+        self.assertIsNone(meta.get("call_id"))
+        self.assertNotIn("tool_input_json", meta)
+        self.assertTrue(meta["command_truncated"])
+        self.assertFalse(meta.get("opaque_command"))
+
+    def test_a_boundary_prefix_or_unclipped_wrap_never_binds_the_trajectory(self):
+        # R2 audit: an unclipped card that stops at a token boundary is a complete shorter command,
+        # never a clipped rendering of a wider trajectory command; a multi-line wrap must pass the
+        # same clip gate as a single line (it used to return True for any multi-line prefix).
+        from session_manager import _doubao_card_matches_trajectory_command as matches
+        for card, trajectory in (
+            ("Remove-Item -Recurse -Force .", "Remove-Item -Recurse -Force .\\build"),
+            ("Remove-Item -Recurse -Force C:\\work", "Remove-Item -Recurse -Force C:\\work\\build"),
+            ("rm -rf /", "rm -rf /tmp/build"),
+            ("git push --force", "git push --force-with-lease"),
+            ("Remove-Item -Recurse -Force\n.\\build",
+             "Remove-Item -Recurse -Force .\\build -WhatIf"),
+            ("rm", "rmdir safe"),
+        ):
+            with self.subTest(card=card):
+                self.assertFalse(matches(card, trajectory, False))
+        for card, trajectory in (
+            ("Remove-Item -Recurse -Force\n.\\build", "Remove-Item -Recurse -Force .\\build"),
+            ("Remove-Item -Recurse -Force\n.\\bui…", "Remove-Item -Recurse -Force .\\build"),
+            ("Remove-Item -Recurse -Force .\\bui", "Remove-Item -Recurse -Force .\\build"),
+        ):
+            with self.subTest(card=card):
+                self.assertTrue(matches(card, trajectory, False))
+
+    async def test_unclipped_boundary_prefix_card_stays_authoritative_over_a_wider_trajectory(self):
+        # End-to-end: the card asks to remove `.` while the stale pending trajectory call removes
+        # only `.\build`. The narrower visible command must stay authoritative (marked incomplete)
+        # and an agent entry must not be able to approve it.
+        sess = await self.card_session("doubao-card-wide-prefix")
+        visible = "Remove-Item -Recurse -Force ."
+        full = "Remove-Item -Recurse -Force .\\build"
+        self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501.replace(
+            full, visible)
+        pair, call = self.pending_call(full, "call-card-wide-prefix")
+        sess._doubao_open_calls[pair] = call
+        inter = await self.hub.poll_tui_screen_interactions_once(sess)
+        meta = inter["metadata"]
+        self.assertEqual(meta["command"], visible)
+        self.assertEqual(meta["command_source"], "card")
+        self.assertEqual(meta["trajectory_command"], full)
+        self.assertIsNone(meta.get("call_id"))
+        self.assertNotIn("tool_input_json", meta)
+        self.assertTrue(meta["command_display_differs"])
+        self.assertTrue(meta["command_truncated"])
+        self.assertFalse(meta.get("opaque_command"))
+        await self.finish(sess)
+        self.assertEqual(self.backend.calls, 0)
+        self.assertEqual(self.inputs(sess), [])
+        with self.assertRaises(ApprovalPrincipleRequired) as caught:
+            await self.hub.respond_to_interaction(
+                sess.session_id, decision="approve", require_principle=True,
+                approval_principle="只放行本仓库内的构建命令")
+        self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
+        self.assertEqual(caught.exception.reason_code, "incomplete_command")
+        self.assertIn("command_truncated", caught.exception.message)
+        self.assertEqual(self.inputs(sess), [])
+        await self.hub.clear_pending_interaction(sess)
+
+    async def test_ascii_trailing_ellipsis_without_trajectory_is_flagged_truncated(self):
+        # A card cut with ASCII `...` and no trajectory pending is flagged exactly like `…`;
+        # a mid-command range (`git diff a...b`) is a complete command and stays unflagged.
+        for label, command, truncated in (
+            ("ascii-ellipsis", "Remove-Item -Recurse -Force .\\build...", True),
+            ("range", "git diff a...b", False),
+        ):
+            with self.subTest(label=label):
+                sess = await self.card_session(f"doubao-card-ascii-{label}")
+                self.screen[sess.session_id] = doubao_fixtures.CONFIRM_CARD_MODULE_5501.replace(
+                    "Remove-Item -Recurse -Force .\\build", command)
+                inter = await self.hub.poll_tui_screen_interactions_once(sess)
+                meta = inter["metadata"]
+                self.assertEqual(meta["command"], command)
+                self.assertEqual(bool(meta.get("command_truncated")), truncated)
+                self.assertEqual(bool(meta.get("screen_command_clipped")), truncated)
+                self.assertFalse(meta.get("opaque_command"))

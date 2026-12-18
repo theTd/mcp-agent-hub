@@ -484,11 +484,13 @@ class ApprovalPrincipleRequired(ValueError):
 
     code = "principle_required"
 
-    def __init__(self, message: str, *, reason_code: str = "", detail: str = ""):
+    def __init__(self, message: str, *, reason_code: str = "", detail: str = "", code: str = ""):
         super().__init__(message)
         self.message = message
         self.reason_code = reason_code
         self.detail = detail
+        if code:
+            self.code = code
 
 
 # The approval principles that only look like a principle: a bare restatement of "go ahead",
@@ -1264,7 +1266,7 @@ DOUBAO_ARROW_STEP_DELAY_SEC = 0.08
 DOUBAO_UNCONFIRMED_TIMEOUT_SEC = 15.0
 # Auto-recovery (`doubao_recovery`): after a `auth_unavailable` row is recorded the CLI usually dies
 # at once. One that keeps running only draws the row again, so the watcher kills that session
-# object (never the job tree: `job_policy=client_only` is what leaves the shared service alive)
+# object (the console-ownership sweep spares detached shared services like `doubao.exe --type=service`)
 # this long after the row, and the ordinary exit path then starts the recovery.
 DOUBAO_LINK_LOSS_KILL_AFTER_SEC = 3.0
 # How often a waiting recovery re-reads the terminal name of a recovering session; a cheap loop
@@ -1279,10 +1281,11 @@ DOUBAO_SUBMITTING_INJECTION_MODES = frozenset({
 # P0-2: how long `close_session` waits for a cancelled recovery to unwind out of the resume lock.
 # A cancelled task releases it at its next await, so this is a backstop, never a normal wait.
 CLOSE_RESUME_LOCK_WAIT_SEC = 5.0
-# Cancel-before-kill (a user/parent terminate). Doubao runs with `JobPolicy::ClientOnly`, so killing
-# the TUI spares `doubao.exe --type=service` -- and the cloud turn the client started keeps running
-# in the background, executing local tools through that surviving daemon. Its next `ask_risky`
-# permission prompt then waits inside Doubao for an approval no TUI is left to give. So one cancel
+# Cancel-before-kill (a user/parent terminate). Doubao runs under the default `ConPtyConsole`
+# policy, so killing the TUI spares detached daemons such as `doubao.exe --type=service` -- and the
+# cloud turn the client started keeps running in the background, executing local tools through that
+# surviving daemon. Its next `ask_risky` permission prompt then waits inside Doubao for an approval
+# no TUI is left to give. So one cancel
 # action goes out first: Enter on the card's own `Reject and stop` row when there is one, else a
 # lone Esc (`S.stop()`). Never `Ctrl+C`: two presses quit the CLI and one clears drafts.
 DOUBAO_CANCEL_CLAIM_TIMEOUT_SEC = 0.75
@@ -1370,6 +1373,155 @@ def _doubao_call_command(call: Dict[str, Any]) -> str:
     if args:
         return json.dumps(args, ensure_ascii=False, sort_keys=True)
     return text
+
+
+# Tool names that mean "run a shell command" on either side of the Doubao card/trajectory pair.
+_DOUBAO_SHELL_TOOL_FAMILY = frozenset({
+    "powershell", "bash", "shell", "terminal", "cmd", "pwsh", "sh", "zsh",
+    "run_command", "run_shell", "shell_command", "execute", "exec",
+})
+_DOUBAO_CLIP_MARKERS = ("…", "...")
+
+
+def _doubao_norm_command(text: Any) -> str:
+    """One normalized line for comparing a card command with a trajectory command: line wraps and
+    runs of whitespace collapse to single spaces, the way a wrapped card renders one command."""
+    return " ".join(str(text or "").replace("\r", "\n").split())
+
+
+def _doubao_tool_family(name: Any) -> str:
+    """Tool family of a bare or namespaced tool name ('shell' for any terminal tool)."""
+    key = str(name or "").strip().casefold().rsplit(":", 1)[-1].rsplit("/", 1)[-1].strip()
+    if not key:
+        return ""
+    return "shell" if key in _DOUBAO_SHELL_TOOL_FAMILY else key
+
+
+def _doubao_strip_clip_markers(line: str) -> Tuple[str, bool]:
+    """Strips trailing `…`/`...` markers from one card line: `(line_without_markers, had_marker)`."""
+    cleaned = line.rstrip()
+    stripped = False
+    changed = True
+    while changed:
+        changed = False
+        for marker in _DOUBAO_CLIP_MARKERS:
+            if cleaned.endswith(marker):
+                cleaned = cleaned[: -len(marker)].rstrip()
+                stripped = True
+                changed = True
+    return cleaned, stripped
+
+
+def _doubao_wrapped_lines_end_cf(lines: List[str], norm_traj_cf: str) -> Optional[int]:
+    """Every visible wrapped line matches in order inside casefolded `norm_traj_cf`, starting at
+    position 0. Returns the end offset of the last matched line inside `norm_traj_cf`, or None."""
+    cursor = 0
+    matched = False
+    for line in lines:
+        needle = _doubao_norm_command(line).casefold()
+        if not needle:
+            continue
+        if not matched:
+            if not norm_traj_cf.startswith(needle):
+                return None
+            cursor = len(needle)
+            matched = True
+            continue
+        rest = norm_traj_cf[cursor:]
+        if rest.startswith(" "):
+            rest = rest[1:]
+        if not rest.startswith(needle):
+            return None
+        cursor = len(norm_traj_cf) - len(rest) + len(needle)
+    return cursor if matched else None
+
+
+def _doubao_card_matches_trajectory_command(
+    card_command: Any,
+    trajectory_command: Any,
+    card_clipped: bool = False,
+    *,
+    card_tool: Any = "",
+    trajectory_tool: Any = "",
+) -> bool:
+    """True only when the visible card's command names the same call as the pending trajectory call.
+
+    Binding the trajectory's full command over the card's is only safe when the card demonstrably
+    shows that command (B4); a stale or unrelated pending call must never overwrite what the card
+    displays. Compatible only when:
+
+    1. exact normalized match (whitespace / line wraps collapsed); or
+    2. the card is a genuine clipped prefix or wrapped rendering of the trajectory command — its
+       trailing `…`/`...` markers are stripped (or the card is flagged clipped by the screen reader,
+       or the visible text was cut in the middle of a token without a marker), and what remains is
+       a non-empty prefix of the normalized trajectory command; a multi-line wrapped card matches
+       when every visible non-ellipsis line appears in order inside the trajectory command,
+       starting at position 0. A wrapped or single-line card that stops at a word/argument
+       boundary without an ellipsis is a complete shorter command, never a clipped prefix;
+    3. when both sides name a tool, they are the same tool (or both belong to the shell family).
+
+    Anything else — a shorter complete command, a different executable, another tool — is `False`.
+    """
+    raw_card = str(card_command or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    norm_traj = _doubao_norm_command(trajectory_command)
+    if not raw_card or not norm_traj:
+        return False
+    if card_tool and trajectory_tool:
+        if _doubao_tool_family(card_tool) != _doubao_tool_family(trajectory_tool):
+            return False
+    norm_card = _doubao_norm_command(raw_card)
+    norm_traj_cf = norm_traj.casefold()
+    if norm_card.casefold() == norm_traj_cf:
+        return True
+
+    visible = [line.strip() for line in raw_card.split("\n") if line.strip()]
+    stripped_lines: List[str] = []
+    ended_with_marker = False
+    for index, line in enumerate(visible):
+        cleaned, had_marker = _doubao_strip_clip_markers(line)
+        if had_marker and index == len(visible) - 1:
+            ended_with_marker = True
+        if cleaned:
+            stripped_lines.append(cleaned)
+    if not stripped_lines:
+        return False
+
+    # Match the marker-stripped visible card text against the trajectory command in CASEFOLDED
+    # coordinates: `end` is the offset just past the visible text inside `norm_traj_cf`, or None
+    # when the visible text is not a prefix of the trajectory command at all. Single-line and
+    # multi-line cards share the same gate below, so a wrapped card cannot bypass the clip checks.
+    end: Optional[int] = None
+    if len(stripped_lines) > 1:
+        end = _doubao_wrapped_lines_end_cf(stripped_lines, norm_traj_cf)
+        if end is None:
+            for joiner in ("", " "):
+                joined_cf = _doubao_norm_command(joiner.join(stripped_lines)).casefold()
+                if joined_cf and norm_traj_cf.startswith(joined_cf):
+                    end = len(joined_cf)
+                    break
+    else:
+        base_cf = _doubao_norm_command(stripped_lines[0]).casefold()
+        if base_cf and norm_traj_cf.startswith(base_cf):
+            end = len(base_cf)
+    if end is None:
+        return False
+    if end == len(norm_traj_cf):
+        # Full wrapped match: the card shows the whole trajectory command.
+        return True
+    if ended_with_marker or card_clipped:
+        # Explicitly cut (`…` / `...`) or flagged clipped by the screen reader: a non-empty prefix
+        # of the trajectory command is a genuine clip.
+        return True
+    # Neither marker nor flag: only a cut in the MIDDLE of a token is a clipped rendering. Both
+    # characters straddling the cut must be alphanumeric, so a card that stops at a boundary
+    # (`Remove-Item -Force .` vs `.\build`, `rm -rf /` vs `/tmp/build`, `git push --force` vs
+    # `--force-with-lease`) is a complete shorter command and never matches; and the visible
+    # prefix must be non-trivial (>= 8 chars or contain whitespace/quotes) so a bare `rm` never
+    # matches `rmdir safe` while genuine mid-word cuts (`.\bui` vs `.\build`) still do.
+    if not (norm_traj_cf[end - 1].isalnum() and norm_traj_cf[end].isalnum()):
+        return False
+    prefix = norm_traj_cf[:end]
+    return end >= 8 or any(ch.isspace() or ch in "\"'" for ch in prefix)
 
 
 # What the lifecycle event and the log line say about a pre-kill cloud cancel, per state.
@@ -4078,11 +4230,14 @@ def unwrap_windows_cmd_shim(
     return [cmd_str] + safe_args
 
 
-CODEX_BREAKAWAY_JOB_POLICY = "kill_tree_allow_breakaway"
-CODEX_BREAKAWAY_REQUIRED = (
-    "共享 Codex 后端需要支持 kill_tree_allow_breakaway 的终端核心。"
+CONSOLE_OWNED_JOB_POLICY = "conpty_console"
+CONSOLE_CLEANUP_REQUIRED = (
+    "当前终端核心不支持 conpty_console 清理策略。"
     "请更新并重新编译 hub_terminal_core.pyd 与桌面壳后重试。"
 )
+# Legacy names kept for callers/tests that still import them; the active policy is uniform.
+CODEX_BREAKAWAY_JOB_POLICY = "kill_tree_allow_breakaway"
+CODEX_BREAKAWAY_REQUIRED = CONSOLE_CLEANUP_REQUIRED
 MCP_CALLER_TOKEN_HEADER = "X-Agent-Hub-Caller-Token"
 CODEX_SHUTDOWN_CANCEL_SEC = 3.5
 CODEX_CANCEL_UNCONFIRMED_ACTIVITY = "已关闭终端（共享 Codex 后端轮次停止未确认）"
@@ -4094,9 +4249,14 @@ def _is_fake_terminal_core(core: Any) -> bool:
     return fake is not None and isinstance(core, fake)
 
 
-def _terminal_core_supports_codex_breakaway(core: Any) -> bool:
+def _terminal_core_supports_console_cleanup(core: Any) -> bool:
     policies = getattr(sys.modules.get("hub_terminal_core"), "SUPPORTED_JOB_POLICIES", ())
-    return _is_fake_terminal_core(core) or CODEX_BREAKAWAY_JOB_POLICY in policies
+    return _is_fake_terminal_core(core) or CONSOLE_OWNED_JOB_POLICY in policies
+
+
+def _terminal_core_supports_codex_breakaway(core: Any) -> bool:
+    """Backward-compatible alias: the one capability gate is `conpty_console`."""
+    return _terminal_core_supports_console_cleanup(core)
 
 
 def _split_codex_args(args: List[str]) -> Tuple[List[str], List[str]]:
@@ -4660,10 +4820,7 @@ class AgentSession:
             "history_rows": TERMINAL_HISTORY_ROWS,
             "raw_cap_bytes": RESUME_SCROLLBACK_MAX_BYTES,
             "raw_slack_bytes": HISTORY_TRIM_SLACK_BYTES,
-            "job_policy": {
-                "doubao": "client_only",
-                "codex": CODEX_BREAKAWAY_JOB_POLICY,
-            }.get((self.engine or "").strip().lower(), "kill_tree"),
+            "job_policy": CONSOLE_OWNED_JOB_POLICY,
         }
 
     def _wants_tool_line_scan(self) -> bool:
@@ -4684,8 +4841,8 @@ class AgentSession:
         `ws_prefix` is the resume separator for the sockets already attached to the id; both land
         inside the core's spawn, so neither depends on Python's timing after it.
         """
-        if self.codex_daemon_socket and not _terminal_core_supports_codex_breakaway(self._core()):
-            raise ValueError(CODEX_BREAKAWAY_REQUIRED)
+        if not _terminal_core_supports_console_cleanup(self._core()):
+            raise ValueError(CONSOLE_CLEANUP_REQUIRED)
         self._loop = loop
         env = os.environ.copy()
         # Prevent broken host PYTHONHOME from poisoning child agent shells (e.g. `py -3` inside Codex).
@@ -5119,10 +5276,10 @@ class AgentSession:
     def kill(self, grace_ms: int = KILL_GRACE_MS) -> Optional[int]:
         """`kill` (§5.2): the core writes the code it read, and the death record carries the rest.
 
-        What "ends" means is the session's `JobPolicy`: the default `KillTree` ends the job object,
-        so the whole tree goes. Under `JobPolicy::ClientOnly` (the Doubao CLI) only the client
-        process is terminated and detached children are spared -- which is exactly why
-        `doubao.exe --type=service` survives a recovery's kill and the shared service stays up.
+        What "ends" means is the session's `JobPolicy`: the default `ConPtyConsole` sweeps the client
+        root plus processes attached to this session's ConPTY console host, sparing detached daemons
+        such as `doubao.exe --type=service`. The legacy policies (`KillTree`, `ClientOnly`,
+        `KillTreeAllowBreakaway`) remain selectable for compatibility.
 
         The core reads `GetExitCodeProcess` before `TerminateJobObject`, so `cmd /c "exit 3"`
         reports 3; a process that outlived the budget answers None and the death record that
@@ -6558,8 +6715,8 @@ class HubSessionManager:
     ) -> None:
         if not self._uses_shared_codex(args):
             return
-        if not _terminal_core_supports_codex_breakaway(session.core):
-            raise ValueError(CODEX_BREAKAWAY_REQUIRED)
+        if not _terminal_core_supports_console_cleanup(session.core):
+            raise ValueError(CONSOLE_CLEANUP_REQUIRED)
         task = asyncio.create_task(self._bind_shared_codex(
             session, args, env, prompt=prompt, resume_ref=resume_ref))
         self._codex_launch_controls.add(task)
@@ -11115,6 +11272,7 @@ class HubSessionManager:
         *,
         over_capacity: bool = False,
         steer: Optional[SteerDelivery] = None,
+        require_principle: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Revive an ended session under the same id (spec §5).
 
@@ -11123,7 +11281,13 @@ class HubSessionManager:
         because a caller that lost the resume race must have its text delivered to the now-live
         session instead of being handed a canned `delivered: true`.
         Raises ValueError with the Chinese `resume_block_reason` when the record cannot be revived.
+
+        `require_principle` decides whether text that turns out to answer a pending approval goes
+        through the agent-entry gate (B5). None derives it from provenance: an agent over MCP
+        (`source="parent"`) is gated, the console and hub_v2 are not.
         """
+        if require_principle is None:
+            require_principle = source == "parent"
         if self._session_input_frozen():
             raise ValueError("Hub 正在关闭或重启")
         sid = (session_id or "").strip()
@@ -11149,6 +11313,7 @@ class HubSessionManager:
             try:
                 result = await self._resume_locked(sid, text, normalized_rules, source,
                                                    over_capacity=over_capacity,
+                                                   require_principle=require_principle,
                                                    **({"steer": steer} if steer else {}))
                 if result.get("resumed") and text and str(text).strip():
                     # The resume hands the text over at startup, so it never passes
@@ -11181,7 +11346,10 @@ class HubSessionManager:
         *,
         over_capacity: bool = False,
         steer: Optional[SteerDelivery] = None,
+        require_principle: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        if require_principle is None:
+            require_principle = source == "parent"
         if sid in self._launching_queued:
             # P1-1: the id is a launch in flight, not an ended row. Reviving it here would spawn a
             # second process for a session that is already starting.
@@ -11199,6 +11367,7 @@ class HubSessionManager:
             if text and str(text).strip():
                 delivery = await self.deliver_parent_message(
                     sid, str(text), also_write_pty=True, source=source,
+                    require_principle=bool(require_principle),
                     **({"steer": steer} if steer else {}),
                 )
             return {
@@ -12349,8 +12518,8 @@ class HubSessionManager:
         # takes the death path's worker snapshot first (the same reads the stop's `snapshot_all`
         # makes), so the archive writes every field without touching the core on the loop.
         archive_snapshot = await sess._death_snapshot_async()
-        # Doubao runs with `JobPolicy::ClientOnly`: the kill spares the shared service, so the cloud
-        # turn this TUI client owns would keep running (and stall on its next permission prompt with
+        # The default console-ownership sweep spares detached shared services like `doubao.exe --type=service`,
+        # so the cloud turn this TUI client owns would keep running (and stall on its next permission prompt with
         # no TUI attached). This close is the one place that cancels it first; a resume's
         # predecessor, a planned stop, the link-loss watchdog and a cancelled recovery all kill
         # without it by design.
@@ -15454,8 +15623,8 @@ class HubSessionManager:
     async def _cancel_doubao_turn(self, sess: AgentSession) -> Dict[str, Any]:
         """Interrupt the cloud turn a Doubao TUI client owns, before that client is killed.
 
-        Why this exists: the Doubao CLI runs under `JobPolicy::ClientOnly`, so `kill` spares the
-        shared `doubao.exe --type=service` daemon. The agent loop itself runs in the cloud and
+        Why this exists: under the default `ConPtyConsole` policy, `kill` spares detached shared
+        daemons like `doubao.exe --type=service`. The agent loop itself runs in the cloud and
         reaches local tools through that daemon, so the turn outlives the TUI -- and its next
         `ask_risky` permission card then waits inside Doubao for an approval no TUI is left to
         give. One cancel action goes out first; the caller kills afterwards, whatever happens here.
@@ -15909,6 +16078,96 @@ class HubSessionManager:
             return
         await self.deliver_parent_message(session_id, text, also_write_pty=True)
 
+    @staticmethod
+    def _incomplete_approval_fields(inter: Dict[str, Any], meta: Dict[str, Any]) -> List[str]:
+        """Why this pending approval's command cannot be verified as complete, or []."""
+        fields: List[str] = []
+        for source in (meta, inter):
+            if not isinstance(source, dict):
+                continue
+            for key in ("command_truncated", "screen_command_clipped", "opaque_command"):
+                if source.get(key) and key not in fields:
+                    fields.append(key)
+        # Every carrier of the escalation reason is checked on its own: a non-incomplete reason in
+        # one place (say a stale `meta["escalation_reason"]`) must not mask an `incomplete_command`
+        # recorded in another (the interaction itself or the reviewer's escalation view).
+        reasons = (
+            meta.get("escalation_reason"),
+            inter.get("escalation_reason"),
+            approval_escalation_view(inter).get("escalation_reason"),
+        )
+        if any(str(reason or "").strip() == "incomplete_command" for reason in reasons):
+            fields.append("escalation_reason=incomplete_command")
+        return fields
+
+    @staticmethod
+    def _incomplete_command_refusal(fields: List[str]) -> ApprovalPrincipleRequired:
+        detail = ", ".join(fields)
+        message = (
+            "incomplete_command_cannot_approve: 这条审批请求的命令文本不完整或不可核验"
+            f"（{detail}）。Agent 入口不能批准被截断、裁切或不可见的命令；请让子代理重新生成"
+            "包含完整命令文本的审批请求后再批准，或改用 decision='deny' 拒绝。"
+        )
+        return ApprovalPrincipleRequired(
+            message,
+            reason_code="incomplete_command",
+            detail=detail,
+            code="incomplete_command_cannot_approve",
+        )
+
+    @staticmethod
+    def _approval_attempt_is_approving(
+        eng: str,
+        kind: str,
+        dec_norm: str,
+        option_index: Optional[int],
+        custom_input: Optional[str],
+        options: List[str],
+        meta: Dict[str, Any],
+        conditional_binding,
+    ) -> bool:
+        """Whether this call would approve the request, including an approving option_index."""
+        if kind != "approval_request":
+            return False
+        if eng in ("kimi", "omp", "codex", "claude", "agy", "doubao"):
+            decision = "deny" if conditional_binding and custom_input else dec_norm
+            try:
+                action, _label, _index = HubSessionManager._resolve_approval_choice(
+                    decision, option_index, custom_input, options, meta.get("option_actions")
+                )
+            except ValueError:
+                # Invalid/conflicting choices will be rejected by the normal validation path.
+                return False
+            return action in ("approve_once", "approve_session")
+        if dec_norm in APPROVAL_APPROVE_DECISIONS or dec_norm in APPROVAL_SESSION_DECISIONS:
+            return True
+        if dec_norm in APPROVAL_DENY_DECISIONS:
+            return False
+        idx = option_index
+        if idx is None and dec_norm.isdigit():
+            idx = int(dec_norm)
+        actions = meta.get("option_actions")
+        if not isinstance(actions, list) or len(actions) != len(options):
+            actions = None
+
+        def action_for(index: int) -> str:
+            raw = str(actions[index]) if actions else classify_approval_label(options[index])
+            return _normalized_approval_action(raw, options[index])
+
+        if idx is not None and 1 <= int(idx) <= len(options):
+            return action_for(int(idx) - 1) in ("approve_once", "approve_session")
+        if custom_input and options and not conditional_binding:
+            cleaned = str(custom_input).strip().lower()
+            for index, label in enumerate(options):
+                text = str(label).strip().lower()
+                if cleaned == text or cleaned in text:
+                    return action_for(index) in ("approve_once", "approve_session")
+        if custom_input:
+            as_decision = str(custom_input).strip().lower().replace(" ", "_")
+            if as_decision in APPROVAL_APPROVE_DECISIONS or as_decision in APPROVAL_SESSION_DECISIONS:
+                return True
+        return False
+
     def _principle_refusal(
         self, inter: Dict[str, Any], decision: Optional[str],
         approval_principle: Optional[str], require_principle: bool
@@ -16048,25 +16307,18 @@ class HubSessionManager:
         kind = inter.get("kind") or "approval_request"
         options: List[str] = list(inter.get("options") or [])
         meta: Dict[str, Any] = dict(inter.get("metadata") or (q_entry or {}))
-
-        # An escalation the reviewer refused to decide must carry the parent's reasoning when the
-        # config asks for it. Checked here, before the interaction is claimed and before any engine
-        # key exists: a refused answer changes nothing and presses nothing.
-        principle_refusal = self._principle_refusal(
-            inter, decision, approval_principle, require_principle
-        )
-        if principle_refusal is not None:
-            raise principle_refusal
-
-
         dec_norm = (decision or "").strip().lower().replace(" ", "_")
+
         chosen_idx_1based: Optional[int] = option_index
         chosen_label: str = ""
+        notes: List[str] = []
         # D7: an approval prompt of a TUI engine is answered by what the choice does (approve once,
         # approve for the session, deny, deny with feedback), mapped to that engine's own keys.
+        # Resolved ONCE, before either guard: both guards then judge the action this call would
+        # really perform — an `option_index` on a Reject row or free-text feedback is a denial even
+        # when `decision` is empty — and the key press below uses this same resolution.
         approval_action: Optional[str] = None
         requested_approval_action: Optional[str] = None
-        notes: List[str] = []
         if kind == "approval_request" and eng in ("kimi", "omp", "codex", "claude", "agy", "doubao"):
             # A permitted hub_v2 custom answer is feedback, even if its text
             # happens to match an allow label or shortcut.
@@ -16075,6 +16327,38 @@ class HubSessionManager:
                 option_index, custom_input, options, meta.get("option_actions")
             )
             requested_approval_action = approval_action
+
+        # Agent entries may never approve a request whose command text is truncated, clipped or
+        # opaque: the full command cannot be reviewed, so stop it before claiming or pressing a key.
+        # A human console call (`require_principle=False`) and a denial remain untouched.
+        if require_principle and kind == "approval_request":
+            incomplete_fields = self._incomplete_approval_fields(inter, meta)
+            if incomplete_fields:
+                if approval_action is not None:
+                    approving = approval_action in ("approve_once", "approve_session")
+                else:
+                    # Engines outside the resolved TUI set keep the label/index classifier.
+                    approving = self._approval_attempt_is_approving(
+                        eng, kind, dec_norm, option_index, custom_input, options, meta,
+                        conditional_binding,
+                    )
+                if approving:
+                    raise self._incomplete_command_refusal(incomplete_fields)
+
+        # An escalation the reviewer refused to decide must carry the parent's reasoning when the
+        # config asks for it. Checked here, before the interaction is claimed and before any engine
+        # key exists: a refused answer changes nothing and presses nothing. A denial — by decision
+        # word, by an option_index on a Reject row, or as free-text feedback — is always exempt.
+        if approval_action is not None:
+            denial = approval_action in ("deny", "deny_feedback")
+        else:
+            denial = dec_norm in APPROVAL_DENY_DECISIONS
+        if not denial:
+            principle_refusal = self._principle_refusal(
+                inter, decision, approval_principle, require_principle
+            )
+            if principle_refusal is not None:
+                raise principle_refusal
 
         # Map semantic decision or custom_input matching onto 1-based option_index
         if approval_action is not None:
@@ -20078,8 +20362,9 @@ class HubSessionManager:
         not an approval and not a wake) as the evidence the exit path needs, because the CLI's exit
         alone (`exit_code=3`) says nothing about the shared service. The row is usually followed by
         an immediate exit; a CLI that keeps drawing it is killed as a client after
-        `DOUBAO_LINK_LOSS_KILL_AFTER_SEC` -- the kill only ends this session's client (its
-        `job_policy` is `client_only`), and `_on_session_exit` then starts the recovery.
+        `DOUBAO_LINK_LOSS_KILL_AFTER_SEC` -- the console-ownership sweep ends this session's attached
+        processes while sparing detached services such as `doubao.exe --type=service`, and
+        `_on_session_exit` then starts the recovery.
 
         A screen that draws the idle composer proves the shared service is answering, which is
         what releases the recoveries waiting at the hub-wide gate.
@@ -24951,29 +25236,86 @@ class HubSessionManager:
                     "checked_indices": list(doubao_prompt.get("checked_indices") or []),
                     "esc_action": doubao_prompt.get("esc_action") or "",
                 }
-                # No raw command reached the screen: the card only shows a natural-language
-                # summary. Flag it so the approval prompt can warn against a blind approval.
-                if doubao_prompt["kind"] == "approval_request" and not str(
-                    doubao_prompt.get("command") or ""
-                ).strip():
+                # The card's own command may be missing, or a wrapped/clipped prefix without `…`. When
+                # the turn's trajectory has exactly one open call, bind its full command ONLY when the
+                # card's visible command is that same call — an exact match, a genuine clipped prefix
+                # or a wrapped rendering (B4). An unrelated or stale pending call never replaces the
+                # visible command: the card's own command stays authoritative, the trajectory claim is
+                # recorded beside it, and the command is marked incomplete so the reviewer escalates
+                # as `incomplete_command` and an agent entry can never approve it blindly. With no
+                # trajectory command, only the card text exists; it is opaque when empty and marked
+                # truncated when the card visibly looks cut.
+                if doubao_prompt["kind"] == "approval_request":
+                    card_command = str(doubao_prompt.get("command") or "").strip()
+                    card_tool = str(doubao_prompt.get("tool") or "").strip()
+                    card_clipped = bool(
+                        doubao_prompt.get("command_truncated")
+                        or doubao_prompt.get("screen_command_clipped")
+                        or screen_command_clipped(card_command)
+                        # The CLI also cuts cards with ASCII `...`; flag it only at the end of the
+                        # command so a range like `git diff a...b` is never marked clipped.
+                        or card_command.rstrip().endswith("...")
+                    )
                     pending = self._doubao_pending_call(session)
-                    if pending is None:
-                        metadata["opaque_command"] = True
-                    else:
-                        # The card names no command, but the turn's own trajectory holds the
-                        # call it is asking about: bind the card to that record so the reviewer
-                        # judges the real arguments instead of a summary. `prompt_identity` says
-                        # the identity came from the card (its signature), not from a record.
-                        command_text = _doubao_call_command(pending)
+                    trajectory_command = (
+                        str(_doubao_call_command(pending) or "").strip() if pending else ""
+                    )
+                    trajectory_tool = (
+                        str(pending.get("tool_name") or "").strip() if pending else ""
+                    )
+                    if trajectory_command and (
+                        not card_command
+                        or _doubao_card_matches_trajectory_command(
+                            card_command,
+                            trajectory_command,
+                            card_clipped,
+                            card_tool=card_tool,
+                            trajectory_tool=trajectory_tool,
+                        )
+                    ):
+                        # The card shows no command, or it shows the same call as the pending
+                        # trajectory record: bind the full trajectory arguments so the reviewer
+                        # judges the real call instead of a summary. `prompt_identity` says the
+                        # identity came from the card (its signature), not from a record.
                         metadata.update({
-                            "tool": str(pending.get("tool_name") or "").strip() or None,
-                            "command": command_text,
+                            "tool": trajectory_tool or metadata.get("tool") or None,
+                            "command": trajectory_command,
                             "tool_input_json": pending.get("args"),
                             "call_id": str(pending.get("call_id") or "").strip() or None,
                             "command_source": "trajectory",
-                            "opaque_command": False,
                             "prompt_identity": "card",
                         })
+                        if card_command:
+                            if card_command != trajectory_command:
+                                metadata["display_command"] = card_command
+                                metadata["command_display_differs"] = True
+                        else:
+                            metadata["opaque_command"] = False
+                    elif trajectory_command:
+                        # B4: the sole pending trajectory call is NOT the call this card asks
+                        # about. Keep the visible card command, record what the trajectory claimed
+                        # as evidence only, and mark the command incomplete (never clearing
+                        # `screen_command_clipped`): the reviewer escalates as `incomplete_command`
+                        # and the agent-entry guard refuses approval.
+                        metadata.update({
+                            "command": card_command,
+                            "command_source": "card",
+                            "trajectory_command": trajectory_command,
+                            "command_truncated": True,
+                        })
+                        if card_command != trajectory_command:
+                            metadata["command_display_differs"] = True
+                        if card_clipped:
+                            metadata["screen_command_clipped"] = True
+                    elif card_command:
+                        if card_clipped:
+                            metadata["command_truncated"] = True
+                            metadata["screen_command_clipped"] = True
+                    else:
+                        # No raw command reached the screen and no trajectory call proves one: the
+                        # card only shows a natural-language summary. Flag it so the approval prompt
+                        # warns against a blind approval.
+                        metadata["opaque_command"] = True
                 return await self.register_pending_interaction(
                     session=session,
                     kind=doubao_prompt["kind"],
