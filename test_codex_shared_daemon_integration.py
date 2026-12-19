@@ -167,6 +167,80 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hub.sessions[first.session_id].profile_snapshot["account_id"], key)
         self.assertEqual(self.ready.call_args.kwargs["codex_home"], home.resolve())
 
+    async def test_first_private_daemon_gets_cold_start_budget(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, home = ready(store, "codex")
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "defaults")}))
+        self.daemon.root = home / "sessions"
+        self.daemon.root.mkdir()
+        self.daemon.socket = str(home / "test.sock")
+        self.ready.return_value = DaemonEndpointInfo(self.daemon.socket, "1", "1")
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+        store.change("bind", "codex", account=key, model="fixture")
+        first = await self.spawn(task="cold", model="fixture")
+        self.assertEqual(self.ready.call_args.kwargs["codex_home"], home.resolve())
+        self.assertEqual(self.ready.call_args.kwargs["timeout_sec"], 45.0)
+        await self.hub.close_session(first.session_id)
+        # Once the daemon package is staged, later starts keep the normal budget.
+        (home / "packages" / "app-server-daemon").mkdir(parents=True)
+        second = await self.spawn(task="warm", model="fixture")
+        self.assertEqual(self.ready.call_args.kwargs["timeout_sec"], 15.0)
+        await self.hub.close_session(second.session_id)
+        # The system home never gets the longer budget, even with no package staged.
+        store.change("bind", "codex", account="", model="fixture")
+        self.daemon.socket = str(self.root / "test.sock")
+        self.ready.return_value = DaemonEndpointInfo(self.daemon.socket, "1", "1")
+        await self.spawn(task="default", model="fixture")
+        self.assertNotEqual(self.ready.call_args.kwargs["codex_home"].parent, store.root.resolve())
+        self.assertEqual(self.ready.call_args.kwargs["timeout_sec"], 15.0)
+
+    @unittest.skipUnless(os.name == "nt", "Win32 verbatim rollout paths")
+    async def test_account_resume_keeps_verbatim_rollout_path(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, home = ready(store, "codex")
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "defaults")}))
+        self.daemon.root = home / "sessions"
+        self.daemon.root.mkdir()
+        self.daemon.socket = str(home / "test.sock")
+        self.ready.return_value = DaemonEndpointInfo(self.daemon.socket, "1", "1")
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+        store.change("bind", "codex", account=key, model="fixture")
+        first = await self.spawn(task="active", model="fixture")
+        tid = first.codex_thread_id
+        path = self.daemon.paths[tid]
+        self.append(path, "session_meta", id=tid)
+        verbatim = "\\\\?\\" + str(path)
+        original = self.daemon.thread_resume
+
+        async def resume_canonical(thread_id, **params):
+            # The Rust daemon answers with fs::canonicalize output.
+            return {**await original(thread_id, **params), "rollout_path": verbatim}
+
+        self.daemon.thread_resume = resume_canonical
+        self.assertFalse(self.hub._codex_rollout_ownership_problem(first, Path(verbatim), check_cwd=False))
+        await self.hub.close_session(first.session_id)
+        for text in ("first resume", "second resume"):
+            with self.subTest(text):
+                result = await self.hub.resume_subagent(first.session_id, text=text)
+                self.assertTrue(result["resumed"])
+                revived = self.hub.sessions[first.session_id]
+                self.assertEqual(revived.profile_snapshot["account_id"], key)
+                self.assertIn(self.daemon.params("thread/resume", tid)["path"], (str(path), verbatim))
+                self.assertTrue(await self.hub._claim_transcript(revived, Path(verbatim)))
+                self.assertTrue(await self.hub._claim_transcript(revived, path))
+                self.assertEqual(self.hub._transcript_key(Path(verbatim)), self.hub._transcript_key(path))
+                await self.hub.close_session(first.session_id)
+        # A verbatim path from another home is still not this account's.
+        other = "\\\\?\\" + str(self.root / "defaults" / "sessions" / "rollout-x.jsonl")
+        self.assertEqual(self.hub._codex_rollout_ownership_problem(first, Path(other), check_cwd=False),
+                         "account_home_mismatch")
+
     async def test_fresh_blank_queued_and_resume_over_one_socket(self):
         self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1})
         with patch.object(self.hub, "engine_model_options", return_value=[{

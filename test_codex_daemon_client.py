@@ -629,6 +629,72 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertEqual(sum(1 for call in calls if call.endswith("start")), 1)
         self.assertTrue(calls[0].endswith("version"))
 
+    def test_ensure_passes_a_longer_cold_start_budget_to_daemon_start(self):
+        for requested, start_timeout in ((None, 15.0), (45.0, 45.0), (300.0, cdc.MAX_DAEMON_START_SEC)):
+            timeouts = {}
+
+            def fake_run(command, **kwargs):
+                joined = " ".join(str(part) for part in command)
+                timeouts.setdefault(joined.rsplit(" ", 1)[-1], []).append(kwargs["timeout"])
+                if joined.endswith("version"):
+                    running = "start" in timeouts
+                    return CompletedRun(stdout=daemon_version_json(
+                        self.socket_path, status="running" if running else "stopped") + "\n")
+                return CompletedRun(stdout="started\n")
+
+            kwargs = {} if requested is None else {"timeout_sec": requested}
+            with self.subTest(requested=requested), patch.object(cdc.subprocess, "run", side_effect=fake_run):
+                cdc.ensure_daemon_ready("codex.exe", **kwargs)
+                self.assertEqual(len(timeouts["start"]), 1)
+                self.assertAlmostEqual(timeouts["start"][0], start_timeout, delta=0.5)
+                self.assertLessEqual(timeouts["start"][0], start_timeout)
+                self.assertTrue(all(t <= 8.0 for t in timeouts["version"]))
+        self.assertEqual(cdc.MAX_DAEMON_START_SEC, 45.0)
+
+    def test_ensure_start_shares_the_deadline_and_still_probes_once(self):
+        import time as real_time
+        seen = {}
+
+        def slow_first_probe(command, **kwargs):
+            joined = " ".join(str(part) for part in command)
+            seen.setdefault("calls", []).append(joined)
+            if joined.endswith("version") and len(seen["calls"]) == 1:
+                real_time.sleep(0.3)
+                return CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)
+            return CompletedRun(stdout=daemon_version_json(self.socket_path))
+
+        def start(codex_exe, *, env=None, timeout_sec, codex_home=None):
+            seen["start"] = timeout_sec
+
+        with patch.object(cdc.subprocess, "run", side_effect=slow_first_probe), \
+                patch.object(cdc, "_start_daemon", side_effect=start):
+            cdc.ensure_daemon_ready("codex.exe", timeout_sec=1.0)
+        self.assertLessEqual(seen["start"], 0.75)
+
+        # A start that ends after the deadline still gets one probe, and its success counts.
+        probes = []
+
+        def probe(command, **kwargs):
+            probes.append(command)
+            if len(probes) == 1:
+                return CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)
+            return CompletedRun(stdout=daemon_version_json(self.socket_path))
+
+        with patch.object(cdc.subprocess, "run", side_effect=probe), \
+                patch.object(cdc, "_start_daemon", side_effect=lambda *a, **k: real_time.sleep(0.4)):
+            info = cdc.ensure_daemon_ready("codex.exe", timeout_sec=0.3)
+        self.assertEqual(info.socket_path, self.socket_path)
+        self.assertEqual(len(probes), 2)
+
+        # A probe that still finds nothing after the deadline reports the timeout with its cause.
+        with patch.object(cdc.subprocess, "run",
+                          return_value=CompletedRun(returncode=1, stderr=STALE_CONTROL_SOCKET_STDERR)), \
+                patch.object(cdc, "_start_daemon", side_effect=lambda *a, **k: real_time.sleep(0.4)):
+            with self.assertRaises(cdc.CodexDaemonError) as caught:
+                cdc.ensure_daemon_ready("codex.exe", timeout_sec=0.3)
+        self.assertEqual(caught.exception.code, "daemon_start_timeout")
+        self.assertIn("daemon_not_running", caught.exception.detail)
+
     def test_ensure_reuses_a_running_daemon(self):
         with patch.object(
             cdc.subprocess, "run", return_value=CompletedRun(stdout=daemon_version_json(self.socket_path))
@@ -700,6 +766,34 @@ class DaemonLifecycleTests(unittest.TestCase):
                     cdc.inspect_daemon_status("codex.exe")
             self.assertEqual(caught.exception.code, "daemon_not_running")
             self.assertIn("socket file missing", caught.exception.detail)
+
+    def test_inspect_reads_a_fresh_private_home_as_not_running(self):
+        sock = "C:\\Users\\alice\\.hub-accounts\\0123\\app-server-control\\app-server-control.sock"
+        for stderr, reason in (
+            (f"Error: failed to connect to {sock}\n\nCaused by:\n"
+             "    A socket operation encountered a dead network. (os error 10050)", "os error 10050"),
+            (f"Error: failed to connect to {sock}\n\nCaused by:\n"
+             "    The system cannot find the path specified. (os error 3)", "os error 3"),
+        ):
+            with patch.object(cdc.subprocess, "run",
+                              return_value=CompletedRun(returncode=1, stderr=stderr)):
+                with self.assertRaises(cdc.CodexDaemonError) as caught:
+                    cdc.inspect_daemon_status("codex.exe")
+            self.assertEqual(caught.exception.code, "daemon_not_running")
+            self.assertIn(reason, caught.exception.detail)
+            self.assertNotIn("hub-accounts", caught.exception.detail)
+
+    def test_inspect_keeps_dead_network_without_connect_unreadable(self):
+        for stderr in (
+            "Error: A socket operation encountered a dead network. (os error 10050)",
+            "Error: The system cannot find the path specified. (os error 3)",
+            "Error: failed to connect to C:\\x\\app-server-control.sock: (os error 30)",
+        ):
+            with patch.object(cdc.subprocess, "run",
+                              return_value=CompletedRun(returncode=1, stderr=stderr)):
+                with self.assertRaises(cdc.CodexDaemonError) as caught:
+                    cdc.inspect_daemon_status("codex.exe")
+            self.assertEqual(caught.exception.code, "daemon_status_unreadable", stderr)
 
     def test_inspect_keeps_non_socket_failures_unreadable(self):
         cases = (

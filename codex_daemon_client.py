@@ -129,6 +129,12 @@ _UNREACHABLE_SOCKET_MARKERS = (
     (re.compile(r"cannot find the file"), "socket file missing"),
     (re.compile(r"no such file or directory"), "socket file missing"),
     (re.compile(r"os error 2(?!\d)"), "socket file missing (os error 2)"),
+    # A fresh private CODEX_HOME has no app-server-control folder yet: Windows then reports the
+    # missing directory, or WSAENETDOWN from the AF_UNIX connect, instead of a missing file.
+    (re.compile(r"os error 3(?!\d)"), "socket folder missing (os error 3)"),
+    (re.compile(r"cannot find the path"), "socket folder missing"),
+    (re.compile(r"os error 10050(?!\d)"), "socket not created yet (os error 10050)"),
+    (re.compile(r"dead network"), "socket not created yet"),
     (re.compile(r"actively refused"), "connection refused"),
     (re.compile(r"connection refused"), "connection refused"),
     (re.compile(r"connection reset"), "connection reset"),
@@ -747,6 +753,12 @@ def retire_private_login_daemon(codex_exe, *, home, env) -> None:
     raise ValueError("无法确认此账号的旧 Codex 服务已退出，请稍后重试。")
 
 
+# `daemon start` normally returns in a second or two, but the first start in a fresh CODEX_HOME
+# stages the daemon package first (~17 s seen live). Callers that expect that may wait this long.
+MAX_DAEMON_START_SEC = 45.0
+DAEMON_READY_SEC = 15.0
+
+
 def _start_daemon(
     codex_exe: Any,
     *,
@@ -775,7 +787,7 @@ def ensure_daemon_ready(
     *,
     env: Optional[Mapping[str, str]] = None,
     codex_home: Any = None,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = DAEMON_READY_SEC,
     expected_app_server_version: Optional[str] = None,
 ) -> DaemonEndpointInfo:
     """The running daemon's endpoint, starting it once if it is not up yet.
@@ -795,11 +807,16 @@ def ensure_daemon_ready(
         if exc.code != "daemon_not_running":
             raise
     if info is None:
+        # The start shares the caller's deadline; a start that succeeds right at the end still gets
+        # one readiness probe below instead of a timeout with nothing tried.
         _start_daemon(
-            codex_exe, env=env, timeout_sec=_bounded(timeout_sec, 15.0), codex_home=codex_home
+            codex_exe, env=env, timeout_sec=_bounded(deadline - time.monotonic(), MAX_DAEMON_START_SEC),
+            codex_home=codex_home,
         )
         last_error: Optional[CodexDaemonError] = None
-        while time.monotonic() < deadline:
+        probed = False
+        while not probed or time.monotonic() < deadline:
+            probed = True
             try:
                 remaining = _bounded(deadline - time.monotonic(), 8.0)
                 info = inspect_daemon_status(codex_exe, env=env, timeout_sec=remaining)

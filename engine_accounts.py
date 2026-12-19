@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -10,18 +11,34 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import tomllib
 import uuid
 
+from codex_daemon_client import strip_extended_path_prefix
 from routing_critic_env import child_env
 from session_mcp_config import codex_home_dir
 from subprocess_no_window import hidden_window_kwargs
 
+logger = logging.getLogger(__name__)
 
 ENGINES = ("agy", "codex")
 AGY_HOME = Path(".gemini/antigravity-cli")
 AGY_FILE_MODE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+# Token file names under AGY_HOME, primary first. The session companion is empty, never a login.
+AGY_TOKENS = ("antigravity-oauth-token-unified", "antigravity-oauth-token")
+AGY_TOKEN_SESSION = "antigravity-oauth-token-unified-session"
 _ID = re.compile(r"[0-9a-f]{20}")
+# Win32 verbatim paths Codex hands back from fs::canonicalize. Only the exact backslash drive and
+# UNC forms name a file; every other device, volume or NT namespace spelling is refused.
+_VERBATIM_DRIVE = re.compile(r"\\\\\?\\([A-Za-z]:\\.*)", re.DOTALL)
+_VERBATIM_UNC = re.compile(r"\\\\\?\\UNC\\([^\\]+\\[^\\]+(?:\\.*)?)", re.DOTALL)
+_DEVICE_PREFIX = re.compile(r"(?:[\\/]{2}[?.][\\/]|[\\/]\?\?[\\/])")
+# Identifier-shaped onboarding flag names only: a key can never carry an email or account id.
+_ONBOARDING_KEY = re.compile(r"[A-Za-z0-9_]*onboarding[A-Za-z0-9_]*", re.IGNORECASE)
+# Windows briefly refuses to replace a file another handle (scanner, indexer, a reader) still holds.
+_REPLACE_DELAYS = (0.005, 0.01, 0.02, 0.03, 0.04, 0.06, 0.08)  # 8 attempts, 0.245 s of waiting at most
+_REPLACE_BUSY = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
 # The native file login wins even if the Hub itself was started from an authenticated shell.
 AUTH_ENV = {
     "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_TOKEN"}),
@@ -41,6 +58,9 @@ _DIRS = {
             ".gemini/antigravity-cli/workflows", ".gemini/antigravity-cli/agents"),
     "codex": ("skills", "agents", "rules", "prompts", "themes"),
 }
+# agy keeps first-run wizard state here and `agy login` resets it to false, which leaves every
+# isolated session waiting at the color-scheme screen. Only boolean onboarding flags cross over.
+AGY_ONBOARDING = AGY_HOME / "cache" / "onboarding.json"
 
 
 def _atomic(path: Path, data: bytes) -> None:
@@ -52,21 +72,49 @@ def _atomic(path: Path, data: bytes) -> None:
             os.fsync(stream.fileno())
         except BaseException:
             stream.close()
-            tmp.unlink(missing_ok=True)
+            _unlink_quiet(tmp)
             raise
+    replaced = False
     try:
-        os.replace(tmp, path)
+        _replace(tmp, path)
+        replaced = True
     finally:
-        tmp.unlink(missing_ok=True)
+        if not replaced:
+            _unlink_quiet(tmp)
 
 
-def _plain(path: Path) -> None:
+def _unlink_quiet(path: Path) -> None:
+    """Best-effort temp cleanup that never hides the error being raised."""
+    for delay in (*_REPLACE_DELAYS[:4], None):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError as error:
+            if delay is None or os.name != "nt" or getattr(error, "winerror", None) not in _REPLACE_BUSY:
+                return
+        time.sleep(delay)
+
+
+def _replace(tmp: Path, path: Path) -> None:
+    for delay in (*_REPLACE_DELAYS, None):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as error:
+            if delay is None or os.name != "nt" or getattr(error, "winerror", None) not in _REPLACE_BUSY:
+                raise
+        time.sleep(delay)
+
+
+def _plain(path: Path):
+    """The path's own metadata, None if absent; a link or reparse point is refused."""
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return
+        return None
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError("账号目录中存在意外的链接，已停止操作。")
+    return info
 
 
 def _ensure(root: Path, folder: Path) -> None:
@@ -150,22 +198,117 @@ def _sync(engine: str, home: Path, system: Path) -> None:
             _winapi.CreateJunction(str(src), str(dst))
         else:
             dst.symlink_to(src, target_is_directory=True)
+    if engine == "agy":
+        _sync_onboarding(home, system)
+
+
+def _onboarding_flags(data: bytes) -> dict:
+    try:
+        doc = json.loads(data.decode("utf-8-sig"))
+    except (ValueError, UnicodeError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    return {k: v for k, v in doc.items() if isinstance(v, bool) and _ONBOARDING_KEY.fullmatch(k)}
+
+
+def _sync_onboarding(home: Path, system: Path) -> None:
+    """Carry the system's finished first-run wizard into an isolated agy home.
+
+    Unlike the mirrors above, a missing or unreadable system file leaves the account's own file alone,
+    and a flag the account already finished is never turned back off.
+    """
+    src, dst = system / AGY_ONBOARDING, home / AGY_ONBOARDING
+    _plain(dst.parent)
+    _plain(dst)
+    try:
+        flags = _onboarding_flags(src.read_bytes()) if src.is_file() else {}
+    except OSError:
+        return  # The system agy may be rewriting it right now.
+    if not any(flags.values()):
+        return
+    _ensure(home, dst.parent)
+    current = dst.read_bytes() if dst.is_file() else b""
+    doc = {}
+    if current:
+        try:
+            doc = json.loads(current.decode("utf-8-sig"))
+        except (ValueError, UnicodeError):
+            doc = {}
+        if not isinstance(doc, dict):
+            doc = {}
+    merged = {**doc, **{k: v for k, v in flags.items() if v or doc.get(k) is not True}}
+    if merged != doc or not current:
+        _atomic(dst, json.dumps(merged, ensure_ascii=False).encode())
+
+
+def path_inside(source, root: Path) -> bool:
+    """Whether a recorded native path lies strictly below root, after links and `..` are resolved.
+
+    Only the backslash ``\\\\?\\C:\\`` and ``\\\\?\\UNC\\`` verbatim forms are unwrapped. Every other
+    device or volume spelling, a NUL (which makes resolve() skip links), quotes, padding, and a
+    ``.``/``..`` segment inside a verbatim path (which Win32 would not collapse) are refused.
+    """
+    if not isinstance(source, (str, os.PathLike)):
+        return False
+    text = os.fspath(source)
+    if (not isinstance(text, str) or not text or "\x00" in text or text != text.strip()
+            or text[0] in "'\"" or text[-1] in "'\""):
+        return False
+    verbatim = True
+    if match := _VERBATIM_DRIVE.fullmatch(text):
+        text = match.group(1)
+    elif match := _VERBATIM_UNC.fullmatch(text):
+        text = "\\\\" + match.group(1)
+    elif _DEVICE_PREFIX.match(text):
+        return False
+    else:
+        verbatim = False
+    if verbatim and any(part in (".", "..") for part in re.split(r"[\\/]", text)):
+        return False
+    path = Path(text)
+    if not path.is_absolute() or _DEVICE_PREFIX.match(str(path)):
+        return False
+    try:
+        base = Path(strip_extended_path_prefix(root.resolve()))
+        # Never reach out to a network share just to learn it is not under a local account root.
+        if path.drive.startswith("\\\\") and not base.drive.startswith("\\\\"):
+            return False
+        resolved = Path(strip_extended_path_prefix(path.resolve()))
+    except (OSError, ValueError):
+        return False
+    return resolved != base and resolved.is_relative_to(base)
+
+
+def _auth_paths(engine: str, home: Path) -> tuple[Path, ...]:
+    """Native token files, primary first. agy 1.6.1 writes the unified file; the plain name is legacy."""
+    if engine == "agy":
+        return tuple(home / AGY_HOME / name for name in AGY_TOKENS)
+    return (home / "auth.json",)
 
 
 def _auth_path(engine: str, home: Path) -> Path:
-    return home / (AGY_HOME / "antigravity-oauth-token" if engine == "agy" else "auth.json")
+    return _auth_paths(engine, home)[0]
 
 
-def _login_stamp(path: Path):
-    """Compare only filesystem metadata, never read the native login."""
-    _plain(path)
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or not info.st_size:
-        return None
-    return info.st_ino, info.st_size, info.st_mtime_ns
+def _login_files(engine: str, home: Path) -> tuple[Path, ...]:
+    """Every native login file that must stay a plain file, including non-token companions."""
+    extra = (home / AGY_HOME / AGY_TOKEN_SESSION,) if engine == "agy" else ()
+    return _auth_paths(engine, home) + extra
+
+
+def _login_stamp(engine: str, home: Path):
+    """Compare only filesystem metadata, never read the native login.
+
+    Every token file present is part of the stamp, empty ones too, so a renewal that leaves an
+    empty primary file beside an old legacy one still counts as changed. None unless at least one
+    token file is non-empty. The agy session companion is guarded but never counts as a login.
+    """
+    infos = {path: _plain(path) for path in _login_files(engine, home)}
+    stamp = tuple((path.name, info.st_ino, info.st_size, info.st_mtime_ns)
+                  for path in _auth_paths(engine, home)
+                  if (info := infos[path]) is not None and stat.S_ISREG(info.st_mode))
+    return stamp if any(entry[2] for entry in stamp) else None
 
 
 def _env(engine: str, home: Path) -> dict:
@@ -263,8 +406,7 @@ class EngineAccounts:
         if row.get("failed"):
             return "failed"
         if row["verified"]:
-            path = _auth_path(row["engine"], self.root / key)
-            if _login_stamp(path) is not None:
+            if _login_stamp(row["engine"], self.root / key) is not None:
                 return "ready"
             return "missing"
         return "new"
@@ -284,16 +426,19 @@ class EngineAccounts:
             ok = False
         with self.lock:
             self.pending.pop(key, None)
-            doc = self._read()
-            row = doc["accounts"][key]
-            path = _auth_path(row["engine"], self.root / key)
-            after = _login_stamp(path)
-            # Cancelling an unchanged, previously verified login keeps it usable.
-            # A partially replaced login stays blocked, including after Hub restart.
-            if after is not None and (ok or before == after):
-                row["verified"] = True
-                row.pop("failed", None)
-                self._save(doc)
+            try:
+                doc = self._read()
+                row = doc["accounts"][key]
+                after = _login_stamp(row["engine"], self.root / key)
+                # Cancelling an unchanged, previously verified login keeps it usable.
+                # A partially replaced login stays blocked, including after Hub restart.
+                if after is not None and (ok or before == after):
+                    row["verified"] = True
+                    row.pop("failed", None)
+                    self._save(doc)
+            except (ValueError, OSError) as exc:
+                # The row was saved as failed before the login started, so it stays blocked.
+                logger.warning("Account login %s left blocked: %s", key, exc)
 
     def _prepare(self, engine, key):
         home = self.root / key
@@ -301,7 +446,8 @@ class EngineAccounts:
             raise ValueError("需要绝对路径的本机账号目录。")
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         _ensure(self.root, _auth_path(engine, home).parent)
-        _plain(_auth_path(engine, home))
+        for path in _login_files(engine, home):
+            _plain(path)
         _plain(home / ("sessions" if engine == "codex" else AGY_HOME / "brain"))
         if engine == "codex":
             _plain(home / "app-server-control")
@@ -355,7 +501,7 @@ class EngineAccounts:
                 if not row["enabled"]:
                     raise ValueError("请先启用账号。")
                 home = self._prepare(engine, account)
-                before = _login_stamp(_auth_path(engine, home)) if row["verified"] else None
+                before = _login_stamp(engine, home) if row["verified"] else None
                 old = row.copy()
                 # Fail closed even if Hub is restarted before the terminal exits.
                 row.update(verified=False, failed=True)
@@ -394,7 +540,7 @@ class EngineAccounts:
             if ref:
                 source = ref.get("brain_dir" if engine == "agy" else "rollout_path")
                 root = home / AGY_HOME / "brain" if engine == "agy" else home / "sessions"
-                if source and not Path(source).resolve().is_relative_to(root.resolve()):
+                if source and not path_inside(source, root):
                     raise ValueError("原会话记录不属于绑定账号，无法恢复。")
             protected = _env(engine, home)
             for name in list(env):

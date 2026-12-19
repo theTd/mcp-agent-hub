@@ -51,10 +51,11 @@ from concurrency_policy import (
 # §5.1: the hub's one terminal core. The wrapper turns a missing build into the build command, and
 # there is no Python PTY or parser behind it after step 3b.
 from terminal_core import Core
-from engine_accounts import AGY_HOME, AUTH_ENV, EngineAccounts
+from engine_accounts import AGY_HOME, AUTH_ENV, EngineAccounts, path_inside
 from codex_daemon_client import (
-    CodexDaemonClient, CodexDaemonError, ensure_daemon_ready, format_codex_remote_unix_url,
-    normalize_codex_path, resolve_daemon_tui_command, sanitize_daemon_detail,
+    DAEMON_READY_SEC, MAX_DAEMON_START_SEC, CodexDaemonClient, CodexDaemonError, ensure_daemon_ready,
+    format_codex_remote_unix_url, normalize_codex_path, resolve_daemon_tui_command, sanitize_daemon_detail,
+    strip_extended_path_prefix,
 )
 
 from transcript_tail import TranscriptTail, read_complete_lines, read_complete_records
@@ -6717,10 +6718,15 @@ class HubSessionManager:
         async with self._codex_daemon_connect_lock:
             cli_env = {"CODEX_HOME": str(home)}
             # A dedicated daemon is a separate child from the TUI, with its own inherited env.
+            timeout_sec = DAEMON_READY_SEC
             if home.parent == self.engine_accounts.root.resolve():
                 cli_env.update({name: None for name in AUTH_ENV["codex"]})
+                # The first daemon in a new account home stages its package before it binds.
+                if not (home / "packages" / "app-server-daemon").is_dir():
+                    timeout_sec = MAX_DAEMON_START_SEC
             executable = shutil.which(command, path=env.get("PATH")) or command
-            endpoint = await asyncio.to_thread(ensure_daemon_ready, executable, env=cli_env, codex_home=home)
+            endpoint = await asyncio.to_thread(
+                ensure_daemon_ready, executable, env=cli_env, codex_home=home, timeout_sec=timeout_sec)
             tui_command = resolve_daemon_tui_command(endpoint, command, codex_home=home)
             if tui_command != command:
                 logger.info(
@@ -7633,7 +7639,8 @@ class HubSessionManager:
 
     @staticmethod
     def _transcript_key(path: Path) -> str:
-        return os.path.normcase(os.path.abspath(str(path)))
+        # Codex may report one rollout as `\\?\C:\...` and the scanner as `C:\...`: one claim key.
+        return os.path.normcase(os.path.abspath(strip_extended_path_prefix(path)))
 
     def _transcript_claimed_by_other(self, path: Path, session: AgentSession) -> bool:
         key = self._transcript_key(path)
@@ -7777,7 +7784,7 @@ class HubSessionManager:
         snapshot = getattr(session, "profile_snapshot", None) or {}
         if snapshot.get("account_id"):
             home = codex_home_dir(snapshot["env"])
-            if not Path(path).resolve().is_relative_to((home / "sessions").resolve()):
+            if not path_inside(path, home / "sessions"):
                 return "account_home_mismatch"
         meta = self._codex_session_meta(Path(path))
         if not meta:
