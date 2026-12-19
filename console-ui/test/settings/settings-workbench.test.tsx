@@ -6,11 +6,12 @@ import { render } from 'preact';
 import { useState } from 'preact/hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { compactTokens } from '../../src/settings/AccountsPage';
 import { SettingsWorkbench } from '../../src/settings/SettingsWorkbench';
 import {
   SETTINGS_PAGES,
   SETTINGS_PAGE_STORAGE_KEY,
-  type AccountRequest, type AccountState,
+  type AccountRequest, type AccountState, type AccountUsageSummary,
   type SettingsPageId,
   type SettingsPorts,
 } from '../../src/settings/types';
@@ -100,7 +101,7 @@ describe('登录账号', () => {
     await flush();
     const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
     expect([...field.options].map(o => o.textContent)).toEqual(
-      ['系统默认', '轮询（先配置账号池）', '权重随机（先配置账号池）', '工作', '管理账号…']);
+      ['系统默认', '轮询（先配置账号池）', '权重随机（先配置账号池）', '用量均衡（先配置账号池）', '工作', '管理账号…']);
     field.value = 'one';
     field.dispatchEvent(new Event('change', { bubbles: true }));
     await flush();
@@ -132,10 +133,17 @@ function poolHub(seed: Partial<AccountState> = {}) {
     pools: { agy: [], codex: [] },
     policies: { agy: {}, codex: {} },
     weights: { agy: {}, codex: {} },
+    usage: { agy: {}, codex: {} },
     ...seed,
   };
   const port = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
-    if (op?.action === 'pool') {
+    if (op?.action === 'clear_cooldown') {
+      const row = state.usage[op.engine][op.member!];
+      if (row) {
+        state.usage = { ...state.usage, [op.engine]: {
+          ...state.usage[op.engine], [op.member!]: { ...row, cooldown_until: null, cooldown_reason: null } } };
+      }
+    } else if (op?.action === 'pool') {
       if (!op.members?.length && Object.keys(state.policies[op.engine]).length) {
         throw new Error('请先取消使用账号池策略的模型，再清空账号池。');
       }
@@ -284,7 +292,8 @@ describe('登录账号 · 账号池', () => {
     await flush();
     const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
     expect([...field.options].map(o => o.textContent)).toEqual(
-      ['系统默认', '轮询（账号池 · 2 可用）', '权重随机（账号池 · 2 可用）', '工作', '管理账号…']);
+      ['系统默认', '轮询（账号池 · 2 可用）', '权重随机（账号池 · 2 可用）', '用量均衡（账号池 · 2 可用）', '工作',
+        '管理账号…']);
     expect(field.value).toBe('');
     await choose(field, 'policy:round_robin');
     expect(port).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'policy', policy: 'round_robin' });
@@ -527,6 +536,189 @@ describe('登录账号 · 权重随机', () => {
     mount({ page: 'accounts', overrides: { accounts } });
     await flush();
     expect([weightBox('系统默认').value, weightBox('工作').value]).toEqual(['1', '1']);
+  });
+
+  it('shows "01" as the confirmed weight 1 and sends nothing', async () => {
+    const { port } = poolHub({ pools: { agy: ['one'], codex: [] } });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    const calls = port.mock.calls.length;
+    for (const [value, how] of [['01', 'blur'], ['001', 'enter']] as const) {
+      await commitWeight(weightBox('工作'), value, how);
+      expect(weightBox('工作').value).toBe('1');
+    }
+    expect(port.mock.calls.length).toBe(calls);
+    await commitWeight(weightBox('工作'), '02');
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'weight', member: 'one', weight: 2 });
+    expect(weightBox('工作').value).toBe('2');
+  });
+});
+
+/** One member's usage row as the Hub sends it; every reading missing unless the test sets it. */
+function usageRow(fields: Partial<AccountUsageSummary> = {}): AccountUsageSummary {
+  return {
+    window_tokens: 0, window_sessions: 0, avg_session_tokens: 0, inflight: 0, observed_at: null,
+    primary_used_pct: null, primary_resets_at: null, secondary_used_pct: null, secondary_resets_at: null,
+    rate_limit_observed_at: null, fresh: false, stale_reason: 'no_data', cooldown_until: null, cooldown_reason: null,
+    ...fields,
+  };
+}
+
+/** Local HH:MM of an epoch-second time, as the page prints it. */
+function hhmm(epochSec: number): string {
+  const at = new Date(epochSec * 1000);
+  return String(at.getHours()).padStart(2, '0') + ':' + String(at.getMinutes()).padStart(2, '0');
+}
+
+function codexCard(): HTMLElement {
+  return host.querySelector<HTMLElement>('#swb-panel-accounts section[aria-label="Codex"]')!;
+}
+
+describe('登录账号 · 用量均衡与冷却', () => {
+  const codexAccounts: AccountState['accounts'] = [
+    { id: 'cx1', name: '主力', engine: 'codex', status: 'ready' },
+    { id: 'cx2', name: '备用', engine: 'codex', status: 'ready' },
+  ];
+
+  it('offers usage balancing beside the other pool policies and switches to it', async () => {
+    const { port } = poolHub({ pools: { agy: ['default', 'one'], codex: [] } });
+    mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
+    await flush();
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+    const option = field.querySelector<HTMLOptionElement>('option[value="policy:usage_balanced"]')!;
+    expect([option.textContent, option.disabled]).toEqual(['用量均衡（账号池 · 2 可用）', false]);
+    await choose(field, 'policy:usage_balanced');
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'policy', policy: 'usage_balanced' });
+    expect(field.value).toBe('policy:usage_balanced');
+    render(null, host);
+    for (const [seed, label, disabled, value] of [
+      [{}, '用量均衡（先配置账号池）', true, ''],
+      [{ pools: { agy: ['two'], codex: [] }, policies: { agy: { helium: 'usage_balanced' }, codex: {} } },
+        '用量均衡（账号池无可用账号）', false, 'policy:usage_balanced'],
+      [{ pools: { agy: ['one'], codex: [] },
+        usage: { agy: { one: usageRow({ cooldown_until: Date.now() / 1000 + 600 }) }, codex: {} } },
+        '用量均衡（账号池冷却中）', false, ''],
+    ] as const) {
+      const { port: seeded } = poolHub(seed as Partial<AccountState>);
+      mount({ page: 'engines', overrides: { accounts: seeded, load: heliumEngines } });
+      await flush();
+      const select = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+      const balanced = select.querySelector<HTMLOptionElement>('option[value="policy:usage_balanced"]')!;
+      expect([balanced.textContent, balanced.disabled, select.value]).toEqual([label, disabled, value]);
+      render(null, host);
+    }
+  });
+
+  it('counts only members that are not cooling, for every pool policy', async () => {
+    const soon = Date.now() / 1000 + 600;
+    const { port } = poolHub({
+      pools: { agy: ['default', 'one'], codex: [] },
+      usage: { agy: { one: usageRow({ cooldown_until: soon }) }, codex: {} },
+    });
+    mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
+    await flush();
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+    expect([...field.options].slice(1, 4).map(o => o.textContent)).toEqual(
+      ['轮询（账号池 · 1 可用）', '权重随机（账号池 · 1 可用）', '用量均衡（账号池 · 1 可用）']);
+    render(null, host);
+    const { port: cooled } = poolHub({
+      pools: { agy: ['default', 'one'], codex: [] },
+      usage: { agy: { default: usageRow({ cooldown_until: soon }), one: usageRow({ cooldown_until: soon }) }, codex: {} },
+    });
+    mount({ page: 'engines', overrides: { accounts: cooled, load: heliumEngines } });
+    await flush();
+    const options = [...host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!.options];
+    expect(options.slice(1, 4).map(o => [o.textContent, o.disabled])).toEqual([
+      ['轮询（账号池冷却中）', false], ['权重随机（账号池冷却中）', false], ['用量均衡（账号池冷却中）', false]]);
+  });
+
+  it('shows read-only telemetry, in-flight sessions and the policy chip on pool rows', async () => {
+    const now = Date.now() / 1000;
+    const { port } = poolHub({
+      accounts: codexAccounts,
+      pools: { agy: ['default'], codex: ['cx1', 'cx2', 'default'] },
+      policies: { agy: { helium: 'usage_balanced' }, codex: {} },
+      usage: {
+        agy: { default: usageRow({ window_tokens: 42_000, window_sessions: 3, observed_at: now, fresh: true,
+          stale_reason: null, inflight: 2 }) },
+        codex: {
+          cx1: usageRow({ primary_used_pct: 18.4, primary_resets_at: now + 3600, secondary_used_pct: 6,
+            secondary_resets_at: now + 5 * 86400, fresh: true, stale_reason: null, window_tokens: 1200 }),
+          cx2: usageRow({ primary_used_pct: 40, secondary_used_pct: null, stale_reason: 'expired' }),
+          default: usageRow(),
+        },
+      },
+    });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    const pills = (card: HTMLElement) => [...card.querySelectorAll<HTMLElement>('.swb-account-pool-item')]
+      .map(item => [...item.querySelectorAll<HTMLElement>('.swb-account-usage')].map(p => p.textContent));
+    expect(pills(codexCard())).toEqual([['5h 18% · 7d 6%'], ['5h 40% · 7d —'], []]);
+    expect(pills(agyCard())).toEqual([['5h 42k tokens', '在途 2']]);
+    const [fresh, stale] = [...codexCard().querySelectorAll<HTMLElement>('.swb-account-usage')];
+    expect(fresh.title).toContain('5 小时窗口 ' + hhmm(now + 3600) + ' 重置');
+    expect(fresh.classList.contains('is-stale')).toBe(false);
+    expect(stale.classList.contains('is-stale')).toBe(true);
+    expect(stale.title).toContain('用量均衡将按轮询分配');
+    const chip = agyCard().querySelector<HTMLButtonElement>('.swb-account-pool .swb-account-bindings .btn')!;
+    expect([chip.textContent, chip.getAttribute('aria-label')]).toEqual(['helium · 用量均衡 ×', '取消 helium 的用量均衡']);
+    // Telemetry never reports a path or an email, only the numbers above.
+    expect(codexCard().textContent).not.toMatch(/@|\\|\//);
+  });
+
+  it('formats token counts compactly', () => {
+    expect([0, 850, 1200, 42_000, 999_949, 999_950, 1_500_000].map(compactTokens))
+      .toEqual(['0', '850', '1.2k', '42k', '999.9k', '1M', '1.5M']);
+  });
+
+  it('marks a cooling member, warns when the whole pool cools, and clears a cooldown', async () => {
+    const until = Date.now() / 1000 + 1800;
+    const { port } = poolHub({
+      accounts: codexAccounts,
+      pools: { agy: [], codex: ['cx1', 'cx2'] },
+      policies: { agy: {}, codex: { 'gpt-5': 'usage_balanced' } },
+      usage: { agy: {}, codex: {
+        cx1: usageRow({ cooldown_until: until, cooldown_reason: 'quota_exhausted' }),
+        cx2: usageRow({ cooldown_until: until + 600, cooldown_reason: 'rate_limit_100' }),
+      } },
+    });
+    let gate: (() => void) | undefined;
+    let refuse = false;
+    const accounts = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
+      if (op?.action === 'clear_cooldown') {
+        await new Promise<void>(resolve => { gate = resolve; });
+        if (refuse) throw new Error('账号用量记录不可用。');
+      }
+      return port(op);
+    });
+    mount({ page: 'accounts', overrides: { accounts } });
+    await flush();
+    const badges = () => [...codexCard().querySelectorAll<HTMLElement>('.swb-account-cooldown')].map(b => b.textContent);
+    expect(badges()).toEqual(['冷却至 ' + hhmm(until), '冷却至 ' + hhmm(until + 600)]);
+    const warning = codexCard().querySelector<HTMLElement>('.swb-account-pool [role=status]')!;
+    expect(warning.classList.contains('is-warn')).toBe(true);
+    expect(warning.textContent).toContain('均因额度用尽处于冷却中，最早 ' + hhmm(until) + ' 恢复');
+    const clear = () => codexCard().querySelector<HTMLButtonElement>('button[aria-label="解除 主力 的冷却"]')!;
+    expect(clear().textContent).toBe('解除冷却');
+    // A refused clear keeps the badge and shows the Hub's error.
+    refuse = true;
+    clear().click();
+    await flush();
+    expect(clear().disabled).toBe(true);
+    gate!();
+    await flush();
+    expect(accounts).toHaveBeenLastCalledWith({ engine: 'codex', action: 'clear_cooldown', member: 'cx1' });
+    expect(badges()).toHaveLength(2);
+    expect(host.querySelector('#swb-panel-accounts [role=alert]')?.textContent).toContain('账号用量记录不可用');
+    refuse = false;
+    clear().click();
+    await flush();
+    gate!();
+    await flush();
+    expect(badges()).toEqual(['冷却至 ' + hhmm(until + 600)]);
+    expect(codexCard().querySelector('button[aria-label="解除 主力 的冷却"]')).toBeNull();
+    expect(codexCard().querySelector('.swb-account-pool [role=status]')).toBeNull();
+    expect(host.querySelector('#swb-panel-accounts [role=alert]')).toBeNull();
   });
 });
 

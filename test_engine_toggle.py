@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -321,6 +322,68 @@ class EngineToggleTests(unittest.IsolatedAsyncioTestCase):
             saved = await cli.post(endpoint, json=dict(action="pool", engine="codex", members=[b]))
             self.assertEqual(saved.json()["weights"]["codex"], {b: 3})
             self.assertEqual(store._read()["weights"]["codex"], {b: 3})
+
+    async def test_local_account_usage_balanced_and_clear_cooldown(self):
+        from types import SimpleNamespace
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        usage = self.hub.account_usage
+        self.assertIs(store.usage_store, usage)
+        a, _ = ready(store, "codex", "A")
+        b, _ = ready(store, "codex", "B")
+        endpoint = "/api/engine-accounts"
+        url = "http://127.0.0.1:4444"
+        clear = dict(action="clear_cooldown", engine="codex", member=a)
+        policy = dict(action="policy", engine="codex", model="gpt-5", policy="usage_balanced")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app), base_url=url) as cli:
+            self.assertEqual((await cli.post(endpoint, json=clear)).status_code, 403)
+            cli.headers["Origin"] = url
+            refused = await cli.post(endpoint, json=policy)
+            self.assertEqual(refused.status_code, 400)
+            self.assertIn("可用账号", refused.json()["detail"])
+            await cli.post(endpoint, json=dict(action="pool", engine="codex", members=[a, b]))
+            saved = await cli.post(endpoint, json=policy)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["policies"]["codex"], {"gpt-5": "usage_balanced"})
+            self.assertEqual(set(saved.json()["usage"]["codex"]), {"default", a, b})
+
+            now = time.time()
+            usage.record_cooldown("codex", a, until_ts=now + 3600)
+            # In-flight sessions on a pool member are reported per account.
+            self.hub.sessions["s-run"] = SimpleNamespace(
+                engine="codex", turn_open=True, status="running", profile_snapshot={"account_id": b})
+            try:
+                got = await cli.get(endpoint)
+            finally:
+                self.hub.sessions.pop("s-run")
+            self.assertEqual(got.status_code, 200, got.text)
+            row = got.json()["usage"]["codex"]
+            self.assertEqual((row[a]["cooldown_reason"], row[a]["cooldown_until"]), ("quota_exhausted", now + 3600))
+            self.assertEqual((row[b]["inflight"], row[b]["cooldown_until"], row[b]["fresh"]), (1, None, False))
+            self.assertNotIn(str(store.root), got.text)
+            self.assertNotIn(str(self.root), got.text)
+
+            before = store.index.read_bytes()
+            for invalid in (dict(member="f" * 20), dict(member="Default"), dict(member=1), dict(member=None),
+                            dict(engine="claude"), dict(weight=1), dict(model="gpt-5"), dict(account=a),
+                            dict(name="x"), dict(members=[a]), dict(policy="usage_balanced"), dict(extra=True)):
+                with self.subTest(invalid=invalid):
+                    response = await cli.post(endpoint, json={**clear, **invalid})
+                    self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual((await cli.post(endpoint, json=dict(action="clear_cooldown", engine="codex"))).status_code,
+                             400)
+            self.assertIsNotNone(usage.active_cooldown("codex", a))
+            saved = await cli.post(endpoint, json=clear)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertIsNone(saved.json()["usage"]["codex"][a]["cooldown_until"])
+            self.assertIsNone(usage.active_cooldown("codex", a))
+            self.assertEqual(store.index.read_bytes(), before)
+            # Every pool member cooling refuses a pool launch check with the recovery time.
+            usage.record_cooldown("codex", a)
+            usage.record_cooldown("codex", b)
+            with self.assertRaisesRegex(ValueError, "冷却"):
+                store.validate_selection("codex", "gpt-5")
 
     async def test_account_renewal_respects_queued_and_running_sessions(self):
         from types import SimpleNamespace

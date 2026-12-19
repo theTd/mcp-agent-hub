@@ -2974,9 +2974,11 @@ async def api_engine_accounts(req: Request):
     if not _is_direct_local_request(req, require_origin=req.method == "POST"):
         raise HTTPException(403, "请从本机 Hub 设置中管理登录账号。")
     store = hub.engine_accounts
+    # Running and queued sessions per engine and member, counted on the loop, for the usage summary.
+    inflight = hub.account_inflight_counts()
     try:
         if req.method == "GET":
-            result = await asyncio.to_thread(store.view)
+            result = await asyncio.to_thread(store.view, inflight=inflight)
         else:
             body = await _json_object_body(req)
             fields = {"engine", "action", "name", "account", "model", "policy", "members", "member", "weight"}
@@ -2988,8 +2990,11 @@ async def api_engine_accounts(req: Request):
                     or ("policy" in body and action != "policy")
                     # A weight names one pool member and nothing else; no other action takes either key.
                     or (action == "weight") != ("member" in body and "weight" in body)
-                    or (action != "weight" and ("member" in body or "weight" in body))
+                    or (action not in ("weight", "clear_cooldown") and "member" in body)
+                    or (action != "weight" and "weight" in body)
                     or (action == "weight" and set(body) - {"engine", "action", "member", "weight"})
+                    # Clearing a cooldown names exactly one member of that engine and nothing else.
+                    or (action == "clear_cooldown" and set(body) != {"engine", "action", "member"})
                     or ("weight" in body and type(body["weight"]) is not int)
                     or (members is not None and not (isinstance(members, list)
                                                      and all(isinstance(m, str) for m in members)))
@@ -3005,6 +3010,8 @@ async def api_engine_accounts(req: Request):
                 if not any(m.get("id") == body.get("model") for m in catalog.get("models", [])):
                     return bad_request("模型目录已变化，请刷新后重试。")
             result = await hub.change_engine_account(**body)
+            if isinstance(result, dict) and store.usage_store is not None:
+                result["usage"] = await asyncio.to_thread(store.usage_view, hub.account_inflight_counts())
     except ValueError as exc:
         return bad_request(str(exc))
     except OSError:

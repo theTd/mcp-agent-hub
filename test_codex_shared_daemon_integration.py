@@ -331,6 +331,126 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("codex", store._read()["cursors"])
         await self.hub.close_session(first.session_id)
 
+    def per_account_daemons(self):
+        """One fake daemon per account home, writing rollouts inside that home."""
+        def factory():
+            daemon = Daemon(self.root)
+            connect = daemon.connect
+
+            async def connect_home(socket, *, expected_codex_home):
+                daemon.root = Path(expected_codex_home) / "sessions"
+                daemon.root.mkdir(exist_ok=True)
+                await connect(socket, expected_codex_home=expected_codex_home)
+            daemon.connect = connect_home
+            return daemon
+
+        self.hub._codex_daemon_factory = factory
+        self.ready.return_value = None
+        self.ready.side_effect = lambda *_, codex_home, **__: DaemonEndpointInfo(
+            str(Path(codex_home) / "test.sock"), "1", "1")
+
+    async def test_usage_balanced_pick_pinned_and_quota_error_cools_the_member(self):
+        from engine_errors import classify_engine_error
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        usage = self.hub.account_usage
+        a, home_a = ready(store, "codex", "A")
+        b, home_b = ready(store, "codex", "B")
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "defaults")}))
+        self.per_account_daemons()
+        self.use_fixture_model()
+        store.change("pool", "codex", members=[a, b])
+        store.change("policy", "codex", model="fixture", policy="usage_balanced")
+
+        def rate(member, pct, sid):
+            usage.observe_record("codex", member, "fixture", sid, {"type": "event_msg", "payload": {
+                "type": "token_count", "rate_limits": {"primary": {
+                    "used_percent": pct, "resets_at": time.time() + 3 * 3600}}}})
+
+        def home_of(sess):
+            return Path(sess.profile_snapshot["env"]["CODEX_HOME"])
+
+        # No readings yet: round robin decides and says why.
+        first = await self.spawn(task="active", model="fixture")
+        self.assertEqual((first.profile_snapshot["account_id"], home_of(first)), (a, home_a))
+        self.assertEqual(first.profile_snapshot["account_routing"], {
+            "strategy": "usage_balanced", "reason": "usage_stale_fallback_rr", "rule_version": 1,
+            "selected": a, "pool_size": 2, "eligible_count": 2, "fallback_strategy": "round_robin",
+            "stale_members": [a, b]})
+        await self.hub.close_session(first.session_id)
+        rate(a, 18, "seed-a")
+        rate(b, 20, "seed-b")
+        second = await self.spawn(task="busy", model="fixture")
+        self.assertEqual(second.profile_snapshot["account_id"], a)
+        self.assertEqual(second.profile_snapshot["account_routing"], {
+            "strategy": "usage_balanced", "reason": "pool_usage_balanced", "rule_version": 1,
+            "selected": a, "pool_size": 2, "eligible_count": 2, "metric": "codex_rate_limit",
+            "effective_load": 18.0, "inflight": 0})
+        self.assertEqual(self.hub.account_inflight_counts("codex"), {a: 1})
+        # A's running session counts against it (18 + 5 > 20): the queued launch pins B.
+        queued = await self.spawn(task="waiting", model="fixture", launch_source="agent")
+        self.assertIsInstance(queued, QueuedLaunch)
+        self.assertEqual(queued.profile_snapshot["account_id"], b)
+        self.assertEqual(queued.profile_snapshot["account_routing"]["effective_load"], 20.0)
+        self.assertEqual(self.hub.account_inflight_counts(), {"codex": {a: 1, b: 1}})
+        # The readings move while the ticket waits; the dequeue keeps its pinned pick.
+        rate(a, 1, "seed-a2")
+        rate(b, 99, "seed-b2")
+        # The transcript's own token_count rows reach the usage store, keyed by the pinned account.
+        path = self.daemon_path(second)
+        self.append(path, "session_meta", id=second.codex_thread_id)
+        self.append(path, "event_msg", type="token_count",
+                    info={"total_token_usage": {"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000}},
+                    rate_limits={"primary": {"used_percent": 2, "resets_at": time.time() + 3600},
+                                 "secondary": {"used_percent": 7, "resets_at": time.time() + 86400}})
+
+        def observed():
+            self.hub.flush_account_usage()
+            return usage.snapshot_for_engine("codex", [a])[a]["window_tokens"] == 1000
+        await self.until(observed)
+        self.assertEqual(usage.snapshot_for_engine("codex", [a])[a]["secondary_used_pct"], 7.0)
+        await self.hub.close_session(second.session_id)
+        await self.until(lambda: queued.session_id in self.hub.sessions)
+        live = self.hub.sessions[queued.session_id]
+        self.assertEqual((live.profile_snapshot["account_id"], home_of(live)), (b, home_b))
+        self.assertEqual(live.profile_snapshot["account_routing"], queued.profile_snapshot["account_routing"])
+        # A quota error ends B's turn as an error, keeps its account and cools B for later picks.
+        live.status = "running"
+        info = classify_engine_error("Quota exceeded. Check your plan and billing details.",
+                                     code="usage_limit_exceeded")
+        self.assertEqual(info["kind"], "quota")
+        self.assertTrue(await self.hub._end_engine_error_turn(live, "Codex", info))
+        self.assertEqual((live.last_turn_outcome, live.profile_snapshot["account_id"]), ("error", b))
+        cooldown = usage.active_cooldown("codex", b)
+        self.assertEqual((cooldown["reason"], cooldown["source"]), ("quota_exhausted", "engine_error"))
+        # Other engine errors cool nothing.
+        usage.clear_cooldown("codex", b)
+        live.status = "running"
+        live.completion_reported = False
+        self.assertTrue(await self.hub._end_engine_error_turn(
+            live, "Codex", classify_engine_error("API Error: 429 too many requests", http_status=429)))
+        self.assertIsNone(usage.active_cooldown("codex", b))
+        usage.record_cooldown("codex", b)
+        await self.hub.close_session(live.session_id)
+        # A resume keeps the original pick even when B is cooling and A is busier.
+        result = await self.hub.resume_subagent(queued.session_id, text="revive")
+        self.assertTrue(result["resumed"])
+        revived = self.hub.sessions[queued.session_id]
+        self.assertEqual((revived.profile_snapshot["account_id"], home_of(revived)), (b, home_b))
+        self.assertEqual(revived.profile_snapshot["account_routing"], queued.profile_snapshot["account_routing"])
+        await self.hub.close_session(revived.session_id)
+        # With every member cooling, a new launch fails before admission and names the recovery.
+        usage.record_cooldown("codex", a)
+        before = store.index.read_bytes()
+        for source in ("console", "agent"):
+            with self.subTest(source):
+                with self.assertRaisesRegex(ValueError, "冷却"):
+                    await self.spawn(task="nothing", model="fixture", launch_source=source)
+        self.assertEqual(store.index.read_bytes(), before)
+        self.assertEqual(self.hub._launch_reservations, {})
+        self.assertFalse(self.hub.queued_launches)
+
     async def test_weighted_random_without_positive_weight_fails_before_admission(self):
         from test_engine_accounts import Scripted, ready
         store = self.hub.engine_accounts
@@ -426,12 +546,12 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         self.use_fixture_model()
         original, gate, keys = store.select, threading.Event(), []
 
-        def select(engine, model, *, request_key=""):
+        def select(engine, model, *, request_key="", inflight=None):
             keys.append(request_key)
             if len(keys) == 1:
                 gate.wait(3)
                 raise ValueError("该引擎的轮询账号池当前没有可用账号")
-            return original(engine, model, request_key=request_key)
+            return original(engine, model, request_key=request_key, inflight=inflight)
 
         self.enterContext(patch.object(store, "select", select))
         doomed = asyncio.create_task(self.spawn(task="doomed", model="fixture"))

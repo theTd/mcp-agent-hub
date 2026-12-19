@@ -241,11 +241,14 @@ describe('accounts.css · model account select', () => {
   const select = declarations(accounts, '.swb-model .swb-account-select');
 
   it('is wide enough for the longest pool label and never narrower than the short ones', () => {
-    // The longest label across both policies is "权重随机（账号池 · 64 可用）": about 13.3em of text at
-    // the 12px dense size, plus the 8px left and >= 24px right padding and the 2px border.
+    // The longest label across the three policies is "用量均衡（账号池无可用账号）": 14em of text at the
+    // 12px dense size (the 13.3em "权重随机（账号池 · 64 可用）" before it), plus the 8px left and
+    // >= 24px right padding and the 2px border.
     const width = Number(/(?:^|[;\s])width: (\d+)px/.exec(select)?.[1]);
     const padding = /padding: (\S+) (\S+)(?: (\S+) (\S+))?;?/.exec(select)!;
     const sides = parseFloat(padding[2]) + parseFloat(padding[4] ?? padding[2]);
+    expect('用量均衡（账号池无可用账号）').toHaveLength(14);
+    expect(width - sides - 2).toBeGreaterThanOrEqual(14 * 12 + 12);
     expect(width - sides - 2).toBeGreaterThanOrEqual(Math.ceil(13.3 * 12) + 12);
     expect(width).toBeLessThanOrEqual(240);
     expect(select).toMatch(new RegExp(`flex: 0 1 ${width}px`));
@@ -264,6 +267,26 @@ describe('accounts.css · model account select', () => {
     expect(name).toMatch(/min-width: 0/);
     expect(name).toMatch(/text-overflow: ellipsis/);
     expect(declarations(accounts, '.swb-account-pool-item .swb-card-actions')).toMatch(/flex: 0 0 auto/);
+  });
+
+  it('wraps a pool row with telemetry and a cooldown instead of overflowing the card', () => {
+    // At 780px the card is narrower than name + usage + in-flight + cooldown + clear + weight + ↑/↓:
+    // the row wraps, and every pill keeps its text on one line instead of squeezing it.
+    const item = declarations(accounts, '.swb-account-pool-item');
+    expect(item).toMatch(/flex-wrap: wrap/);
+    expect(item).toMatch(/min-width: 0/);
+    expect(declarations(accounts, '.swb-account-pool-name')).toMatch(/flex: 0 1 auto/);
+    for (const selector of ['.swb-account-usage', '.swb-account-cooldown',
+      '.swb-account-pool-item .btn.swb-account-cooldown-clear']) {
+      const rule = declarations(accounts, selector);
+      expect(rule, selector).toMatch(/flex: 0 0 auto/);
+      expect(rule, selector).toMatch(/white-space: nowrap/);
+    }
+    expect(declarations(accounts, '.swb-account-usage')).toMatch(/font-variant-numeric: tabular-nums/);
+    // A stale reading is told apart without colour alone.
+    const stale = declarations(accounts, '.swb-account-usage.is-stale');
+    expect(stale).toMatch(/border-style: dashed/);
+    expect(stale).toMatch(/color: var\(--text-3\)/);
   });
 
   it('keeps text clear of the chevron the global select rule draws at the right edge', () => {

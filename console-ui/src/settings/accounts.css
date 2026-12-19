@@ -31,8 +31,8 @@
 .swb-account-edit input { flex: 1 1 180px; min-width: 0; }
 .swb-account-bindings, .swb-account-entry > .swb-card-sub { margin-top: var(--sp-2); }
 .swb-account-bindings .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-/* Wide enough for the longest pool label, "权重随机（账号池 · 64 可用）" (about 13.3em at 12px), with
-   headroom for CJK font metrics. The right padding keeps the text clear of the chevron the global
+/* Wide enough for the longest pool label, "用量均衡（账号池无可用账号）" (14em at 12px; "权重随机（账号池 ·
+   64 可用）" is about 13.3em), with headroom for CJK font metrics. The right padding keeps the text clear of the chevron the global
    select rule draws 9-14px from the edge; a narrower field (compact rows) ellipsizes instead of overlapping. */
 .swb-model .swb-account-select {
   flex: 0 1 216px;
@@ -73,10 +73,12 @@
   list-style: none;
   min-width: 0;
 }
+/* A row wraps (weight and ↑/↓ stay right-aligned) when telemetry and a cooldown do not fit beside the name. */
 .swb-account-pool-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-2);
+  gap: var(--sp-1) var(--sp-2);
   min-width: 0;
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--line-1);
@@ -93,6 +95,7 @@
   text-align: right;
 }
 .swb-account-pool-name {
+  flex: 0 1 auto;
   min-width: 0;
   color: var(--text-1);
   overflow: hidden;
@@ -119,6 +122,21 @@
 }
 .swb-account-pool-item .swb-card-actions { flex: 0 0 auto; gap: 2px; margin-left: 0; }
 .swb-account-pool-item .btn { min-width: 28px; padding-inline: 0; }
+/* Read-only usage pills: small, never wrapping inside, dimmed while the reading is stale. */
+.swb-account-usage {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+  color: var(--text-2);
+  font-size: var(--fs-dense);
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.swb-account-usage.is-stale { color: var(--text-3); border-style: dashed; }
+.swb-account-cooldown { flex: 0 0 auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.swb-account-pool-item .btn.swb-account-cooldown-clear { flex: 0 0 auto; padding-inline: 6px; white-space: nowrap; }
 .swb-account-pool .swb-inline-note { margin: 0; }
 /* The toggle plus up to three buttons: wrap at compact widths instead of pushing past the card. */
 .swb-account-line > .swb-card-actions { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }

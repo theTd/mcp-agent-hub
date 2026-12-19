@@ -27,6 +27,7 @@ desktop/portable/hub_terminal_core.pyd
 parent_waiting.py
 session_manager.py
 engine_accounts.py
+account_usage.py
 codex_daemon_client.py
 hub_database.py
 hub_persistence.py

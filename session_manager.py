@@ -23,6 +23,7 @@ import time
 import uuid
 import zlib
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
@@ -54,6 +55,7 @@ from concurrency_policy import (
 # §5.1: the hub's one terminal core. The wrapper turns a missing build into the build command, and
 # there is no Python PTY or parser behind it after step 3b.
 from terminal_core import Core
+from account_usage import AccountUsageStore
 from engine_accounts import AGY_HOME, AUTH_ENV, EngineAccounts, path_inside
 from codex_daemon_client import (
     DAEMON_READY_SEC, MAX_DAEMON_START_SEC, CodexDaemonClient, CodexDaemonError, ensure_daemon_ready,
@@ -5796,7 +5798,14 @@ class HubSessionManager:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.profiles_path = (profiles_path or default_profiles_path(self.base_dir)).resolve()
         self.profiles_path.parent.mkdir(parents=True, exist_ok=True)
-        self.engine_accounts = EngineAccounts(self.data_dir)
+        # Passive per-account usage telemetry and quota cooldowns for pooled agy/codex logins. Writes go
+        # through one worker thread, in transcript order, so a watcher never waits on the database.
+        self.account_usage = AccountUsageStore(self.data_dir)
+        self._account_usage_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="account-usage")
+        self.engine_accounts = EngineAccounts(self.data_dir, usage_store=self.account_usage)
+        # The account a just-admitted launch picked, `session id -> (engine, account id)`, so its held
+        # slot counts as in flight on that account before the session registers.
+        self._account_picks: Dict[str, Tuple[str, str]] = {}
         self._starting_accounts: Dict[str, str] = {}
         self._account_logins: Set[str] = set()
         self.runtime_configs_dir = self.data_dir / ".runtime_mcp_configs"
@@ -6708,11 +6717,55 @@ class HubSessionManager:
         task.add_done_callback(lambda _: self._account_logins.discard(account))
         return await asyncio.shield(task)
 
-    def _apply_account_selection(self, launch, engine, base, session_id) -> None:
-        """Pick the account for an admitted new launch and record why (ids and counts only)."""
-        selection = self.engine_accounts.select(engine, base, request_key=session_id)
+    def _apply_account_selection(self, launch, engine, base, session_id, inflight=None) -> None:
+        """Pick the account for an admitted new launch and record why (ids and counts only).
+
+        ``inflight`` is the engine's {member: running or queued sessions}, counted on the loop.
+        """
+        selection = self.engine_accounts.select(engine, base, request_key=session_id, inflight=inflight)
         launch["account_id"] = selection.account_id
         launch["account_routing"] = selection.to_snapshot_routing()
+        self._account_picks[session_id] = (engine, selection.account_id)
+
+    def account_inflight_counts(self, engine: Optional[str] = None) -> Dict[str, Any]:
+        """Sessions running, starting or queued on each pooled login: {engine: {member: n}}.
+
+        With ``engine``, only that engine's {member: n}. A member is "default" or an account id. Live
+        sessions with an open turn or still starting, held launch slots whose account is known, and
+        queued or dequeuing tickets each count once. Only ids and counts, never a path.
+        """
+        counts: Dict[str, Dict[str, int]] = {}
+        seen: Set[str] = set()
+
+        def add(sid: str, eng: Any, account: Any) -> None:
+            eng = str(eng or "").strip().lower()
+            if eng not in ("agy", "codex") or sid in seen:
+                return
+            seen.add(sid)
+            member = str(account or "") or "default"
+            bucket = counts.setdefault(eng, {})
+            bucket[member] = bucket.get(member, 0) + 1
+
+        sessions = dict(self.sessions)
+        for sid, sess in sessions.items():
+            if bool(getattr(sess, "turn_open", False)) or getattr(sess, "status", "") == "starting":
+                add(sid, getattr(sess, "engine", ""), (getattr(sess, "profile_snapshot", None) or {}).get("account_id"))
+        tickets = {**dict(self.queued_launches), **dict(self._launching_queued)}
+        for sid, entry in tickets.items():
+            add(sid, getattr(entry, "engine", ""), (getattr(entry, "profile_snapshot", None) or {}).get("account_id"))
+        reservations = dict(self._launch_reservations)
+        for sid, (res_engine, _group) in reservations.items():
+            if sid in sessions:
+                sess = sessions[sid]
+                add(sid, res_engine, (getattr(sess, "profile_snapshot", None) or {}).get("account_id"))
+            elif sid in self._account_picks:
+                add(sid, *self._account_picks[sid])
+        # A pick is only needed while its launch holds a slot before it registers.
+        for sid in [s for s in list(self._account_picks) if s not in reservations]:
+            self._account_picks.pop(sid, None)
+        if engine is not None:
+            return dict(counts.get(str(engine).strip().lower(), {}))
+        return counts
 
     def _begin_account_launch(self, session_id, account):
         if account in self._account_logins:
@@ -12886,7 +12939,11 @@ class HubSessionManager:
         """
         if self._shutdown_task is None:
             self._shutdown_task = asyncio.create_task(self._shutdown(planned=planned))
-        return await asyncio.shield(self._shutdown_task)
+        try:
+            return await asyncio.shield(self._shutdown_task)
+        finally:
+            # Usage observations still queued are written before the data folder can go away.
+            await asyncio.to_thread(self.flush_account_usage)
 
     async def _cancel_codex_for_shutdown(self, deadline: float) -> None:
         """Stop Codex turns in parallel and finish the control tasks before killing the PTYs."""
@@ -13373,10 +13430,51 @@ class HubSessionManager:
     def _observe_context_record(self, session: AgentSession, rec: Any) -> bool:
         if not isinstance(rec, dict):
             return False
+        self._observe_account_usage(session, rec)
         tracker = self._ensure_session_context_tracker(session)
         if tracker is None:
             return False
         return tracker.observe_record(rec)
+
+    @staticmethod
+    def _account_member(session: Any) -> str:
+        """The pool member a session runs on: its pinned account id, or "default" for the system login."""
+        return str((getattr(session, "profile_snapshot", None) or {}).get("account_id") or "") or "default"
+
+    def _observe_account_usage(self, session: AgentSession, rec: Dict[str, Any]) -> None:
+        """Hand a codex token_count or agy PLANNER_RESPONSE record to the account usage store.
+
+        Passive and best effort: the write runs on the usage worker thread, and any failure there is
+        logged, never raised into the transcript watcher.
+        """
+        engine = str(getattr(session, "engine", "") or "").strip().lower()
+        if engine == "codex":
+            payload = rec.get("payload")
+            if rec.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
+                return
+        elif engine != "agy" or rec.get("type") != "PLANNER_RESPONSE":
+            return
+        member = self._account_member(session)
+        model = str(getattr(session, "effective_model", "") or "")
+        sid = session.session_id
+
+        def observe() -> None:
+            try:
+                self.account_usage.observe_record(engine, member, model, sid, rec)
+            except Exception:
+                logger.exception("Account usage observation failed for %s", sid)
+
+        try:
+            self._account_usage_writer.submit(observe)
+        except RuntimeError:
+            pass  # The writer is shut down: the Hub is closing.
+
+    def flush_account_usage(self, timeout: float = 5.0) -> None:
+        """Wait until every queued usage observation is written (tests and shutdown)."""
+        try:
+            self._account_usage_writer.submit(lambda: None).result(timeout=timeout)
+        except Exception:
+            pass
 
     def _backfill_archived_context_window(self, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         eng = str(meta.get("engine") or "").strip().lower()
@@ -19839,6 +19937,16 @@ class HubSessionManager:
         )
         session.current_activity = f"Turn ended on an engine error ({kind}) — idle at prompt: {message[:80]}"
         await self.persist_session(session)
+        engine = str(getattr(session, "engine", "") or "").strip().lower()
+        if kind == "quota" and engine in ("agy", "codex"):
+            # The turn still ends as an error and the session keeps its account: the cooldown only
+            # keeps later pool picks away from this login until its quota is back.
+            try:
+                await asyncio.to_thread(self.account_usage.record_cooldown, engine,
+                                        self._account_member(session), reason="quota_exhausted",
+                                        source="engine_error")
+            except Exception:
+                logger.exception("Failed to record an account quota cooldown")
         if kind == "quota":
             route = snapshot_route(getattr(session, "profile_snapshot", None))
             if route:
@@ -26104,7 +26212,8 @@ class HubSessionManager:
                         # waits on the account store's lock in a worker thread, never on the loop.
                         if account_base is not None:
                             await asyncio.to_thread(
-                                self._apply_account_selection, launch, engine, account_base, session_id)
+                                self._apply_account_selection, launch, engine, account_base, session_id,
+                                self.account_inflight_counts(engine))
                         return make_ticket()
                 admitted, queued_entry = await self._admit_launch(
                     session_id=session_id, engine=engine, group=group,
@@ -26117,7 +26226,8 @@ class HubSessionManager:
         try:
             if account_base is not None:
                 # Admitted now (a slot or a no-work start): only here may a new request move the cursor.
-                await asyncio.to_thread(self._apply_account_selection, launch, engine, account_base, session_id)
+                await asyncio.to_thread(self._apply_account_selection, launch, engine, account_base, session_id,
+                                        self.account_inflight_counts(engine))
             if compaction and engine == 'omp':
                 # Before the snapshot copy below, so a resume passes the same overlay again.
                 overlay = write_omp_compaction_overlay(self.runtime_configs_dir, session_id, compaction)

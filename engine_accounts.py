@@ -18,6 +18,7 @@ import time
 import tomllib
 import uuid
 
+from account_usage import AGY_INFLIGHT_TOKEN_STEP, CODEX_INFLIGHT_PCT_STEP
 from codex_daemon_client import strip_extended_path_prefix
 from routing_critic_env import child_env
 from session_mcp_config import codex_home_dir
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 ENGINES = ("agy", "codex")
 # The system default login, which joins an engine's pool only when the user adds it there.
 DEFAULT_POOL_MEMBER = "default"
-POLICIES = ("round_robin", "weighted_random")
+POLICIES = ("round_robin", "weighted_random", "usage_balanced")
 POOL_LIMIT = 64
 # Member weights for weighted_random. An unset weight is 1; 0 leaves the member out of that draw only.
 DEFAULT_WEIGHT = 1
@@ -39,6 +40,10 @@ _RECENT_SELECTIONS = 512
 _INDEX_ERROR = "账号索引损坏或无法读取，未回退到系统账号。"
 _POOL_EMPTY_ERROR = "该引擎的轮询账号池当前没有可用账号，请在设置中检查登录账号和账号池。"
 _WEIGHTED_EMPTY_ERROR = "该引擎的账号池当前没有权重大于 0 的可用账号，请在设置中检查登录账号、账号池和权重。"
+_COOLDOWN_ERROR = ("该引擎账号池中的可用账号均因额度用尽处于冷却中，最早 {when} 恢复，未改用其他账号。"
+                   "可稍后重试，或在设置中解除冷却。")
+# Loads closer than this are a tie, which the round-robin cursor breaks so equal members rotate.
+_LOAD_TIE = 1e-9
 AGY_HOME = Path(".gemini/antigravity-cli")
 AGY_FILE_MODE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 # Token file names under AGY_HOME, primary first. The session companion is empty, never a login.
@@ -399,14 +404,24 @@ class AccountSelection:
     """Which login a new launch uses and why. Only ids and counts, never a path or token."""
 
     account_id: str  # "" for the system default, else an extra account's id
-    strategy: str  # "fixed", "round_robin", "weighted_random" or "default"
-    reason: str  # "model_binding", "pool_round_robin", "pool_weighted_random" or "system_default"
+    strategy: str  # "fixed", "round_robin", "weighted_random", "usage_balanced" or "default"
+    # "model_binding", "pool_round_robin", "pool_weighted_random", "pool_usage_balanced",
+    # "usage_stale_fallback_rr" or "system_default"
+    reason: str
     rule_version: int
     selected: str  # DEFAULT_POOL_MEMBER or the account id
     pool_size: int = 0
     eligible_count: int = 0
     weight: int | None = None  # weighted_random only: the pick's weight and the draw's total
     total_weight: int | None = None
+    # usage_balanced only. A measured pick names its metric, load and the pick's in-flight count;
+    # a pick made without fresh data for every candidate names the fallback and the stale members.
+    metric: str | None = None
+    effective_load: float | None = None
+    inflight: int | None = None
+    fallback_strategy: str | None = None
+    stale_members: tuple[str, ...] = ()
+    cooled_count: int = 0  # pool members skipped because their quota is cooling down
 
     def to_snapshot_routing(self) -> dict:
         routing = {"strategy": self.strategy, "reason": self.reason, "rule_version": self.rule_version,
@@ -414,6 +429,12 @@ class AccountSelection:
                    "eligible_count": self.eligible_count}
         if self.weight is not None:
             routing.update(weight=self.weight, total_weight=self.total_weight)
+        if self.metric is not None:
+            routing.update(metric=self.metric, effective_load=self.effective_load, inflight=self.inflight)
+        if self.fallback_strategy is not None:
+            routing.update(fallback_strategy=self.fallback_strategy, stale_members=list(self.stale_members))
+        if self.cooled_count:
+            routing["cooled_count"] = self.cooled_count
         return routing
 
 
@@ -481,8 +502,11 @@ def _check_routing(value: dict) -> None:
 class EngineAccounts:
     """A single Hub owns the index. No token data goes into this file or HTTP responses."""
 
-    def __init__(self, data_dir: Path, *, root=None, launch_login=_start_login, rng=None):
+    def __init__(self, data_dir: Path, *, root=None, launch_login=_start_login, rng=None, usage_store=None):
         self.index = data_dir / "engine_accounts.json"
+        # Passive usage telemetry and quota cooldowns (account_usage.AccountUsageStore). Without one,
+        # nothing cools down and usage_balanced always falls back to round-robin.
+        self.usage_store = usage_store
         # Windows AF_UNIX has just 107 bytes for the complete daemon socket path.
         self.root = Path(root) if root else Path.home() / ".hub-accounts"
         self.launch_login = launch_login
@@ -531,9 +555,37 @@ class EngineAccounts:
             return "missing"
         return "new"
 
-    def view(self):
+    def view(self, inflight=None):
+        """The settings view, plus each member's usage summary when a usage store is attached.
+
+        ``inflight`` is {engine: {member: running or queued sessions}}, as the Hub counts them.
+        """
         with self.lock:
-            return self._view(self._read())
+            doc = self._read()
+            result = self._view(doc)
+            if self.usage_store is not None:
+                result["usage"] = self._usage(doc, inflight)
+            return result
+
+    def usage_view(self, inflight=None) -> dict:
+        """Only the usage summaries the settings view carries ({} without a usage store)."""
+        if self.usage_store is None:
+            return {}
+        with self.lock:
+            return self._usage(self._read(), inflight)
+
+    def _usage(self, doc, inflight) -> dict:
+        """Read-only telemetry per engine and member: ids, counts, percentages and times only."""
+        usage, store = {}, self.usage_store
+        if store is None:
+            return usage
+        for engine in ENGINES:
+            members = [DEFAULT_POOL_MEMBER] + [k for k, r in doc["accounts"].items() if r["engine"] == engine]
+            counts = (inflight or {}).get(engine) if isinstance(inflight, dict) else None
+            snapshot = store.snapshot_for_engine(engine, members, inflight=counts)
+            usage[engine] = {m: {k: v for k, v in info.items() if k not in ("fresh_rate", "fresh_tokens")}
+                             for m, info in snapshot.items()}
+        return usage
 
     def _view(self, doc):
         """The settings view of an index document. Every account's status is read, so a planted
@@ -595,18 +647,60 @@ class EngineAccounts:
         weights = doc["weights"][engine]
         return [(m, w) for m in self._eligible(doc, engine) if (w := weights.get(m, DEFAULT_WEIGHT)) > 0]
 
+    def _cooling(self, engine, members) -> dict:
+        """{member: cooldown} for the members whose quota is cooling down; {} without a usage store."""
+        if self.usage_store is None or not members:
+            return {}
+        return self.usage_store.active_cooldowns(engine, members)
+
+    @staticmethod
+    def _cooldown_error(cooling: dict) -> ValueError:
+        until = min(c["until_ts"] for c in cooling.values())
+        local = time.localtime(until)
+        when = time.strftime("%H:%M" if until - time.time() < 20 * 3600 else "%m-%d %H:%M", local)
+        return ValueError(_COOLDOWN_ERROR.format(when=when))
+
+    def _candidates(self, doc, engine):
+        """Eligible pool members not cooling down, in pool order, and how many were cooling.
+
+        Every member's status is read first, so a planted link fails closed even on a cooled member.
+        An empty pool raises the pool error; a pool whose usable members all cool down raises the
+        cooldown error with the earliest recovery time.
+        """
+        eligible = self._eligible(doc, engine)
+        if not eligible:
+            raise ValueError(_POOL_EMPTY_ERROR)
+        cooling = self._cooling(engine, eligible)
+        candidates = [m for m in eligible if m not in cooling]
+        if not candidates:
+            raise self._cooldown_error(cooling)
+        return candidates, len(cooling)
+
+    def _weighted_candidates(self, doc, engine):
+        """Positive-weight eligible members not cooling down, as (member, weight) pairs, and the cooled count."""
+        weighted = self._weighted(doc, engine)
+        cooling = self._cooling(engine, [m for m, _ in weighted])
+        candidates = [(m, w) for m, w in weighted if m not in cooling]
+        if not candidates:
+            if cooling:
+                raise self._cooldown_error(cooling)
+            raise ValueError(_WEIGHTED_EMPTY_ERROR)
+        return candidates, len(cooling)
+
     def change(self, action, engine, *, account="", name="", model="", members=None, policy=None,
                member=None, weight=None):
         if (engine not in ENGINES or not all(isinstance(x, str) for x in (action, account, name, model))
                 or (members is not None and action != "pool")
                 or (policy is not None and (action != "policy" or not isinstance(policy, str)))
-                or ((member is not None or weight is not None) and action != "weight")):
+                or (weight is not None and action != "weight")
+                or (member is not None and action not in ("weight", "clear_cooldown"))):
             raise ValueError("账号参数无效。")
         with self.lock:
             doc = self._read()
             rows = doc["accounts"]
             row = rows.get(account)
-            if action not in ("add", "pool", "policy", "weight") and not (action == "bind" and not account):
+            if action not in ("add", "pool", "policy", "weight", "clear_cooldown") and not (
+                    action == "bind" and not account):
                 if row is None or row["engine"] != engine:
                     raise ValueError("找不到该引擎的账号。")
             if action in ("add", "rename"):
@@ -645,7 +739,7 @@ class EngineAccounts:
                 elif policy in POLICIES:
                     if policy == "weighted_random" and not self._weighted(doc, engine):
                         raise ValueError("请先在账号池中加入至少一个权重大于 0 的可用账号。")
-                    if not self._eligible(doc, engine):
+                    elif not self._eligible(doc, engine):
                         raise ValueError("请先在账号池中加入至少一个可用账号。")
                     doc["policies"][engine][model] = policy
                     doc["bindings"][engine].pop(model, None)
@@ -675,6 +769,18 @@ class EngineAccounts:
                 if member not in doc["pools"][engine]:
                     raise ValueError("该账号不在账号池中。")
                 doc["weights"][engine][member] = weight
+            elif action == "clear_cooldown":
+                # Ends one member's quota cooldown early. The index is read and every account's status
+                # checked as for any change, but nothing in it is written.
+                if account or name or model or not isinstance(member, str):
+                    raise ValueError("账号参数无效。")
+                if member != DEFAULT_POOL_MEMBER and (rows.get(member) is None or rows[member]["engine"] != engine):
+                    raise ValueError("找不到该引擎的账号。")
+                if self.usage_store is None:
+                    raise ValueError("账号用量记录不可用。")
+                result = self._view(doc)
+                self.usage_store.clear_cooldown(engine, member)
+                return result
             elif account in self.pending:
                 raise ValueError("请先完成或取消已打开的登录。")
             elif action in ("disable", "enable"):
@@ -723,16 +829,22 @@ class EngineAccounts:
             if doc["bindings"][engine].get(model):
                 return
             policy = doc["policies"][engine].get(model)
-            if policy == "round_robin" and not self._eligible(doc, engine):
-                raise ValueError(_POOL_EMPTY_ERROR)
-            if policy == "weighted_random" and not self._weighted(doc, engine):
-                raise ValueError(_WEIGHTED_EMPTY_ERROR)
+            # Same checks as select(), never moving a cursor: an empty pool, a pool without a positive
+            # weight, or one whose usable members all cool down refuses before admission.
+            if policy in ("round_robin", "usage_balanced"):
+                self._candidates(doc, engine)
+            elif policy == "weighted_random":
+                self._weighted_candidates(doc, engine)
 
-    def select(self, engine, model, *, request_key: str = "") -> AccountSelection:
+    def select(self, engine, model, *, request_key: str = "", inflight=None) -> AccountSelection:
         """The account a newly admitted launch uses: fixed binding, then pool policy, then default.
 
-        Only a round-robin pick moves the persisted cursor; a weighted draw writes nothing. A repeated
-        request_key returns its first pick unchanged, so a duplicate submit never counts or rolls twice.
+        A fixed binding is used even while its account cools down: it never switches accounts on its
+        own. Pool policies skip cooling members and fail closed when every usable member cools down.
+        Only a round-robin pick (and a usage_balanced pick that falls back to it or breaks a tie with it)
+        moves the persisted cursor; a weighted draw writes nothing. ``inflight`` is {member: running or
+        queued sessions} for this engine. A repeated request_key returns its first pick unchanged, so a
+        duplicate submit never counts, rolls or measures twice.
         """
         if engine not in ENGINES:
             return _DEFAULT_SELECTION
@@ -749,25 +861,86 @@ class EngineAccounts:
             policy = doc["policies"][engine].get(model)
             if policy == "weighted_random":
                 return self._remember(cache_key, self._draw(doc, engine))
+            if policy == "usage_balanced":
+                return self._remember(cache_key, self._balance(doc, engine, inflight))
             if policy != "round_robin":
                 return _DEFAULT_SELECTION
             pool = doc["pools"][engine]
-            eligible = self._eligible(doc, engine)
-            if not eligible:
-                raise ValueError(_POOL_EMPTY_ERROR)
-            cursor = doc["cursors"].get(engine) or {}
-            last, index = cursor.get("last", ""), cursor.get("index", 0)
-            if last in pool:
-                # Continue after the previous pick, skipping paused members without losing their turn order.
-                start = pool.index(last) + 1
-                picked = next(m for i in range(len(pool)) if (m := pool[(start + i) % len(pool)]) in eligible)
-            else:
-                picked = eligible[index % len(eligible)]
-            doc["cursors"][engine] = {"index": (pool.index(picked) + 1) % len(pool), "last": picked}
-            self._save(doc)
+            candidates, cooled = self._candidates(doc, engine)
+            picked = self._rotate(doc, engine, candidates)
             return self._remember(cache_key, AccountSelection(
                 "" if picked == DEFAULT_POOL_MEMBER else picked, "round_robin", "pool_round_robin",
-                ROUTING_RULE_VERSION, picked, pool_size=len(pool), eligible_count=len(eligible)))
+                ROUTING_RULE_VERSION, picked, pool_size=len(pool), eligible_count=len(candidates),
+                cooled_count=cooled))
+
+    def _rotate(self, doc, engine, allowed) -> str:
+        """The next member of ``allowed`` (pool order) after the cursor; moves and saves the cursor."""
+        pool = doc["pools"][engine]
+        cursor = doc["cursors"].get(engine) or {}
+        last, index = cursor.get("last", ""), cursor.get("index", 0)
+        if last in pool:
+            # Continue after the previous pick, skipping paused members without losing their turn order.
+            start = pool.index(last) + 1
+            picked = next(m for i in range(len(pool)) if (m := pool[(start + i) % len(pool)]) in allowed)
+        else:
+            picked = allowed[index % len(allowed)]
+        doc["cursors"][engine] = {"index": (pool.index(picked) + 1) % len(pool), "last": picked}
+        self._save(doc)
+        return picked
+
+    def _balance(self, doc, engine, inflight) -> AccountSelection:
+        """usage_balanced: the least loaded candidate when every one has fresh data, else round-robin.
+
+        Missing or stale data never reads as zero usage: one stale candidate sends the whole pick to the
+        round-robin cursor, which also visits the unmeasured members so their telemetry heals.
+        """
+        pool = doc["pools"][engine]
+        candidates, cooled = self._candidates(doc, engine)
+        counts = inflight if isinstance(inflight, dict) else {}
+        snapshot = None
+        if self.usage_store is not None:
+            snapshot = self.usage_store.snapshot_for_engine(engine, candidates, inflight=counts)
+        loads, metric, stale = self._loads(engine, candidates, snapshot)
+        if stale:
+            picked = self._rotate(doc, engine, candidates)
+            return AccountSelection(
+                "" if picked == DEFAULT_POOL_MEMBER else picked, "usage_balanced", "usage_stale_fallback_rr",
+                ROUTING_RULE_VERSION, picked, pool_size=len(pool), eligible_count=len(candidates),
+                fallback_strategy="round_robin", stale_members=tuple(stale), cooled_count=cooled)
+        best = min(loads.values())
+        tied = [m for m in candidates if abs(loads[m] - best) <= _LOAD_TIE]
+        picked = tied[0] if len(tied) == 1 else self._rotate(doc, engine, tied)
+        return AccountSelection(
+            "" if picked == DEFAULT_POOL_MEMBER else picked, "usage_balanced", "pool_usage_balanced",
+            ROUTING_RULE_VERSION, picked, pool_size=len(pool), eligible_count=len(candidates),
+            metric=metric, effective_load=round(loads[picked], 2),
+            inflight=snapshot[picked]["inflight"] if snapshot else 0, cooled_count=cooled)
+
+    @staticmethod
+    def _loads(engine, candidates, snapshot):
+        """({member: effective load}, metric, stale members). Stale members non-empty means no loads.
+
+        Codex compares the bottleneck of its 5h/7d rate-limit windows plus a step per in-flight session.
+        AGY compares the same percentages when every candidate has a fresh quota reading, else observed
+        rolling-window tokens plus a conservative per-session estimate for each in-flight session.
+        """
+        if not snapshot:
+            return {}, None, list(candidates)
+        rate = engine == "codex" or all(snapshot[m]["fresh_rate"] for m in candidates)
+        flag = "fresh_rate" if rate else "fresh_tokens"
+        stale = [m for m in candidates if not snapshot[m][flag]]
+        if stale:
+            return {}, None, stale
+        loads = {}
+        for m in candidates:
+            info = snapshot[m]
+            if rate:
+                peak = max(info["primary_used_pct"] or 0.0, info["secondary_used_pct"] or 0.0)
+                loads[m] = peak + info["inflight"] * CODEX_INFLIGHT_PCT_STEP
+            else:
+                step = max(info["avg_session_tokens"], AGY_INFLIGHT_TOKEN_STEP)
+                loads[m] = float(info["window_tokens"] + info["inflight"] * step)
+        return loads, "codex_rate_limit" if rate else "observed_tokens", []
 
     def _remember(self, cache_key, selection: AccountSelection) -> AccountSelection:
         if cache_key[2]:
@@ -777,8 +950,8 @@ class EngineAccounts:
         return selection
 
     def _draw(self, doc, engine) -> AccountSelection:
-        """One weighted draw over eligible positive-weight members. Round-robin cursors stay put."""
-        weighted = self._weighted(doc, engine)
+        """One weighted draw over eligible positive-weight members not cooling down. Cursors stay put."""
+        weighted, cooled = self._weighted_candidates(doc, engine)
         total = sum(w for _, w in weighted)
         if total <= 0:
             raise ValueError(_WEIGHTED_EMPTY_ERROR)
@@ -794,7 +967,7 @@ class EngineAccounts:
         return AccountSelection(
             "" if chosen == DEFAULT_POOL_MEMBER else chosen, "weighted_random", "pool_weighted_random",
             ROUTING_RULE_VERSION, chosen, pool_size=len(doc["pools"][engine]), eligible_count=len(weighted),
-            weight=chosen_weight, total_weight=total)
+            weight=chosen_weight, total_weight=total, cooled_count=cooled)
 
     def prepare(self, engine, key, args, env, ref=None, command=None):
         if not key:

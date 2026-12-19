@@ -1675,14 +1675,41 @@ export interface EngineAccount {
 }
 /**
  * How a model spreads new sessions over the engine's account pool: `round_robin` takes members in
- * pool order; `weighted_random` draws in proportion to member weights (weight 0 sits that draw out).
+ * pool order; `weighted_random` draws in proportion to member weights (weight 0 sits that draw out);
+ * `usage_balanced` takes the member with the least recent usage, and falls back to `round_robin`
+ * while any member's reading is missing or stale. Every policy skips a member that is cooling down.
  */
-export type AccountRoutingPolicy = 'round_robin' | 'weighted_random';
+export type AccountRoutingPolicy = 'round_robin' | 'weighted_random' | 'usage_balanced';
 /** The pool member that stands for the system login; it joins a pool only when the user adds it. */
 export const DEFAULT_POOL_MEMBER = 'default';
 /** A pool member's weight when none was set, and the largest one the Hub accepts. */
 export const DEFAULT_ACCOUNT_WEIGHT = 1;
 export const MAX_ACCOUNT_WEIGHT = 100;
+/**
+ * One pool member's recent usage, read-only telemetry the Hub gathers from the engine's own
+ * transcripts. Times are epoch seconds; a missing reading is `null`, never 0.
+ */
+export interface AccountUsageSummary {
+  /** Tokens counted in the last 5 hours, over `window_sessions` sessions. */
+  window_tokens: number;
+  window_sessions: number;
+  avg_session_tokens: number;
+  /** Sessions running, starting or queued on this member now. */
+  inflight: number;
+  observed_at: number | null;
+  /** Codex 5-hour (primary) and weekly (secondary) rate-limit windows. */
+  primary_used_pct: number | null;
+  primary_resets_at: number | null;
+  secondary_used_pct: number | null;
+  secondary_resets_at: number | null;
+  rate_limit_observed_at: number | null;
+  /** Whether `usage_balanced` may trust this reading; otherwise it falls back to round robin. */
+  fresh: boolean;
+  stale_reason: string | null;
+  /** Set while a used-up quota keeps every pool policy away from this member. */
+  cooldown_until: number | null;
+  cooldown_reason: string | null;
+}
 /** What the Hub sends. An older Hub (or fixture) has no pools, policies or weights: read them as empty. */
 export interface AccountState {
   accounts: EngineAccount[];
@@ -1693,11 +1720,15 @@ export interface AccountState {
   policies?: Record<AccountEngine, Record<string, AccountRoutingPolicy>>;
   /** Integer weight 0..100 of every current pool member, for `weighted_random`. Unset reads as 1. */
   weights?: Record<AccountEngine, Record<string, number>>;
+  /** Usage per pool-capable member (`DEFAULT_POOL_MEMBER` and every account of the engine). */
+  usage?: Record<AccountEngine, Record<string, AccountUsageSummary>>;
 }
-/** The state the pages read: every engine present in bindings, pools, policies and weights. */
+/** The state the pages read: every engine present in bindings, pools, policies, weights and usage. */
 export type LoadedAccountState = Required<AccountState>;
 export interface AccountRequest {
-  action: 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable' | 'pool' | 'policy' | 'weight';
+  action:
+    | 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable' | 'pool' | 'policy' | 'weight'
+    | 'clear_cooldown';
   engine: AccountEngine;
   account?: string;
   name?: string;
@@ -1706,7 +1737,10 @@ export interface AccountRequest {
   members?: string[];
   /** `policy`: `''` returns the model to the system default. */
   policy?: '' | AccountRoutingPolicy;
-  /** `weight`: the pool member (`DEFAULT_POOL_MEMBER` or an account id) whose weight changes. */
+  /**
+   * `weight`: the pool member (`DEFAULT_POOL_MEMBER` or an account id) whose weight changes;
+   * `clear_cooldown`: the member whose cooldown ends now.
+   */
   member?: string;
   /** `weight`: an integer 0..`MAX_ACCOUNT_WEIGHT`. */
   weight?: number;
@@ -1715,6 +1749,11 @@ export interface AccountRequest {
 /** The request that sets one pool member's weight; it carries no other key, as the Hub requires. */
 export function weightRequest(engine: AccountEngine, member: string, weight: number): AccountRequest {
   return { engine, action: 'weight', member, weight };
+}
+
+/** The request that ends one pool member's cooldown; it carries no other key, as the Hub requires. */
+export function clearCooldownRequest(engine: AccountEngine, member: string): AccountRequest {
+  return { engine, action: 'clear_cooldown', member };
 }
 
 /**
