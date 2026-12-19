@@ -1,6 +1,7 @@
 import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 
+import { RoutingCriticAuditLog } from './RoutingCriticAuditLog';
 import { Card, Field, Foot, FormError, Icon, ReadonlyRows, Switch, errorText, useFlash } from './SettingsWorkbench';
 import {
   ROUTING_CRITIC_EFFORTS,
@@ -28,6 +29,12 @@ export interface RoutingCriticPageProps extends SettingsPageProps<RoutingCriticP
   errorMessage: string | null;
 }
 
+const LIMIT_HINTS: Partial<Record<keyof RoutingCriticDraft, string>> = {
+  timeoutSec: '默认 15 秒；超时的启动直接放行并记为未审查。',
+  maxConcurrency: '默认 6；占满时新的审查在超时预算内等待空位。',
+  maxOutputTokens: '推理模型的思考过程也会消耗输出 Token，请为最终回答预留额度。',
+};
+
 const KEY_SOURCE_LABELS: Record<string, string> = {
   env: '环境变量',
   saved: '已保存密钥',
@@ -35,7 +42,7 @@ const KEY_SOURCE_LABELS: Record<string, string> = {
 };
 
 export function RoutingCriticPage({
-  data, loading, error, onRetry, anchor, ports, bridge, errorMessage,
+  data, loading, error, onRetry, active, anchor, ports, bridge, errorMessage,
 }: RoutingCriticPageProps): JSX.Element {
   const dataRef = useRef(data);
   dataRef.current = data;
@@ -232,7 +239,7 @@ export function RoutingCriticPage({
     <>
       <header class="swb-page-head">
         <h2 class="swb-page-title">路由审查</h2>
-        <span class="swb-meta">异步检查任务与所选代理是否匹配</span>
+        <span class="swb-meta">启动前同步门禁（命中 WARNING/HIGH_RISK 时阻断启动，超时/异常自动放行）</span>
       </header>
 
       <div class="swb-scroll">
@@ -247,7 +254,10 @@ export function RoutingCriticPage({
           </div>
         )}
 
-        <Card title="总开关" sub="异步审查只提供建议，不影响任务执行或审批。路由审查与审批代理使用独立的密钥。">
+        <Card
+          title="总开关"
+          sub="启用后，代理发起的带任务的子代理启动会先经过审查：WARNING/HIGH_RISK 阻断启动，需改派或凭审查令牌附理由强行放行；超时或异常自动放行并记为未审查。控制台手动启动不受影响。路由审查与审批代理使用独立的密钥。"
+        >
           <Switch checked={draft.enabled} onChange={(enabled) => update({ enabled })} label="启用路由审查" />
         </Card>
 
@@ -375,11 +385,11 @@ export function RoutingCriticPage({
           </Field>
         </Card>
 
-        <Card title="限额与超时" sub="限制单次请求的耗时、输入长度和输出量。">
+        <Card title="限额与超时" sub="门禁在启动路径上同步等待：超时即放行，并发占满时在超时预算内排队。">
           <div class="form-grid">
             {ROUTING_CRITIC_LIMITS.map(([field, label, code, min, max]) => (
               <Field key={field} label={label} code={code} error={errors[field]}
-                hint={field === 'maxOutputTokens' ? '推理模型的思考过程也会消耗输出 Token，请为最终回答预留额度。' : undefined}>
+                hint={LIMIT_HINTS[field]}>
                 <input type="number" min={min} max={max} step={field === 'timeoutSec' ? 'any' : 1}
                   value={draft[field]} onInput={(event) => update({ [field]: event.currentTarget.value })} />
               </Field>
@@ -410,6 +420,8 @@ export function RoutingCriticPage({
             </span>
           )}
         </div>
+
+        <RoutingCriticAuditLog ports={ports} active={active} />
 
         <details class="swb-adv">
           <summary>高级：配置状态与附加请求头</summary>

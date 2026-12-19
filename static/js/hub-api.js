@@ -117,6 +117,9 @@ export const hubApi = {
   getRoutingCriticConfig: () => request('GET', '/api/routing-critic'),
   saveRoutingCriticConfig: (payload) => request('PUT', '/api/routing-critic', payload),
   testRoutingCriticConfig: () => request('POST', '/api/routing-critic/test', {}),
+  // Pre-launch audit gate: window stats plus the newest refused launches (local-only, read-only).
+  getRoutingCriticRecent: ({ limit = 30, window_hours: windowHours = 168 } = {}) =>
+    request('GET', `/api/routing-critic/recent?limit=${enc(limit)}&window_hours=${enc(windowHours)}`),
   getApprovalReviewerConfig: () => request('GET', '/api/approval-reviewer'),
   saveApprovalReviewerConfig: (payload) => request('PUT', '/api/approval-reviewer', payload),
   testApprovalReviewerConfig: () => request('POST', '/api/approval-reviewer/test', {}),

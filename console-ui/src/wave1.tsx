@@ -59,6 +59,7 @@ interface ConsoleApi {
   saveApprovalReviewerConfig(payload: Parameters<SettingsPorts['saveReviewerConfig']>[0]
     | { clear_saved_key: true }): Promise<ReviewerPayload>;
   testRoutingCriticConfig: SettingsPorts['testRoutingCriticConfig'];
+  getRoutingCriticRecent?: SettingsPorts['readRoutingCriticRecent'];
   testApprovalReviewerConfig: SettingsPorts['testReviewerConfig'];
   requestDesktopApp(body: { action: 'open_logs' } | {
     action: 'save_update_preferences'; preferences: UpdatePreferences;
@@ -535,6 +536,9 @@ export function mountWave1(options: Wave1Options) {
     clearRoutingCriticKey: () => saveRoutingCritic({ clear_saved_key: true }),
     clearReviewerKey: () => saveReviewer({ clear_saved_key: true }),
     testRoutingCriticConfig: () => source.testRoutingCriticConfig(),
+    readRoutingCriticRecent: (query) => (source.getRoutingCriticRecent
+      ? source.getRoutingCriticRecent(query)
+      : Promise.reject(new Error('当前 Hub 不提供审计统计接口'))),
     testReviewerConfig: () => source.testApprovalReviewerConfig(),
     async readUpdate() {
       const view = await options.updateController?.refresh();

@@ -114,8 +114,12 @@ ROUTING_RULES = (
     "delivered=true = sent, not accepted; native records are authoritative; intermediate text is not "
     "completion, wait for done.",
     "Optional routing_reason explains your choice. user_directive relays explicit user preferences only. "
-    "Routing reviews are advisory. For HIGH_RISK, record_routing_review_disposition records your decision "
-    "without changing the worker.",
+    "With the routing critic on, every spawn with work is audited BEFORE it starts. WARNING or HIGH_RISK "
+    "refuses it (error routing_audit_rejected: reason, recommendation, review_token; nothing started). "
+    "Prefer rerouting as recommended and spawning again without review_token; to keep the route, retry "
+    "the exact same spec with review_token + a one-line routing_override_reason. spawn_subagents is all "
+    "or nothing: one refusal starts none; fix or override the flagged specs and resubmit (passing specs "
+    "are cached 5 min). A critic timeout or error never blocks (routing_review status unreviewed).",
 )
 
 SERVER_INSTRUCTIONS = (

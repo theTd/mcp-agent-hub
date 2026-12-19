@@ -99,7 +99,11 @@ from parent_waiting import session_targets
 import routing_critic_config as critic_config
 import routing_critic_secrets as critic_secrets
 from routing_critic_backend import RoutingCriticBackend
-from routing_critic import RoutingAdmission, RoutingCritic, project_review, validate_disposition
+from routing_critic import (
+    PRELAUNCH_REVIEW_PREFIX, PRELAUNCH_TURN_ID, BLOCKING_VERDICTS, OverrideGrant, RoutingAuditRejected,
+    RoutingCritic, batch_refusal_payload, project_review, refusal_entry, request_spec_hash,
+    single_refusal_payload, validate_override_pair,
+)
 from routing_critic_context import (
     RoutingContext, RoutingRequest, bound_queue_text, build_routing_context, normalize_optional_text,
 )
@@ -5770,12 +5774,28 @@ class LiveSessionCountChanged(RuntimeError):
         self.actual = actual
 
 
-class RoutingDispositionConflictError(RuntimeError):
-    pass
-
-
 class RoutingStorageUnavailableError(RuntimeError):
     pass
+
+
+ROUTING_OVERRIDE_SCOPE_ERROR = (
+    "review_token and routing_override_reason only apply to an agent spawn with a task or "
+    "brief_markdown that the pre-launch routing audit refused"
+)
+
+
+@dataclass
+class RoutingGate:
+    """One spawn's pre-launch routing audit: a row to commit, or an override grant to spend."""
+
+    spec_hash: str
+    caller_key: str
+    row: Optional[Dict[str, Any]] = None
+    grant: Optional[OverrideGrant] = None
+    override_reason: Optional[str] = None
+    consumed: bool = False
+    # Bound to a launched (or queued) session: its token is spent for good and never given back.
+    committed: bool = False
 
 
 class HubSessionManager:
@@ -5846,7 +5866,6 @@ class HubSessionManager:
         self._desired_critic_config = self.routing_critic.config
         self._critic_generation = 0
         self._routing_context = None
-        self._routing_disposition_lock = asyncio.Lock()
         self._routing_turns: Dict[str, str] = {}
         self.wait_inbox = WaitInbox(self.data_dir / "wait_inbox.db")
         self._loop = None
@@ -9795,7 +9814,6 @@ class HubSessionManager:
                 _skip_admission=True, **entry.launch_kwargs,
             )
         except asyncio.CancelledError:
-            self._abandon_routing_review(entry)
             self._launching_queued.pop(entry.session_id, None)
             self._release_reservation(reservation_id)
             raise
@@ -9809,7 +9827,6 @@ class HubSessionManager:
             # P1-1: from here on the id is a live session or a terminal row, never "in flight".
             self._launching_queued.pop(entry.session_id, None)
         if session is not None and getattr(entry, "cancelled_while_launching", False):
-            self._abandon_routing_review(entry)
             # P1-1: a close/terminate that landed inside the launch window never saw this object.
             # The launch it cancelled is closed now, so the slot and the child process are
             # released instead of leaking behind a card nobody asked for any more.
@@ -9833,7 +9850,6 @@ class HubSessionManager:
 
     async def _fail_queued_launch(self, entry: QueuedLaunch, exc: BaseException) -> None:
         """A dequeued launch that never started: a terminal record and a wake, never a ghost."""
-        self._abandon_routing_review(entry, "launch_failed")
         logger.exception("[%s] the queued launch failed to start", entry.session_id)
         now = time.time()
         try:
@@ -9875,7 +9891,6 @@ class HubSessionManager:
     async def _finish_cancelled(self, entry: QueuedLaunch, *, reason: str,
                                 activity: Optional[str] = None) -> None:
         """The DB row and the wake event of a queued launch cancelled out of the queue."""
-        self._abandon_routing_review(entry, reason)
         now = time.time()
         human = activity or QUEUE_CANCEL_REASONS.get(reason, "排队启动已取消")
         try:
@@ -10006,7 +10021,6 @@ class HubSessionManager:
             if got is not None:
                 taken.append(got)
         for entry in taken:
-            self._abandon_routing_review(entry, reason)
             task = self._schedule(self._finish_cancelled(entry, reason=reason, activity=activity))
             if task is not None:
                 self._queue_tasks.add(task)
@@ -10032,7 +10046,6 @@ class HubSessionManager:
         now = time.time()
         backend = getattr(self.db, "_backend", None)
         for entry in taken:
-            self._abandon_routing_review(entry, reason, sync=True)
             human = activity or QUEUE_CANCEL_REASONS.get(reason, "排队启动已取消")
             if backend is not None:
                 try:
@@ -10308,7 +10321,6 @@ class HubSessionManager:
                 # unnecessary pass can retain a stale set of round-robin buckets.
                 if not self._concurrency_state(engine, group)["at_capacity"]:
                     self._kick_queue()
-                self._admit_routing_review(entry, entry.launch_kwargs.get("user_directive"), queued=True)
                 return False, entry
             detail = dict(state)
             detail["reason"] = "queue_full" if can_queue else "capacity_full"
@@ -12477,7 +12489,6 @@ class HubSessionManager:
             if archive_only:
                 return self._archive_conflict(session_id)
             self._launching_queued[session_id].cancelled_while_launching = True
-            self._abandon_routing_review(self._launching_queued[session_id])
             return {
                 "ok": True,
                 "found": True,
@@ -14592,34 +14603,256 @@ class HubSessionManager:
         if not await self.db.enqueue_routing_review_save(row):
             raise RoutingStorageUnavailableError("Routing review persistence busy")
 
-    def _admit_routing_review(self, session, directive, *, queued):
-        if not self.routing_critic.config.enabled:
-            return
-        try:
-            self.routing_critic.admit(RoutingAdmission(
-                session.session_id, session.turn_id, session.profile_id, session.engine,
-                session.effective_model or "", session.effective_thinking_level or "",
-                "parent_relayed" if directive else None, time.time()), queued=queued)
-            # Index recent admissions for latest-by-session reads before the outbox commits.
-            self._routing_turns[session.session_id] = session.turn_id
-            if len(self._routing_turns) > 2048:
-                self._routing_turns.pop(next(iter(self._routing_turns)))
-        except Exception:
-            logger.warning("Routing review admission failed")
+    # ---- Pre-launch routing audit gate ---------------------------------------------------------
+    # An agent spawn with work is audited BEFORE it takes a slot, joins the queue, writes its brief
+    # or starts a process. WARNING / HIGH_RISK refuse it (RoutingAuditRejected, nothing launched,
+    # the refusal persisted under a pre-launch id with a one-time review_token); every critic fault
+    # fails open. A queued ticket carries its audit, so a dequeue never audits again.
 
-    def _abandon_routing_review(self, entry, reason="cancelled", *, sync=False):
+    @staticmethod
+    def _routing_caller_key(spawned_by) -> str:
+        """Who may spend a refusal's token: the refused parent's hub session, else its pid."""
+        if isinstance(spawned_by, dict):
+            session_id = spawned_by.get("hub_session_id")
+            if isinstance(session_id, str) and session_id:
+                return f"session:{session_id}"
+            pid = spawned_by.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool):
+                return f"pid:{pid}"
+        return "anonymous"
+
+    def _index_routing_turn(self, session_id, turn_id):
+        # Index recent reviews for latest-by-session reads before the outbox commits.
+        self._routing_turns[session_id] = turn_id
+        if len(self._routing_turns) > 2048:
+            self._routing_turns.pop(next(iter(self._routing_turns)))
+
+    def _routing_gate_inputs(self, *, profile_id, launch, task, brief_text, routing_reason,
+                             user_directive, instructions):
+        """The audited spec: what the worker would really run, and the hash an override must match."""
+        effective_model = launch.get("model")
+        if launch.get("engine") == "agy" and launch.get("cli_model"):
+            effective_model = launch["cli_model"]
+        request = RoutingRequest(
+            session_id="", turn_id="", agent_type=profile_id, engine=launch.get("engine") or "",
+            model=effective_model or "", thinking_level=launch.get("thinking_level") or "",
+            task=task or "", brief_markdown=brief_text or "",
+            routing_reason=routing_reason or "", user_directive=user_directive or "",
+        )
         try:
-            code = {"queue_timeout": "queue_expired", "launch_failed": "launch_failed",
-                    "internal_error": "internal_error"}.get(reason, "cancelled")
-            key = entry.session_id, entry.turn_id
-            self.routing_critic.abandon(*key, reason_code=code)
-            if sync:
-                row = self.routing_critic.peek(*key)
-                if row:
-                    backend = self.db._backend or HubDatabase(self.db.db_path)
-                    backend.save_routing_review(row)
+            context = self._routing_critic_context(instructions)
         except Exception:
-            logger.warning("Routing review cleanup failed")
+            # The gate still fails open; the review records internal_error below.
+            logger.warning("Routing context unavailable; launching unreviewed")
+            return request, None, ""
+        return request, context, request_spec_hash(request, cwd=launch.get("cwd") or "", context=context,
+                                                   extra_args=launch.get("extra_args") or ())
+
+    async def _evaluate_routing_gate(self, request, context, spec_hash, *, caller_key, review_token,
+                                     override_reason):
+        """(gate, refused_row): a refused row means the launch must not happen."""
+        gate = RoutingGate(spec_hash=spec_hash, caller_key=caller_key)
+        if review_token is not None:
+            # Step two of the challenge: no second critic call, the token must match exactly.
+            gate.grant = self.routing_critic.tokens.check(
+                review_token, spec_hash=spec_hash, caller_key=caller_key)
+            gate.override_reason = override_reason
+            return gate, None
+        if not self.routing_critic.config.enabled:
+            return gate, None
+        if context is None:
+            gate.row = self.routing_critic.failed_row(request, None, "internal_error")
+            return gate, None
+        try:
+            row = await self.routing_critic.review(request, context, spec_hash=spec_hash)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Routing review failed; launching unreviewed")
+            gate.row = self.routing_critic.failed_row(request, context, "internal_error")
+            return gate, None
+        if row.get("status") == "complete" and row.get("verdict") in BLOCKING_VERDICTS:
+            return gate, row
+        gate.row = row
+        return gate, None
+
+    def _refuse_routing(self, row, gate):
+        """Persist a refusal under a pre-launch id (the sessions table stays clean) and mint its token."""
+        review_id = f"{PRELAUNCH_REVIEW_PREFIX}{uuid.uuid4().hex[:12]}"
+        refused = dict(row, session_id=review_id, turn_id=PRELAUNCH_TURN_ID)
+        self.routing_critic.commit(refused)
+        token = self.routing_critic.tokens.mint(
+            spec_hash=gate.spec_hash, review_key=(review_id, PRELAUNCH_TURN_ID),
+            caller_key=gate.caller_key, row=refused)
+        return refused, token
+
+    def _claim_routing_override(self, gate):
+        """Spend the token in one synchronous step: a concurrent replay can never launch twice."""
+        if gate is not None and gate.grant is not None and not gate.consumed:
+            gate.grant = self.routing_critic.tokens.consume(
+                gate.grant.token, spec_hash=gate.spec_hash, caller_key=gate.caller_key)
+            gate.consumed = True
+
+    def _release_routing_gate(self, gate):
+        """A launch that never started gives its override token back."""
+        if gate is not None and gate.grant is not None and gate.consumed and not gate.committed:
+            self.routing_critic.tokens.restore(gate.grant)
+            gate.consumed = False
+
+    async def _commit_routing_gate(self, gate, session_id, turn_id):
+        """Bind the audit to the launched (or queued) session: a pass row, or the overridden refusal."""
+        if gate is None:
+            return
+        gate.committed = True
+        try:
+            if gate.grant is not None:
+                updated = self.routing_critic.record_override(
+                    gate.grant, gate.override_reason, (session_id, turn_id))
+                self._index_routing_turn(session_id, turn_id)
+                try:
+                    # The refusal may still sit in the outbox: stored and overridden in one step.
+                    await self.db.persist_routing_review_override(
+                        dict(gate.grant.row), gate.override_reason, updated["disposition_at"],
+                        session_id, turn_id)
+                except Exception:
+                    logger.warning("Routing override persistence failed")
+            elif gate.row is not None:
+                self.routing_critic.commit(dict(gate.row, session_id=session_id, turn_id=turn_id))
+                self._index_routing_turn(session_id, turn_id)
+        except Exception:
+            logger.warning("Routing review commit failed")
+
+    def _resolve_gate_spec(self, item):
+        """Batch pre-check: resolve one spawn spec exactly as create_session will, without launching."""
+        profile_id = item.get("profile_id") or item.get("agent_type")
+        routing_reason = normalize_optional_text(item.get("routing_reason"), field_name="routing_reason")
+        user_directive = normalize_optional_text(item.get("user_directive"), field_name="user_directive")
+        brief_text = normalize_brief_markdown(item.get("brief_markdown"))
+        task = item.get("task")
+        mcp_config = normalize_mcp_config(item.get("mcp_servers"), item.get("disabled_mcp_servers"),
+                                          bool(item.get("strict_mcp_config", False)))
+        launch = self.resolve_launch(
+            profile_id, model=item.get("model"), thinking_level=item.get("thinking_level"),
+            cwd=item.get("cwd"), env=item.get("env"), bypass_approvals=item.get("bypass_approvals"),
+            approval_mode=normalize_approval_mode(item.get("approval_mode")),
+            extra_args=normalize_extra_args(item.get("extra_args")),
+            compaction_threshold=item.get("compaction_threshold"), extra_roots=item.get("extra_roots"),
+            approval_reviewer=item.get("approval_reviewer"), **mcp_config)
+        has_work = bool((task or "").strip() or brief_text is not None)
+        if not has_work:
+            return None
+        route = routing_presets.effective_route(self.routing_presets, cwd=launch["cwd"])
+        return self._routing_gate_inputs(
+            profile_id=profile_id, launch=launch, task=task, brief_text=brief_text,
+            routing_reason=routing_reason, user_directive=user_directive,
+            instructions=route["instructions"])
+
+    async def prelaunch_routing_batch(self, specs, *, spawned_by=None):
+        """Audit every work-bearing spec of a batch in parallel, before any slot or process.
+
+        All or nothing: one WARNING / HIGH_RISK refuses the whole batch, nothing starts and no
+        other spec's override token is spent; passing verdicts stay in the 5-minute pass cache.
+        Returns one RoutingGate per spec (None for a spec without work) for create_session.
+        """
+        caller_key = self._routing_caller_key(spawned_by)
+        prepared = []
+        seen_tokens = set()
+        for index, item in enumerate(specs):
+            try:
+                token, reason = validate_override_pair(item.get("review_token"),
+                                                       item.get("routing_override_reason"))
+                if token is not None:
+                    # One refusal, one launch: a repeated token would fail only after every audit ran.
+                    if token in seen_tokens:
+                        raise ValueError("review_token is used by more than one spec in this batch; "
+                                         "each refusal's token overrides exactly one spawn")
+                    seen_tokens.add(token)
+                inputs = self._resolve_gate_spec(item)
+                if inputs is None and token is not None:
+                    raise ValueError(ROUTING_OVERRIDE_SCOPE_ERROR)
+                if inputs is not None and token is not None:
+                    self.routing_critic.tokens.check(token, spec_hash=inputs[2], caller_key=caller_key)
+            except ValueError as exc:
+                raise ValueError(f"specs[{index}]: {exc}") from exc
+            prepared.append((inputs, token, reason))
+        results = await asyncio.gather(*(
+            self._evaluate_routing_gate(*inputs, caller_key=caller_key, review_token=token,
+                                        override_reason=reason)
+            for inputs, token, reason in prepared if inputs is not None))
+        gates, refused, flat = [], [], iter(results)
+        for index, (inputs, _, _) in enumerate(prepared):
+            if inputs is None:
+                gates.append(None)
+                continue
+            gate, refused_row = next(flat)
+            gates.append(gate)
+            if refused_row is not None:
+                refused.append((index, gate, refused_row))
+        if refused:
+            entries = []
+            for index, gate, row in refused:
+                item = specs[index]
+                title = (item.get("title") or item.get("task") or brief_first_line(
+                    normalize_brief_markdown(item.get("brief_markdown"))) or "")
+                refused_row, token = self._refuse_routing(row, gate)
+                entries.append({"index": index, "title": str(title).strip().splitlines()[0][:120] if str(title).strip() else "",
+                                **refusal_entry(refused_row, token)})
+            raise RoutingAuditRejected(batch_refusal_payload(entries, len(specs) - len(entries)))
+        claimed = []
+        try:
+            for gate in gates:
+                if gate is not None and gate.grant is not None:
+                    self._claim_routing_override(gate)
+                    claimed.append(gate)
+        except ValueError:
+            for gate in claimed:
+                self._release_routing_gate(gate)
+            raise
+        return gates
+
+    async def routing_critic_recent(self, *, limit=50, window_hours=168):
+        """Console stats: coverage, timeouts, verdict mix and the newest refusals (safe fields only)."""
+        since = time.time() - float(window_hours) * 3600.0
+        stats = await self.db.get_routing_review_stats(since, int(limit))
+        total = stats["total"]
+        intercepted = stats["intercepted_count"]
+        overridden = stats["overridden_count"]
+        summary = {
+            "window_hours": window_hours,
+            "total": total,
+            "complete": stats["complete"],
+            "unreviewed": stats["unreviewed"],
+            "coverage_rate": (stats["complete"] / total) if total else None,
+            "timeout_count": stats["timeout_count"],
+            "timeout_rate": (stats["timeout_count"] / total) if total else None,
+            "verdicts": stats["verdicts"],
+            "intercepted_count": intercepted,
+            "overridden_count": overridden,
+            "unoverridden_count": max(0, intercepted - overridden),
+        }
+        items = []
+        for row in stats["items"]:
+            projected = project_review(dict(row, status="complete"))
+            disposition = row.get("disposition")
+            items.append({
+                "review_id": row.get("session_id"),
+                "turn_id": row.get("turn_id"),
+                "created_at": row.get("created_at"),
+                "finished_at": row.get("finished_at"),
+                "agent_type": row.get("agent_type"),
+                "engine": row.get("engine"),
+                "effective_model": row.get("effective_model"),
+                "effective_thinking_level": row.get("effective_thinking_level"),
+                "verdict": row.get("verdict"),
+                "reason": projected.get("reason"),
+                "recommendation": projected.get("recommendation"),
+                "disposition": disposition if disposition in ("adopted", "kept_with_reason", "extra_verification") else None,
+                "disposition_reason": (projected.get("disposition") or {}).get("reason"),
+                "disposition_at": row.get("disposition_at"),
+                "launched_session_id": row.get("launched_session_id"),
+                "overridden": bool(row.get("launched_session_id")) and disposition == "kept_with_reason",
+            })
+        return {"summary": summary, "items": items}
 
     def peek_routing_review_projection(self, session_id, turn_id):
         row = self.routing_critic.peek(session_id, turn_id)
@@ -14660,37 +14893,6 @@ class HubSessionManager:
             except Exception:
                 logger.debug("Routing review history unavailable")
         return result
-
-    async def record_routing_review_disposition(self, session_id, turn_id, disposition, reason=None):
-        if not all(isinstance(v, str) and v.strip() and "\0" not in v for v in (session_id, turn_id)):
-            raise ValueError("session_id and turn_id are required")
-        choice, reason = validate_disposition(disposition, reason)
-        key = session_id, turn_id
-        async with self._routing_disposition_lock:
-            try:
-                row = await self.get_routing_review_record(*key)
-                if not row:
-                    raise KeyError("Routing review not found")
-                if row["status"] != "complete" or row["verdict"] != "HIGH_RISK":
-                    raise RoutingDispositionConflictError("Only HIGH_RISK reviews accept a disposition")
-                existing = row["disposition"] is not None
-                if not existing:
-                    # A fast verdict may still be in the outbox. Queue it before the conditional update.
-                    await self.db.save_routing_review(row)
-                    await self.db.record_routing_review_disposition(*key, choice, reason, time.time())
-                    await self.db.flush()
-                    row = await self.db.get_routing_review(*key)
-                    if not row or not row["disposition"]:
-                        raise RoutingStorageUnavailableError()
-                    self.routing_critic.remember(row)
-            except (KeyError, RoutingDispositionConflictError):
-                raise
-            except Exception:
-                raise RoutingStorageUnavailableError("Routing review storage unavailable") from None
-            if (row["disposition"], row["disposition_reason"]) != (choice, reason):
-                raise RoutingDispositionConflictError("A different disposition is already recorded")
-            return {"ok": True, "idempotent": existing, "session_id": session_id, "turn_id": turn_id,
-                    "verdict": "HIGH_RISK", "disposition": project_review(row)["disposition"]}
 
     @_serialize_profile_write
     def save_approval_reviewer_config(self, payload: Dict[str, Any]):
@@ -26042,7 +26244,21 @@ class HubSessionManager:
             logger.warning("[%s] claude-trust: %s", session_id, outcome["error"])
         return outcome
 
-    async def create_session(
+    async def create_session(self, profile_id: str, *args: Any,
+                             _routing_gate: Optional[RoutingGate] = None, **kwargs: Any) -> Any:
+        """Launch one session (see `_create_session_checked`).
+
+        A batch's pre-launch audit handed in as `_routing_gate` belongs to this launch: whatever
+        fails before the launch is bound to it -- a bad argument, a refused account, a failed
+        process -- gives its override token back, so a resubmitted batch can still spend it.
+        """
+        try:
+            return await self._create_session_checked(profile_id, *args, _routing_gate=_routing_gate, **kwargs)
+        except BaseException:
+            self._release_routing_gate(_routing_gate)
+            raise
+
+    async def _create_session_checked(
         self,
         profile_id: str,
         task: Optional[str] = None,
@@ -26073,6 +26289,8 @@ class HubSessionManager:
         queue_if_full: bool = False,
         routing_reason: Optional[str] = None,
         user_directive: Optional[str] = None,
+        review_token: Optional[str] = None,
+        routing_override_reason: Optional[str] = None,
         # Concurrency plumbing, used by the queue and the revive path and never by a plain caller:
         # `_session_id` is the id a queued ticket already gave the parent, and the launch that
         # carries it skips admission because its slot was reserved (`_reservation`) when dequeued.
@@ -26081,8 +26299,15 @@ class HubSessionManager:
         _wait_handle: Optional[str] = None,
         _reservation: Optional[str] = None,
         _skip_admission: bool = False,
+        # A batch's pre-launch audit (prelaunch_routing_batch), used only when its spec hash matches.
+        _routing_gate: Optional[RoutingGate] = None,
     ) -> Any:
         """`spawned_by` is the MCP caller the server found (mcp_caller_identity), kept in the snapshot.
+
+        An agent launch with work passes the pre-launch routing audit first (when the critic is on):
+        WARNING / HIGH_RISK raise RoutingAuditRejected before any slot, queue ticket, brief or
+        process exists. `review_token` + `routing_override_reason` (both or neither) spend that
+        refusal's one-time token on the exact same spec instead.
 
         `extra_roots` are folders beyond cwd the worker may read and write (spawn_extra_roots).
 
@@ -26098,6 +26323,7 @@ class HubSessionManager:
             launch_source = "user"  # Preserve the Hub's persisted launch-source vocabulary.
         if launch_source not in ("user", "agent"):
             raise ValueError("launch_source must be user or agent")
+        review_token, routing_override_reason = validate_override_pair(review_token, routing_override_reason)
         if type(queue_if_full) is not bool:
             raise ValueError("queue_if_full 必须是布尔值。")
         if bypass_approvals is not None and type(bypass_approvals) is not bool:
@@ -26187,9 +26413,36 @@ class HubSessionManager:
             instructions = route["instructions"]
         group = extract_model_group(launch.get("model") or "")
         reservation_id: Optional[str] = None
-        if not ticket and (dispatch_context.get("parent_session_id") or dispatch_context.get("parent_task_id")):
-            inherited = await self.db.v2_command("context", dispatch_context)
-            dispatch_context.update(inherited)
+        # Pre-launch routing audit: before the slot, the queue, the brief and the process. A dequeued
+        # ticket was audited when it was queued and is never audited again.
+        gated = has_work and launch_source == "agent" and not _skip_admission
+        if review_token is not None and not gated:
+            raise ValueError(ROUTING_OVERRIDE_SCOPE_ERROR)
+        gate: Optional[RoutingGate] = None
+        if gated:
+            request, context, spec_hash = self._routing_gate_inputs(
+                profile_id=profile_id, launch=launch, task=task, brief_text=brief_text,
+                routing_reason=routing_reason, user_directive=user_directive, instructions=instructions)
+            caller_key = self._routing_caller_key(spawned_by)
+            if (_routing_gate is not None and _routing_gate.spec_hash == spec_hash
+                    and _routing_gate.caller_key == caller_key):
+                gate = _routing_gate
+            else:
+                self._release_routing_gate(_routing_gate)  # a stale batch audit no longer applies
+                gate, refused = await self._evaluate_routing_gate(
+                    request, context, spec_hash, caller_key=caller_key,
+                    review_token=review_token, override_reason=routing_override_reason)
+                if refused is not None:
+                    refused_row, token = self._refuse_routing(refused, gate)
+                    raise RoutingAuditRejected(single_refusal_payload(refused_row, token))
+            self._claim_routing_override(gate)
+        try:
+            if not ticket and (dispatch_context.get("parent_session_id") or dispatch_context.get("parent_task_id")):
+                inherited = await self.db.v2_command("context", dispatch_context)
+                dispatch_context.update(inherited)
+        except BaseException:
+            self._release_routing_gate(gate)
+            raise
         if not has_work and not ticket:
             async with self._admission_lock:
                 self._check_dispatch(dispatch_context)
@@ -26237,11 +26490,17 @@ class HubSessionManager:
                         if account_base is not None:
                             await self._select_account_for_launch(launch, engine, account_base, session_id)
                         return make_ticket()
-                admitted, queued_entry = await self._admit_launch(
-                    session_id=session_id, engine=engine, group=group,
-                    queue_factory=queue_factory, dispatch_context=dispatch_context,
-                )
+                try:
+                    admitted, queued_entry = await self._admit_launch(
+                        session_id=session_id, engine=engine, group=group,
+                        queue_factory=queue_factory, dispatch_context=dispatch_context,
+                    )
+                except BaseException:
+                    self._release_routing_gate(gate)
+                    raise
                 if queued_entry is not None:
+                    # The ticket carries its audit: the dequeue launches it without a second review.
+                    await self._commit_routing_gate(gate, session_id, turn_id)
                     return queued_entry
                 reservation_id = session_id if admitted else None
         compaction = launch.get('compaction_threshold')
@@ -26255,6 +26514,7 @@ class HubSessionManager:
                 args.append(f'--config={overlay}')
         except BaseException:
             self._abandon_reservation(reservation_id)
+            self._release_routing_gate(gate)
             raise
         # Archive spec §3: the resolved launch, as it will really run. The task itself is added below
         # by the task mode and is deliberately NOT part of the snapshot (a resume adds its own message).
@@ -26468,27 +26728,12 @@ class HubSessionManager:
             if brief_path is not None:
                 self._delete_session_brief(session_id)
             self._abandon_reservation(reservation_id)
+            self._release_routing_gate(gate)
             raise
         finally:
             if launch.get("account_id"):
                 self._starting_accounts.pop(session_id, None)
-        if has_work and self.routing_critic.config.enabled:
-            try:
-                if not _skip_admission:
-                    self._admit_routing_review(sess, user_directive, queued=False)
-                if ticket and ticket.cancelled_while_launching:
-                    self._abandon_routing_review(ticket)
-                else:
-                    self.routing_critic.start(RoutingRequest(
-                        session_id=session_id, turn_id=turn_id, agent_type=profile_id,
-                        engine=sess.engine, model=sess.effective_model or "",
-                        thinking_level=sess.effective_thinking_level or "",
-                        task=task or "", brief_markdown=brief_text or "",
-                        routing_reason=routing_reason, user_directive=user_directive,
-                    ), self._routing_critic_context(instructions))
-            except Exception:
-                logger.warning("Routing review start failed")
-                self._abandon_routing_review(sess, "internal_error")
+        await self._commit_routing_gate(gate, session_id, turn_id)
         await self.persist_session(sess)
 
         if engine == "codex":

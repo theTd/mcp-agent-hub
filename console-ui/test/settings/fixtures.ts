@@ -13,6 +13,7 @@ import type {
   ProfileSavePayload,
   ReviewerConfig,
   RoutingCriticPayload,
+  RoutingCriticRecentPayload,
   ReviewerPayload,
   RoutingGuideState,
   SettingsPageBridge,
@@ -171,6 +172,33 @@ export function reviewerConfig(patch: Partial<ReviewerConfig> = {}): ReviewerCon
   };
 }
 
+export function routingCriticRecentPayload(): RoutingCriticRecentPayload {
+  return {
+    summary: {
+      window_hours: 168, total: 40, complete: 38, unreviewed: 2, coverage_rate: 0.95,
+      timeout_count: 1, timeout_rate: 0.025,
+      verdicts: { MATCH: 30, OVERRIDE: 2, UNCERTAIN: 3, WARNING: 2, HIGH_RISK: 1 },
+      intercepted_count: 3, overridden_count: 1, unoverridden_count: 2,
+    },
+    items: [
+      {
+        review_id: 'prelaunch-aaaaaaaaaaaa', turn_id: 'gate', created_at: 1766130000, finished_at: 1766130002,
+        agent_type: 'codex', engine: 'codex', effective_model: 'gpt-5.1', effective_thinking_level: 'high',
+        verdict: 'HIGH_RISK', reason: '任务需要图形实机验证', recommendation: '改派 claude',
+        disposition: 'kept_with_reason', disposition_reason: '用户指定 codex', disposition_at: 1766130060,
+        launched_session_id: 'codex-1234abcd', overridden: true,
+      },
+      {
+        review_id: 'prelaunch-bbbbbbbbbbbb', turn_id: 'gate', created_at: 1766120000, finished_at: 1766120001,
+        agent_type: 'kimi', engine: 'kimi', effective_model: 'kimi-k3', effective_thinking_level: null,
+        verdict: 'WARNING', reason: '模型偏弱', recommendation: '换 pro 档',
+        disposition: null, disposition_reason: null, disposition_at: null,
+        launched_session_id: null, overridden: false,
+      },
+    ],
+  };
+}
+
 export function routingCriticPayload(): RoutingCriticPayload {
   return {
     routing_critic: {
@@ -284,6 +312,7 @@ export interface Harness {
     clearRoutingCriticKey: ReturnType<typeof vi.fn>;
     clearReviewerKey: ReturnType<typeof vi.fn>;
     testRoutingCriticConfig: ReturnType<typeof vi.fn>;
+    readRoutingCriticRecent: ReturnType<typeof vi.fn>;
     testReviewerConfig: ReturnType<typeof vi.fn>;
     readUpdate: ReturnType<typeof vi.fn>;
     runUpdateAction: ReturnType<typeof vi.fn>;
@@ -333,6 +362,7 @@ export function harness(
     clearRoutingCriticKey: vi.fn(async (): Promise<RoutingCriticPayload> => current.routingCritic),
     clearReviewerKey: vi.fn(async (): Promise<ReviewerPayload> => current.reviewer),
     testRoutingCriticConfig: vi.fn(async () => ({ ok: true, latency_ms: 412, model: 'gpt-5.1' })),
+    readRoutingCriticRecent: vi.fn(async (): Promise<RoutingCriticRecentPayload> => routingCriticRecentPayload()),
     testReviewerConfig: vi.fn(async () => ({ ok: true, latency_ms: 412, model: 'gpt-5.1' })),
     readUpdate: vi.fn(async (): Promise<UpdateSnapshot> => updateSnapshot()),
     runUpdateAction: vi.fn(async () => ({ ok: true, requestId: 'req-2' })),
@@ -360,6 +390,7 @@ export function harness(
     clearRoutingCriticKey: calls.clearRoutingCriticKey,
     clearReviewerKey: calls.clearReviewerKey,
     testRoutingCriticConfig: calls.testRoutingCriticConfig,
+    readRoutingCriticRecent: calls.readRoutingCriticRecent,
     testReviewerConfig: calls.testReviewerConfig,
     readUpdate: calls.readUpdate,
     runUpdateAction: calls.runUpdateAction,

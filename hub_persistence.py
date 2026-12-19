@@ -106,6 +106,7 @@ class HubPersistence:
     READS = frozenset({
         "v2_read",
         "has_routing_reviews", "get_routing_review", "get_latest_routing_review", "get_routing_reviews", "get_session_turn_ids",
+        "get_routing_review_stats",
         "get_max_seq", "get_session_record", "get_recent_tool_calls",
         "get_recent_intermediate_messages", "get_recent_worker_events",
         "list_persisted_sessions", "list_queued_session_ids",
@@ -115,7 +116,7 @@ class HubPersistence:
     })
     WRITES = frozenset({
         "v2_request", "v2_dequeue", "v2_record_transition",
-        "save_routing_review", "abandon_routing_reviews", "record_routing_review_disposition",
+        "save_routing_review", "abandon_routing_reviews", "persist_routing_review_override",
         "upsert_session", "add_tool_call", "complete_latest_tool_call",
         "add_intermediate_message", "insert_worker_event", "delete_session_record",
         "update_archive_fields", "update_archive_fields_bulk", "reset_session_after_resume",

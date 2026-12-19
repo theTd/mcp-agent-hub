@@ -1,4 +1,4 @@
-"""Configuration for the advisory routing critic upstream."""
+"""Configuration for the pre-launch routing critic (audit gate) upstream."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -136,8 +136,8 @@ class RoutingCriticConfig:
     extra_headers: Mapping[str, Mapping[str, str]] = field(default_factory=dict, repr=False)
     reasoning_effort: str | None = None
     use_env_proxy: bool = False
-    timeout_sec: float = 8.0
-    max_concurrency: int = 2
+    timeout_sec: float = 15.0
+    max_concurrency: int = 6
     max_input_chars: int = 24000
     max_output_tokens: int = 2048
 
@@ -303,13 +303,13 @@ def validate_config(
     if not isinstance(use_env_proxy, bool):
         raise ValueError("routing_critic.use_env_proxy must be a boolean")
 
-    timeout_sec = raw.get("timeout_sec", 8.0)
+    timeout_sec = raw.get("timeout_sec", 15.0)
     if not _is_number(timeout_sec) or not math.isfinite(timeout_sec) or not 0.5 <= timeout_sec <= 30.0:
         raise ValueError("routing_critic.timeout_sec must be between 0.5 and 30")
 
-    max_concurrency = raw.get("max_concurrency", 2)
-    if not _is_plain_int(max_concurrency) or not 1 <= max_concurrency <= 8:
-        raise ValueError("routing_critic.max_concurrency must be an integer between 1 and 8")
+    max_concurrency = raw.get("max_concurrency", 6)
+    if not _is_plain_int(max_concurrency) or not 1 <= max_concurrency <= 16:
+        raise ValueError("routing_critic.max_concurrency must be an integer between 1 and 16")
 
     max_input_chars = raw.get("max_input_chars", 24000)
     if not _is_plain_int(max_input_chars) or not 4096 <= max_input_chars <= 65536:
