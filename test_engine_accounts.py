@@ -23,7 +23,7 @@ def ready(store, engine, name="Example"):
     return key, home
 
 
-class AccountTests(unittest.TestCase):
+class StoreCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -34,6 +34,8 @@ class AccountTests(unittest.TestCase):
                                                    "CODEX_HOME": str(self.system / ".codex")}))
         self.store = EngineAccounts(self.root, root=self.root / "accounts")
 
+
+class AccountTests(StoreCase):
     def test_credentials_never_mirrored_and_skills_follow_changes(self):
         for engine in ("codex", "agy"):
             with self.subTest(engine=engine):
@@ -706,3 +708,262 @@ class AccountTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.change("login", "agy", account=key)
         self.assertFalse(self.store.root.exists())
+
+
+class PoolTests(StoreCase):
+    """Account pools and the round-robin rule."""
+
+    def pooled(self, engine="codex", count=2):
+        keys = [ready(self.store, engine, name=f"Acct{i}")[0] for i in range(count)]
+        self.store.change("pool", engine, members=keys)
+        self.store.change("policy", engine, model="m", policy="round_robin")
+        return keys
+
+    def picks(self, n, engine="codex", model="m"):
+        return [self.store.select(engine, model).selected for _ in range(n)]
+
+    def test_pool_legacy_index_loads_without_pools(self):
+        key, _ = ready(self.store, "codex")
+        self.store.change("bind", "codex", model="fixed", account=key)
+        doc = json.loads(self.store.index.read_text("utf-8"))
+        for field in ("pools", "policies", "cursors"):
+            doc.pop(field)
+        self.store.index.write_text(json.dumps(doc), "utf-8")
+        view = self.store.view()
+        self.assertEqual(view["pools"], {"agy": [], "codex": []})
+        self.assertEqual(view["policies"], {"agy": {}, "codex": {}})
+        self.assertEqual(view["bindings"]["codex"], {"fixed": key})
+        self.assertNotIn("cursors", view)
+        self.assertEqual(self.store.select("codex", "fixed").strategy, "fixed")
+        other = self.store.select("codex", "other")
+        self.assertEqual((other.account_id, other.strategy, other.reason, other.selected),
+                         ("", "default", "system_default", "default"))
+        self.assertEqual(self.store.lookup("codex", "fixed"), key)
+
+    def test_pool_members_validated_and_default_only_when_added(self):
+        a, b = (ready(self.store, "codex", name=n)[0] for n in ("A", "B"))
+        agy, _ = ready(self.store, "agy", name="G")
+        fresh = self.store.change("add", "codex", name="New")["accounts"][-1]["id"]
+        with self.assertRaisesRegex(ValueError, "可用账号"):
+            self.store.change("policy", "codex", model="m", policy="round_robin")
+        for members in ([agy], [a, a], [fresh], ["f" * 20], [1], "default", [a] * 65):
+            with self.subTest(members=members), self.assertRaises(ValueError):
+                self.store.change("pool", "codex", members=members)
+        with self.assertRaises(ValueError):
+            self.store.change("rename", "codex", account=a, name="x", members=[a])
+        self.store.change("pool", "codex", members=[b, "default", a])
+        self.assertEqual(self.store.view()["pools"]["codex"], [b, "default", a])
+        self.store.change("policy", "codex", model="m", policy="round_robin")
+        self.assertEqual(self.picks(4), [b, "default", a, b])
+        self.assertEqual(self.store.select("codex", "m").account_id, "")
+        with self.assertRaisesRegex(ValueError, "不支持"):
+            self.store.change("policy", "codex", model="m", policy="random")
+        with self.assertRaisesRegex(ValueError, "取消"):
+            self.store.change("pool", "codex", members=[])
+        self.store.change("policy", "codex", model="m", policy="")
+        self.store.change("pool", "codex", members=[])
+        self.assertEqual(self.store.view()["pools"]["codex"], [])
+
+    def test_pool_binding_and_policy_replace_each_other(self):
+        a, b = self.pooled()
+        self.store.change("bind", "codex", model="m", account=a)
+        view = self.store.view()
+        self.assertEqual((view["bindings"]["codex"], view["policies"]["codex"]), ({"m": a}, {}))
+        self.store.change("policy", "codex", model="m", policy="round_robin")
+        view = self.store.view()
+        self.assertEqual((view["bindings"]["codex"], view["policies"]["codex"]), ({}, {"m": "round_robin"}))
+        self.store.change("bind", "codex", model="m", account="")
+        view = self.store.view()
+        self.assertEqual((view["bindings"]["codex"], view["policies"]["codex"]), ({}, {}))
+        self.assertEqual(self.store.select("codex", "m").strategy, "default")
+        # A hand-edited index with both still gives the fixed account first, without a turn.
+        doc = self.store._read()
+        doc["bindings"]["codex"]["m"] = b
+        doc["policies"]["codex"]["m"] = "round_robin"
+        self.store._save(doc)
+        for _ in range(3):
+            pick = self.store.select("codex", "m")
+            self.assertEqual((pick.account_id, pick.strategy, pick.reason), (b, "fixed", "model_binding"))
+        self.assertNotIn("codex", self.store._read()["cursors"])
+
+    def test_pool_corrupt_fields_fail_closed(self):
+        a, b = self.pooled()
+        good = json.loads(self.store.index.read_text("utf-8"))
+        bad_values = {
+            "pools": ([a], {"codex": a}, {"codex": [a, a]}, {"codex": ["f" * 20]}, {"agy": [a]},
+                      {"codex": [None]}, {"other": []}),
+            "policies": ([], {"codex": []}, {"codex": {"m": "random"}}, {"codex": {"": "round_robin"}}),
+            "cursors": ([], {"codex": None}, {"codex": []}, {"codex": {"index": -1}}, {"codex": {"index": True}},
+                        {"codex": {"index": "0"}}, {"codex": {"last": 3}}, {"codex": {"last": "x"}},
+                        {"codex": {"index": 0, "extra": 1}}),
+        }
+        for field, values in bad_values.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.store.index.write_text(json.dumps({**good, field: value}), "utf-8")
+                    for call in (self.store.view, lambda: self.store.select("codex", "m"),
+                                 lambda: self.store.validate_selection("codex", "m"),
+                                 lambda: self.store.lookup("codex", "m")):
+                        with self.assertRaisesRegex(ValueError, "未回退到系统账号"):
+                            call()
+
+    def test_pool_stray_policy_rejected_on_other_actions(self):
+        a, _ = ready(self.store, "codex")
+        before = self.store.index.read_bytes()
+        for action, kwargs in (("pool", dict(members=["default"])), ("bind", dict(model="m", account="")),
+                               ("add", dict(name="Extra")), ("rename", dict(account=a, name="x"))):
+            for policy in ("", "round_robin"):
+                with self.subTest(action=action, policy=policy), self.assertRaisesRegex(ValueError, "参数无效"):
+                    self.store.change(action, "codex", policy=policy, **kwargs)
+        self.assertEqual(self.store.index.read_bytes(), before)
+        with self.assertRaisesRegex(ValueError, "参数无效"):
+            self.store.change("policy", "codex", model="m", policy=1)
+        # An empty policy on the policy action itself still returns the model to system default.
+        self.store.change("policy", "codex", model="m", policy="")
+
+    def test_pool_linked_home_or_parent_fails_closed(self):
+        import shutil
+        empty = self.root / "empty"
+        empty.mkdir()
+        cases = (("codex", ""), ("agy", ""), ("agy", ".gemini"), ("agy", ".gemini/antigravity-cli"))
+        for number, (engine, part) in enumerate(cases):
+            with self.subTest(engine=engine, part=part):
+                key, home = ready(self.store, engine, name=f"Linked{number}")
+                self.store.change("pool", engine, members=["default", key])
+                self.store.change("policy", engine, model="m", policy="round_robin")
+                self.store.select(engine, "m")  # The system default's turn; the account is next.
+                before = self.store._read()["cursors"][engine]
+                target = home / part if part else home
+                shutil.rmtree(target)
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(empty), str(target))
+                else:
+                    target.symlink_to(empty, target_is_directory=True)
+                try:
+                    for call in (lambda: self.store.select(engine, "m"),
+                                 lambda: self.store.validate_selection(engine, "m"),
+                                 lambda: self.store.change("pool", engine, members=["default"])):
+                        with self.assertRaisesRegex(ValueError, "链接"):
+                            call()
+                    self.assertEqual(self.store._read()["cursors"][engine], before)
+                finally:
+                    # Every account's status is read on each change, so the link must go first.
+                    os.unlink(target)
+                doc = self.store._read()
+                doc["pools"][engine], doc["policies"][engine] = [], {}
+                doc["cursors"].pop(engine, None)
+                self.store._save(doc)
+
+    def test_pool_concurrent_selects_stay_balanced(self):
+        for count in (2, 3):
+            with self.subTest(count=count):
+                self.store.index.unlink(missing_ok=True)
+                keys = self.pooled(count=count)
+                barrier = threading.Barrier(20)
+                picks = []
+
+                def pick():
+                    barrier.wait()
+                    picks.append(self.store.select("codex", "m").selected)
+
+                threads = [threading.Thread(target=pick) for _ in range(20)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                self.assertEqual(sorted(picks.count(k) for k in keys),
+                                 sorted(20 // count + (i < 20 % count) for i in range(count)))
+                # The rotation carries on exactly where the concurrent burst stopped.
+                self.assertEqual(self.picks(count), keys[20 % count:] + keys[:20 % count])
+
+    def test_pool_disabled_members_skipped_and_resumed(self):
+        a, b, c = self.pooled(count=3)
+        self.assertEqual(self.picks(1), [a])
+        self.store.change("disable", "codex", account=b)
+        self.assertEqual(self.picks(3), [c, a, c])
+        pick = self.store.select("codex", "m")
+        self.assertEqual((pick.selected, pick.pool_size, pick.eligible_count), (a, 3, 2))
+        self.store.change("enable", "codex", account=b)
+        self.assertEqual(self.picks(3), [b, c, a])
+        # A paused member keeps its pool place while others are reordered.
+        self.store.change("disable", "codex", account=b)
+        self.store.change("pool", "codex", members=[c, b, a])
+        self.assertEqual(self.store.view()["pools"]["codex"], [c, b, a])
+        for key in (a, c):
+            self.store.change("disable", "codex", account=key)
+        for call in (lambda: self.store.select("codex", "m"),
+                     lambda: self.store.validate_selection("codex", "m")):
+            with self.assertRaisesRegex(ValueError, "轮询账号池当前没有可用账号"):
+                call()
+        self.assertEqual(self.store._read()["cursors"]["codex"]["last"], a)
+        self.store.change("enable", "codex", account=c)
+        self.assertEqual(self.picks(2), [c, c])
+        # A disabled account may not newly join a pool.
+        self.store.change("pool", "codex", members=[c])
+        with self.assertRaisesRegex(ValueError, "已登录"):
+            self.store.change("pool", "codex", members=[c, a])
+
+    def test_pool_member_with_planted_link_fails_closed(self):
+        a, b = self.pooled()
+        path = _auth_path("codex", self.store.root / b)
+        path.unlink()
+        target = self.root / "elsewhere"
+        target.mkdir()
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(path))
+        else:
+            path.symlink_to(target, target_is_directory=True)
+        self.addCleanup(os.unlink, path)
+        with self.assertRaisesRegex(ValueError, "链接"):
+            self.store.select("codex", "m")
+        with self.assertRaisesRegex(ValueError, "链接"):
+            self.store.validate_selection("codex", "m")
+        self.assertNotIn("codex", self.store._read()["cursors"])
+
+    def test_pool_agy_effort_variants_share_base_policy(self):
+        from session_manager import split_agy_model_id
+        keys = [ready(self.store, "agy", name=f"G{i}")[0] for i in range(2)]
+        self.store.change("pool", "agy", members=keys)
+        self.store.change("policy", "agy", model="gemini-helium", policy="round_robin")
+        bases = [split_agy_model_id(m)[0] for m in ("gemini-helium-low", "gemini-helium-high", "gemini-helium")]
+        self.assertEqual(set(bases), {"gemini-helium"})
+        self.assertEqual([self.store.select("agy", base).selected for base in bases], [keys[0], keys[1], keys[0]])
+        self.assertEqual(self.store.select("codex", "gemini-helium").strategy, "default")
+
+    def test_pool_request_key_restart_and_snapshot(self):
+        a, b = self.pooled()
+        first = self.store.select("codex", "m", request_key="req-1")
+        self.assertEqual(self.store.select("codex", "m", request_key="req-1"), first)
+        self.assertEqual(self.store._read()["cursors"]["codex"], {"index": 1, "last": a})
+        self.assertEqual(self.store.select("codex", "m", request_key="req-2").selected, b)
+        self.assertEqual(first.to_snapshot_routing(), {
+            "strategy": "round_robin", "reason": "pool_round_robin", "rule_version": 1,
+            "selected": a, "pool_size": 2, "eligible_count": 2})
+        self.assertNotIn(str(self.store.root), repr(first.to_snapshot_routing()))
+        # validate_selection and lookup never count.
+        for _ in range(3):
+            self.store.validate_selection("codex", "m")
+            self.assertEqual(self.store.lookup("codex", "m"), "")
+        self.assertEqual(self.store._read()["cursors"]["codex"]["last"], b)
+        restarted = EngineAccounts(self.root, root=self.store.root)
+        self.assertEqual([restarted.select("codex", "m").selected for _ in range(3)], [a, b, a])
+        # A replayed request still reads the index first, so a corrupt one fails closed.
+        good = self.store.index.read_bytes()
+        self.store.index.write_text("{}", "utf-8")
+        with self.assertRaisesRegex(ValueError, "未回退到系统账号"):
+            self.store.select("codex", "m", request_key="req-1")
+        self.store.index.write_bytes(good)
+        self.assertEqual(self.store.select("codex", "m", request_key="req-1"), first)
+        # The cache is keyed by engine and model too, and bounded: the oldest key is forgotten.
+        self.assertEqual(self.store.select("codex", "other", request_key="req-1").strategy, "default")
+        with patch("engine_accounts._RECENT_SELECTIONS", 2):
+            k1, k2, k3 = (restarted.select("codex", "m", request_key=k).selected for k in ("x1", "x2", "x3"))
+            self.assertEqual(len(restarted._recent_selections), 2)
+            self.assertEqual(restarted.select("codex", "m", request_key="x3").selected, k3)
+            self.assertEqual(restarted.select("codex", "m", request_key="x1").selected, k2)
+            # A hit counts as recent use, so x3 outlives x1 when x4 pushes one key out.
+            restarted.select("codex", "m", request_key="x3")
+            restarted.select("codex", "m", request_key="x4")
+            self.assertEqual(list(restarted._recent_selections), [("codex", "m", "x3"), ("codex", "m", "x4")])

@@ -197,6 +197,65 @@ class EngineToggleTests(unittest.IsolatedAsyncioTestCase):
             cli.headers["X-Forwarded-For"] = "127.0.0.1"
             self.assertEqual((await cli.get(endpoint)).status_code, 403)
 
+    async def test_local_account_pool_and_policy(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        a, _ = ready(store, "codex", "A")
+        b, _ = ready(store, "codex", "B")
+        endpoint = "/api/engine-accounts"
+        url = "http://127.0.0.1:4444"
+        pool = dict(action="pool", engine="codex", members=[b, "default", a])
+        policy = dict(action="policy", engine="codex", model="gpt-5", policy="round_robin")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app), base_url=url) as cli:
+            for payload in (pool, policy):
+                self.assertEqual((await cli.post(endpoint, json=payload)).status_code, 403)
+            cli.headers["Origin"] = url
+            # Nothing in the pool yet: a policy has no account to rotate over.
+            empty = await cli.post(endpoint, json=policy)
+            self.assertEqual(empty.status_code, 400)
+            self.assertIn("账号池", empty.json()["detail"])
+            for invalid in (dict(members=a), dict(members=[a, 1]), dict(members=None), dict(members=[a, a]),
+                            dict(members=["f" * 20]), dict(policy="random")):
+                with self.subTest(invalid=invalid):
+                    response = await cli.post(endpoint, json={**pool, **invalid})
+                    self.assertEqual(response.status_code, 400, response.text)
+            for invalid in (dict(members=[a]), dict(model="missing"), dict(policy=1), dict(policy="random"),
+                            dict(engine="claude")):
+                with self.subTest(invalid=invalid):
+                    response = await cli.post(endpoint, json={**policy, **invalid})
+                    self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual((await cli.post(endpoint, json=dict(action="policy", engine="codex",
+                                                                 model="gpt-5"))).status_code, 400)
+            # A policy key belongs to the policy action only, even when it is empty.
+            before = store.index.read_bytes() if store.index.exists() else b""
+            for stray in (dict(action="pool", engine="codex", members=["default"], policy=""),
+                          dict(action="bind", engine="codex", model="gpt-5", account="", policy=""),
+                          dict(action="add", engine="codex", name="Extra", policy=""),
+                          dict(action="bind", engine="codex", model="gpt-5", account=a, policy="round_robin")):
+                with self.subTest(stray=stray):
+                    response = await cli.post(endpoint, json=stray)
+                    self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(store.index.read_bytes() if store.index.exists() else b"", before)
+            saved = await cli.post(endpoint, json=pool)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["pools"]["codex"], [b, "default", a])
+            saved = await cli.post(endpoint, json=policy)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["policies"]["codex"], {"gpt-5": "round_robin"})
+            self.assertNotIn("cursors", saved.json())
+            self.assertNotIn("local-test-marker", saved.text)
+            self.assertNotIn(str(store.root), saved.text)
+            cleared = await cli.post(endpoint, json={**pool, "members": []})
+            self.assertEqual(cleared.status_code, 400)
+            # Clearing a policy needs no catalog entry, so a model that left the catalog can still go.
+            saved = await cli.post(endpoint, json={**policy, "policy": ""})
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["policies"]["codex"], {})
+            saved = await cli.post(endpoint, json={**pool, "members": []})
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["pools"]["codex"], [])
+
     async def test_account_renewal_respects_queued_and_running_sessions(self):
         from types import SimpleNamespace
         from test_engine_accounts import ready

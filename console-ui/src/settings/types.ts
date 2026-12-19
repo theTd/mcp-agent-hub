@@ -1673,16 +1673,31 @@ export interface EngineAccount {
   name: string;
   status: 'new' | 'ready' | 'pending' | 'failed' | 'disabled' | 'missing';
 }
+/** The only model account policy so far: rotate new sessions over the engine's account pool. */
+export type AccountPolicy = 'round_robin';
+/** The pool member that stands for the system login; it joins a pool only when the user adds it. */
+export const DEFAULT_POOL_MEMBER = 'default';
+/** What the Hub sends. An older Hub (or fixture) has no pools or policies yet: read both as empty. */
 export interface AccountState {
   accounts: EngineAccount[];
   bindings: Record<AccountEngine, Record<string, string>>;
+  /** Ordered pool members per engine: account ids and `DEFAULT_POOL_MEMBER`. */
+  pools?: Record<AccountEngine, string[]>;
+  /** Models that rotate over the pool. A fixed binding of the same model wins over its policy. */
+  policies?: Record<AccountEngine, Record<string, AccountPolicy>>;
 }
+/** The state the pages read: every engine present in bindings, pools and policies. */
+export type LoadedAccountState = Required<AccountState>;
 export interface AccountRequest {
-  action: 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable';
+  action: 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable' | 'pool' | 'policy';
   engine: AccountEngine;
   account?: string;
   name?: string;
   model?: string;
+  /** `pool`: the complete ordered member list. */
+  members?: string[];
+  /** `policy`: `''` returns the model to the system default. */
+  policy?: '' | AccountPolicy;
 }
 
 /**

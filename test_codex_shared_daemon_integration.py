@@ -167,6 +167,217 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hub.sessions[first.session_id].profile_snapshot["account_id"], key)
         self.assertEqual(self.ready.call_args.kwargs["codex_home"], home.resolve())
 
+    async def test_round_robin_pool_counts_only_admitted_launches(self):
+        from concurrency_policy import CapacityError
+        from engine_accounts import EngineAccounts
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        a, home_a = ready(store, "codex", "A")
+        b, home_b = ready(store, "codex", "B")
+        homes = {a: home_a, b: home_b}
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "defaults")}))
+
+        def factory():
+            # One fake daemon per account home, writing rollouts inside that home.
+            daemon = Daemon(self.root)
+            connect = daemon.connect
+
+            async def connect_home(socket, *, expected_codex_home):
+                daemon.root = Path(expected_codex_home) / "sessions"
+                daemon.root.mkdir(exist_ok=True)
+                await connect(socket, expected_codex_home=expected_codex_home)
+            daemon.connect = connect_home
+            return daemon
+
+        self.hub._codex_daemon_factory = factory
+        self.ready.return_value = None
+        self.ready.side_effect = lambda *_, codex_home, **__: DaemonEndpointInfo(
+            str(Path(codex_home) / "test.sock"), "1", "1")
+        self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1})
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+        store.change("pool", "codex", members=[a, b])
+        store.change("policy", "codex", model="fixture", policy="round_robin")
+
+        def last():
+            return store._read()["cursors"]["codex"]["last"]
+
+        def home_of(sess):
+            return Path(sess.profile_snapshot["env"]["CODEX_HOME"])
+
+        first = await self.spawn(task="active", model="fixture")
+        self.assertEqual(first.profile_snapshot["account_id"], a)
+        self.assertEqual(home_of(first), home_a)
+        self.assertEqual(first.profile_snapshot["account_routing"], {
+            "strategy": "round_robin", "reason": "pool_round_robin", "rule_version": 1,
+            "selected": a, "pool_size": 2, "eligible_count": 2})
+        # Refused before admission: no slot, no queue, no turn taken.
+        with self.assertRaises(CapacityError):
+            await self.spawn(task="refused", model="fixture")
+        self.assertEqual(last(), a)
+        # Queued admission takes the next turn and pins it in the ticket.
+        queued = await self.spawn(task="waiting", model="fixture", launch_source="agent")
+        self.assertIsInstance(queued, QueuedLaunch)
+        self.assertEqual(queued.profile_snapshot["account_id"], b)
+        self.assertEqual(queued.profile_snapshot["account_routing"]["selected"], b)
+        self.assertEqual(last(), b)
+        # A cancelled ticket keeps its turn spent: the next request moves on to A.
+        cancelled = await self.spawn(task="dropped", model="fixture", launch_source="agent")
+        self.assertEqual(cancelled.profile_snapshot["account_id"], a)
+        await self.hub.cancel_queued_launch(cancelled.session_id)
+        self.assertEqual(last(), a)
+        # The rule changes while the ticket waits; the dequeue still uses its pinned pick.
+        store.change("bind", "codex", model="fixture", account=a)
+        self.append(self.daemon_path(first), "session_meta", id=first.codex_thread_id)
+        await self.hub.close_session(first.session_id)
+        await self.until(lambda: queued.session_id in self.hub.sessions)
+        live = self.hub.sessions[queued.session_id]
+        self.assertEqual(live.profile_snapshot["account_id"], b)
+        self.assertEqual(home_of(live), home_b)
+        self.assertEqual(live.profile_snapshot["account_routing"],
+                         queued.profile_snapshot["account_routing"])
+        self.assertEqual(last(), a)
+        await self.hub.close_session(live.session_id)
+        # A resume keeps the original pick and does not count.
+        result = await self.hub.resume_subagent(first.session_id, text="revive")
+        self.assertTrue(result["resumed"])
+        revived = self.hub.sessions[first.session_id]
+        self.assertEqual(revived.profile_snapshot["account_id"], a)
+        self.assertEqual(revived.profile_snapshot["account_routing"]["selected"], a)
+        self.assertEqual(home_of(revived), home_a)
+        self.assertEqual(last(), a)
+        await self.hub.close_session(first.session_id)
+        # A launch that fails after admission keeps its turn; the retry moves on.
+        store.change("policy", "codex", model="fixture", policy="round_robin")
+        with patch.object(self.hub, "_setup_mcp_bridge", side_effect=RuntimeError("bridge down")), \
+                patch("session_manager.uses_mcp_bridge", return_value=True):
+            with self.assertRaises(RuntimeError):
+                await self.spawn(task="broken", model="fixture")
+        self.assertEqual(last(), b)
+        retry = await self.spawn(task="retry", model="fixture")
+        self.assertEqual(retry.profile_snapshot["account_id"], a)
+        self.assertEqual(home_of(retry), homes[a])
+        # A Hub restart reads the persisted cursor instead of starting over.
+        restarted = EngineAccounts(self.root, root=store.root)
+        self.assertEqual(restarted.select("codex", "fixture").account_id, b)
+
+    def daemon_path(self, sess):
+        return Path(sess.profile_snapshot["env"]["CODEX_HOME"]) / "sessions" / f"rollout-{sess.codex_thread_id}.jsonl"
+
+    async def test_empty_pool_fails_before_admission(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, _ = ready(store, "codex")
+        self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1})
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+        store.change("pool", "codex", members=[key])
+        store.change("policy", "codex", model="fixture", policy="round_robin")
+        store.change("disable", "codex", account=key)
+        for source in ("console", "agent"):
+            with self.subTest(source):
+                with self.assertRaisesRegex(ValueError, "轮询账号池"):
+                    await self.spawn(task="nothing", model="fixture", launch_source=source)
+        self.assertEqual(self.hub._launch_reservations, {})
+        self.assertEqual(self.hub._starting_queued, {})
+        self.assertFalse(self.hub.queued_launches)
+        self.assertNotIn("codex", store._read()["cursors"])
+
+    def use_fixture_model(self, **limits):
+        self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1}, **limits)
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+
+    async def test_queued_pick_waits_on_the_account_lock_off_the_loop(self):
+        import threading
+        store = self.hub.engine_accounts
+        self.use_fixture_model()
+        first = await self.spawn(task="active", model="fixture")
+        validate, held, release = store.validate_selection, threading.Event(), threading.Event()
+
+        def hold_lock():
+            with store.lock:
+                held.set()
+                release.wait(2)
+
+        def validate_then_contend(engine, model):
+            # Another thread takes the store lock between the pre-check and the queued pick.
+            validate(engine, model)
+            threading.Thread(target=hold_lock, daemon=True).start()
+            held.wait(2)
+
+        lags = []
+
+        async def heartbeat():
+            while True:
+                before = time.monotonic()
+                await asyncio.sleep(0.01)
+                lags.append(time.monotonic() - before - 0.01)
+
+        beat = asyncio.create_task(heartbeat())
+        self.addCleanup(beat.cancel)
+        with patch.object(store, "validate_selection", validate_then_contend):
+            spawn = asyncio.create_task(self.spawn(task="waiting", model="fixture", launch_source="agent"))
+            await asyncio.sleep(0.4)
+            self.assertFalse(spawn.done())
+            release.set()
+            queued = await spawn
+        beat.cancel()
+        self.assertIsInstance(queued, QueuedLaunch)
+        self.assertEqual(queued.profile_snapshot["account_routing"]["strategy"], "default")
+        self.assertLess(max(lags), 0.2)
+        await self.hub.close_session(first.session_id)
+
+    async def test_failed_pick_after_admission_wakes_the_queue(self):
+        import threading
+        store = self.hub.engine_accounts
+        self.use_fixture_model()
+        original, gate, keys = store.select, threading.Event(), []
+
+        def select(engine, model, *, request_key=""):
+            keys.append(request_key)
+            if len(keys) == 1:
+                gate.wait(3)
+                raise ValueError("该引擎的轮询账号池当前没有可用账号")
+            return original(engine, model, request_key=request_key)
+
+        self.enterContext(patch.object(store, "select", select))
+        doomed = asyncio.create_task(self.spawn(task="doomed", model="fixture"))
+        await self.until(lambda: len(keys) == 1)
+        queued = await self.spawn(task="waiting", model="fixture", launch_source="agent")
+        self.assertIsInstance(queued, QueuedLaunch)
+        gate.set()
+        with self.assertRaisesRegex(ValueError, "没有可用账号"):
+            await doomed
+        await self.until(lambda: queued.session_id in self.hub.sessions)
+        self.assertFalse(self.hub.queued_launches)
+        self.assertEqual(set(self.hub._launch_reservations), set())
+        await self.hub.close_session(queued.session_id)
+
+    async def test_bad_startup_delay_spends_no_turn_and_no_slot(self):
+        store = self.hub.engine_accounts
+        self.use_fixture_model()
+        store.change("pool", "codex", members=["default"])
+        store.change("policy", "codex", model="fixture", policy="round_robin")
+        first = await self.spawn(task="active", model="fixture")
+        cursor = store._read()["cursors"]["codex"]
+        self.hub.profiles["codex"]["startup_delay_sec"] = "not-a-number"
+        for source in ("user", "agent"):
+            with self.subTest(source):
+                with self.assertRaisesRegex(ValueError, "startup_delay_sec"):
+                    await self.spawn(task="bad delay", model="fixture", launch_source=source)
+        self.assertEqual(store._read()["cursors"]["codex"], cursor)
+        self.assertEqual(self.hub._launch_reservations, {})
+        self.assertEqual(self.hub._starting_queued, {})
+        self.assertFalse(self.hub.queued_launches)
+        self.hub.profiles["codex"]["startup_delay_sec"] = 0
+        await self.hub.close_session(first.session_id)
+        retry = await self.spawn(task="retry", model="fixture")
+        self.assertEqual(retry.profile_snapshot["account_routing"]["selected"], "default")
+        self.assertNotEqual(store._read()["cursors"]["codex"], {})
+
     async def test_first_private_daemon_gets_cold_start_budget(self):
         from test_engine_accounts import ready
         store = self.hub.engine_accounts

@@ -99,7 +99,7 @@ describe('登录账号', () => {
     mount({ page: 'engines', overrides: { accounts, load } });
     await flush();
     const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
-    expect([...field.options].map(o => o.textContent)).toEqual(['系统默认', '工作', '管理账号…']);
+    expect([...field.options].map(o => o.textContent)).toEqual(['系统默认', '轮询（先配置账号池）', '工作', '管理账号…']);
     field.value = 'one';
     field.dispatchEvent(new Event('change', { bubbles: true }));
     await flush();
@@ -116,6 +116,239 @@ describe('登录账号', () => {
     await flush();
     expect(host.querySelector<HTMLElement>('#swb-panel-accounts')?.hidden).toBe(false);
     expect(host.querySelector('#swb-panel-accounts')?.textContent).toContain('新账号');
+  });
+});
+
+/** A Hub stand-in that keeps pools, policies and bindings the way the backend does. */
+function poolHub(seed: Partial<AccountState> = {}) {
+  const state: Required<AccountState> = {
+    accounts: [
+      { id: 'one', name: '工作', engine: 'agy', status: 'ready' },
+      { id: 'two', name: '备用', engine: 'agy', status: 'disabled' },
+      { id: 'three', name: '新账号', engine: 'agy', status: 'new' },
+    ],
+    bindings: { agy: {}, codex: {} },
+    pools: { agy: [], codex: [] },
+    policies: { agy: {}, codex: {} },
+    ...seed,
+  };
+  const port = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
+    if (op?.action === 'pool') {
+      if (!op.members?.length && Object.keys(state.policies[op.engine]).length) {
+        throw new Error('请先取消使用轮询策略的模型，再清空账号池。');
+      }
+      state.pools = { ...state.pools, [op.engine]: [...op.members!] };
+    } else if (op?.action === 'policy') {
+      const policies = { ...state.policies[op.engine] };
+      const bindings = { ...state.bindings[op.engine] };
+      if (op.policy) { policies[op.model!] = op.policy; delete bindings[op.model!]; } else delete policies[op.model!];
+      state.policies = { ...state.policies, [op.engine]: policies };
+      state.bindings = { ...state.bindings, [op.engine]: bindings };
+    } else if (op?.action === 'bind') {
+      const policies = { ...state.policies[op.engine] };
+      const bindings = { ...state.bindings[op.engine] };
+      if (op.account) bindings[op.model!] = op.account; else delete bindings[op.model!];
+      delete policies[op.model!];
+      state.policies = { ...state.policies, [op.engine]: policies };
+      state.bindings = { ...state.bindings, [op.engine]: bindings };
+    }
+    return structuredClone(state);
+  });
+  return { state, port };
+}
+
+const heliumEngines = async () => baseSnapshot({ engines: { agy: engineInfo({
+  name: 'Antigravity', installed: true,
+  models: [{ id: 'helium', enabled: true }],
+}) } });
+
+function agyCard(): HTMLElement {
+  return host.querySelector<HTMLElement>('#swb-panel-accounts section[aria-label="Antigravity"]')!;
+}
+
+function poolBox(name: string): HTMLInputElement {
+  return agyCard().querySelector<HTMLInputElement>(`input[aria-label="${name} 加入轮询池"]`)!;
+}
+
+function poolOrder(): string[] {
+  return [...agyCard().querySelectorAll('.swb-account-pool-item .swb-account-pool-name')].map(n => n.textContent ?? '');
+}
+
+async function choose(field: HTMLSelectElement, value: string): Promise<void> {
+  field.value = value;
+  field.dispatchEvent(new Event('change', { bubbles: true }));
+  await flush();
+}
+
+describe('登录账号 · 轮询池', () => {
+  it('reads an older Hub without pools as empty and keeps the system default opt-in', async () => {
+    const accounts = vi.fn(async (): Promise<AccountState> => ({
+      accounts: [{ id: 'one', name: '工作', engine: 'agy', status: 'ready' }],
+      bindings: { agy: {}, codex: {} },
+    }));
+    mount({ page: 'accounts', overrides: { accounts } });
+    await flush();
+    expect(poolBox('系统默认').checked).toBe(false);
+    expect(poolBox('工作').checked).toBe(false);
+    expect(agyCard().querySelector('.swb-account-pool')).toBeNull();
+    expect(agyCard().querySelector('.swb-meta')?.textContent).not.toContain('轮询池');
+  });
+
+  it('adds the opt-in system default and ready accounts, never a login that is not ready', async () => {
+    const { port } = poolHub();
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    expect(poolBox('新账号').disabled).toBe(true);
+    expect(poolBox('备用').disabled).toBe(true);
+    poolBox('系统默认').click();
+    await flush();
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'pool', members: ['default'] });
+    poolBox('工作').click();
+    await flush();
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'pool', members: ['default', 'one'] });
+    expect(poolBox('系统默认').checked).toBe(true);
+    expect(poolBox('工作').checked).toBe(true);
+    expect(agyCard().querySelector('.swb-meta')?.textContent).toContain('轮询池 2 个');
+    expect(poolOrder()).toEqual(['系统默认', '工作']);
+    expect(agyCard().querySelector('.swb-account-pool [role=status]')).toBeNull();
+  });
+
+  it('reorders the pool and keeps a paused member visible and removable', async () => {
+    const { port } = poolHub({ pools: { agy: ['default', 'one', 'two'], codex: [] } });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    expect(poolOrder()).toEqual(['系统默认', '工作', '备用']);
+    const items = [...agyCard().querySelectorAll<HTMLElement>('.swb-account-pool-item')];
+    expect(items.map(item => item.querySelector('.swb-account-pool-index')?.textContent)).toEqual(['1', '2', '3']);
+    expect(items[2].querySelector('.swb-badge')?.textContent).toBe('已停用');
+    expect(agyCard().querySelector<HTMLButtonElement>('button[aria-label="上移 系统默认"]')!.disabled).toBe(true);
+    expect(agyCard().querySelector<HTMLButtonElement>('button[aria-label="下移 备用"]')!.disabled).toBe(true);
+    agyCard().querySelector<HTMLButtonElement>('button[aria-label="下移 系统默认"]')!.click();
+    await flush();
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'pool', members: ['one', 'default', 'two'] });
+    expect(poolOrder()).toEqual(['工作', '系统默认', '备用']);
+    agyCard().querySelector<HTMLButtonElement>('button[aria-label="上移 备用"]')!.click();
+    await flush();
+    expect(poolOrder()).toEqual(['工作', '备用', '系统默认']);
+    // A paused member is still in the pool, so its box stays usable for taking it out.
+    expect(poolBox('备用').checked).toBe(true);
+    expect(poolBox('备用').disabled).toBe(false);
+    poolBox('备用').click();
+    await flush();
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'pool', members: ['one', 'default'] });
+  });
+
+  it('lists rotating models as chips, refuses to empty the pool under them, then clears cleanly', async () => {
+    const { port } = poolHub({
+      pools: { agy: ['one'], codex: [] },
+      policies: { agy: { helium: 'round_robin' }, codex: {} },
+    });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    poolBox('工作').click();
+    await flush();
+    expect(host.querySelector('#swb-panel-accounts [role=alert]')?.textContent).toContain('请先取消使用轮询策略的模型');
+    expect(poolBox('工作').checked).toBe(true);
+    const chip = agyCard().querySelector<HTMLButtonElement>('button[aria-label="取消 helium 的轮询"]')!;
+    expect(chip.textContent).toContain('helium');
+    chip.click();
+    await flush();
+    expect(port).toHaveBeenLastCalledWith({ action: 'policy', engine: 'agy', model: 'helium', policy: '' });
+    expect(agyCard().querySelector('button[aria-label="取消 helium 的轮询"]')).toBeNull();
+    expect(host.querySelector('#swb-panel-accounts [role=alert]')).toBeNull();
+    poolBox('工作').click();
+    await flush();
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'pool', members: [] });
+    expect(agyCard().querySelector('.swb-account-pool')).toBeNull();
+  });
+
+  it('warns when no pool member can take a new session', async () => {
+    const { port } = poolHub({
+      pools: { agy: ['two'], codex: [] },
+      policies: { agy: { helium: 'round_robin' }, codex: {} },
+    });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    expect(agyCard().querySelector('.swb-account-pool [role=status]')?.textContent).toContain('没有可用账号');
+  });
+
+  it('switches a model between system default, the pool and a fixed account', async () => {
+    const { port } = poolHub({ pools: { agy: ['default', 'one', 'two'], codex: [] } });
+    mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
+    await flush();
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+    expect([...field.options].map(o => o.textContent)).toEqual(['系统默认', '轮询（账号池 · 2 可用）', '工作', '管理账号…']);
+    expect(field.value).toBe('');
+    await choose(field, 'policy:round_robin');
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'policy', policy: 'round_robin' });
+    expect(field.value).toBe('policy:round_robin');
+    await choose(field, 'one');
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'bind', account: 'one' });
+    expect(field.value).toBe('one');
+    await choose(field, 'policy:round_robin');
+    expect(field.value).toBe('policy:round_robin');
+    await choose(field, '');
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'bind', account: '' });
+    expect(field.value).toBe('');
+  });
+
+  it('rolls the select back and shows the error when a policy or bind change is refused', async () => {
+    const { port } = poolHub({ pools: { agy: ['one'], codex: [] } });
+    let refuse = false;
+    const accounts = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
+      if (op && refuse) throw new Error('账号池已变化，请刷新后重试。');
+      return port(op);
+    });
+    mount({ page: 'engines', overrides: { accounts, load: heliumEngines } });
+    await flush();
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+    const banner = () => host.querySelector('#swb-panel-engines [role=alert]')?.textContent ?? '';
+    refuse = true;
+    for (const choice of ['policy:round_robin', 'one']) {
+      await choose(field, choice);
+      expect(field.value).toBe('');
+      expect(banner()).toContain('账号池已变化');
+    }
+    expect(accounts).toHaveBeenCalledWith({ engine: 'agy', model: 'helium', action: 'policy', policy: 'round_robin' });
+    expect(accounts).toHaveBeenCalledWith({ engine: 'agy', model: 'helium', action: 'bind', account: 'one' });
+    refuse = false;
+    await choose(field, 'policy:round_robin');
+    expect(field.value).toBe('policy:round_robin');
+    expect(banner()).toBe('');
+    refuse = true;
+    await choose(field, '');
+    expect(field.value).toBe('policy:round_robin');
+    expect(banner()).toContain('账号池已变化');
+  });
+
+  it('shows a fixed binding over a policy for the same model, as new sessions resolve it', async () => {
+    const { port } = poolHub({
+      bindings: { agy: { helium: 'one' }, codex: {} },
+      pools: { agy: ['one'], codex: [] },
+      policies: { agy: { helium: 'round_robin' }, codex: {} },
+    });
+    mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!.value).toBe('one');
+  });
+
+  it('disables the pool option until a member is usable, but keeps a rotating model readable', async () => {
+    for (const [seed, label, disabled, value] of [
+      [{}, '轮询（先配置账号池）', true, ''],
+      [{ pools: { agy: ['two'], codex: [] } }, '轮询（先配置账号池）', true, ''],
+      [{ pools: { agy: ['two'], codex: [] }, policies: { agy: { helium: 'round_robin' }, codex: {} } },
+        '轮询（账号池无可用账号）', false, 'policy:round_robin'],
+    ] as const) {
+      const { port } = poolHub(seed as Partial<AccountState>);
+      mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
+      await flush();
+      const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+      const option = field.querySelector<HTMLOptionElement>('option[value="policy:round_robin"]')!;
+      expect(option.textContent).toBe(label);
+      expect(option.disabled).toBe(disabled);
+      expect(field.value).toBe(value);
+      render(null, host);
+    }
   });
 });
 

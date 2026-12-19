@@ -4,6 +4,7 @@ import datetime
 import fnmatch
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -24,7 +25,9 @@ import zlib
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    Any, Awaitable, Callable, Deque, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple, Union,
+)
 
 from approval_review_coordinator import ApprovalReviewCoordinator
 from approval_review_host import HubApprovalReviewHost
@@ -6705,6 +6708,12 @@ class HubSessionManager:
         task.add_done_callback(lambda _: self._account_logins.discard(account))
         return await asyncio.shield(task)
 
+    def _apply_account_selection(self, launch, engine, base, session_id) -> None:
+        """Pick the account for an admitted new launch and record why (ids and counts only)."""
+        selection = self.engine_accounts.select(engine, base, request_key=session_id)
+        launch["account_id"] = selection.account_id
+        launch["account_routing"] = selection.to_snapshot_routing()
+
     def _begin_account_launch(self, session_id, account):
         if account in self._account_logins:
             raise ValueError("该账号正在登录，请稍后重试。")
@@ -9474,6 +9483,13 @@ class HubSessionManager:
         self._launch_reservations.pop(reservation_id, None)
         self._starting_queued.pop(reservation_id, None)
 
+    def _abandon_reservation(self, reservation_id: Optional[str]) -> None:
+        """A launch failed after admission: free its slot and let a waiting spawn take it."""
+        if not reservation_id:
+            return
+        self._release_reservation(reservation_id)
+        self._kick_queue()
+
     def _prune_queues(self) -> None:
         for engine, buckets in list(self._queues.items()):
             alive = False
@@ -10195,7 +10211,7 @@ class HubSessionManager:
         session_id: str,
         engine: str,
         group: str,
-        queue_factory: Optional[Callable[[], QueuedLaunch]] = None,
+        queue_factory: Optional[Callable[[], Union[QueuedLaunch, Awaitable[QueuedLaunch]]]] = None,
         dispatch_context=None,
     ) -> Tuple[bool, Optional[QueuedLaunch]]:
         """Reserves a slot, or queues the launch, or raises: the one admission decision.
@@ -10215,7 +10231,10 @@ class HubSessionManager:
                 return True, None
             can_queue = queue_factory is not None and state["max_queue"] > 0
             if can_queue and state["queue_depth"] < state["max_queue"]:
+                # A factory may await (an account pick runs in a worker thread, never on the loop).
                 entry = queue_factory()
+                if inspect.isawaitable(entry):
+                    entry = await entry
                 # Do not make an uncommitted ticket visible to the drain or the caller.
                 await self._write_queued_row(entry)
                 self._register_queued(entry)
@@ -10339,6 +10358,7 @@ class HubSessionManager:
             "bypass_approvals": bool(launch.get("bypass_approvals")),
             "queued": True,
             "account_id": launch.get("account_id", ""),
+            **({"account_routing": launch["account_routing"]} if launch.get("account_routing") else {}),
             "v2_context": dict(v2_context, queue_ticket=v2_uid("ticket")),
             **resolve_session_approval_fields(launch),
         }
@@ -25978,6 +25998,15 @@ class HubSessionManager:
         # approvals that will still come to it.
         if auto_approve_once_prefixes and engine not in AUTO_APPROVE_ONCE_ENGINES:
             raise ValueError(AUTO_APPROVE_ONCE_ENGINE_ERROR.format(engine=engine))
+        # R1: a bad profile value raises here, before a slot is reserved or an account turn spent.
+        try:
+            startup_delay = float(prof.get("startup_delay_sec") or 2.5)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Profile「{profile_id}」的启动等待（startup_delay_sec）不是数字：{prof.get('startup_delay_sec')!r}"
+            )
+        if startup_delay < 0:
+            startup_delay = 0.0
         # Q7: one reading of `kind` for the whole launch path; a stored null means tui, never None.
         kind = str(prof.get("kind") or "tui")
         work_dir = launch['cwd']
@@ -25993,11 +26022,19 @@ class HubSessionManager:
         session_id = str(_session_id or f'{profile_id}-{uuid.uuid4().hex[:8]}')
         turn_id = str(_turn_id or f"turn-{uuid.uuid4().hex[:12]}")
         ticket = self._launching_queued.get(session_id)
-        # Pin the resolved account (including system default) at admission, not at dequeue.
+        # Pin the resolved account (including system default) at admission, not at dequeue. A
+        # dequeued ticket keeps the pick it was admitted with; only a new request may select, and it
+        # only moves a round-robin cursor once admitted (refused or full launches never count).
+        account_base: Optional[str] = None
         if engine in ("agy", "codex"):
-            base = split_agy_model_id(launch["model"])[0] if engine == "agy" else launch["model"]
-            launch["account_id"] = (ticket.profile_snapshot.get("account_id", "") if ticket else
-                                    await asyncio.to_thread(self.engine_accounts.lookup, engine, base))
+            if ticket is not None:
+                launch["account_id"] = ticket.profile_snapshot.get("account_id", "")
+                launch["account_routing"] = ticket.profile_snapshot.get("account_routing")
+            else:
+                # agy effort variants of one base model share its fixed binding and pool policy.
+                account_base = (split_agy_model_id(launch["model"])[0] if engine == "agy"
+                                else launch["model"] or "")
+                await asyncio.to_thread(self.engine_accounts.validate_selection, engine, account_base)
         dispatch_context = (ticket.profile_snapshot or {}).get("v2_context") if ticket else None
         if not dispatch_context:
             dispatch_context = v2_events.dispatch(
@@ -26030,9 +26067,9 @@ class HubSessionManager:
             if _skip_admission:
                 reservation_id = _reservation
             else:
-                queue_factory: Optional[Callable[[], QueuedLaunch]] = None
+                queue_factory: Optional[Callable[[], Awaitable[QueuedLaunch]]] = None
                 if launch_source == "agent" or queue_if_full:
-                    queue_factory = lambda: self._make_queued_launch(
+                    make_ticket = lambda: self._make_queued_launch(
                         v2_context=dispatch_context,
                         route=route,
                         session_id=session_id, turn_id=turn_id, wait_handle=_wait_handle,
@@ -26060,6 +26097,15 @@ class HubSessionManager:
                             routing_reason=routing_reason, user_directive=user_directive,
                         ),
                     )
+
+                    async def queue_factory() -> QueuedLaunch:
+                        # Queued admission is the moment the launch counts: the ticket carries the
+                        # pick, and its dequeue reads it back without selecting again. The pick
+                        # waits on the account store's lock in a worker thread, never on the loop.
+                        if account_base is not None:
+                            await asyncio.to_thread(
+                                self._apply_account_selection, launch, engine, account_base, session_id)
+                        return make_ticket()
                 admitted, queued_entry = await self._admit_launch(
                     session_id=session_id, engine=engine, group=group,
                     queue_factory=queue_factory, dispatch_context=dispatch_context,
@@ -26068,24 +26114,21 @@ class HubSessionManager:
                     return queued_entry
                 reservation_id = session_id if admitted else None
         compaction = launch.get('compaction_threshold')
-        if compaction and engine == 'omp':
-            # Before the snapshot copy below, so a resume passes the same overlay again.
-            overlay = write_omp_compaction_overlay(self.runtime_configs_dir, session_id, compaction)
-            args.append(f'--config={overlay}')
+        try:
+            if account_base is not None:
+                # Admitted now (a slot or a no-work start): only here may a new request move the cursor.
+                await asyncio.to_thread(self._apply_account_selection, launch, engine, account_base, session_id)
+            if compaction and engine == 'omp':
+                # Before the snapshot copy below, so a resume passes the same overlay again.
+                overlay = write_omp_compaction_overlay(self.runtime_configs_dir, session_id, compaction)
+                args.append(f'--config={overlay}')
+        except BaseException:
+            self._abandon_reservation(reservation_id)
+            raise
         # Archive spec §3: the resolved launch, as it will really run. The task itself is added below
         # by the task mode and is deliberately NOT part of the snapshot (a resume adds its own message).
         launch_args = list(args)
         task_mode = str(prof.get("task_mode") or "pty_input")
-        # R1: everything that can raise runs before the PTY starts and before the session is stored,
-        # so a bad profile value leaves no orphan session behind.
-        try:
-            startup_delay = float(prof.get("startup_delay_sec") or 2.5)
-        except (TypeError, ValueError):
-            raise ValueError(
-                f"Profile「{profile_id}」的启动等待（startup_delay_sec）不是数字：{prof.get('startup_delay_sec')!r}"
-            )
-        if startup_delay < 0:
-            startup_delay = 0.0
         submit_key = str(prof.get("submit_key") or "\r")
         omp_sess_dir: Optional[Path] = None
         claude_session_uuid: Optional[str] = None
@@ -26188,6 +26231,7 @@ class HubSessionManager:
                 "v2_context": dispatch_context,
                 "routing_preset": route_metadata(route),
                 "account_id": launch.get("account_id", ""),
+                **({"account_routing": launch["account_routing"]} if launch.get("account_routing") else {}),
                 "launch_source": launch_source,
                 "profile_id": profile_id,
                 "engine": engine,
@@ -26292,7 +26336,7 @@ class HubSessionManager:
                 await self._release_mcp_bridge(session_id)
             if brief_path is not None:
                 self._delete_session_brief(session_id)
-            self._release_reservation(reservation_id)
+            self._abandon_reservation(reservation_id)
             raise
         finally:
             if launch.get("account_id"):

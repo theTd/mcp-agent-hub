@@ -1,6 +1,8 @@
 """Per-user CLI homes. Only the native clients handle login secrets."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -23,6 +25,15 @@ from subprocess_no_window import hidden_window_kwargs
 logger = logging.getLogger(__name__)
 
 ENGINES = ("agy", "codex")
+# The system default login, which joins an engine's pool only when the user adds it there.
+DEFAULT_POOL_MEMBER = "default"
+POLICIES = ("round_robin",)
+POOL_LIMIT = 64
+ROUTING_RULE_VERSION = 1
+# Duplicate submits of one request reuse their first pick instead of moving the cursor again.
+_RECENT_SELECTIONS = 512
+_INDEX_ERROR = "账号索引损坏或无法读取，未回退到系统账号。"
+_POOL_EMPTY_ERROR = "该引擎的轮询账号池当前没有可用账号，请在设置中检查登录账号和账号池。"
 AGY_HOME = Path(".gemini/antigravity-cli")
 AGY_FILE_MODE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 # Token file names under AGY_HOME, primary first. The session companion is empty, never a login.
@@ -297,13 +308,27 @@ def _login_files(engine: str, home: Path) -> tuple[Path, ...]:
     return _auth_paths(engine, home) + extra
 
 
+def _login_dirs(engine: str, home: Path) -> tuple[Path, ...]:
+    """The account home and every folder below it down to the token files, outermost first."""
+    folders, current = [home], home
+    for name in _auth_path(engine, home).parent.relative_to(home).parts:
+        current /= name
+        folders.append(current)
+    return tuple(folders)
+
+
 def _login_stamp(engine: str, home: Path):
     """Compare only filesystem metadata, never read the native login.
 
     Every token file present is part of the stamp, empty ones too, so a renewal that leaves an
     empty primary file beside an old legacy one still counts as changed. None unless at least one
     token file is non-empty. The agy session companion is guarded but never counts as a login.
+    The home and each folder on the way are checked first: a link there raises instead of reading
+    as a missing login, so a pool never quietly skips a tampered account.
     """
+    for folder in _login_dirs(engine, home):
+        if _plain(folder) is None:
+            return None
     infos = {path: _plain(path) for path in _login_files(engine, home)}
     stamp = tuple((path.name, info.st_ino, info.st_size, info.st_mtime_ns)
                   for path in _auth_paths(engine, home)
@@ -364,6 +389,73 @@ def _start_login(engine: str, home: Path):
     return subprocess.Popen([exe, "login"], cwd=home, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
+@dataclass(frozen=True)
+class AccountSelection:
+    """Which login a new launch uses and why. Only ids and counts, never a path or token."""
+
+    account_id: str  # "" for the system default, else an extra account's id
+    strategy: str  # "fixed", "round_robin" or "default"
+    reason: str  # "model_binding", "pool_round_robin" or "system_default"
+    rule_version: int
+    selected: str  # DEFAULT_POOL_MEMBER or the account id
+    pool_size: int = 0
+    eligible_count: int = 0
+
+    def to_snapshot_routing(self) -> dict:
+        return {"strategy": self.strategy, "reason": self.reason, "rule_version": self.rule_version,
+                "selected": self.selected, "pool_size": self.pool_size,
+                "eligible_count": self.eligible_count}
+
+
+_DEFAULT_SELECTION = AccountSelection("", "default", "system_default", ROUTING_RULE_VERSION,
+                                      DEFAULT_POOL_MEMBER)
+
+
+def _valid_model(model) -> bool:
+    return isinstance(model, str) and 0 < len(model) <= 250 and model.isprintable()
+
+
+def _check_routing(value: dict) -> None:
+    """Fill the additive pool fields of a version 1 index, refusing any malformed one.
+
+    Absent fields mean an empty pool and no policy, so accounts from an older index never join one.
+    """
+    accounts = value["accounts"]
+    pools = value.setdefault("pools", {})
+    policies = value.setdefault("policies", {})
+    cursors = value.setdefault("cursors", {})
+    if not all(isinstance(x, dict) for x in (pools, policies, cursors)):
+        raise ValueError
+    if set(pools) - set(ENGINES) or set(policies) - set(ENGINES) or set(cursors) - set(ENGINES):
+        raise ValueError
+    for engine in ENGINES:
+        members = pools.setdefault(engine, [])
+        if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+            raise ValueError
+        if len(set(members)) != len(members) or len(members) > POOL_LIMIT:
+            raise ValueError
+        for member in members:
+            if member != DEFAULT_POOL_MEMBER and (
+                    not _ID.fullmatch(member) or accounts[member]["engine"] != engine):
+                raise ValueError
+        rules = policies.setdefault(engine, {})
+        if not isinstance(rules, dict):
+            raise ValueError
+        for model, policy in rules.items():
+            if not _valid_model(model) or policy not in POLICIES:
+                raise ValueError
+        if engine not in cursors:
+            continue
+        cursor = cursors[engine]  # An explicit null is corrupt, not absent.
+        if not isinstance(cursor, dict) or set(cursor) - {"index", "last"}:
+            raise ValueError
+        index, last = cursor.get("index", 0), cursor.get("last", "")
+        if type(index) is not int or index < 0 or not isinstance(last, str):
+            raise ValueError
+        if last not in ("", DEFAULT_POOL_MEMBER) and not _ID.fullmatch(last):
+            raise ValueError
+
+
 class EngineAccounts:
     """A single Hub owns the index. No token data goes into this file or HTTP responses."""
 
@@ -374,6 +466,7 @@ class EngineAccounts:
         self.launch_login = launch_login
         self.lock = threading.RLock()
         self.pending = {}
+        self._recent_selections: OrderedDict = OrderedDict()
 
     def _read(self):
         try:
@@ -389,11 +482,14 @@ class EngineAccounts:
                 for model, key in value["bindings"][engine].items():
                     if not model or value["accounts"][key]["engine"] != engine:
                         raise ValueError
+            _check_routing(value)
             return value
         except FileNotFoundError:
-            return {"version": 1, "accounts": {}, "bindings": {e: {} for e in ENGINES}}
+            return {"version": 1, "accounts": {}, "bindings": {e: {} for e in ENGINES},
+                    "pools": {e: [] for e in ENGINES}, "policies": {e: {} for e in ENGINES},
+                    "cursors": {}}
         except (ValueError, KeyError, AttributeError, TypeError, OSError):
-            raise ValueError("账号索引损坏或无法读取，未回退到系统账号。") from None
+            raise ValueError(_INDEX_ERROR) from None
 
     def _save(self, doc):
         _atomic(self.index, json.dumps(doc, ensure_ascii=False, indent=2).encode())
@@ -417,7 +513,7 @@ class EngineAccounts:
             return {"accounts": [
                 {"id": key, "name": row["name"], "engine": row["engine"], "status": self._status(key, row)}
                 for key, row in doc["accounts"].items()
-            ], "bindings": doc["bindings"]}
+            ], "bindings": doc["bindings"], "pools": doc["pools"], "policies": doc["policies"]}
 
     def _watch(self, key, process, before):
         try:
@@ -456,14 +552,21 @@ class EngineAccounts:
         _sync(engine, home, system.resolve())
         return home
 
-    def change(self, action, engine, *, account="", name="", model=""):
-        if engine not in ENGINES or not all(isinstance(x, str) for x in (action, account, name, model)):
+    def _eligible(self, doc, engine):
+        """Pool members a round-robin pick may use now. A planted link raises, never skips."""
+        return [m for m in doc["pools"][engine]
+                if m == DEFAULT_POOL_MEMBER or self._status(m, doc["accounts"][m]) == "ready"]
+
+    def change(self, action, engine, *, account="", name="", model="", members=None, policy=None):
+        if (engine not in ENGINES or not all(isinstance(x, str) for x in (action, account, name, model))
+                or (members is not None and action != "pool")
+                or (policy is not None and (action != "policy" or not isinstance(policy, str)))):
             raise ValueError("账号参数无效。")
         with self.lock:
             doc = self._read()
             rows = doc["accounts"]
             row = rows.get(account)
-            if action != "add" and not (action == "bind" and not account):
+            if action not in ("add", "pool", "policy") and not (action == "bind" and not account):
                 if row is None or row["engine"] != engine:
                     raise ValueError("找不到该引擎的账号。")
             if action in ("add", "rename"):
@@ -491,6 +594,37 @@ class EngineAccounts:
                     doc["bindings"][engine][model] = account
                 else:
                     doc["bindings"][engine].pop(model, None)
+                # One rule per model: a fixed account, or system default, replaces its pool policy.
+                doc["policies"][engine].pop(model, None)
+            elif action == "policy":
+                policy = policy or ""
+                if not _valid_model(model):
+                    raise ValueError("模型名称无效。")
+                if not policy:
+                    doc["policies"][engine].pop(model, None)
+                elif policy in POLICIES:
+                    if not self._eligible(doc, engine):
+                        raise ValueError("请先在账号池中加入至少一个可用账号。")
+                    doc["policies"][engine][model] = policy
+                    doc["bindings"][engine].pop(model, None)
+                else:
+                    raise ValueError("不支持的账号分配策略。")
+            elif action == "pool":
+                if (not isinstance(members, list) or len(members) > POOL_LIMIT
+                        or not all(isinstance(m, str) for m in members) or len(set(members)) != len(members)):
+                    raise ValueError("账号池成员无效。")
+                current = doc["pools"][engine]
+                for member in members:
+                    if member == DEFAULT_POOL_MEMBER:
+                        continue
+                    if rows.get(member) is None or rows[member]["engine"] != engine:
+                        raise ValueError("找不到该引擎的账号。")
+                    # A paused member already in the pool keeps its place; only new ones must be ready.
+                    if member not in current and self._status(member, rows[member]) != "ready":
+                        raise ValueError("只有已登录的账号才能加入账号池。")
+                if not members and doc["policies"][engine]:
+                    raise ValueError("请先取消使用轮询策略的模型，再清空账号池。")
+                doc["pools"][engine] = list(members)
             elif account in self.pending:
                 raise ValueError("请先完成或取消已打开的登录。")
             elif action in ("disable", "enable"):
@@ -521,10 +655,65 @@ class EngineAccounts:
             return self.view()
 
     def lookup(self, engine, model):
+        """The model's fixed account only; never consults or moves a pool."""
         if engine not in ENGINES:
             return ""
         with self.lock:
             return self._read()["bindings"][engine].get(model, "")
+
+    def validate_selection(self, engine, model) -> None:
+        """Pre-admission check that select() would succeed now, without moving the cursor."""
+        if engine not in ENGINES:
+            return
+        with self.lock:
+            doc = self._read()
+            if doc["bindings"][engine].get(model):
+                return
+            if doc["policies"][engine].get(model) == "round_robin" and not self._eligible(doc, engine):
+                raise ValueError(_POOL_EMPTY_ERROR)
+
+    def select(self, engine, model, *, request_key: str = "") -> AccountSelection:
+        """The account a newly admitted launch uses: fixed binding, then pool policy, then default.
+
+        Only a round-robin pick moves the persisted cursor. A repeated request_key returns its
+        first pick unchanged, so a duplicate submit never counts twice.
+        """
+        if engine not in ENGINES:
+            return _DEFAULT_SELECTION
+        with self.lock:
+            # Read first: a corrupt index fails closed even for a replayed request.
+            doc = self._read()
+            cache_key = (engine, model, request_key)
+            if request_key and cache_key in self._recent_selections:
+                self._recent_selections.move_to_end(cache_key)
+                return self._recent_selections[cache_key]
+            key = doc["bindings"][engine].get(model, "")
+            if key:
+                return AccountSelection(key, "fixed", "model_binding", ROUTING_RULE_VERSION, key)
+            if doc["policies"][engine].get(model) != "round_robin":
+                return _DEFAULT_SELECTION
+            pool = doc["pools"][engine]
+            eligible = self._eligible(doc, engine)
+            if not eligible:
+                raise ValueError(_POOL_EMPTY_ERROR)
+            cursor = doc["cursors"].get(engine) or {}
+            last, index = cursor.get("last", ""), cursor.get("index", 0)
+            if last in pool:
+                # Continue after the previous pick, skipping paused members without losing their turn order.
+                start = pool.index(last) + 1
+                picked = next(m for i in range(len(pool)) if (m := pool[(start + i) % len(pool)]) in eligible)
+            else:
+                picked = eligible[index % len(eligible)]
+            doc["cursors"][engine] = {"index": (pool.index(picked) + 1) % len(pool), "last": picked}
+            self._save(doc)
+            selection = AccountSelection(
+                "" if picked == DEFAULT_POOL_MEMBER else picked, "round_robin", "pool_round_robin",
+                ROUTING_RULE_VERSION, picked, pool_size=len(pool), eligible_count=len(eligible))
+            if request_key:
+                self._recent_selections[cache_key] = selection
+                while len(self._recent_selections) > _RECENT_SELECTIONS:
+                    self._recent_selections.popitem(last=False)
+            return selection
 
     def prepare(self, engine, key, args, env, ref=None, command=None):
         if not key:

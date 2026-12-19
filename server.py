@@ -2979,13 +2979,22 @@ async def api_engine_accounts(req: Request):
             result = await asyncio.to_thread(store.view)
         else:
             body = await _json_object_body(req)
-            fields = {"engine", "action", "name", "account", "model"}
-            if (not body or set(body) - fields or not all(isinstance(v, str) for v in body.values())
+            fields = {"engine", "action", "name", "account", "model", "policy", "members"}
+            members = body.get("members") if body else None
+            if (not body or set(body) - fields
+                    or not all(isinstance(v, str) for k, v in body.items() if k != "members")
+                    or ("members" in body) != (body.get("action") == "pool")
+                    or ("policy" in body and body.get("action") != "policy")
+                    or (members is not None and not (isinstance(members, list)
+                                                     and all(isinstance(m, str) for m in members)))
                     or body.get("engine") not in ("agy", "codex") or not body.get("action")):
                 return bad_request("无效的账号操作。")
             if body["action"] == "bind" and "account" not in body:
                 return bad_request("请选择登录账号或系统默认。")
-            if body["action"] == "bind" and body.get("account"):
+            if body["action"] == "policy" and "policy" not in body:
+                return bad_request("请选择账号分配策略或系统默认。")
+            if (body["action"] == "bind" and body.get("account")) or (
+                    body["action"] == "policy" and body.get("policy")):
                 catalog = hub.engines_catalog.get(body["engine"], {})
                 if not any(m.get("id") == body.get("model") for m in catalog.get("models", [])):
                     return bad_request("模型目录已变化，请刷新后重试。")

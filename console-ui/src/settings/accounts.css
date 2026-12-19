@@ -31,12 +31,14 @@
 .swb-account-edit input { flex: 1 1 180px; min-width: 0; }
 .swb-account-bindings, .swb-account-entry > .swb-card-sub { margin-top: var(--sp-2); }
 .swb-account-bindings .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+/* Wide enough for "轮询（账号池无可用账号）". The right padding keeps the text clear of the chevron the
+   global select rule draws 9-14px from the edge; a narrower field ellipsizes instead of overlapping. */
 .swb-model .swb-account-select {
-  flex: 0 1 150px;
-  width: 150px;
-  min-width: 102px;
+  flex: 0 1 196px;
+  width: 196px;
+  min-width: 140px;
   height: 28px;
-  padding: 2px 6px;
+  padding: 2px 26px 2px 8px;
   font-size: var(--fs-dense);
   border: 1px solid var(--line-2);
   border-radius: var(--r-2);
@@ -45,3 +47,59 @@
 }
 .swb-model:has(.swb-account-select) { flex-wrap: wrap; align-items: center; }
 .swb-model:has(.swb-account-select) > .switch { min-width: 0; overflow-wrap: anywhere; }
+.swb-account-pool-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--text-2);
+  font-size: var(--fs-dense);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.swb-account-pool-toggle:has(input:disabled) { color: var(--text-3); cursor: not-allowed; }
+.swb-accounts > .swb-account-pool {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+  border-top: 1px solid var(--line-1);
+  padding: var(--sp-3) 0;
+}
+.swb-account-pool-list {
+  display: grid;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+.swb-account-pool-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+  background: var(--bg-1);
+  font-size: var(--fs-dense);
+}
+.swb-account-pool-item.is-paused .swb-account-pool-name { color: var(--text-3); }
+.swb-account-pool-index {
+  flex: 0 0 auto;
+  min-width: 2ch;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.swb-account-pool-name {
+  min-width: 0;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swb-account-pool-item .swb-card-actions { flex: 0 0 auto; gap: 2px; }
+.swb-account-pool-item .btn { min-width: 28px; padding-inline: 0; }
+.swb-account-pool .swb-inline-note { margin: 0; }
+/* The toggle plus up to three buttons: wrap at compact widths instead of pushing past the card. */
+.swb-account-line > .swb-card-actions { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }

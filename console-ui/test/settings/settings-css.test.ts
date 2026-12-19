@@ -235,3 +235,22 @@ describe('switch input containment', () => {
     expect(declarations(consoleCss, 'html')).toContain('overflow: hidden');
   });
 });
+
+describe('accounts.css · model account select', () => {
+  const accounts = parseRules(cssPath('src/settings/accounts.css'));
+  const select = declarations(accounts, '.swb-model .swb-account-select');
+
+  it('is wide enough for the longest pool label and never narrower than the short ones', () => {
+    expect(select).toMatch(/(?:^|[;\s])width: 196px/);
+    expect(select).toMatch(/min-width: 140px/);
+  });
+
+  it('keeps text clear of the chevron the global select rule draws at the right edge', () => {
+    // hub-console.css paints the chevron 9-14px from the right; a 6px right padding ran text into it.
+    expect(bodies(consoleCss, 'select').join(';')).toMatch(/background-position: right 14px center/);
+    const padding = /padding: (\S+) (\S+)(?: (\S+) (\S+))?;?/.exec(select);
+    expect(padding).not.toBeNull();
+    const right = parseFloat(padding![2]);
+    expect(right).toBeGreaterThanOrEqual(24);
+  });
+});
