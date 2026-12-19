@@ -44,11 +44,9 @@ from desktop_update_bridge import (
     DesktopUpdateBridge,
     _origin_key as _parse_http_origin,
 )
-from routing_critic import project_review
+from routing_critic import RoutingAuditRejected, project_review
 from routing_critic_context import normalize_optional_text
 from session_manager import (
-    RoutingDispositionConflictError,
-    RoutingStorageUnavailableError,
     ApprovalPrincipleRequired,
     HubSessionManager,
     LiveSessionCountChanged,
@@ -529,6 +527,12 @@ RETIRED_TOOL_HINTS = {
     ),
     # Removed with the desktop GUI window sessions; nothing replaces it.
     "attach_desktop_gui_window": (None, "The hub no longer attaches desktop windows."),
+    # Routing audits now run before launch; nothing is recorded after the fact any more.
+    "record_routing_review_disposition": (
+        None,
+        "A WARNING / HIGH_RISK routing audit now refuses the spawn before launch: reroute, or retry "
+        "the same spec with the refusal's review_token and a routing_override_reason.",
+    ),
 }
 
 
@@ -874,6 +878,8 @@ async def spawn_subagent(
     responder_ref: Optional[str] = None,
     routing_reason: Optional[str] = None,
     user_directive: Optional[str] = None,
+    review_token: Optional[str] = None,
+    routing_override_reason: Optional[str] = None,
     ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
     """Start a subagent and return an opaque wait handle immediately.
@@ -935,6 +941,14 @@ async def spawn_subagent(
     exactly as for a running spawn; ``send_to_subagent`` refuses a queued id until then. A queue
     that is full (``max_queue``) or switched off (``max_queue: 0``) raises instead, with the
     capacity snapshot in the error.
+
+    Routing audit (when the hub's routing critic is on): a spawn with work is reviewed BEFORE it
+    starts. MATCH / OVERRIDE / UNCERTAIN launch and the reply carries ``routing_review``. WARNING and
+    HIGH_RISK refuse the spawn (nothing starts) with a ``routing_audit_rejected`` error holding the
+    reason, recommendation and a one-time ``review_token``. Prefer rerouting as recommended (spawn
+    again without ``review_token``); to keep the refused route, retry the exact same spec with
+    ``review_token`` and a one-line ``routing_override_reason``. A critic timeout or fault never
+    blocks a spawn (``routing_review.status="unreviewed"``).
     """
     await ensure_profiles_loaded()
     caller = await _spawn_caller()
@@ -943,6 +957,8 @@ async def spawn_subagent(
             profile_id=agent_type,
             routing_reason=routing_reason,
             user_directive=user_directive,
+            review_token=review_token,
+            routing_override_reason=routing_override_reason,
             launch_source="agent",
             scope_refs=scope_refs, owner_ref=owner_ref,
             parent_task_id=parent_task_id, responder_ref=responder_ref,
@@ -970,6 +986,9 @@ async def spawn_subagent(
     except CapacityError as exc:
         # No slot and no queue room (or the queue is off): a refusal with the capacity snapshot.
         raise ToolError(_capacity_error_text(exc, "spawn_subagent 启动会话")) from exc
+    except RoutingAuditRejected as exc:
+        # Refused before launch: nothing started, the refusal is audited, the token allows one retry.
+        raise ToolError(json.dumps(exc.payload, ensure_ascii=False)) from exc
     if isinstance(session, QueuedLaunch):
         # Concurrency: the engine/group is full, so this spawn waits in the queue. The parent gets
         # the same ids a live spawn would give it, a handle its wait can settle on, and the truth
@@ -1051,6 +1070,8 @@ class SubagentSpawnSpec(BaseModel):
     responder_ref: Optional[str] = None
     routing_reason: Optional[str] = None
     user_directive: Optional[str] = None
+    review_token: Optional[str] = None
+    routing_override_reason: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1114,7 +1135,14 @@ async def spawn_subagents(specs: List[SubagentSpawnSpecInput], all_settled: bool
     specs still start. Every accepted entry joins ONE group wait handle, queued ones included, so
     the handle settles as the launches happen. A spec refused because the queue is full or
     switched off comes back in ``rejected`` with its capacity snapshot instead of failing the
-    batch; when no spec can be accepted at all this raises, and no handle is minted."""
+    batch; when no spec can be accepted at all this raises, and no handle is minted.
+
+    Routing audit: every spec with work is audited in parallel BEFORE any of them starts. One
+    WARNING / HIGH_RISK refuses the whole batch (``routing_audit_rejected`` listing
+    ``rejected_specs`` with their ``review_token``); no worker starts and no other spec's token is
+    spent. Fix the flagged specs (or add ``review_token`` + ``routing_override_reason`` to them) and
+    resubmit; unchanged passing specs are cached for 5 minutes and are not audited again."""
+    await ensure_profiles_loaded()
     if not specs:
         raise ValueError("specs must contain at least one subagent")
     normalized_specs: List[SubagentSpawnSpec] = []
@@ -1132,15 +1160,28 @@ async def spawn_subagents(specs: List[SubagentSpawnSpecInput], all_settled: bool
     sessions = []
     rejected = []
     caller = await _spawn_caller()
-    for index, spec in enumerate(normalized_specs):
-        item = spec.model_dump(exclude={"wait_seconds"})
+    items = [spec.model_dump(exclude={"wait_seconds"}) for spec in normalized_specs]
+    try:
+        gates = await hub.prelaunch_routing_batch(items, spawned_by=caller)
+    except RoutingAuditRejected as exc:
+        raise ToolError(json.dumps(exc.payload, ensure_ascii=False)) from exc
+    for index, (item, gate) in enumerate(zip(items, gates)):
         agent_type = item.pop("agent_type")
         try:
             sessions.append(await hub.create_session(profile_id=agent_type, launch_source="agent",
-                                                     spawned_by=caller, **item))
+                                                     spawned_by=caller, _routing_gate=gate, **item))
         except CapacityError as exc:
             # Refused, not deferred: reported per spec so the accepted ones keep their one handle.
             rejected.append({"index": index, "agent_type": agent_type, "error": exc.to_dict()})
+        except RoutingAuditRejected as exc:
+            # The batch stops here: the specs not yet launched give their override tokens back.
+            for remaining in gates[index:]:
+                hub._release_routing_gate(remaining)
+            raise ToolError(json.dumps(exc.payload, ensure_ascii=False)) from exc
+        except BaseException:
+            for remaining in gates[index:]:
+                hub._release_routing_gate(remaining)
+            raise
     if not sessions:
         raise ToolError(json.dumps(
             {"error": "capacity_full", "reason": "no_spec_accepted", "rejected": rejected,
@@ -2584,35 +2625,19 @@ async def api_get_routing_review(session_id: str, turn_id: Optional[str] = None)
             "routing_review": project_review(row), "audit": audit}
 
 
-@app.post("/api/sessions/{session_id}/routing-review/disposition")
-async def api_routing_review_disposition(session_id: str, req: Request):
+@app.get("/api/routing-critic/recent")
+async def api_routing_critic_recent(
+    req: Request,
+    limit: int = Query(50, ge=1, le=200),
+    window_hours: int = Query(168, ge=1, le=720),
+):
+    """Read-only console stats: review coverage, timeouts, verdicts and the newest refusals."""
     if not _is_direct_local_request(req):
         return JSONResponse({"detail": "Direct local request required"}, status_code=403)
-    body = await _json_object_body(req, allow_empty=False, reject_duplicates=True)
-    if (body is None or not {"turn_id", "disposition"} <= body.keys()
-            or body.keys() - {"turn_id", "disposition", "reason"}):
-        return bad_request("Expected turn_id, disposition and optional reason")
     try:
-        return await hub.record_routing_review_disposition(session_id, **body)
-    except ValueError as exc:
-        return bad_request(str(exc))
-    except KeyError:
-        return not_found("Routing review not found")
-    except RoutingDispositionConflictError as exc:
-        return JSONResponse({"detail": str(exc)}, status_code=409)
-    except RoutingStorageUnavailableError as exc:
-        return JSONResponse({"detail": str(exc)}, status_code=503)
-
-
-@mcp.tool()
-async def record_routing_review_disposition(
-    session_id: str, turn_id: str, disposition: str, reason: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Record adopted, kept_with_reason (reason required), or extra_verification for HIGH_RISK."""
-    try:
-        return await hub.record_routing_review_disposition(session_id, turn_id, disposition, reason)
-    except (ValueError, KeyError, RoutingDispositionConflictError, RoutingStorageUnavailableError) as exc:
-        raise ToolError(str(exc)) from exc
+        return await hub.routing_critic_recent(limit=limit, window_hours=window_hours)
+    except PersistenceUnavailable as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "1"})
 
 
 @app.get("/api/approval-reviewer")
@@ -3486,9 +3511,15 @@ async def api_create_session(req: Request):
             queue_if_full=queue_if_full,
             routing_reason=body.get("routing_reason"),
             user_directive=body.get("user_directive"),
+            review_token=body.get("review_token"),
+            routing_override_reason=body.get("routing_override_reason"),
         )
     except CapacityError as e:
         return JSONResponse(e.to_dict(), status_code=409)
+    except RoutingAuditRejected as e:
+        # Console launches are never agent launches (launch_source is not taken from the body), so
+        # the gate does not apply here today; the mapping keeps the contract if that ever changes.
+        return JSONResponse(e.payload, status_code=409)
     except ValueError as e:
         return bad_request(str(e))
     if isinstance(sess, QueuedLaunch):

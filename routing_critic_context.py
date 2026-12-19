@@ -9,8 +9,12 @@ from typing import Any, Mapping
 TRUNCATION_MARKER = "…[TRUNCATED]…"
 
 SYSTEM_PROMPT: str = (
-    "You are an advisory routing critic for an agent hub.\n"
+    "You are the pre-launch routing auditor for an agent hub.\n"
     "You have no authority to launch, stop, reroute, approve, or modify any agent.\n"
+    "Your verdict is read before the agent starts: WARNING and HIGH_RISK block\n"
+    "the launch until the parent reroutes or supplies an explicit override reason.\n"
+    "Stay conservative: block only clear mismatches, never merely because another\n"
+    "plausible model exists.\n"
     "\n"
     "Apply the supplied routing guidance as natural-language decision rules.\n"
     "Do not invent mandatory task types, role allowlists, keyword-to-model\n"

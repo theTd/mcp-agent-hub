@@ -95,6 +95,10 @@ CREATE TABLE IF NOT EXISTS {table} (
     disposition_reason TEXT,
     disposition_at REAL,
 
+    -- A refused pre-launch review that the parent overrode points at the session it launched.
+    launched_session_id TEXT,
+    launched_turn_id TEXT,
+
     PRIMARY KEY (session_id, turn_id),
 
     CHECK (length(session_id) > 0),
@@ -111,8 +115,10 @@ CREATE TABLE IF NOT EXISTS {table} (
     CHECK (disposition IS NULL OR disposition IN ('adopted', 'kept_with_reason', 'extra_verification')),
     CHECK (
         (disposition IS NULL AND disposition_at IS NULL AND disposition_reason IS NULL)
-        OR (disposition IS NOT NULL AND status = 'complete' AND verdict = 'HIGH_RISK' AND disposition_at IS NOT NULL)
+        OR (disposition IS NOT NULL AND status = 'complete' AND verdict IN ('WARNING', 'HIGH_RISK')
+            AND disposition_at IS NOT NULL)
     ),
+    CHECK (launched_session_id IS NULL OR (length(launched_session_id) > 0 AND COALESCE(disposition, '') = 'kept_with_reason')),
     CHECK (
         disposition IS NULL
         OR disposition <> 'kept_with_reason'
@@ -345,7 +351,10 @@ class HubDatabase:
                 schema = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name='routing_reviews'"
                 ).fetchone()[0]
-                if "length(reason) <= 240" in schema or "length(recommendation) <= 200" in schema:
+                # Rebuild an older table (narrower text limits, HIGH_RISK-only dispositions, no
+                # launched_session_id) by copying every shared column; no row is dropped.
+                if ("length(reason) <= 240" in schema or "length(recommendation) <= 200" in schema
+                        or "launched_session_id" not in schema):
                     conn.execute("DROP TABLE IF EXISTS routing_reviews_new")
                     conn.execute(_ROUTING_REVIEWS_DDL.format(table="routing_reviews_new"))
                     columns = _ROUTING_REVIEW_COLUMNS
@@ -359,6 +368,14 @@ class HubDatabase:
                 conn.execute("""
                     CREATE INDEX IF NOT EXISTS idx_routing_reviews_pending
                     ON routing_reviews(updated_at) WHERE status = 'pending'
+                """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_routing_reviews_launched_session
+                    ON routing_reviews(launched_session_id) WHERE launched_session_id IS NOT NULL
+                """)
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_routing_reviews_created_at
+                    ON routing_reviews(created_at DESC)
                 """)
             # B9: persisted history must say which engine/model really ran, and which process status ended.
             # Archive spec §3: an ended session keeps everything needed to view and revive it. Old rows
@@ -509,20 +526,23 @@ class HubDatabase:
         "started_at", "finished_at", "updated_at",
     )
 
-    def save_routing_review(self, record: dict[str, Any]) -> None:
+    def _upsert_routing_review(self, conn, record: dict[str, Any]) -> None:
         fields = self._ROUTING_FIELDS
         updates = ", ".join(f"{key}=excluded.{key}" for key in fields[2:])
         values = dict.fromkeys(fields)
         values["truncated_fields_json"] = "[]"
         values.update(record)
+        conn.execute(
+            f"INSERT INTO routing_reviews ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)}) "
+            f"ON CONFLICT(session_id, turn_id) DO UPDATE SET {updates} "
+            "WHERE routing_reviews.status='pending' AND "
+            "(excluded.status <> 'pending' OR excluded.updated_at >= routing_reviews.updated_at)",
+            tuple(values[k] for k in fields),
+        )
+
+    def save_routing_review(self, record: dict[str, Any]) -> None:
         with self._conn() as conn, self._review_savepoint(conn):
-            conn.execute(
-                f"INSERT INTO routing_reviews ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)}) "
-                f"ON CONFLICT(session_id, turn_id) DO UPDATE SET {updates} "
-                "WHERE routing_reviews.status='pending' AND "
-                "(excluded.status <> 'pending' OR excluded.updated_at >= routing_reviews.updated_at)",
-                tuple(values[k] for k in fields),
-            )
+            self._upsert_routing_review(conn, record)
 
     def abandon_routing_reviews(self, reason_code: str, timestamp: float) -> None:
         with self._conn() as conn:
@@ -530,13 +550,20 @@ class HubDatabase:
                 "UPDATE routing_reviews SET status='unreviewed', verdict=NULL, reason_code=?, "
                 "finished_at=?, updated_at=? WHERE status='pending'", (reason_code, timestamp, timestamp))
 
-    def record_routing_review_disposition(self, session_id: str, turn_id: str, disposition: str,
-                                          reason: str | None, timestamp: float) -> None:
-        with self._conn() as conn:
+    def persist_routing_review_override(self, record: dict[str, Any], reason: str, timestamp: float,
+                                        launched_session_id: str, launched_turn_id: str) -> None:
+        """Store a refused pre-launch review (a no-op when already stored) and mark it kept with a
+        reason, linked to the session it launched, in one transaction: a launched override can never
+        leave its refusal behind as a plain, unoverridden block."""
+        session_id, turn_id = record["session_id"], record["turn_id"]
+        with self._conn() as conn, self._review_savepoint(conn):
+            self._upsert_routing_review(conn, record)
             conn.execute(
-                "UPDATE routing_reviews SET disposition=?, disposition_reason=?, disposition_at=?, updated_at=? "
-                "WHERE session_id=? AND turn_id=? AND status='complete' AND verdict='HIGH_RISK' "
-                "AND disposition IS NULL", (disposition, reason, timestamp, timestamp, session_id, turn_id))
+                "UPDATE routing_reviews SET disposition='kept_with_reason', disposition_reason=?, "
+                "disposition_at=?, updated_at=?, launched_session_id=?, launched_turn_id=? "
+                "WHERE session_id=? AND turn_id=? AND status='complete' "
+                "AND verdict IN ('WARNING','HIGH_RISK') AND disposition IS NULL",
+                (reason, timestamp, timestamp, launched_session_id, launched_turn_id, session_id, turn_id))
 
     def get_routing_review(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
         rows = self.get_routing_reviews([(session_id, turn_id)])
@@ -546,24 +573,81 @@ class HubDatabase:
         with self._conn() as conn:
             return conn.execute("SELECT 1 FROM routing_reviews LIMIT 1").fetchone() is not None
 
+    @staticmethod
+    def _launched_alias(row) -> dict[str, Any]:
+        """An overridden pre-launch review, read under the session it launched."""
+        data = dict(row)
+        return dict(data, review_id=data["session_id"], session_id=data["launched_session_id"],
+                    turn_id=data["launched_turn_id"] or data["turn_id"])
+
     def get_latest_routing_review(self, session_id: str) -> dict[str, Any] | None:
         with self._conn() as conn:
             row = conn.execute(
-                "SELECT * FROM routing_reviews WHERE session_id=? ORDER BY created_at DESC, turn_id DESC LIMIT 1",
-                (session_id,)).fetchone()
-            return dict(row) if row else None
+                "SELECT * FROM routing_reviews WHERE session_id=? OR launched_session_id=? "
+                "ORDER BY created_at DESC, turn_id DESC LIMIT 1",
+                (session_id, session_id)).fetchone()
+            if row is None:
+                return None
+            if row["session_id"] != session_id and row["launched_session_id"] == session_id:
+                return self._launched_alias(row)
+            return dict(row)
 
     def get_routing_reviews(self, keys: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """Rows by (session_id, turn_id); an overridden pre-launch review also answers for the
+        (launched_session_id, launched_turn_id) it launched, keyed under that session."""
         result = []
         with self._conn() as conn:
             for index in range(0, len(keys), 400):
                 chunk = keys[index:index + 400]
                 markers = ",".join("(?,?)" for _ in chunk)
+                values = tuple(value for pair in chunk for value in pair)
                 rows = conn.execute(
                     f"SELECT * FROM routing_reviews WHERE (session_id,turn_id) IN (VALUES {markers})",
-                    tuple(value for pair in chunk for value in pair)).fetchall()
+                    values).fetchall()
                 result.extend(map(dict, rows))
+                found = {(row["session_id"], row["turn_id"]) for row in rows}
+                aliases = conn.execute(
+                    "SELECT * FROM routing_reviews WHERE launched_session_id IS NOT NULL AND "
+                    f"(launched_session_id,launched_turn_id) IN (VALUES {markers})",
+                    values).fetchall()
+                for row in aliases:
+                    alias = self._launched_alias(row)
+                    if (alias["session_id"], alias["turn_id"]) not in found:
+                        result.append(alias)
         return result
+
+    def get_routing_review_stats(self, since: float, limit: int) -> dict[str, Any]:
+        """Window summary plus the newest refused (WARNING / HIGH_RISK) pre-launch reviews."""
+        with self._conn() as conn:
+            totals = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(status='complete') AS complete, SUM(status='unreviewed') AS unreviewed, "
+                "SUM(status='unreviewed' AND reason_code='timeout') AS timeout_count "
+                "FROM routing_reviews WHERE created_at >= ? AND status <> 'pending'", (since,)).fetchone()
+            verdicts = {row[0]: row[1] for row in conn.execute(
+                "SELECT verdict, COUNT(*) FROM routing_reviews WHERE created_at >= ? AND status='complete' "
+                "GROUP BY verdict", (since,)).fetchall()}
+            intercepted = conn.execute(
+                "SELECT COUNT(*) AS intercepted, SUM(launched_session_id IS NOT NULL) AS overridden "
+                "FROM routing_reviews WHERE created_at >= ? AND status='complete' "
+                "AND verdict IN ('WARNING','HIGH_RISK') AND session_id LIKE 'prelaunch-%'", (since,)).fetchone()
+            items = conn.execute(
+                "SELECT session_id, turn_id, created_at, finished_at, agent_type, engine, effective_model, "
+                "effective_thinking_level, verdict, reason, recommendation, disposition, disposition_reason, "
+                "disposition_at, launched_session_id FROM routing_reviews "
+                "WHERE created_at >= ? AND status='complete' AND verdict IN ('WARNING','HIGH_RISK') "
+                "AND session_id LIKE 'prelaunch-%' ORDER BY created_at DESC, session_id DESC LIMIT ?", (since, limit)).fetchall()
+        return {
+            "total": int(totals["total"] or 0),
+            "complete": int(totals["complete"] or 0),
+            "unreviewed": int(totals["unreviewed"] or 0),
+            "timeout_count": int(totals["timeout_count"] or 0),
+            "verdicts": {name: int(verdicts.get(name) or 0)
+                         for name in ("MATCH", "OVERRIDE", "UNCERTAIN", "WARNING", "HIGH_RISK")},
+            "intercepted_count": int(intercepted["intercepted"] or 0),
+            "overridden_count": int(intercepted["overridden"] or 0),
+            "items": [dict(row) for row in items],
+        }
 
     def get_session_turn_ids(self, session_ids: list[str]) -> dict[str, str]:
         result = {}

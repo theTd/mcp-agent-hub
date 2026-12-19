@@ -3,7 +3,7 @@ import { useState } from 'preact/hooks';
 
 import { RoutingCriticPage } from '../../src/settings/RoutingCriticPage';
 import { routingCriticDraftFromPayload, validateRoutingCriticDraft, type SettingsSnapshot } from '../../src/settings/types';
-import { baseSnapshot, harness, makeBridge, routingCriticPayload } from './fixtures';
+import { baseSnapshot, harness, makeBridge, routingCriticPayload, routingCriticRecentPayload } from './fixtures';
 import {
   action, all, bodyText, click, fieldControl, flush, makeHost, mount, setValue, switchInput, text, toggle, unmount,
   within,
@@ -257,11 +257,11 @@ describe('RoutingCriticPage · draft safety', () => {
 
 
 describe('Routing critic limits and isolation', () => {
-  it('shows three cards and blocks endpoint changes until the key is replaced', async () => {
+  it('shows four cards and blocks endpoint changes until the key is replaced', async () => {
     const h = mountRoutingCritic();
     await flush();
     expect(all(host, '.swb-card').map((card) => text(card, '.swb-card-title'))).toEqual([
-      '总开关', '上游接口与密钥', '限额与超时',
+      '总开关', '上游接口与密钥', '限额与超时', '近期审计统计与拦截记录',
     ]);
     setValue(fieldControl(host, 'Base URL'), 'https://other.example.com/v1');
     await flush();
@@ -294,5 +294,154 @@ describe('Routing critic limits and isolation', () => {
     }
     expect(validateRoutingCriticDraft({ ...draft, baseUrl: 'http://[::1]:8080', timeoutSec: '0.5' },
       null, '').payload).not.toBeNull();
+  });
+});
+
+describe('RoutingCriticPage · pre-launch gate', () => {
+  it('describes the synchronous gate and its 15 s / 6 defaults', async () => {
+    mountRoutingCritic();
+    await flush();
+    expect(text(host, '.swb-page-head .swb-meta'))
+      .toBe('启动前同步门禁（命中 WARNING/HIGH_RISK 时阻断启动，超时/异常自动放行）');
+    const page = bodyText(host);
+    expect(page).toContain('默认 15 秒');
+    expect(page).toContain('默认 6');
+    expect(page).not.toContain('异步');
+  });
+
+  it('accepts up to 16 concurrent reviews and rejects 17', () => {
+    const draft = routingCriticDraftFromPayload(routingCriticPayload());
+    expect(validateRoutingCriticDraft({ ...draft, maxConcurrency: '16' }, null, '').payload)
+      .toMatchObject({ max_concurrency: 16 });
+    expect(validateRoutingCriticDraft({ ...draft, maxConcurrency: '17' }, null, '').payload).toBeNull();
+  });
+});
+
+describe('RoutingCriticPage · audit log', () => {
+  it('loads the last week once and shows the KPI bar and refused launches', async () => {
+    const h = mountRoutingCritic();
+    await flush();
+    expect(h.calls.readRoutingCriticRecent).toHaveBeenCalledTimes(1);
+    expect(h.calls.readRoutingCriticRecent).toHaveBeenCalledWith({ limit: 30, window_hours: 168 });
+
+    const card = within(host, '.rca-card');
+    expect(text(card, '.swb-card-title')).toBe('近期审计统计与拦截记录');
+    const kpis = all<HTMLElement>(card, '.rca-kpi').map((node) => [
+      node.dataset.kpi, text(node, '.rca-kpi-label'), text(node, '.rca-kpi-value'),
+    ]);
+    expect(kpis).toEqual([
+      ['total', '总审查数', '40'],
+      ['coverage', '审查覆盖率', '95%'],
+      ['timeout', '超时率', '2.5%'],
+      ['intercepted', '拦截数', '3'],
+      ['overridden', '强行覆盖放行数', '1'],
+    ]);
+
+    const rows = all<HTMLTableRowElement>(card, 'tbody tr');
+    expect(rows.map((row) => row.dataset.reviewId)).toEqual(['prelaunch-aaaaaaaaaaaa', 'prelaunch-bbbbbbbbbbbb']);
+    const [kept, blocked] = rows;
+    const keptBadge = within(kept, '[data-verdict]');
+    expect(keptBadge.textContent).toBe('HIGH_RISK');
+    expect(keptBadge.classList.contains('is-danger')).toBe(true);
+    expect(text(kept, '.rca-agent')).toBe('codex');
+    expect(text(kept, '.rca-thinking')).toBe('high');
+    expect(text(kept, '.rca-model')).toBe('gpt-5.1');
+    expect(kept.textContent).toContain('任务需要图形实机验证');
+    expect(kept.textContent).toContain('建议：改派 claude');
+    expect(text(kept, '.rca-outcome')).toBe('已覆盖放行');
+    expect(kept.textContent).toContain('理由：用户指定 codex');
+    expect(kept.textContent).toContain('codex-1234abcd');
+
+    const blockedBadge = within(blocked, '[data-verdict]');
+    expect(blockedBadge.textContent).toBe('WARNING');
+    expect(blockedBadge.classList.contains('is-warn')).toBe(true);
+    expect(text(blocked, '.rca-agent')).toBe('kimi');
+    expect(all(blocked, '.rca-thinking')).toHaveLength(0);
+    expect(text(blocked, '.rca-model')).toBe('kimi-k3');
+    expect(text(blocked, '.rca-outcome')).toBe('已拦截（未覆盖）');
+  });
+
+  it('shows the empty state and the 0-review ratios as dashes', async () => {
+    const readRoutingCriticRecent = vi.fn(async () => ({
+      summary: {
+        window_hours: 168, total: 0, complete: 0, unreviewed: 0, coverage_rate: null, timeout_count: 0,
+        timeout_rate: null, verdicts: {}, intercepted_count: 0, overridden_count: 0, unoverridden_count: 0,
+      },
+      items: [],
+    }));
+    const h = harness({ overrides: { readRoutingCriticRecent } });
+    mount(host, (
+      <RoutingCriticPage
+        data={{ routingCritic: h.snapshot().routingCritic }} loading={false} error={null}
+        onRetry={() => undefined} active anchor={null} ports={h.ports} bridge={makeBridge()} errorMessage={null}
+      />
+    ));
+    await flush();
+    const card = within(host, '.rca-card');
+    expect(text(card, '[data-kpi="coverage"] .rca-kpi-value')).toBe('—');
+    expect(text(card, '[data-kpi="timeout"] .rca-kpi-value')).toBe('—');
+    expect(text(card, '[data-state="empty"]')).toBe('这段时间内没有被拦截的启动。');
+    expect(all(card, 'table')).toHaveLength(0);
+  });
+
+  it('reports a failed load and recovers on 刷新', async () => {
+    const readRoutingCriticRecent = vi.fn()
+      .mockRejectedValueOnce(new Error('503 persistence unavailable'))
+      .mockResolvedValueOnce(routingCriticRecentPayload());
+    const h = harness({ overrides: { readRoutingCriticRecent } });
+    mount(host, (
+      <RoutingCriticPage
+        data={{ routingCritic: h.snapshot().routingCritic }} loading={false} error={null}
+        onRetry={() => undefined} active anchor={null} ports={h.ports} bridge={makeBridge()} errorMessage={null}
+      />
+    ));
+    await flush();
+    const card = within(host, '.rca-card');
+    expect(text(card, '[data-state="error"]')).toContain('503 persistence unavailable');
+    expect(all(card, '.rca-kpi')).toHaveLength(0);
+
+    click(action(card, 'refresh-routing-audit'));
+    await flush();
+    expect(readRoutingCriticRecent).toHaveBeenCalledTimes(2);
+    expect(all(card, '[data-state="error"]')).toHaveLength(0);
+    expect(all(card, 'tbody tr')).toHaveLength(2);
+  });
+
+  it('waits for the page to become visible and keeps only the newest answer', async () => {
+    let releaseFirst: (value: unknown) => void = () => undefined;
+    const first = new Promise((resolve) => { releaseFirst = resolve; });
+    const stale = routingCriticRecentPayload();
+    stale.summary.total = 999;
+    const readRoutingCriticRecent = vi.fn()
+      .mockImplementationOnce(() => first.then(() => stale))
+      .mockResolvedValueOnce(routingCriticRecentPayload());
+    const h = harness({ overrides: { readRoutingCriticRecent } });
+    const props = {
+      data: { routingCritic: h.snapshot().routingCritic }, loading: false, error: null,
+      onRetry: () => undefined, anchor: null, ports: h.ports, bridge: makeBridge(), errorMessage: null,
+    };
+    mount(host, <RoutingCriticPage {...props} active={false} />);
+    await flush();
+    expect(readRoutingCriticRecent).not.toHaveBeenCalled();
+
+    mount(host, <RoutingCriticPage {...props} active />);
+    await flush();
+    expect(readRoutingCriticRecent).toHaveBeenCalledTimes(1);
+    expect(action(host, 'refresh-routing-audit').disabled).toBe(true);
+    expect(text(host, '[data-state="loading"]')).toBe('正在加载审计统计…');
+
+    // Visibility flips never trigger a second automatic load.
+    mount(host, <RoutingCriticPage {...props} active={false} />);
+    mount(host, <RoutingCriticPage {...props} active />);
+    await flush();
+    expect(readRoutingCriticRecent).toHaveBeenCalledTimes(1);
+
+    // Force a second, newer request while the first is still pending.
+    action(host, 'refresh-routing-audit').disabled = false;
+    click(action(host, 'refresh-routing-audit'));
+    await flush();
+    releaseFirst(undefined);
+    await flush();
+    expect(text(host, '[data-kpi="total"] .rca-kpi-value')).toBe('40');
   });
 });

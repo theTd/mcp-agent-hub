@@ -1,13 +1,24 @@
-"""Advisory routing critic coordinator: admission, one-shot inference, bounded outbox."""
+"""Pre-launch routing audit gate: one synchronous review per spawn, a pass cache, override tokens.
+
+The hub asks this coordinator before an agent spawn takes a slot or starts a process. A
+``MATCH`` / ``OVERRIDE`` / ``UNCERTAIN`` verdict lets the launch go on; ``WARNING`` and
+``HIGH_RISK`` refuse it, and the refusal mints a one-time ``review_token`` the parent may
+spend on the exact same spec with an explicit ``routing_override_reason``. Every fault
+(disabled mid-review, timeout, transport, schema, unsafe output, a full critic) fails open:
+the review is ``unreviewed`` with a ``reason_code`` and the launch proceeds.
+"""
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
+import re
+import secrets
 import time
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from routing_critic_backend import (
     ALLOWED_BASIS,
@@ -15,14 +26,13 @@ from routing_critic_backend import (
     CriticFailure,
     RoutingCriticBackend,
     RoutingDecision,
-    is_plain_single_line,
+    is_plain_single_line,  # noqa: F401 - re-exported: one shared text policy
     is_safe_plain_text,
-    is_valid_utf8_text,
-    looks_unsafe,
+    is_valid_utf8_text,  # noqa: F401
+    looks_unsafe,  # noqa: F401
 )
 from routing_critic_config import RoutingCriticConfig
 from routing_critic_context import (
-    PROMPT_VERSION,
     InputTooLargeError,
     RoutingContext,
     RoutingPrompt,
@@ -34,6 +44,7 @@ ReviewKey = tuple[str, str]
 ReviewRow = dict[str, Any]
 PersistReview = Callable[[ReviewRow], Awaitable[None]]
 
+# Historical rows keep their codes (pending-era codes such as queue_expired stay readable).
 ALL_REASON_CODES: frozenset[str] = frozenset({
     "overloaded", "missing_key", "missing_header", "invalid_config",
     "input_too_large", "timeout", "network_error", "auth_error",
@@ -42,18 +53,40 @@ ALL_REASON_CODES: frozenset[str] = frozenset({
     "cancelled", "queue_expired", "launch_failed", "hub_restarted",
     "disabled_during_review", "config_changed", "internal_error",
 })
+# Historical advisory dispositions stay readable; the gate itself only writes kept_with_reason.
 ALLOWED_DISPOSITIONS: frozenset[str] = frozenset({
     "adopted", "kept_with_reason", "extra_verification",
 })
+PASS_VERDICTS: frozenset[str] = frozenset({"MATCH", "OVERRIDE", "UNCERTAIN"})
+BLOCKING_VERDICTS: frozenset[str] = frozenset({"WARNING", "HIGH_RISK"})
 
+PRELAUNCH_REVIEW_PREFIX = "prelaunch-"
+PRELAUNCH_TURN_ID = "gate"
+MAX_OVERRIDE_REASON_CHARS = 300
+PASS_CACHE_TTL_SEC = 300.0
+OVERRIDE_TOKEN_TTL_SEC = 15 * 60.0
+
+_MAX_PASS_CACHE = 512
+_MAX_OVERRIDE_TOKENS = 2048
 _MAX_TERMINAL = 2048
 _TERMINAL_TTL_SEC = 15 * 60
 _MAX_OUTBOX = 512
 _MAX_SAVE_RETRIES = 5
-_MAX_CLAIMED = 8192
 _PERSIST_BACKOFF_START = 0.05
 _PERSIST_BACKOFF_CAP = 2.0
-_MAX_REASON_CHARS = 300
+_TOKEN_PATTERN = re.compile(r"rtok_[A-Za-z0-9_-]{16,64}")
+
+NEXT_ACTIONS_SINGLE = (
+    "Prefer rerouting to the recommended engine/model/thinking_level and calling spawn_subagent "
+    "again (without review_token). If this is a false positive or must keep the current route, "
+    "retry the exact same spec with review_token and a non-empty single-line "
+    "routing_override_reason."
+)
+NEXT_ACTIONS_BATCH = (
+    "No subagents in this batch were started. Fix the flagged spec(s) (or add review_token + "
+    "routing_override_reason on flagged spec(s)) and resubmit the batch; unchanged passing specs "
+    "are cached for 5 minutes."
+)
 
 # Echo policy: a whole-field copy matters from 12 normalized characters, a verbatim
 # slice from 40 ASCII (24 CJK-heavy) characters.
@@ -77,28 +110,8 @@ _CONFIG_IDENTITY_FIELDS = (
 _LOGGER = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class RoutingAdmission:
-    session_id: str
-    turn_id: str
-    agent_type: str
-    engine: str
-    model: str
-    thinking_level: str
-    directive_source: str | None  # "parent_relayed" or None (also tolerate "" -> None)
-    created_at: float
-
-
 def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
-
-
-def _timestamp(value: object, fallback: float) -> float:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        candidate = float(value)
-        if candidate == candidate and candidate not in (float("inf"), float("-inf")):
-            return candidate
-    return fallback
 
 
 def _cjk_heavy(value: str) -> bool:
@@ -138,26 +151,107 @@ def _echoes_raw_fields(decision: RoutingDecision, raw_fields: tuple[str, ...]) -
     return False
 
 
-def validate_disposition(disposition: object, reason: object = None) -> tuple[str, str | None]:
-    if not isinstance(disposition, str) or disposition not in ALLOWED_DISPOSITIONS:
-        raise ValueError("disposition must be adopted, kept_with_reason or extra_verification")
-    normalized_reason: str | None = None
-    if reason is not None:
-        if not isinstance(reason, str):
-            raise ValueError("disposition reason must be a string")
-        if not is_valid_utf8_text(reason):
-            raise ValueError("disposition reason is not valid text")
-        if not is_plain_single_line(reason):
-            raise ValueError("disposition reason contains control characters")
-        if looks_unsafe(reason):
-            raise ValueError("disposition reason contains unsafe text")
-        trimmed = reason.strip()
-        if len(trimmed) > _MAX_REASON_CHARS:
-            raise ValueError("disposition reason is too long")
-        normalized_reason = trimmed or None
-    if disposition == "kept_with_reason" and normalized_reason is None:
-        raise ValueError("reason is required for kept_with_reason")
-    return disposition, normalized_reason
+# ---------------------------------------------------------------------------- spec identity
+
+
+def compute_spec_hash(
+    *,
+    agent_type: object,
+    engine: object,
+    effective_model: object,
+    effective_thinking_level: object,
+    task: object,
+    brief_markdown: object,
+    routing_reason: object,
+    user_directive: object,
+    cwd: object,
+    routing_context_digest: object,
+    extra_args: Sequence[object] = (),
+) -> str:
+    """Canonical SHA-256 of everything the audit judged; an override must match it exactly."""
+    canonical = {
+        "agent_type": _text(agent_type).strip(),
+        "engine": _text(engine).strip().lower(),
+        "effective_model": _text(effective_model).strip(),
+        "effective_thinking_level": _text(effective_thinking_level).strip(),
+        "task": _text(task),
+        "brief_markdown": _text(brief_markdown),
+        "routing_reason": _text(routing_reason),
+        "user_directive": _text(user_directive),
+        "cwd": _text(cwd),
+        "routing_context_digest": _text(routing_context_digest),
+        "extra_args": [str(arg) for arg in (extra_args or ())],
+    }
+    encoded = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def request_spec_hash(request: RoutingRequest, *, cwd: str, context: RoutingContext,
+                      extra_args: Sequence[object] = ()) -> str:
+    return compute_spec_hash(
+        agent_type=request.agent_type, engine=request.engine,
+        effective_model=request.model, effective_thinking_level=request.thinking_level,
+        task=request.task, brief_markdown=request.brief_markdown,
+        routing_reason=request.routing_reason, user_directive=request.user_directive,
+        cwd=cwd, routing_context_digest=context.digest, extra_args=extra_args,
+    )
+
+
+# ---------------------------------------------------------------------------- override input
+
+
+def validate_override_reason(reason: object) -> str:
+    """Minimal check, by design: non-empty, one line of safe plain text, at most 300 chars."""
+    if not isinstance(reason, str):
+        raise ValueError("routing_override_reason must be a string")
+    trimmed = reason.strip()
+    if not trimmed:
+        raise ValueError("routing_override_reason must not be empty")
+    if not is_safe_plain_text(trimmed):
+        raise ValueError(
+            "routing_override_reason must be one line of plain text "
+            "(no control characters, markup, commands or credentials)")
+    if len(trimmed) > MAX_OVERRIDE_REASON_CHARS:
+        raise ValueError(
+            f"routing_override_reason is too long (at most {MAX_OVERRIDE_REASON_CHARS} characters)")
+    return trimmed
+
+
+def validate_override_pair(review_token: object, reason: object) -> tuple[str | None, str | None]:
+    """Anti-bypass pairing: both or neither; an override can never be pre-filled on a first spawn.
+
+    A blank string counts as absent (HTTP clients and form fields send "" for "not set").
+    """
+    if isinstance(review_token, str) and not review_token.strip():
+        review_token = None
+    if isinstance(reason, str) and not reason.strip():
+        reason = None
+    if review_token is None and reason is None:
+        return None, None
+    if review_token is None:
+        raise ValueError(
+            "routing_override_reason needs review_token: an override is only accepted as the second "
+            "step after a routing_audit_rejected refusal. Spawn without it first.")
+    if reason is None:
+        raise ValueError(
+            "review_token needs a non-empty single-line routing_override_reason explaining why the "
+            "refused route must be kept.")
+    if not isinstance(review_token, str) or not _TOKEN_PATTERN.fullmatch(review_token):
+        raise ValueError(
+            "review_token is invalid: pass the review_token from the routing_audit_rejected error "
+            "unchanged, or omit it to run a fresh routing audit.")
+    return review_token, validate_override_reason(reason)
+
+
+# ---------------------------------------------------------------------------- refusal shape
+
+
+class RoutingAuditRejected(Exception):
+    """A pre-launch refusal; ``payload`` is the structured, top-ordered body for the parent."""
+
+    def __init__(self, payload: Mapping[str, Any]) -> None:
+        self.payload = dict(payload)
+        super().__init__(json.dumps(self.payload, ensure_ascii=False))
 
 
 def _projected_text(value: object) -> str | None:
@@ -165,6 +259,44 @@ def _projected_text(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     return value if is_safe_plain_text(value) else None
+
+
+def selected_route(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "agent_type": row.get("agent_type"),
+        "engine": row.get("engine"),
+        "effective_model": row.get("effective_model"),
+        "effective_thinking_level": row.get("effective_thinking_level"),
+    }
+
+
+def refusal_entry(row: Mapping[str, Any], token: str) -> dict[str, Any]:
+    return {
+        "verdict": row.get("verdict"),
+        "reason": _projected_text(row.get("reason")),
+        "recommendation": _projected_text(row.get("recommendation")),
+        "review_id": row.get("session_id"),
+        "review_token": token,
+        "selected": selected_route(row),
+    }
+
+
+def single_refusal_payload(row: Mapping[str, Any], token: str) -> dict[str, Any]:
+    return {"error": "routing_audit_rejected", **refusal_entry(row, token),
+            "next_actions": NEXT_ACTIONS_SINGLE}
+
+
+def batch_refusal_payload(rejected: list[dict[str, Any]], passed_count: int) -> dict[str, Any]:
+    return {
+        "error": "routing_audit_rejected",
+        "rejected_count": len(rejected),
+        "passed_count": passed_count,
+        "rejected_specs": rejected,
+        "next_actions": NEXT_ACTIONS_BATCH,
+    }
+
+
+# ---------------------------------------------------------------------------- projection
 
 
 def project_review(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -189,20 +321,117 @@ def project_review(row: Mapping[str, Any]) -> dict[str, Any]:
         base["reason"] = _projected_text(row.get("reason"))
     elif verdict == "UNCERTAIN":
         base["reason"] = _projected_text(row.get("reason"))
-    elif verdict in ("WARNING", "HIGH_RISK"):
+    elif verdict in BLOCKING_VERDICTS:
         base["reason"] = _projected_text(row.get("reason"))
         base["recommendation"] = _projected_text(row.get("recommendation"))
-        if verdict == "HIGH_RISK":
-            if row.get("disposition") is None:
-                base["disposition"] = None
-            else:
-                disposition = row.get("disposition")
-                base["disposition"] = {
-                    "value": disposition if isinstance(disposition, str) and disposition in ALLOWED_DISPOSITIONS else None,
-                    "reason": _projected_text(row.get("disposition_reason")),
-                    "recorded_at": row.get("disposition_at"),
-                }
+        disposition = row.get("disposition")
+        if disposition is None:
+            base["disposition"] = None
+        else:
+            base["disposition"] = {
+                "value": disposition if isinstance(disposition, str) and disposition in ALLOWED_DISPOSITIONS else None,
+                "reason": _projected_text(row.get("disposition_reason")),
+                "recorded_at": row.get("disposition_at"),
+            }
+        launched = row.get("launched_session_id")
+        base["overridden"] = bool(launched) and disposition == "kept_with_reason"
+        base["review_id"] = row.get("review_id") or row.get("session_id")
     return base
+
+
+# ---------------------------------------------------------------------------- override tokens
+
+
+@dataclass
+class OverrideGrant:
+    token: str
+    spec_hash: str
+    review_key: ReviewKey
+    caller_key: str
+    verdict: str
+    row: ReviewRow = field(repr=False)
+    expires_at: float = 0.0
+
+
+class OverrideTokens:
+    """One-time tokens: TTL-bound, LRU-capped, bound to spec, refused review and caller."""
+
+    def __init__(self, *, ttl_sec: float = OVERRIDE_TOKEN_TTL_SEC,
+                 max_entries: int = _MAX_OVERRIDE_TOKENS,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._ttl = float(ttl_sec)
+        self._max = int(max_entries)
+        self._clock = clock
+        self._grants: OrderedDict[str, OverrideGrant] = OrderedDict()
+        self._spent: OrderedDict[str, None] = OrderedDict()
+
+    def __len__(self) -> int:
+        self._expire()
+        return len(self._grants)
+
+    def _expire(self) -> None:
+        now = self._clock()
+        for token in [t for t, grant in self._grants.items() if grant.expires_at <= now]:
+            del self._grants[token]
+
+    def mint(self, *, spec_hash: str, review_key: ReviewKey, caller_key: str,
+             row: Mapping[str, Any]) -> str:
+        self._expire()
+        token = "rtok_" + secrets.token_urlsafe(24)
+        self._grants[token] = OverrideGrant(
+            token=token, spec_hash=spec_hash, review_key=review_key, caller_key=caller_key,
+            verdict=str(row.get("verdict")), row=dict(row),
+            expires_at=self._clock() + self._ttl)
+        while len(self._grants) > self._max:
+            self._grants.popitem(last=False)
+        return token
+
+    def check(self, token: str, *, spec_hash: str, caller_key: str) -> OverrideGrant:
+        """Validate without spending; raises ValueError naming exactly what is wrong."""
+        grant = self._grants.get(token)
+        if grant is None:
+            if token in self._spent:
+                raise ValueError(
+                    "review_token was already used: each token allows one launch. Spawn again "
+                    "without review_token to run a fresh routing audit.")
+            raise ValueError(
+                "review_token is unknown or expired (tokens last 15 minutes and do not survive a "
+                "hub restart). Spawn again without review_token to run a fresh routing audit.")
+        if grant.expires_at <= self._clock():
+            del self._grants[token]
+            raise ValueError(
+                "review_token has expired (tokens last 15 minutes). Spawn again without "
+                "review_token to run a fresh routing audit.")
+        if grant.caller_key != caller_key:
+            raise ValueError(
+                "review_token belongs to a different caller: only the parent whose spawn was "
+                "refused can override it.")
+        if grant.spec_hash != spec_hash:
+            raise ValueError(
+                "review_token does not match this spawn: agent_type, model, thinking_level, cwd, "
+                "extra_args, task, brief_markdown, routing_reason, user_directive or the routing guidance changed "
+                "since the refusal. Omit review_token to run a fresh routing audit for the changed spec.")
+        return grant
+
+    def consume(self, token: str, *, spec_hash: str, caller_key: str) -> OverrideGrant:
+        """Check and spend in one synchronous step, so a replay always fails."""
+        grant = self.check(token, spec_hash=spec_hash, caller_key=caller_key)
+        del self._grants[token]
+        self._spent[token] = None
+        while len(self._spent) > self._max:
+            self._spent.popitem(last=False)
+        return grant
+
+    def restore(self, grant: OverrideGrant) -> None:
+        """Give a spent token back when its launch never started (it keeps its expiry)."""
+        self._spent.pop(grant.token, None)
+        if grant.expires_at > self._clock():
+            self._grants[grant.token] = grant
+            while len(self._grants) > self._max:
+                self._grants.popitem(last=False)
+
+
+# ---------------------------------------------------------------------------- coordinator
 
 
 class RoutingCritic:
@@ -218,29 +447,35 @@ class RoutingCritic:
         self._persist = persist
         self._on_review_activity = on_review_activity
         self._forbidden_env_names_provider = forbidden_env_names_provider
-        self._starting_slots = 0
-        self._drain_starting = False
         self._backend = backend if backend is not None else RoutingCriticBackend()
         self._config = config if config is not None else RoutingCriticConfig()
-        self._pending: dict[ReviewKey, ReviewRow] = {}
-        self._active: dict[ReviewKey, asyncio.Task] = {}
-        self._active_tokens: dict[ReviewKey, int] = {}
+        self.tokens = OverrideTokens()
+        self._pass_cache: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._inflight = 0
+        self._slot_waiters: list[asyncio.Future] = []
+        # Inner backend tasks -> the reason they were aborted (None while still wanted).
+        self._review_tasks: dict[asyncio.Task, str | None] = {}
+        # Backend tasks cancelled after their review gave up, still unwinding: they keep their
+        # slot until they really finish, so a slow cancel can never push past max_concurrency.
         self._cancelling_tasks: set[asyncio.Task] = set()
-        self._claimed: OrderedDict[ReviewKey, None] = OrderedDict()
         self._terminal: OrderedDict[ReviewKey, tuple[float, ReviewRow]] = OrderedDict()
         self._save_retries: OrderedDict[ReviewKey, int] = OrderedDict()
         self._outbox: OrderedDict[ReviewKey, ReviewRow] = OrderedDict()
         self._outbox_inflight_key: ReviewKey | None = None
         self._outbox_inflight_row: ReviewRow | None = None
         self._drain_task: asyncio.Task | None = None
-        self._next_attempt = 0
+        self._drain_starting = False
         self._closed = False
 
     @property
     def config(self) -> RoutingCriticConfig:
         return self._config
 
-    # ------------------------------------------------------------------ admission
+    @property
+    def inflight(self) -> int:
+        return self._inflight
+
+    # ------------------------------------------------------------------ probe
 
     async def probe(self) -> dict[str, Any]:
         cfg = self._config
@@ -267,34 +502,22 @@ class RoutingCritic:
         return {**result, "ok": error == "ok", "error_code": error,
                 "latency_ms": int((time.monotonic() - started) * 1000)}
 
-    def admit(self, admission: RoutingAdmission, *, queued: bool) -> None:
-        """Record an intended dispatch synchronously; `queued` only affects write coalescing."""
-        del queued  # pending and immediate admissions share the same coalescing outbox
-        if self._closed or not self._config.enabled:
-            return
-        session_id = _text(admission.session_id)
-        turn_id = _text(admission.turn_id)
-        if not session_id or not turn_id:
-            return
-        key = (session_id, turn_id)
-        if (key in self._pending or key in self._active or key in self._claimed
-                or key in self._terminal):
-            return
-        created_at = _timestamp(admission.created_at, time.time())
-        if self._on_review_activity:
-            self._on_review_activity()
-        directive_source = "parent_relayed" if admission.directive_source == "parent_relayed" else None
-        row: ReviewRow = {
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "agent_type": _text(admission.agent_type),
-            "engine": _text(admission.engine),
-            "effective_model": _text(admission.model),
-            "effective_thinking_level": _text(admission.thinking_level),
-            "critic_model": self._config.model,
-            "routing_context_digest": None,
-            "prompt_version": PROMPT_VERSION,
-            "directive_source": directive_source,
+    # ------------------------------------------------------------------ review
+
+    def _new_row(self, request: RoutingRequest, context: RoutingContext | None,
+                 config: RoutingCriticConfig, now: float) -> ReviewRow:
+        directive = _text(request.user_directive).strip()
+        return {
+            "session_id": _text(request.session_id),
+            "turn_id": _text(request.turn_id),
+            "agent_type": _text(request.agent_type),
+            "engine": _text(request.engine),
+            "effective_model": _text(request.model),
+            "effective_thinking_level": _text(request.thinking_level),
+            "critic_model": config.model,
+            "routing_context_digest": context.digest if context is not None else None,
+            "prompt_version": context.prompt_version if context is not None else "",
+            "directive_source": "parent_relayed" if directive else None,
             "status": "pending",
             "verdict": None,
             "reason_code": None,
@@ -302,172 +525,257 @@ class RoutingCritic:
             "recommendation": None,
             "basis": None,
             "truncated_fields_json": "[]",
-            "created_at": created_at,
+            "created_at": now,
             "started_at": None,
             "finished_at": None,
-            "updated_at": created_at,
+            "updated_at": now,
             "disposition": None,
             "disposition_reason": None,
             "disposition_at": None,
         }
-        self._pending[key] = row
-        self._enqueue(row)
 
-    # ------------------------------------------------------------------ inference
-
-    def start(self, request: RoutingRequest, context: RoutingContext) -> None:
-        """One-shot launch; the second call for a turn is always a no-op."""
-        key = (_text(request.session_id), _text(request.turn_id))
-        if self._closed or key not in self._pending or key in self._claimed:
-            return
-        self._claim(key)
-        row = self._pending[key]
+    @staticmethod
+    def _unreviewed(row: ReviewRow, reason_code: str) -> ReviewRow:
         now = time.time()
         row.update(
-            agent_type=_text(request.agent_type),
-            engine=_text(request.engine),
-            effective_model=_text(request.model),
-            effective_thinking_level=_text(request.thinking_level),
-            critic_model=self._config.model,
-            routing_context_digest=context.digest,
-            prompt_version=context.prompt_version,
-            started_at=now,
-            updated_at=now,
-        )
-        if not self._config.enabled:
-            self._finalize_unreviewed(key, "disabled_during_review")
-            return
-        if self._occupancy() >= self._config.max_concurrency:
-            self._finalize_unreviewed(key, "overloaded")
-            return
+            status="unreviewed", verdict=None,
+            reason_code=reason_code if reason_code in ALL_REASON_CODES else "internal_error",
+            reason=None, recommendation=None, basis=None,
+            finished_at=now, updated_at=now)
+        return row
+
+    @staticmethod
+    def _complete(row: ReviewRow, decision: Mapping[str, Any]) -> ReviewRow:
+        now = time.time()
+        row.update(
+            status="complete", verdict=decision["verdict"],
+            reason=decision.get("reason") or None,
+            recommendation=decision.get("recommendation") or None,
+            basis=decision.get("basis") or None,
+            reason_code=None, finished_at=now, updated_at=now)
+        return row
+
+    def failed_row(self, request: RoutingRequest, context: RoutingContext | None,
+                   reason_code: str) -> ReviewRow:
+        """A fail-open row for a fault outside review() (the gate itself could not run)."""
+        return self._unreviewed(self._new_row(request, context, self._config, time.time()), reason_code)
+
+    async def review(self, request: RoutingRequest, context: RoutingContext, *,
+                     spec_hash: str) -> ReviewRow:
+        """One synchronous pre-launch review. Never raises for a critic fault: it fails open.
+
+        The returned row is terminal (``complete`` or ``unreviewed``) and not yet stored; the
+        caller keys it to the launched session (or a pre-launch refusal id) and commits it.
+        """
+        config = self._config
+        loop = asyncio.get_running_loop()
+        row = self._new_row(request, context, config, time.time())
+        if self._closed:
+            return self._unreviewed(row, "cancelled")
+        if not config.enabled:
+            return self._unreviewed(row, "disabled_during_review")
+        if self._on_review_activity:
+            self._on_review_activity()
+        cache_key = (spec_hash, context.digest, context.prompt_version)
+        cached = self._cached_pass(cache_key)
+        if cached is not None:
+            row["truncated_fields_json"] = cached.get("truncated_fields_json", "[]")
+            row["started_at"] = time.time()
+            return self._complete(row, cached)
+        deadline = loop.time() + float(config.timeout_sec)
         try:
-            prompt = build_prompt(
-                context, request, max_input_chars=self._config.max_input_chars)
+            prompt = build_prompt(context, request, max_input_chars=config.max_input_chars)
         except InputTooLargeError:
-            self._finalize_unreviewed(key, "input_too_large")
-            return
+            return self._unreviewed(row, "input_too_large")
         except Exception:
-            self._finalize_unreviewed(key, "internal_error")
-            return
-
+            return self._unreviewed(row, "internal_error")
         row["truncated_fields_json"] = json.dumps(list(prompt.truncated_fields))
-        self._enqueue(row)  # the enriched pending row is what crash recovery should see
-        config_snapshot = self._config
-        directive_present = bool(_text(request.user_directive).strip())
-        raw_fields = tuple(
-            value for value in (
-                _text(request.task),
-                _text(request.brief_markdown),
-                _text(request.routing_reason),
-                _text(request.user_directive),
-            ) if value
-        )
-        self._next_attempt += 1
-        attempt_token = self._next_attempt
-
+        abort = await self._acquire_slot(deadline, config)
+        if abort is not None:
+            return self._unreviewed(row, abort)
+        row["started_at"] = time.time()
         try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._finalize_unreviewed(key, "internal_error")
-            return
-        # The token exists before the task, so a task factory that runs the coroutine
-        # eagerly (Python 3.12 eager_task_factory) still sees a consistent attempt.
-        self._active_tokens[key] = attempt_token
-        self._starting_slots += 1
-        try:
-            try:
-                task = loop.create_task(self._run_inference(
-                    key, attempt_token, config_snapshot, prompt, directive_present, raw_fields))
-            except Exception:
-                self._active_tokens.pop(key, None)
-                self._finalize_unreviewed(key, "internal_error")
-                return
-            if task.done():
-                # An eager task factory already ran the review inside create_task: it must
-                # not occupy a concurrency slot or linger in `_active`.
-                self._release_slot(key, attempt_token)
-                if task.cancelled():
-                    pass
-                else:
-                    task.exception()  # mark the outcome retrieved
-                if key in self._pending:
-                    self._finalize_unreviewed(key, "internal_error")
-                return
-            self._active[key] = task
+            decision, failure = await self._infer(config, prompt, request, deadline)
         finally:
-            self._starting_slots -= 1
+            self._release_slot()
+        if decision is None:
+            return self._unreviewed(row, failure or "internal_error")
+        values = {"verdict": decision.verdict, "reason": decision.reason,
+                  "recommendation": decision.recommendation, "basis": decision.basis}
+        self._complete(row, values)
+        if decision.verdict in PASS_VERDICTS and self._config is config:
+            self._store_pass(cache_key, {**values, "truncated_fields_json": row["truncated_fields_json"]})
+        return row
 
-    def _release_slot(self, key: ReviewKey, attempt_token: int) -> None:
-        if self._active_tokens.get(key) == attempt_token:
-            self._active.pop(key, None)
-            self._active_tokens.pop(key, None)
-
-    def _occupancy(self) -> int:
-        """Concurrency slots in use, including tasks that are still unwinding."""
-        return self._starting_slots + len(self._active) + sum(1 for task in self._cancelling_tasks if not task.done())
-
-    def _cancel_task(self, task: asyncio.Task) -> None:
-        if task.done():
-            return
-        self._cancelling_tasks.add(task)
-        task.add_done_callback(self._cancelling_tasks.discard)
-        task.cancel()
-
-    async def _run_inference(
-        self,
-        key: ReviewKey,
-        attempt_token: int,
-        config_snapshot: RoutingCriticConfig,
-        prompt: RoutingPrompt,
-        directive_present: bool,
-        raw_fields: tuple[str, ...],
-    ) -> None:
-        decision: RoutingDecision | None = None
-        failure: str | None = None
+    async def _infer(self, config: RoutingCriticConfig, prompt: RoutingPrompt,
+                     request: RoutingRequest, deadline: float) -> tuple[RoutingDecision | None, str | None]:
+        loop = asyncio.get_running_loop()
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return None, "timeout"
+        options = {}
+        if self._forbidden_env_names_provider is not None:
+            options["forbidden_env_names"] = self._forbidden_env_names_provider()
+        directive_present = bool(_text(request.user_directive).strip())
         try:
-            try:
-                options = {}
-                if self._forbidden_env_names_provider is not None:
-                    options["forbidden_env_names"] = self._forbidden_env_names_provider()
-                decision = await self._backend.review(
-                    config_snapshot, prompt, directive_present=directive_present, **options)
-            except CriticFailure as exc:
-                failure = exc.reason_code
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                failure = "internal_error"
-            else:
-                if _echoes_raw_fields(decision, raw_fields):
-                    decision = None
-                    failure = "unsafe_output"
-
-            if self._active_tokens.get(key) != attempt_token or key not in self._pending:
-                return
-            if decision is not None:
-                self._publish_decision(key, decision)
-            else:
-                self._finalize_unreviewed(key, failure or "internal_error")
+            task = loop.create_task(self._backend.review(
+                config, prompt, directive_present=directive_present, **options))
+        except Exception:
+            return None, "internal_error"
+        task.add_done_callback(_retrieve_outcome)
+        self._review_tasks[task] = None
+        try:
+            done, _ = await asyncio.wait({task}, timeout=remaining)
         except asyncio.CancelledError:
-            if self._active_tokens.get(key) == attempt_token and key in self._pending:
-                self._finalize_unreviewed(key, "cancelled")
+            self._abandon_task(task)
             raise
         finally:
-            raw_fields = ()  # noqa: F841 - release verbatim inputs with the task
-            self._release_slot(key, attempt_token)
+            aborted = self._review_tasks.pop(task, None)
+        if not done:
+            self._abandon_task(task)
+            return None, "timeout"
+        if aborted is not None:
+            return None, aborted
+        if task.cancelled():
+            return None, "cancelled"
+        error = task.exception()
+        if isinstance(error, CriticFailure):
+            return None, error.reason_code
+        if error is not None:
+            return None, "internal_error"
+        decision = task.result()
+        raw_fields = tuple(value for value in (
+            _text(request.task), _text(request.brief_markdown),
+            _text(request.routing_reason), _text(request.user_directive)) if value)
+        if _echoes_raw_fields(decision, raw_fields):
+            return None, "unsafe_output"
+        return decision, None
+
+    # ------------------------------------------------------------------ concurrency
+
+    def _slot_abort_reason(self, config: RoutingCriticConfig) -> str | None:
+        """Why a review that started under `config` must no longer reach the backend."""
+        if self._closed:
+            return "cancelled"
+        current = self._config
+        if not current.enabled:
+            return "disabled_during_review"
+        if any(getattr(current, name) != getattr(config, name) for name in _CONFIG_IDENTITY_FIELDS):
+            return "config_changed"
+        return None
+
+    def _slots_taken(self) -> int:
+        return self._inflight + len(self._cancelling_tasks)
+
+    async def _acquire_slot(self, deadline: float, config: RoutingCriticConfig) -> str | None:
+        """Wait for a critic slot inside the review budget instead of failing at once.
+
+        Returns None once the slot is held, else the fail-open reason code. The critic's state is
+        checked again after every wake-up: a review that waited through a close, a disable or an
+        endpoint change never reaches the backend.
+        """
+        loop = asyncio.get_running_loop()
+        while True:
+            abort = self._slot_abort_reason(config)
+            if abort is not None:
+                return abort
+            if self._slots_taken() < self._config.max_concurrency:
+                break
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return "overloaded"
+            waiter = loop.create_future()
+            self._slot_waiters.append(waiter)
+            try:
+                await asyncio.wait({waiter}, timeout=remaining)
+            finally:
+                if waiter in self._slot_waiters:
+                    self._slot_waiters.remove(waiter)
+                if not waiter.done():
+                    waiter.cancel()
+        if deadline - loop.time() <= 0:
+            return "overloaded"
+        self._inflight += 1
+        return None
+
+    def _abandon_task(self, task: asyncio.Task) -> None:
+        """Cancel a backend task nobody waits for; it holds its slot until it has unwound."""
+        if task.done():
+            return
+        task.cancel()
+        self._cancelling_tasks.add(task)
+        task.add_done_callback(self._task_unwound)
+
+    def _task_unwound(self, task: asyncio.Task) -> None:
+        self._cancelling_tasks.discard(task)
+        self._wake_slot_waiters()
+
+    def _release_slot(self) -> None:
+        self._inflight = max(0, self._inflight - 1)
+        self._wake_slot_waiters()
+
+    def _wake_slot_waiters(self) -> None:
+        waiters, self._slot_waiters = self._slot_waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    # ------------------------------------------------------------------ pass cache
+
+    def _cached_pass(self, key: tuple[str, str, str]) -> dict[str, Any] | None:
+        entry = self._pass_cache.get(key)
+        if entry is None:
+            return None
+        stored_at, values = entry
+        if time.monotonic() - stored_at > PASS_CACHE_TTL_SEC:
+            del self._pass_cache[key]
+            return None
+        self._pass_cache.move_to_end(key)
+        return dict(values)
+
+    def _store_pass(self, key: tuple[str, str, str], values: dict[str, Any]) -> None:
+        if values.get("verdict") not in PASS_VERDICTS:
+            return
+        self._pass_cache[key] = (time.monotonic(), dict(values))
+        self._pass_cache.move_to_end(key)
+        while len(self._pass_cache) > _MAX_PASS_CACHE:
+            self._pass_cache.popitem(last=False)
+
+    def pass_cache_size(self) -> int:
+        return len(self._pass_cache)
+
+    # ------------------------------------------------------------------ results
+
+    def commit(self, row: Mapping[str, Any]) -> None:
+        """Store a terminal review under its own key and queue it for persistence."""
+        session_id, turn_id = row.get("session_id"), row.get("turn_id")
+        if not isinstance(session_id, str) or not isinstance(turn_id, str) or not session_id or not turn_id:
+            return
+        if self._on_review_activity:
+            self._on_review_activity()
+        key = (session_id, turn_id)
+        snapshot = dict(row)
+        self._store_terminal(key, snapshot)
+        self._enqueue_outbox(key, snapshot)
+
+    def record_override(self, grant: OverrideGrant, reason: str, launched_key: ReviewKey) -> ReviewRow:
+        """Mark the refused review as kept with a reason and alias it to the launched session."""
+        now = time.time()
+        current = self.peek(*grant.review_key) or dict(grant.row)
+        updated = dict(
+            current, disposition="kept_with_reason", disposition_reason=reason,
+            disposition_at=now, updated_at=now,
+            launched_session_id=launched_key[0], launched_turn_id=launched_key[1])
+        updated.pop("review_id", None)
+        self._store_terminal(grant.review_key, updated)
+        self._store_terminal(launched_key, dict(
+            updated, session_id=launched_key[0], turn_id=launched_key[1],
+            review_id=grant.review_key[0]))
+        if self._on_review_activity:
+            self._on_review_activity()
+        return updated
 
     # ------------------------------------------------------------------ lifecycle
-
-    def abandon(self, session_id: str, turn_id: str, *, reason_code: str = "cancelled") -> None:
-        code = reason_code if reason_code in ALL_REASON_CODES else "cancelled"
-        key = (_text(session_id), _text(turn_id))
-        task = self._active.pop(key, None)
-        self._active_tokens.pop(key, None)
-        if task is not None and not task.done() and task is not self._current_task():
-            # Keep the cancelled task counted until it actually finishes unwinding.
-            self._cancel_task(task)
-        if key in self._pending:
-            self._finalize_unreviewed(key, code)
 
     def configure(self, config: RoutingCriticConfig) -> None:
         previous = self._config
@@ -475,34 +783,36 @@ class RoutingCritic:
         if previous.enabled and not config.enabled:
             reason_code = "disabled_during_review"
         elif config.enabled and any(
-            getattr(previous, field) != getattr(config, field)
-            for field in _CONFIG_IDENTITY_FIELDS
+            getattr(previous, name) != getattr(config, name)
+            for name in _CONFIG_IDENTITY_FIELDS
         ):
             reason_code = "config_changed"
         self._config = config
+        if previous != config:
+            self._pass_cache.clear()
         if config.enabled and self._on_review_activity:
             self._on_review_activity()
+        self._wake_slot_waiters()  # a larger max_concurrency frees waiters at once
         if reason_code is None:
             return
-        for key in set(self._pending) | set(self._active):
-            self.abandon(key[0], key[1], reason_code=reason_code)
+        for task in list(self._review_tasks):
+            if not task.done():
+                self._review_tasks[task] = reason_code
+                task.cancel()
 
     def peek(self, session_id: str, turn_id: str) -> ReviewRow | None:
         key = (_text(session_id), _text(turn_id))
-        row = self._pending.get(key)
-        if row is not None:
-            return dict(row)
         self._expire_terminal()
         entry = self._terminal.get(key)
         if entry is None:
             return None
-        timestamp, row = entry
+        _, row = entry
         self._terminal[key] = (time.time(), row)
         self._terminal.move_to_end(key)
         return dict(row)
 
     def remember(self, row: Mapping[str, Any]) -> None:
-        """Rehydrate one persisted row without letting it overwrite live state."""
+        """Rehydrate one persisted row without letting it overwrite newer in-memory state."""
         if not isinstance(row, Mapping):
             return
         session_id = row.get("session_id")
@@ -517,8 +827,6 @@ class RoutingCritic:
         if self._on_review_activity:
             self._on_review_activity()
         incoming = dict(row)
-        if key in self._pending:
-            return
         existing_entry = self._terminal.get(key)
         if existing_entry is not None:
             existing = existing_entry[1]
@@ -528,16 +836,15 @@ class RoutingCritic:
                     or incoming.get("reason_code") != existing.get("reason_code")):
                 return
             if (existing.get("status") == "complete"
-                    and existing.get("verdict") == "HIGH_RISK"
+                    and existing.get("verdict") in BLOCKING_VERDICTS
                     and existing.get("disposition") is None
                     and incoming.get("disposition") is not None):
-                existing["disposition"] = incoming.get("disposition")
-                existing["disposition_reason"] = incoming.get("disposition_reason")
-                existing["disposition_at"] = incoming.get("disposition_at")
+                for name in ("disposition", "disposition_reason", "disposition_at",
+                             "launched_session_id", "launched_turn_id"):
+                    existing[name] = incoming.get(name)
                 existing["updated_at"] = incoming.get("updated_at", existing.get("updated_at"))
                 self._terminal.move_to_end(key)
             return
-        self._claim(key)
         self._store_terminal(key, incoming)
 
     async def close(self, *, timeout_sec: float = 0.25) -> None:
@@ -550,14 +857,13 @@ class RoutingCritic:
         self._save_retries.clear()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, float(timeout_sec))
-        tasks = set(self._active.values()) | self._cancelling_tasks
-        for task in tasks:
+        tasks: set[asyncio.Task] = set()
+        for task in list(self._review_tasks):
             if not task.done():
-                self._cancel_task(task)
-        self._active.clear()
-        self._active_tokens.clear()
-        for key in list(self._pending):
-            self._finalize_unreviewed(key, "cancelled")
+                self._review_tasks[task] = "cancelled"
+                task.cancel()
+                tasks.add(task)
+        self._wake_slot_waiters()
         self._ensure_drain()
         drain = self._drain_task
         if drain is not None:
@@ -585,12 +891,13 @@ class RoutingCritic:
         key = (row.get("session_id"), row.get("turn_id"))
         if not all(isinstance(part, str) for part in key):
             return
+        if row.get("status") not in ("complete", "unreviewed"):
+            return
         if key in self._outbox or key == self._outbox_inflight_key:
             return
         current = self.peek(*key)
         if current is not None and current != row:
             return
-        # Count only actual batch retries, across pending and terminal snapshots.
         attempts = self._save_retries.get(key, 0)
         if attempts >= _MAX_SAVE_RETRIES:
             return
@@ -610,41 +917,20 @@ class RoutingCritic:
     def _enqueue_outbox(self, key: ReviewKey, row: ReviewRow, *, schedule: bool = True) -> None:
         """The one write path: new writes and restored in-flight snapshots share the cap."""
         snapshot = dict(row)
-        existing = self._outbox.get(key)
-        if existing is not None:
-            if existing.get("status") != "pending" and snapshot.get("status") == "pending":
-                return
+        if key in self._outbox:
             self._outbox[key] = snapshot
             self._outbox.move_to_end(key)
-            if schedule:
-                self._ensure_drain()
-            return
-        if key != self._outbox_inflight_key:
-            if self._outbox_occupancy() >= _MAX_OUTBOX and not self._make_room(snapshot):
-                # A pending row is never worth evicting a terminal row for, and the cap
-                # is hard: the snapshot is dropped instead of growing the outbox.
-                return
-        self._outbox[key] = snapshot
-        self._outbox.move_to_end(key)
+        else:
+            if key != self._outbox_inflight_key and self._outbox_occupancy() >= _MAX_OUTBOX:
+                # The evicted row still lives in `_terminal`, so no in-process state is lost.
+                oldest = next(iter(self._outbox), None)
+                if oldest is None:
+                    return
+                del self._outbox[oldest]
+            self._outbox[key] = snapshot
+            self._outbox.move_to_end(key)
         if schedule:
             self._ensure_drain()
-
-    def _make_room(self, incoming: ReviewRow) -> bool:
-        victim = next(
-            (item for item, row in self._outbox.items() if row.get("status") == "pending"),
-            None,
-        )
-        if victim is not None:
-            del self._outbox[victim]
-            return True
-        if incoming.get("status") == "pending":
-            return False
-        oldest = next(iter(self._outbox), None)
-        if oldest is None:
-            return False
-        # The evicted row still lives in `_terminal`, so no in-process state is lost.
-        del self._outbox[oldest]
-        return True
 
     def _restore_inflight(self) -> None:
         key = self._outbox_inflight_key
@@ -678,20 +964,12 @@ class RoutingCritic:
             return
         self._drain_task = task
 
-    def _next_outbox_key(self) -> ReviewKey | None:
-        for key, row in self._outbox.items():
-            if row.get("status") != "pending":
-                return key
-        if self._outbox:
-            return next(iter(self._outbox))
-        return None
-
     async def _drain_outbox(self) -> None:
         backoff = _PERSIST_BACKOFF_START
         current = asyncio.current_task()
         try:
             while True:
-                key = self._next_outbox_key()
+                key = next(iter(self._outbox), None)
                 if key is None:
                     return
                 row = self._outbox.pop(key)
@@ -722,64 +1000,6 @@ class RoutingCritic:
 
     # ------------------------------------------------------------------ row helpers
 
-    def _current_task(self) -> asyncio.Task | None:
-        try:
-            return asyncio.current_task()
-        except RuntimeError:
-            return None
-
-    def _claim(self, key: ReviewKey) -> None:
-        """Remember a turn forever, but keep the memory bounded (oldest idle first)."""
-        self._claimed[key] = None
-        self._claimed.move_to_end(key)
-        if len(self._claimed) <= _MAX_CLAIMED:
-            return
-        for existing in list(self._claimed):
-            if len(self._claimed) <= _MAX_CLAIMED:
-                break
-            if existing in self._pending or existing in self._active:
-                continue
-            del self._claimed[existing]
-
-    def _publish_decision(self, key: ReviewKey, decision: RoutingDecision) -> None:
-        row = self._pending.pop(key, None)
-        if row is None:
-            return
-        now = time.time()
-        row.update(
-            status="complete",
-            verdict=decision.verdict,
-            reason=decision.reason or None,
-            recommendation=decision.recommendation or None,
-            basis=decision.basis or None,
-            reason_code=None,
-            finished_at=now,
-            updated_at=now,
-        )
-        self._claim(key)
-        self._store_terminal(key, row)
-        self._enqueue(row)
-
-    def _finalize_unreviewed(self, key: ReviewKey, reason_code: str) -> None:
-        row = self._pending.pop(key, None)
-        if row is None:
-            return
-        code = reason_code if reason_code in ALL_REASON_CODES else "internal_error"
-        now = time.time()
-        row.update(
-            status="unreviewed",
-            verdict=None,
-            reason_code=code,
-            reason=None,
-            recommendation=None,
-            basis=None,
-            finished_at=now,
-            updated_at=now,
-        )
-        self._claim(key)
-        self._store_terminal(key, row)
-        self._enqueue(row)
-
     def _store_terminal(self, key: ReviewKey, row: ReviewRow) -> None:
         self._expire_terminal()
         self._terminal[key] = (time.time(), row)
@@ -798,16 +1018,20 @@ class RoutingCritic:
             timestamp = self._terminal[key][0]
             if now - timestamp <= _TERMINAL_TTL_SEC:
                 break
-            if key in self._pending or key in self._active:
-                break
             self._evict_oldest_terminal()
+
+
+def _retrieve_outcome(task: asyncio.Task) -> None:
+    """Mark an abandoned backend task's outcome as retrieved (no 'never retrieved' noise)."""
+    if not task.cancelled():
+        task.exception()
 
 
 def _valid_persisted_row(row: Mapping[str, Any]) -> bool:
     """Reject a malformed persisted row instead of caching it as a real review."""
     status = row.get("status")
-    for field in ("verdict", "reason_code", "basis", "disposition", "directive_source"):
-        if row.get(field) is not None and not isinstance(row[field], str):
+    for name in ("verdict", "reason_code", "basis", "disposition", "directive_source"):
+        if row.get(name) is not None and not isinstance(row[name], str):
             return False
     if not isinstance(status, str) or status not in ("complete", "unreviewed"):
         return False
@@ -821,8 +1045,8 @@ def _valid_persisted_row(row: Mapping[str, Any]) -> bool:
         return False
     disposition = row.get("disposition")
     if disposition is not None:
-        # A disposition only exists on a HIGH_RISK row that actually completed.
-        if verdict != "HIGH_RISK":
+        # A disposition only exists on a WARNING / HIGH_RISK row that actually completed.
+        if verdict not in BLOCKING_VERDICTS:
             return False
         if not isinstance(disposition, str) or disposition not in ALLOWED_DISPOSITIONS:
             return False

@@ -1693,6 +1693,155 @@
   color: var(--text-3);
 }
 
+/* ----------------------------------------------------------------------- routing audit log */
+
+.rca-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: var(--sp-2);
+  margin: 0;
+}
+
+.rca-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+  background: var(--bg-2);
+}
+
+.rca-kpi-label {
+  font-size: var(--fs-dense);
+  color: var(--text-3);
+}
+
+.rca-kpi-value {
+  margin: 0;
+  font-size: var(--fs-heading);
+  font-weight: var(--fw-strong);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-1);
+}
+
+/* Every cell can wrap, so all five columns fit the pane; the scroll box is only a last resort. */
+.rca-table-wrap {
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-2);
+}
+
+.rca-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-dense);
+  line-height: var(--lh-prose);
+  color: var(--text-2);
+}
+
+.rca-table th {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line-1);
+  background: var(--bg-2);
+  color: var(--text-3);
+  font-weight: var(--fw-regular);
+  text-align: left;
+  vertical-align: bottom;
+}
+
+.rca-table th.rca-col-time,
+.rca-table th.rca-col-verdict {
+  white-space: nowrap;
+}
+
+.rca-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-1);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.rca-table tr:last-child td {
+  border-bottom: none;
+}
+
+.rca-time {
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rca-reason {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-1);
+}
+
+.rca-route {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* Wide enough for a common model id on one line (claude-opus-5-5, gpt-5.1-codex); longer ids
+     still wrap instead of widening the table. */
+  min-width: 128px;
+}
+
+.rca-route-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rca-agent {
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+/* A model id breaks only where it must, never into a dangling "-5 / high" fragment. */
+.rca-model {
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.rca-cell-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.rca-outcome-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rca-outcome {
+  font-weight: var(--fw-strong);
+}
+
+@media (max-width: 1080px) {
+  .rca-table th,
+  .rca-table td {
+    padding: 6px 7px;
+  }
+}
+
+.rca-outcome[data-tone="kept"] {
+  color: var(--warning-text);
+}
+
+.rca-outcome[data-tone="blocked"] {
+  color: var(--danger-text);
+}
+
 /* ------------------------------------------------------------------------------- update */
 
 .swb-version {

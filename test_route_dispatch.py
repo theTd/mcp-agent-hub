@@ -2,7 +2,7 @@
 import json
 import threading
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import routing_presets
 from engine_errors import classify_engine_error
@@ -26,22 +26,34 @@ class RouteDispatch(_ConcurrencyCase):
         hub = self.hub
         first = await self.spawn(task="quota")
         self.assertEqual(first.profile_snapshot["routing_preset"]["source"], "project")
-        queued = await hub.create_session("codex-a", cwd=str(self.root), task="next",
-                                          launch_source="agent", spawned_by={"hub_session_id": "p"})
+        critic = hub.routing_critic
+        audited = []
+
+        async def audit(request, context, *, spec_hash):
+            audited.append(context)
+            return dict(critic.failed_row(request, context, "internal_error"),
+                        status="complete", verdict="MATCH", reason_code=None)
+
+        # The queued launch is audited at enqueue time, with the guidance of the project it runs in.
+        with patch.object(critic, "_config", replace(critic.config, enabled=True)), patch.object(
+                critic, "review", AsyncMock(side_effect=audit)):
+            queued = await hub.create_session("codex-a", cwd=str(self.root), task="next",
+                                              launch_source="agent", spawned_by={"hub_session_id": "p"})
+        self.assertEqual(len(audited), 1)
+        self.assertEqual(json.loads(audited[0].canonical_json)["global_routing_instructions"], "project-rules")
         sid = queued.session_id
         stamp = dict(id="project", name="project", source="project", revision=2)
         self.assertEqual(hub.get_session_view(sid)["routing_preset"], stamp)
         self.assertEqual((await self.row(sid))["profile_snapshot"]["routing_preset"], stamp)
         hub.routing_presets["policy"]["projects"].clear()
         cached = hub._routing_context
-        critic = hub.routing_critic
         with patch.object(critic, "_config", replace(critic.config, enabled=True)), patch.object(
-                critic, "start") as start:
+                critic, "review", AsyncMock()) as review:
             await hub.record_worker_event(first.session_id, {"type": "turn_completed",
                                           "data": {"outcome": "error", "error_kind": "quota"}})
             await self.settle()
-            context = start.call_args.args[1]
-            self.assertEqual(json.loads(context.canonical_json)["global_routing_instructions"], "project-rules")
+            # A queued launch is audited when it is queued, never again when it is dequeued.
+            review.assert_not_awaited()
         self.assertIs(cached, hub._routing_context)
         self.assertNotIn("failovers", hub.routing_presets)
         self.assertEqual(hub.get_session_view(sid)["routing_preset"], stamp)

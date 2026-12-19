@@ -1406,7 +1406,7 @@ export function routingCriticEndpointMismatch(
 
 export const ROUTING_CRITIC_LIMITS = [
   ['timeoutSec', '单次超时（秒）', 'timeout_sec', 0.5, 30],
-  ['maxConcurrency', '最大并发', 'max_concurrency', 1, 8],
+  ['maxConcurrency', '最大并发', 'max_concurrency', 1, 16],
   ['maxInputChars', '最大输入字符数', 'max_input_chars', 4096, 65536],
   ['maxOutputTokens', '最大输出 Token 数', 'max_output_tokens', 128, 8192],
 ] as const;
@@ -1457,6 +1457,65 @@ export function validateRoutingCriticDraft(
     max_concurrency: Number(draft.maxConcurrency), max_input_chars: Number(draft.maxInputChars),
     max_output_tokens: Number(draft.maxOutputTokens), ...(draft.apiKey ? { api_key: draft.apiKey } : {}),
   } };
+}
+
+/** `GET /api/routing-critic/recent`: the window summary plus the newest refused launches. */
+export interface RoutingCriticRecentSummary {
+  window_hours: number;
+  total: number;
+  complete: number;
+  unreviewed: number;
+  /** `null` when the window holds no review at all. */
+  coverage_rate: number | null;
+  timeout_count: number;
+  timeout_rate: number | null;
+  verdicts: Record<string, number>;
+  intercepted_count: number;
+  overridden_count: number;
+  unoverridden_count: number;
+}
+
+export interface RoutingCriticRecentItem {
+  review_id: string;
+  turn_id: string;
+  created_at: number | null;
+  finished_at: number | null;
+  agent_type: string | null;
+  engine: string | null;
+  effective_model: string | null;
+  effective_thinking_level: string | null;
+  verdict: 'WARNING' | 'HIGH_RISK' | string;
+  reason: string | null;
+  recommendation: string | null;
+  disposition: string | null;
+  disposition_reason: string | null;
+  disposition_at: number | null;
+  launched_session_id: string | null;
+  overridden: boolean;
+}
+
+export interface RoutingCriticRecentPayload {
+  summary: RoutingCriticRecentSummary;
+  items: RoutingCriticRecentItem[];
+}
+
+export interface RoutingCriticRecentQuery {
+  limit: number;
+  window_hours: number;
+}
+
+/** A 0..1 ratio as a percentage with at most one decimal (`96.7%`, `2.5%`, `95%`); `—` when there is nothing to divide. */
+export function formatRatio(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `${Math.round(value * 1000) / 10}%`;
+}
+
+/** Epoch seconds as local `MM-DD HH:mm`; `—` when unknown. */
+export function formatAuditTime(epochSec: number | null | undefined): string {
+  if (epochSec === null || epochSec === undefined || !Number.isFinite(epochSec)) return '—';
+  const date = new Date(epochSec * 1000);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function routingCriticTestLabel(result: RoutingCriticTestResult | null | undefined): string {
@@ -1794,6 +1853,8 @@ export interface SettingsPorts {
   saveRoutingCriticConfig(payload: RoutingCriticConfigUpdate): Promise<RoutingCriticPayload>;
   clearRoutingCriticKey(): Promise<RoutingCriticPayload>;
   testRoutingCriticConfig(): Promise<RoutingCriticTestResult>;
+  /** `GET /api/routing-critic/recent`: audit stats and the newest refused launches (read-only). */
+  readRoutingCriticRecent(query: RoutingCriticRecentQuery): Promise<RoutingCriticRecentPayload>;
   saveReviewerConfig(payload: ReviewerConfigUpdate): Promise<ReviewerPayload>;
   clearReviewerKey(): Promise<ReviewerPayload>;
   testReviewerConfig(): Promise<ReviewerTestResult>;
