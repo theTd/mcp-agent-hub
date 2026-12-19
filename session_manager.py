@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -152,6 +152,7 @@ from doubao_recovery import (
     recovery_event_data,
     sleep_with_abort,
 )
+from doubao_service_recycle import DoubaoServiceRecycler, WindowsDoubaoProcessOps, incident_key
 
 from model_discovery import AgentModelDiscovery
 from context_window_usage import (
@@ -4576,6 +4577,11 @@ class AgentSession:
         # (starting / running / waiting_parent) the session really had before it died; the recovery
         # eligibility check reads this, never the end state `_finish_read` writes afterwards.
         self._status_before_death: Optional[str] = None
+        # Doubao service auto-recycle: an idle `completed` TUI closed by the hub on purpose keeps its
+        # completed row (no crash event); a Step-0 client whose service the hub killed recovers
+        # through `doubao_recovery.py` even if it exits before drawing `auth_unavailable`.
+        self._planned_service_recycle: bool = False
+        self._doubao_service_recycled: bool = False
         # Doubao auto-recovery: this object's turn was handed to a recovered successor, so a late
         # death record must not mutate its status or schedule a second recovery.
         self._recovery_abandoned: bool = False
@@ -4985,10 +4991,15 @@ class AgentSession:
         # decided its status in terminate(); the death record must not overwrite it.
         if self.terminated_by_user:
             self.end_reason = "terminated"
+        elif self.planned_silent_close():
+            # The hub closed this idle completed TUI to recycle the shared service: it stays
+            # `completed` (and resumable), never a crash.
+            self.end_reason = "exited"
         else:
             self.end_reason = self.classify_end_reason(self.exit_code)
             self.status = self.end_reason
-        self.current_activity = f"Session {self.status} (exit_code={self.exit_code})"
+        if not self.planned_silent_close():
+            self.current_activity = f"Session {self.status} (exit_code={self.exit_code})"
 
         if self.on_exit_cb and self._loop and not self.terminated_by_user:
             # V-5: a user termination already has its one lifecycle event; do not queue a second one.
@@ -5062,10 +5073,18 @@ class AgentSession:
             # rewrites the row (the death write already ran) without a second death transition.
             self.exit_code = record.get("exit_code")
             if self.ended_at is not None:
-                self.end_reason = self.classify_end_reason(self.exit_code)
-                self.status = self.end_reason
+                if self.planned_silent_close():
+                    self.end_reason = "exited"
+                else:
+                    self.end_reason = self.classify_end_reason(self.exit_code)
+                    self.status = self.end_reason
                 return "late_code"
         return ""
+
+    def planned_silent_close(self) -> bool:
+        """An idle `completed` TUI the hub closed itself to recycle Doubao's shared service."""
+        return (bool(self._planned_service_recycle) and not self.terminated_by_user
+                and self._status_before_death == "completed")
 
     def scan_tool_lines(self, screen_text: str) -> None:
         """The generic-engine tool-line scan, on the watched snapshot instead of every chunk."""
@@ -5887,6 +5906,17 @@ class HubSessionManager:
         # When the shared service last logged `stage == "ready"`: an objective fallback warning is
         # suppressed for the settled window after it, so a ready event really clears the warning.
         self.doubao_dispatch_ready_at: float = 0.0
+        # Idle-only auto-recycle of the shared service (doubao_service_recycle.py). `process_ops`
+        # stays None (read-only) until `server.py`'s `__main__` installs the real Windows ops. The
+        # ready stamp is the newest event/recycle time: an older degraded row never resurrects.
+        self.doubao_service_recycler = DoubaoServiceRecycler()
+        self._doubao_dispatch_ready_stamp: float = 0.0
+        self._doubao_objective_incident: Optional[tuple] = None
+        self._doubao_objective_turns: "OrderedDict[tuple, None]" = OrderedDict()
+        self._doubao_hub_dispatch_offsets: DoubaoLogOffsets = {}
+        self._doubao_recycle_task: Optional[asyncio.Task] = None
+        self._doubao_recycle_again = ""
+        self._doubao_recycle_warned_at = 0.0
         self._recovery_frozen: bool = False
         # The session ids whose pre-kill cloud cancel is running right now: a second close for the
         # same id (a console close racing a parent terminate) must not type a second cancel.
@@ -11521,6 +11551,9 @@ class HubSessionManager:
         if auto_approval_rules is not None:
             record["profile_snapshot"] = dict(record.get("profile_snapshot") or {})
             record["profile_snapshot"]["auto_approval_rules"] = auto_approval_rules
+        resume_kind = str((record.get("profile_snapshot") or {}).get("kind") or record.get("kind") or "")
+        if engine == "doubao" and resume_kind == "tui":
+            await self._doubao_prelaunch_recycle("resume")
         account = (record.get("profile_snapshot") or {}).get("account_id")
         if account:
             self._begin_account_launch(sid, account)
@@ -11993,6 +12026,8 @@ class HubSessionManager:
                 sess.steer_deliveries.extend(getattr(old, "steer_deliveries", ()))
             if steer:
                 sess.steer_deliveries.append(steer)
+            if session_kind == "tui":  # booting: never mistaken for a quiet Step-0 turn
+                sess._startup_inject_pending = True
             self.sessions[session_id] = sess
             sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
             resume_env = dict(built.get("env") or {})
@@ -12755,6 +12790,8 @@ class HubSessionManager:
         if terminated:
             self._user_terminated.add(session_id)
         self._release_transcripts(session_id)
+        if self._is_doubao_tui(sess):
+            self._doubao_recycle_poke("session_exit")  # one Doubao session fewer may now be idle
         # The bridge goes with the session: its pool, its MCP child processes and its folder.
         await self._release_mcp_bridge(session_id)
         if terminated or (was_alive and sess.status == "terminated") or source == "auto_cleanup" \
@@ -12828,6 +12865,7 @@ class HubSessionManager:
         # Freeze Doubao auto-recovery before cancelling its pending tasks. The snapshot includes
         # sessions still marked `recovering`, which the stop archives as interrupted.
         self._recovery_frozen = True
+        self._cancel_doubao_recycle()
         for sid in list(self._recovery_tasks):
             try:
                 self._cancel_recovery_now(sid)
@@ -13042,6 +13080,7 @@ class HubSessionManager:
         # spawn), then cancel the pending backoffs -- what is still `recovering` is cut off, and the
         # archive below records it as interrupted, resumable, and resumed by the next start.
         self._recovery_frozen = True
+        self._cancel_doubao_recycle()
         # Concurrency: a queued spawn does not survive a stop (a restart does not resume it either).
         # Cancelling here, before the kill, leaves every ticket with a terminal row and a wake event
         # instead of a parent waiting on a handle nothing will ever answer.
@@ -13933,6 +13972,8 @@ class HubSessionManager:
             self._remember_worker_message(session_id, record)
             self._notify_waiters()
         self.db.on_accept(publish)
+        if ev_type == "turn_completed" and sess is not None and self._is_doubao_tui(sess):
+            self._doubao_recycle_poke("turn_completed")
         return record
 
     async def summarize_transcript(self, session_id: str, *, console: bool = False) -> Dict[str, Any]:
@@ -20637,12 +20678,27 @@ class HubSessionManager:
                 fresh.append(path)
         return fresh
 
-    def _apply_doubao_dispatch_lifecycle_event(self, session: AgentSession, event: Dict[str, Any]) -> None:
-        """Apply one parsed `cli_dispatch_lifecycle` event to the shared degradation state."""
+    def _apply_doubao_dispatch_lifecycle_event(self, session: Optional[AgentSession], event: Dict[str, Any],
+                                               *, poke: bool = True) -> None:
+        """Apply one parsed `cli_dispatch_lifecycle` event to the shared degradation state.
+
+        Every watcher re-reads the same log tail, so a row older than the last `ready` (or the last
+        recycle), or an incident already recycled, never resurrects a degraded flag.
+        """
         transition = doubao_dispatch_lifecycle_transition(event)
         if transition is None:
             return
+        stamp = event.get("timestamp")
+        stamp = float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else None
+        sid = session.session_id if session is not None else "hub"
         if transition == "degraded":
+            if stamp is not None and stamp <= getattr(self, "_doubao_dispatch_ready_stamp", 0.0):
+                return
+            key = incident_key(event)
+            recycler = getattr(self, "doubao_service_recycler", None)  # absent on a bare test manager
+            current = self.doubao_dispatch_degraded or {}
+            if not current.get("degraded") and recycler is not None and recycler.is_recycled(key):
+                return
             record = {
                 "degraded": True,
                 "timestamp": event.get("timestamp"),
@@ -20652,9 +20708,10 @@ class HubSessionManager:
                 "worker": str(event.get("worker") or ""),
                 "enabled": event.get("enabled"),
             }
-            previous = self.doubao_dispatch_degraded or {}
+            previous = current
             self.doubao_dispatch_degraded = record
-            session._doubao_dispatch_degraded = dict(record)
+            if session is not None:
+                session._doubao_dispatch_degraded = dict(record)
             if (
                 not previous.get("degraded")
                 or previous.get("stage") != record["stage"]
@@ -20664,20 +20721,27 @@ class HubSessionManager:
                 logger.warning(
                     "[%s] Doubao shared service dispatch/WS degraded (stage=%s enabled=%s worker=%s reason=%s at=%s); "
                     "WS push may be degraded to polling fallback -- restarting doubao.exe --type=service when idle recovers it",
-                    session.session_id, record["stage"] or "?", event.get("enabled"),
+                    sid, record["stage"] or "?", event.get("enabled"),
                     record["worker"] or "-", record["reason"] or "-",
                     record["timestamp_text"] or record["timestamp"],
                 )
+                if poke:
+                    self._doubao_recycle_poke("dispatch_degraded")
         elif transition == "ready":
-            was_degraded = bool((self.doubao_dispatch_degraded or {}).get("degraded"))
+            previous = self.doubao_dispatch_degraded or {}
+            prev_stamp = previous.get("timestamp")
+            if stamp is not None and isinstance(prev_stamp, (int, float)) and stamp < float(prev_stamp):
+                return  # an older `ready` row never clears a newer degradation
+            was_degraded = bool(previous.get("degraded"))
             self.doubao_dispatch_degraded = {}
             self.doubao_dispatch_ready_at = time.time()
-            session._doubao_dispatch_degraded = {}
+            self._doubao_dispatch_ready_stamp = max(getattr(self, "_doubao_dispatch_ready_stamp", 0.0),
+                                                    stamp if stamp is not None else time.time())
+            self._doubao_objective_incident = None
+            if session is not None:
+                session._doubao_dispatch_degraded = {}
             if was_degraded:
-                logger.info(
-                    "[%s] Doubao shared service dispatch/WS ready again (stage=ready)",
-                    session.session_id,
-                )
+                logger.info("[%s] Doubao shared service dispatch/WS ready again (stage=ready)", sid)
 
     def _doubao_activity_update_allowed(self, session: AgentSession) -> bool:
         """True only while a plain running turn with no card, injection or recovery owns the line."""
@@ -20780,6 +20844,315 @@ class HubSessionManager:
         return not await asyncio.to_thread(
             doubao_conversation_has_trajectory_data, conversation_id, data_root=data_root,
         )
+
+    # ---- Doubao shared-service auto-recycle: idle-only, Step-0 sessions ride doubao_recovery.py ----
+
+    def enable_doubao_service_process_control(self) -> None:
+        """Install the real Windows process ops; imported hubs and tests stay read-only."""
+        if os.name == "nt":
+            self.doubao_service_recycler.process_ops = WindowsDoubaoProcessOps()
+
+    @staticmethod
+    def _is_doubao_tui(sess: Any) -> bool:
+        return str(getattr(sess, "engine", "") or "").lower() == "doubao" and getattr(sess, "kind", "") == "tui"
+
+    @staticmethod
+    def _doubao_input_in_flight(sess: AgentSession) -> bool:
+        """A startup text still typing, an unconfirmed injection, or an unresolved steer."""
+        if getattr(sess, "_startup_inject_pending", False):
+            return True
+        if any(getattr(item, "state", "") in ("pending", "landed")
+               for item in (getattr(sess, "steer_deliveries", ()) or ())):
+            return True
+        injection = getattr(sess, "last_injection", None)
+        return isinstance(injection, dict) and (
+            injection.get("pending") is True or str(injection.get("reason") or "") == "submitting")
+
+    def _doubao_recycle_halted(self) -> bool:
+        return bool(self._shutting_down or self._planned_restart or self._recovery_frozen
+                    or self.restart_in_progress)
+
+    def _doubao_objective_trigger(self, session: AgentSession, sustained_sec: float) -> None:
+        """Step-0 fallback: a delivered first turn stuck ≥180 s with no trajectory, once per turn."""
+        recycler = self.doubao_service_recycler
+        if not recycler.active or not recycler.settings.step0_enabled:
+            return
+        marker = (session.session_id, session.turn_id)
+        if marker in self._doubao_objective_turns:
+            return
+        self._doubao_objective_turns[marker] = None
+        while len(self._doubao_objective_turns) > 64:
+            self._doubao_objective_turns.popitem(last=False)
+        self._doubao_objective_incident = ("objective_180s", session.session_id, session.turn_id)
+        logger.warning("[%s] Doubao Step-0 turn stuck %.0fs with no trajectory; recycling "
+                       "doubao.exe --type=service once the other Doubao sessions are idle",
+                       session.session_id, sustained_sec)
+        self._doubao_recycle_poke("objective_180s")
+
+    def _doubao_live_incident(self) -> Optional[tuple]:
+        """The degradation the recycle would answer, or None (a stale Step-0 incident is dropped)."""
+        record = self.doubao_dispatch_degraded or {}
+        if record.get("degraded"):
+            return incident_key(record)
+        key = self._doubao_objective_incident
+        if key is not None:
+            sess = self.sessions.get(key[1])
+            if (sess is not None and sess.turn_id == key[2] and int(sess.step_count or 0) == 0
+                    and sess.status in ("starting", "running")):
+                return key
+            self._doubao_objective_incident = None
+        return None
+
+    def _doubao_incident_resolved(self, key: tuple) -> None:
+        recycler = self.doubao_service_recycler
+        recycler.mark_recycled(key)
+        recycler.mark_recycled(self._doubao_live_incident())  # a newer row emitted while it died
+        self.doubao_dispatch_degraded = {}
+        self._doubao_objective_incident = None
+        self._doubao_dispatch_ready_stamp = max(self._doubao_dispatch_ready_stamp, time.time())
+
+    async def _doubao_step0_recoverable(self, sess: AgentSession) -> bool:
+        """A delivered first turn with no tool step yet, which `doubao_recovery.py` can replay."""
+        if sess.status not in ("starting", "running") or int(sess.step_count or 0) != 0:
+            return False
+        budget = (self._doubao_recovery.get(sess.session_id) or {}).get("budget")
+        if (sess.pending_interaction is not None or sess.terminated_by_user or sess.superseded
+                or sess.completion_reported or sess._recovery_abandoned
+                or sess.session_id in self._user_terminated or not sess.profile_snapshot
+                or (budget is not None and not budget.can_attempt())
+                or self._doubao_input_in_flight(sess)):
+            return False
+        ref = sess.conversation_ref if isinstance(sess.conversation_ref, dict) else {}
+        cid = str(ref.get("session_id") or "").strip()
+        tracked = [Path(p) for p in (ref.get("trajectory_paths") or [])]
+        if sess.transcript_path:
+            tracked.append(Path(sess.transcript_path))
+        if not await self._doubao_conversation_trajectory_missing(cid, doubao_data_root(), tracked):
+            return False
+        record = self._record_from_session(sess)
+        if cid:  # the recovery must be able to resume that conversation, not guess
+            return bool(self.compute_resumable(record)[0])
+        try:  # an unbound turn is replayed verbatim, so its exact first text must exist
+            if self._doubao_initial_prompt(sess.session_id, record) is None:
+                return False
+        except ValueError:
+            return False
+        snapshot = record.get("profile_snapshot") or {}
+        prof = self.profiles.get(str(snapshot.get("profile_id") or record.get("profile_id") or ""))
+        return bool(prof and prof.get("enabled", True) and self.engine_enabled("doubao"))
+
+    async def _doubao_recycle_partition(self) -> Tuple[List[AgentSession], List[AgentSession], List[AgentSession]]:
+        """(idle completed TUIs, recoverable Step-0 TUIs, everything else that is not ended)."""
+        recycler = self.doubao_service_recycler
+        allow_step0 = recycler.settings.step0_enabled and doubao_auto_recovery_enabled()
+        completed, step0, unsafe = [], [], []
+        for sess in [s for s in list(self.sessions.values()) if self._is_doubao_tui(s)]:
+            task = self._recovery_tasks.get(sess.session_id)
+            recovering = (task is not None and not task.done()) or sess.status == RECOVERING_STATUS
+            alive = sess.is_process_alive()
+            if not recovering and sess.status == "completed":
+                if alive:
+                    (completed if self._doubao_idle_completed(sess) else unsafe).append(sess)
+            elif not alive and not recovering and sess.status not in ("starting", "running", "waiting_parent"):
+                continue  # ended
+            elif alive and not recovering and allow_step0 and await self._doubao_step0_recoverable(sess):
+                step0.append(sess)
+            else:
+                unsafe.append(sess)
+        return completed, step0, unsafe
+
+    def _doubao_idle_completed(self, sess: AgentSession) -> bool:
+        """A `completed` TUI nobody is talking to: no open turn, card, input, reservation or owner change."""
+        return (sess.status == "completed" and not sess.turn_open and sess.pending_interaction is None
+                and not sess.terminated_by_user and not sess.superseded
+                and not self._doubao_input_in_flight(sess)
+                and sess.session_id not in self._launch_reservations)
+
+    async def _doubao_close_completed(self, sessions: List[AgentSession]) -> bool:
+        """Silently close idle completed TUIs; False (and nothing more) if one will not go."""
+        for sess in sessions:
+            # Each kill awaits a thread: a follow-up may have landed on the next one meanwhile.
+            if (self.sessions.get(sess.session_id) is not sess or not self._doubao_idle_completed(sess)
+                    or self._doubao_recycle_halted()):
+                return False
+            sess._planned_service_recycle = True
+            try:
+                await asyncio.to_thread(sess.kill, KILL_GRACE_MS)
+            except Exception:
+                sess._planned_service_recycle = False
+                logger.exception("[%s] could not close the idle Doubao TUI for the service recycle",
+                                 sess.session_id)
+                return False
+        deadline = time.monotonic() + 3.0
+        while True:
+            self._on_core_tick()
+            stuck = [sess for sess in sessions if sess.is_process_alive()]
+            if not stuck or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        for sess in stuck:
+            sess._planned_service_recycle = False
+        return not stuck
+
+    async def _try_recycle_doubao_service(self, reason: str) -> str:
+        """One non-blocking attempt to restart the shared service; returns what happened."""
+        async with self.doubao_service_recycler.lock:
+            return await self._try_recycle_doubao_service_locked(reason)
+
+    def _doubao_step0_still_safe(self, step0: List[AgentSession]) -> bool:
+        """Zero-await re-check right before the kill: the same objects, still at Step 0, untouched."""
+        return all(self.sessions.get(sess.session_id) is sess and sess.is_process_alive()
+                   and sess.status in ("starting", "running") and int(sess.step_count or 0) == 0
+                   and sess.pending_interaction is None and not self._doubao_input_in_flight(sess)
+                   for sess in step0)
+
+    async def _try_recycle_doubao_service_locked(self, reason: str) -> str:
+        """The attempt itself; the caller holds `doubao_service_recycler.lock`."""
+        recycler = self.doubao_service_recycler
+        if not recycler.active:
+            return "disabled"
+        if self._doubao_recycle_halted():
+            return "aborted"
+        key = self._doubao_live_incident()
+        if key is None:
+            return "idle"
+        if recycler.is_recycled(key):
+            return "already_recycled"
+        if not recycler.breaker.allow():
+            if time.monotonic() - self._doubao_recycle_warned_at >= 60.0:
+                self._doubao_recycle_warned_at = time.monotonic()
+                logger.warning("Doubao service recycle skipped (%s): circuit open, %s recycles in %.0fs",
+                               reason, recycler.breaker.max_per_window, recycler.breaker.window_sec)
+            return "circuit_open"
+        if (await self._doubao_recycle_partition())[2]:
+            return "busy"
+        try:
+            inspection = await recycler.inspect(install_roots=self._doubao_install_roots(),
+                                                hub_pids=self._doubao_hub_pids())
+        except Exception as error:
+            logger.warning("Doubao service recycle skipped (%s): process inspection failed: %r", reason, error)
+            return "external_blocked"
+        if inspection.external_pids:
+            logger.warning("Doubao service recycle skipped (%s): doubao.exe clients outside the hub "
+                           "use the shared service (external_pids=%s)", reason, inspection.external_pids)
+            return "external_blocked"
+        if not inspection.service:
+            self._doubao_incident_resolved(key)
+            logger.info("Doubao service recycle (%s): no doubao.exe --type=service is running", reason)
+            return "service_absent"
+        # The inspection took a while: anything may have changed under it.
+        if self._doubao_recycle_halted():
+            return "aborted"
+        if self._doubao_live_incident() is None:
+            return "idle"
+        completed, _, unsafe = await self._doubao_recycle_partition()
+        if unsafe:
+            return "busy"
+        if not await self._doubao_close_completed(completed):
+            return "busy"
+        # Closing took real time: a `ready` row, a stop, or a Step-0 turn that just finished.
+        if self._doubao_recycle_halted():
+            return "aborted"
+        if self._doubao_live_incident() is None:
+            return "idle"
+        new_completed, step0, unsafe = await self._doubao_recycle_partition()
+        if new_completed or unsafe:
+            return "busy"
+        if self._doubao_recycle_halted() or not self._doubao_step0_still_safe(step0):
+            return "busy"
+        if self._doubao_live_incident() is None:
+            return "idle"
+        recycler.breaker.record()
+        for sess in step0:
+            sess._doubao_service_recycled = True
+        killed = await recycler.terminate_and_wait(inspection.service, abort=self._doubao_recycle_halted)
+        if not killed:
+            self._on_core_tick()  # a client that already died keeps its flag and recovers
+            for sess in step0:
+                if sess.is_process_alive():
+                    sess._doubao_service_recycled = False
+            if self._doubao_recycle_halted():
+                return "aborted"
+            logger.warning("Doubao service recycle (%s): doubao.exe --type=service pids=%s did not exit",
+                           reason, [proc.pid for proc in inspection.service])
+            return "kill_timeout"
+        self._doubao_incident_resolved(key)
+        logger.info("Doubao service recycle (%s): restarted doubao.exe --type=service pids=%s; "
+                    "closed %d idle TUI(s), recovering %d Step-0 session(s)", reason,
+                    [proc.pid for proc in inspection.service], len(completed), len(step0))
+        if self._doubao_recycle_halted():
+            return "aborted"
+        for sess in step0:
+            if sess.is_process_alive():
+                try:
+                    await asyncio.to_thread(sess.kill, KILL_GRACE_MS)
+                except Exception:
+                    logger.exception("[%s] could not end the Step-0 client after the recycle", sess.session_id)
+        return "recycled"
+
+    def _doubao_install_roots(self) -> List[Path]:
+        roots = [doubao_data_root()]
+        binary = Path(resolve_doubao_binary())
+        # A bare `doubao` (not found) or a binary at a drive root would make a whole drive "ours".
+        if binary.is_absolute() and binary.parent != Path(binary.anchor):
+            roots.append(binary.parent)
+        return roots
+
+    def _doubao_hub_pids(self) -> List[int]:
+        """Only the hub's own Doubao TUIs vouch for a client; anything else using the service is external."""
+        return [int(sess.pid) for sess in list(self.sessions.values())
+                if self._is_doubao_tui(sess) and sess.pid and sess.is_process_alive()]
+
+    def _doubao_recycle_poke(self, reason: str) -> None:
+        """Schedule one coalesced background recycle attempt (never blocks the caller)."""
+        recycler = getattr(self, "doubao_service_recycler", None)  # absent on a bare test manager
+        if recycler is None or not recycler.active or self._doubao_recycle_halted():
+            return
+        task = self._doubao_recycle_task
+        if task is not None and not task.done():
+            self._doubao_recycle_again = reason
+            return
+        self._doubao_recycle_task = self._schedule(self._doubao_recycle_run(reason))
+
+    async def _doubao_recycle_run(self, reason: str) -> None:
+        while reason:
+            self._doubao_recycle_again = ""
+            try:
+                await self._try_recycle_doubao_service(reason)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Doubao service recycle (%s) failed", reason)
+            reason = "" if self._doubao_recycle_halted() else self._doubao_recycle_again
+
+    def _cancel_doubao_recycle(self) -> None:
+        task, self._doubao_recycle_task = self._doubao_recycle_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _doubao_prelaunch_poll(self, now: Optional[float] = None) -> None:
+        """Read new `cli_dispatch_lifecycle` rows hub-wide (5-minute window, across midnight)."""
+        now = time.time() if now is None else float(now)
+        events = await asyncio.to_thread(poll_doubao_dispatch_lifecycle, created_at=now - 300.0, now=now,
+                                         offsets=self._doubao_hub_dispatch_offsets)
+        for event in events:
+            self._apply_doubao_dispatch_lifecycle_event(None, event, poke=False)
+
+    async def _doubao_prelaunch_recycle(self, reason: str) -> str:
+        """Before a Doubao TUI starts: recycle a degraded idle service; never raises, never waits on work."""
+        if not self.doubao_service_recycler.active:
+            return "disabled"
+        try:
+            # The poll advances the shared log offsets: a concurrent launch must not read "nothing
+            # new" and report idle while this one is still acting on the row it consumed.
+            async with self.doubao_service_recycler.lock:
+                await self._doubao_prelaunch_poll()
+                return await self._try_recycle_doubao_service_locked(reason)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Doubao pre-launch service recycle (%s) failed", reason)
+            return "error"
 
     async def _watch_doubao_session(self, session: AgentSession, root: Optional[Path] = None):
         """Follow one Doubao CLI conversation and detect turn completion.
@@ -21140,6 +21513,14 @@ class HubSessionManager:
                         objective_signal = await self._doubao_conversation_trajectory_missing(
                             conversation_id, data_root, list(transcript_paths),
                         )
+                    if (
+                        objective_signal
+                        and int(session.step_count or 0) == 0
+                        and sustained_sec >= self.doubao_service_recycler.settings.objective_trigger_sec
+                        and session.pending_interaction is None
+                        and not self._doubao_input_in_flight(session)
+                    ):
+                        self._doubao_objective_trigger(session, sustained_sec)
                     warning_active = bool(dispatch_degraded or objective_signal)
                     if warning_active:
                         warn_key = f"{session.turn_id}:{dispatch_degraded}:{objective_signal}"
@@ -23470,6 +23851,15 @@ class HubSessionManager:
                     self._user_terminated.discard(session_id)
             # Either a resume already owns this id or the session is gone: this exit is history.
             return
+        if sess is not None and sess.planned_silent_close():
+            # The service recycle closed this idle completed TUI: one clean final row that keeps
+            # `completed`, its answer and its resumability; no lifecycle event for the parent.
+            final_snapshot = await sess._death_snapshot_async()
+            self._finalize_session(sess, end_reason="exited", snapshot=final_snapshot)
+            sess.status = "completed"
+            await self.persist_session(sess, force_scrollback=True, final=True, snapshot=final_snapshot)
+            self._release_transcripts(session_id)
+            return
         if sess is not None and sess.engine == "codex":
             self.revoke_mcp_caller_token(session_id, instance_id=sess.instance_id)
             if not sess.terminated_by_user:
@@ -23514,6 +23904,11 @@ class HubSessionManager:
         link_loss = detect_doubao_service_link_loss(final_snapshot.get("screen_text") or "") or (
             getattr(sess, "_doubao_link_loss", None) if sess is not None else None
         )
+        if link_loss is None and sess is not None and sess._doubao_service_recycled:
+            # The hub killed this Step-0 client's shared service on purpose: the same recoverable
+            # disconnect, even when the CLI exited before drawing `auth_unavailable`.
+            link_loss = {"kind": "network", "retryable": True, "code": DOUBAO_LINK_LOSS_CODE,
+                         "message": "豆包共享服务已由 Hub 自动回收重启（doubao.exe --type=service）"}
         if sess is not None and link_loss is not None and self._doubao_recovery_eligible(
                 session_id, sess, exit_code, link_loss):
             await self._start_doubao_recovery(session_id, sess, exit_code, link_loss, final_snapshot)
@@ -23585,6 +23980,8 @@ class HubSessionManager:
         # live transcript any more and the one-lifecycle-event marker must not outlive it.
         self._release_transcripts(session_id)
         self._user_terminated.discard(session_id)
+        if sess is not None and self._is_doubao_tui(sess):
+            self._doubao_recycle_poke("session_exit")
         return end_reason
 
     # ---------------------------------------------------------------------------------------------
@@ -23969,6 +24366,12 @@ class HubSessionManager:
                     ref["transcript_path"] = str(paths[-1])
                 record["conversation_ref"] = ref
                 ok, reason = self.compute_resumable(record)
+        if not ok and submitted:
+            # No conversation is bound, so a fresh CLI would get a bare "continue" with nothing to
+            # continue: replay the archived first text instead (every attempt, until one binds).
+            # A truncated brief raises (the attempt fails) rather than continuing an empty chat.
+            message = self._doubao_initial_prompt(session_id, record)
+            raw_text = True
         if ok:
             logger.info("[%s] Doubao recovery attempt %s: resuming conversation %s",
                         session_id, attempt, (record.get("conversation_ref") or {}).get("session_id"))
@@ -23976,6 +24379,13 @@ class HubSessionManager:
             logger.info("[%s] Doubao recovery attempt %s: fresh spawn (resume refused: %s)",
                         session_id, attempt, reason)
 
+        if self.doubao_service_recycler.lock.locked():
+            # A Step-0 client can die while the hub is still killing the shared service: wait for
+            # that recycle to finish (holding no lock here), so the new CLI meets the new service.
+            async with self.doubao_service_recycler.lock:
+                pass
+            if self._doubao_recovery_interrupted(session_id):
+                raise DoubaoRecoveryAborted()
         gate = self.doubao_service_gate
         # The slot serializes spawns across the hub, honours the min gap, and lets this session wait
         # for a lead recovery that is still bringing the shared service up (bounded, never forever).
@@ -24191,6 +24601,7 @@ class HubSessionManager:
             self._next_incarnation(session_id)
             if old is not None:
                 self.approval_reviews.retire(session_id, id(old))
+            sess._startup_inject_pending = True  # booting: never mistaken for a quiet Step-0 turn
             self.sessions[session_id] = sess
             installed = True
             sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
@@ -26281,6 +26692,8 @@ class HubSessionManager:
         bridge_created = False
         sess: Optional[AgentSession] = None
         try:
+            if engine == "doubao" and kind == "tui":
+                await self._doubao_prelaunch_recycle("spawn")
             if launch.get("account_id"):
                 self._begin_account_launch(session_id, launch["account_id"])
                 await asyncio.to_thread(self.engine_accounts.prepare, engine, launch["account_id"],
@@ -26452,6 +26865,8 @@ class HubSessionManager:
             if self._session_input_frozen():
                 raise ValueError("Hub 正在关闭或重启")
             sess.start_pty(loop, env_overrides=env_overrides or None)
+            if kind == "tui":  # booting: never mistaken for a quiet Step-0 turn
+                sess._startup_inject_pending = True
             self.sessions[session_id] = sess
             # The session takes its slot over from the reservation in the same step it becomes
             # countable, so the pair is never charged twice and never charged zero times.

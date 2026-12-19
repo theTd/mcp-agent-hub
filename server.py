@@ -3958,6 +3958,7 @@ if __name__ == "__main__":
     # One client dropping its connection mid-accept must not take the hub off the network
     # (asyncio's Windows loop would close the listening socket); see windows_accept_guard.
     windows_accept_guard.install()
+    hub.enable_doubao_service_process_control()
     port = hub_port()
     # B11: startup discovery runs in a thread, so the first /api/sessions poll answers at once.
     uvicorn.run(

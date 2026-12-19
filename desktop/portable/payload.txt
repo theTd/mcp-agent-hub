@@ -48,6 +48,7 @@ mcp_session_pool.py
 model_discovery.py
 doubao_session_record.py
 doubao_recovery.py
+doubao_service_recycle.py
 windows_accept_guard.py
 windows_paths.py
 restart_resume_request.py
