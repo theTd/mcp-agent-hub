@@ -30,6 +30,7 @@ from doubao_service_recycle import (
     RecycleSettings,
     WindowsDoubaoProcessOps,
     classify_doubao_processes,
+    is_internal_helper_command_line,
     is_service_command_line,
     parse_process_json,
 )
@@ -144,6 +145,35 @@ class BuildingBlockTests(unittest.TestCase):
         self.assertEqual(sorted(result.ignored_pids), [30, 60])
         self.assertEqual(sorted(result.external_pids), [40, 50])
 
+    def test_internal_helper_tokens_are_quote_aware(self):
+        yes = [f'"{EXE}" --type=crashpad-handler --no-periodic-tasks --monitor-directory=C:\\x',
+               f'"{EXE}" --TYPE Crashpad-Handler', f'"{EXE}" --type gpu-process',
+               f'"{EXE}" -a "b c" --type=utility --x', f'"{EXE}" --type=sandbox-helper']
+        no = [f'"{EXE}" -p "check --type=crashpad-handler"', f'"{EXE}" -p "run --type gpu-process"',
+              f'"{EXE}" --type=rendererz', f'"{EXE}" --type=services', f'"{EXE}" "--type gpu-process"',
+              f'"{EXE} --type=crashpad-handler"', f'"{EXE}" --type', f'"{EXE}" --type=zygote-win']
+        for line in yes:
+            self.assertTrue(is_internal_helper_command_line(line), line)
+        for line in no:
+            self.assertFalse(is_internal_helper_command_line(line), line)
+
+    def test_sibling_internal_helpers_join_service_children_but_quoted_prompts_stay_external(self):
+        dead_launcher = 71144  # crashpad-handler and --type=service share this already-exited ppid
+        procs = [
+            DoubaoProcess(10, dead_launcher, EXE, f'"{EXE}" --type=service'),
+            DoubaoProcess(12, dead_launcher, EXE,
+                          f'"{EXE}" --type=crashpad-handler --no-periodic-tasks --monitor-directory="C:\\x"'),
+            DoubaoProcess(13, dead_launcher, EXE, f'"{EXE}" --type gpu-process'),
+            DoubaoProcess(14, dead_launcher, EXE, f'"{EXE}" --type=utility --utility-sub-type=x'),
+            DoubaoProcess(50, dead_launcher, EXE, f'"{EXE}" -p "fix --type=crashpad-handler"'),
+            DoubaoProcess(51, dead_launcher, EXE, f'"{EXE}" -p "run --type gpu-process"'),
+            DoubaoProcess(52, dead_launcher, EXE, f'"{EXE}" --type=not-a-helper'),
+        ]
+        result = classify_doubao_processes(procs, install_roots=[ROOT], hub_pids=[900])
+        self.assertEqual([p.pid for p in result.service], [10])
+        self.assertEqual(result.service_children, [12, 13, 14])
+        self.assertEqual(result.external_pids, [50, 51, 52])
+
     def test_process_json_shapes_and_strict_utf8(self):
         path = "C:\\Users\\测试用户\\AppData\\Local\\doubao_cli\\app\\current\\doubao.exe"
         row = {"ProcessId": 7, "ParentProcessId": 1, "ExecutablePath": path,
@@ -166,11 +196,18 @@ class BuildingBlockTests(unittest.TestCase):
         self.assertEqual(ops.list_processes(), [])
         script = base64.b64decode(seen["argv"][-1]).decode("utf-16-le")
         self.assertEqual(script, PS_LIST_SCRIPT)
-        self.assertTrue(script.startswith("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
+        self.assertTrue(script.startswith("$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';"
+                                          "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
                                           "$OutputEncoding=[System.Text.UTF8Encoding]::new($false);"))
         self.assertIn("CreationFileTime", script)
         self.assertTrue(seen["kwargs"]["creationflags"] & CREATE_NO_WINDOW)
         self.assertEqual(seen["kwargs"]["timeout"], 10.0)
+
+    def test_ps_list_script_fails_closed_and_silences_progress(self):
+        self.assertIn("$ErrorActionPreference='Stop'", PS_LIST_SCRIPT)
+        self.assertIn("$ProgressPreference='SilentlyContinue'", PS_LIST_SCRIPT)
+        self.assertTrue(PS_LIST_SCRIPT.startswith("$ProgressPreference='SilentlyContinue';"
+                                                  "$ErrorActionPreference='Stop';"))
 
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows PowerShell only")
     def test_real_powershell_roundtrips_a_non_ascii_path(self):
@@ -254,6 +291,22 @@ class WindowsOpsTests(unittest.TestCase):
             k, ops = self.ops()
             self.assertFalse(ops.terminate(bad), bad)
             self.assertEqual(k.terminated, [])
+
+    def test_terminate_matches_image_through_a_junction_and_rejects_a_different_realpath(self):
+        canonical = r"E:\AppData\Local\doubao_cli\app\current\doubao.exe"  # Win32 image vs WMI junction path
+        proc = DoubaoProcess(10, 1, EXE, "x --type=service", creation_filetime=1_000_000)
+        k, ops = self.ops(image=canonical)
+        with patch("doubao_service_recycle.os.path.realpath", side_effect=lambda p: canonical):
+            self.assertTrue(ops.terminate(proc))
+        self.assertEqual(len(k.terminated), 1)
+        k, ops = self.ops(image=canonical)
+        with patch("doubao_service_recycle.os.path.realpath", side_effect=lambda p: p):
+            self.assertFalse(ops.terminate(proc))
+        self.assertEqual(k.terminated, [])
+        k, ops = self.ops(image="")
+        with patch("doubao_service_recycle.os.path.realpath", side_effect=OSError("gone")):
+            self.assertFalse(ops.terminate(proc))
+        self.assertEqual(k.terminated, [])
 
     def test_is_alive_fails_closed(self):
         self.assertFalse(self.ops(wait=0)[1].is_alive(10))             # WAIT_OBJECT_0: gone

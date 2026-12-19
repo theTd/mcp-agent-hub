@@ -36,6 +36,7 @@ SYNCHRONIZE = 0x00100000
 RECYCLED_KEYS_MAX = 32
 
 PS_LIST_SCRIPT = (
+    "$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';"
     "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
     "$OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
     "Get-CimInstance Win32_Process -Filter \"Name='doubao.exe'\" | Select-Object "
@@ -129,6 +130,18 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.normpath(str(path))) if path else ""
 
 
+def _same_image(a: str, b: str) -> bool:
+    """Same executable by spelling or by resolved path (junctions/symlinks, e.g. LocalAppData)."""
+    if not a or not b:
+        return False
+    if _norm(a) == _norm(b):
+        return True
+    try:
+        return _norm(os.path.realpath(a)) == _norm(os.path.realpath(b))
+    except OSError:
+        return False
+
+
 def windows_argv(command_line: str) -> List[str]:
     """`CommandLineToArgvW` rules: quotes group, 2n backslashes + quote → n and a toggle."""
     args: List[str] = []
@@ -173,10 +186,27 @@ def windows_argv(command_line: str) -> List[str]:
     return args
 
 
+INTERNAL_HELPER_TYPES = frozenset({
+    "crashpad-handler", "gpu-process", "utility", "renderer", "zygote", "broker", "sandbox-helper",
+})
+
+
 def is_service_command_line(command_line: str) -> bool:
     argv = [token.lower() for token in windows_argv(command_line)[1:]]
     return "--type=service" in argv or any(
         token == "--type" and nxt == "service" for token, nxt in zip(argv, argv[1:]))
+
+
+def is_internal_helper_command_line(command_line: str) -> bool:
+    """Electron-style internal helper (`--type=<helper>` / `--type <helper>`), never quoted prompt text."""
+    argv = [token.lower() for token in windows_argv(command_line)[1:]]
+    for token, nxt in zip(argv, argv[1:] + [""]):
+        if token.startswith("--type="):
+            if token[len("--type="):] in INTERNAL_HELPER_TYPES:
+                return True
+        elif token == "--type" and nxt in INTERNAL_HELPER_TYPES:
+            return True
+    return False
 
 
 def classify_doubao_processes(processes: Iterable[DoubaoProcess], *,
@@ -224,7 +254,9 @@ def classify_doubao_processes(processes: Iterable[DoubaoProcess], *,
             result.ignored_pids.append(pid)
         elif who == "hub":
             result.hub_clients.append(pid)
-        elif who == "service":
+        elif who == "service" or is_internal_helper_command_line(proc.command_line):
+            # Siblings (e.g. crashpad-handler) may be spawned by a dead launcher rather than by the
+            # service, but they belong to it: they die with it and must never block a recycle.
             result.service_children.append(pid)
         else:
             result.external_pids.append(pid)
@@ -306,7 +338,7 @@ class WindowsDoubaoProcessOps:
             return False
         try:
             image = self._image(handle)
-            if not image or _norm(image) != _norm(process.exe):
+            if not image or not _same_image(image, process.exe):
                 return False
             created = self._created(handle)
             if created is None or abs(created - int(process.creation_filetime)) > FILETIME_TOLERANCE:
