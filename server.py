@@ -2979,15 +2979,21 @@ async def api_engine_accounts(req: Request):
             result = await asyncio.to_thread(store.view)
         else:
             body = await _json_object_body(req)
-            fields = {"engine", "action", "name", "account", "model", "policy", "members"}
+            fields = {"engine", "action", "name", "account", "model", "policy", "members", "member", "weight"}
             members = body.get("members") if body else None
+            action = body.get("action") if body else None
             if (not body or set(body) - fields
-                    or not all(isinstance(v, str) for k, v in body.items() if k != "members")
-                    or ("members" in body) != (body.get("action") == "pool")
-                    or ("policy" in body and body.get("action") != "policy")
+                    or not all(isinstance(v, str) for k, v in body.items() if k not in ("members", "weight"))
+                    or ("members" in body) != (action == "pool")
+                    or ("policy" in body and action != "policy")
+                    # A weight names one pool member and nothing else; no other action takes either key.
+                    or (action == "weight") != ("member" in body and "weight" in body)
+                    or (action != "weight" and ("member" in body or "weight" in body))
+                    or (action == "weight" and set(body) - {"engine", "action", "member", "weight"})
+                    or ("weight" in body and type(body["weight"]) is not int)
                     or (members is not None and not (isinstance(members, list)
                                                      and all(isinstance(m, str) for m in members)))
-                    or body.get("engine") not in ("agy", "codex") or not body.get("action")):
+                    or body.get("engine") not in ("agy", "codex") or not action):
                 return bad_request("无效的账号操作。")
             if body["action"] == "bind" and "account" not in body:
                 return bad_request("请选择登录账号或系统默认。")

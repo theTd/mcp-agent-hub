@@ -31,11 +31,12 @@
 .swb-account-edit input { flex: 1 1 180px; min-width: 0; }
 .swb-account-bindings, .swb-account-entry > .swb-card-sub { margin-top: var(--sp-2); }
 .swb-account-bindings .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-/* Wide enough for "轮询（账号池无可用账号）". The right padding keeps the text clear of the chevron the
-   global select rule draws 9-14px from the edge; a narrower field ellipsizes instead of overlapping. */
+/* Wide enough for the longest pool label, "权重随机（账号池 · 64 可用）" (about 13.3em at 12px), with
+   headroom for CJK font metrics. The right padding keeps the text clear of the chevron the global
+   select rule draws 9-14px from the edge; a narrower field (compact rows) ellipsizes instead of overlapping. */
 .swb-model .swb-account-select {
-  flex: 0 1 196px;
-  width: 196px;
+  flex: 0 1 216px;
+  width: 216px;
   min-width: 140px;
   height: 28px;
   padding: 2px 26px 2px 8px;
@@ -98,7 +99,25 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.swb-account-pool-item .swb-card-actions { flex: 0 0 auto; gap: 2px; }
+/* The weight sits right before the ↑/↓ pair with a fixed width, so both line up on every row. */
+.swb-account-pool-weight {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-left: auto;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.swb-account-pool-weight input {
+  width: 52px;
+  height: 24px;
+  padding: 0 4px;
+  font-size: var(--fs-dense);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.swb-account-pool-item .swb-card-actions { flex: 0 0 auto; gap: 2px; margin-left: 0; }
 .swb-account-pool-item .btn { min-width: 28px; padding-inline: 0; }
 .swb-account-pool .swb-inline-note { margin: 0; }
 /* The toggle plus up to three buttons: wrap at compact widths instead of pushing past the card. */

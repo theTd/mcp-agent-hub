@@ -256,6 +256,72 @@ class EngineToggleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved.status_code, 200, saved.text)
             self.assertEqual(saved.json()["pools"]["codex"], [])
 
+    async def test_local_account_weights_and_weighted_policy(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        a, _ = ready(store, "codex", "A")
+        b, _ = ready(store, "codex", "B")
+        endpoint = "/api/engine-accounts"
+        url = "http://127.0.0.1:4444"
+        weight = dict(action="weight", engine="codex", member=b, weight=3)
+        policy = dict(action="policy", engine="codex", model="gpt-5", policy="weighted_random")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.server.app), base_url=url) as cli:
+            self.assertEqual((await cli.post(endpoint, json=weight)).status_code, 403)
+            cli.headers["Origin"] = url
+            saved = await cli.post(endpoint, json=dict(action="pool", engine="codex", members=[a, b]))
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["weights"], {"agy": {}, "codex": {a: 1, b: 1}})
+            before = store.index.read_bytes()
+            for invalid in (dict(weight=True), dict(weight=False), dict(weight=3.0), dict(weight="3"),
+                            dict(weight=None), dict(weight=-1), dict(weight=101), dict(member=1),
+                            dict(member="f" * 20), dict(member="default"), dict(members=[a]),
+                            dict(policy="round_robin"), dict(model="gpt-5"), dict(account=a), dict(name="x"),
+                            dict(engine="claude")):
+                with self.subTest(invalid=invalid):
+                    response = await cli.post(endpoint, json={**weight, **invalid})
+                    self.assertEqual(response.status_code, 400, response.text)
+            for missing in ("member", "weight"):
+                body = {k: v for k, v in weight.items() if k != missing}
+                self.assertEqual((await cli.post(endpoint, json=body)).status_code, 400)
+            # member and weight belong to the weight action only.
+            for stray in (dict(action="pool", engine="codex", members=[a, b], weight=2),
+                          dict(action="pool", engine="codex", members=[a, b], member=a),
+                          dict(policy, weight=1), dict(policy, member=a),
+                          dict(action="bind", engine="codex", model="gpt-5", account="", member=a, weight=1),
+                          dict(action="rename", engine="codex", account=a, name="x", weight=0)):
+                with self.subTest(stray=stray):
+                    response = await cli.post(endpoint, json=stray)
+                    self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(store.index.read_bytes(), before)
+            for value in (0, 100, 3):
+                saved = await cli.post(endpoint, json={**weight, "weight": value})
+                self.assertEqual(saved.status_code, 200, saved.text)
+                self.assertEqual(saved.json()["weights"]["codex"], {a: 1, b: value})
+            # Weighted random needs a positive usable member; both weights at 0 refuse it.
+            await cli.post(endpoint, json={**weight, "member": a, "weight": 0})
+            await cli.post(endpoint, json={**weight, "weight": 0})
+            refused = await cli.post(endpoint, json=policy)
+            self.assertEqual(refused.status_code, 400)
+            self.assertIn("权重大于 0", refused.json()["detail"])
+            await cli.post(endpoint, json={**weight, "weight": 3})
+            for invalid in (dict(model="missing"), dict(policy="weighted"), dict(members=[a])):
+                with self.subTest(invalid=invalid):
+                    response = await cli.post(endpoint, json={**policy, **invalid})
+                    self.assertEqual(response.status_code, 400, response.text)
+            saved = await cli.post(endpoint, json=policy)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json()["policies"]["codex"], {"gpt-5": "weighted_random"})
+            self.assertEqual(saved.json()["weights"]["codex"], {a: 0, b: 3})
+            self.assertNotIn("local-test-marker", saved.text)
+            self.assertNotIn(str(store.root), saved.text)
+            got = await cli.get(endpoint)
+            self.assertEqual(got.json()["weights"]["codex"], {a: 0, b: 3})
+            # Removing a member from the pool drops its weight from the reply and the index.
+            saved = await cli.post(endpoint, json=dict(action="pool", engine="codex", members=[b]))
+            self.assertEqual(saved.json()["weights"]["codex"], {b: 3})
+            self.assertEqual(store._read()["weights"]["codex"], {b: 3})
+
     async def test_account_renewal_respects_queued_and_running_sessions(self):
         from types import SimpleNamespace
         from test_engine_accounts import ready

@@ -241,8 +241,29 @@ describe('accounts.css · model account select', () => {
   const select = declarations(accounts, '.swb-model .swb-account-select');
 
   it('is wide enough for the longest pool label and never narrower than the short ones', () => {
-    expect(select).toMatch(/(?:^|[;\s])width: 196px/);
+    // The longest label across both policies is "权重随机（账号池 · 64 可用）": about 13.3em of text at
+    // the 12px dense size, plus the 8px left and >= 24px right padding and the 2px border.
+    const width = Number(/(?:^|[;\s])width: (\d+)px/.exec(select)?.[1]);
+    const padding = /padding: (\S+) (\S+)(?: (\S+) (\S+))?;?/.exec(select)!;
+    const sides = parseFloat(padding[2]) + parseFloat(padding[4] ?? padding[2]);
+    expect(width - sides - 2).toBeGreaterThanOrEqual(Math.ceil(13.3 * 12) + 12);
+    expect(width).toBeLessThanOrEqual(240);
+    expect(select).toMatch(new RegExp(`flex: 0 1 ${width}px`));
     expect(select).toMatch(/min-width: 140px/);
+    expect(select).toMatch(/font-size: var\(--fs-dense\)/);
+  });
+
+  it('keeps the pool row weight fixed-width beside the reorder buttons', () => {
+    const weight = declarations(accounts, '.swb-account-pool-weight');
+    expect(weight).toMatch(/flex: 0 0 auto/);
+    expect(weight).toMatch(/margin-left: auto/);
+    expect(weight).toMatch(/white-space: nowrap/);
+    expect(declarations(accounts, '.swb-account-pool-weight input')).toMatch(/(?:^|[;\s])width: 52px/);
+    // The name is the only part that gives way: it ellipsizes instead of pushing the row wider.
+    const name = declarations(accounts, '.swb-account-pool-name');
+    expect(name).toMatch(/min-width: 0/);
+    expect(name).toMatch(/text-overflow: ellipsis/);
+    expect(declarations(accounts, '.swb-account-pool-item .swb-card-actions')).toMatch(/flex: 0 0 auto/);
   });
 
   it('keeps text clear of the chevron the global select rule draws at the right edge', () => {

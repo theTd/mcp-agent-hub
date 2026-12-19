@@ -1673,23 +1673,31 @@ export interface EngineAccount {
   name: string;
   status: 'new' | 'ready' | 'pending' | 'failed' | 'disabled' | 'missing';
 }
-/** The only model account policy so far: rotate new sessions over the engine's account pool. */
-export type AccountPolicy = 'round_robin';
+/**
+ * How a model spreads new sessions over the engine's account pool: `round_robin` takes members in
+ * pool order; `weighted_random` draws in proportion to member weights (weight 0 sits that draw out).
+ */
+export type AccountRoutingPolicy = 'round_robin' | 'weighted_random';
 /** The pool member that stands for the system login; it joins a pool only when the user adds it. */
 export const DEFAULT_POOL_MEMBER = 'default';
-/** What the Hub sends. An older Hub (or fixture) has no pools or policies yet: read both as empty. */
+/** A pool member's weight when none was set, and the largest one the Hub accepts. */
+export const DEFAULT_ACCOUNT_WEIGHT = 1;
+export const MAX_ACCOUNT_WEIGHT = 100;
+/** What the Hub sends. An older Hub (or fixture) has no pools, policies or weights: read them as empty. */
 export interface AccountState {
   accounts: EngineAccount[];
   bindings: Record<AccountEngine, Record<string, string>>;
   /** Ordered pool members per engine: account ids and `DEFAULT_POOL_MEMBER`. */
   pools?: Record<AccountEngine, string[]>;
-  /** Models that rotate over the pool. A fixed binding of the same model wins over its policy. */
-  policies?: Record<AccountEngine, Record<string, AccountPolicy>>;
+  /** Models that use the pool. A fixed binding of the same model wins over its policy. */
+  policies?: Record<AccountEngine, Record<string, AccountRoutingPolicy>>;
+  /** Integer weight 0..100 of every current pool member, for `weighted_random`. Unset reads as 1. */
+  weights?: Record<AccountEngine, Record<string, number>>;
 }
-/** The state the pages read: every engine present in bindings, pools and policies. */
+/** The state the pages read: every engine present in bindings, pools, policies and weights. */
 export type LoadedAccountState = Required<AccountState>;
 export interface AccountRequest {
-  action: 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable' | 'pool' | 'policy';
+  action: 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable' | 'pool' | 'policy' | 'weight';
   engine: AccountEngine;
   account?: string;
   name?: string;
@@ -1697,7 +1705,16 @@ export interface AccountRequest {
   /** `pool`: the complete ordered member list. */
   members?: string[];
   /** `policy`: `''` returns the model to the system default. */
-  policy?: '' | AccountPolicy;
+  policy?: '' | AccountRoutingPolicy;
+  /** `weight`: the pool member (`DEFAULT_POOL_MEMBER` or an account id) whose weight changes. */
+  member?: string;
+  /** `weight`: an integer 0..`MAX_ACCOUNT_WEIGHT`. */
+  weight?: number;
+}
+
+/** The request that sets one pool member's weight; it carries no other key, as the Hub requires. */
+export function weightRequest(engine: AccountEngine, member: string, weight: number): AccountRequest {
+  return { engine, action: 'weight', member, weight };
 }
 
 /**

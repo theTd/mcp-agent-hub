@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import stat
@@ -27,13 +28,17 @@ logger = logging.getLogger(__name__)
 ENGINES = ("agy", "codex")
 # The system default login, which joins an engine's pool only when the user adds it there.
 DEFAULT_POOL_MEMBER = "default"
-POLICIES = ("round_robin",)
+POLICIES = ("round_robin", "weighted_random")
 POOL_LIMIT = 64
+# Member weights for weighted_random. An unset weight is 1; 0 leaves the member out of that draw only.
+DEFAULT_WEIGHT = 1
+MAX_WEIGHT = 100
 ROUTING_RULE_VERSION = 1
 # Duplicate submits of one request reuse their first pick instead of moving the cursor again.
 _RECENT_SELECTIONS = 512
 _INDEX_ERROR = "账号索引损坏或无法读取，未回退到系统账号。"
 _POOL_EMPTY_ERROR = "该引擎的轮询账号池当前没有可用账号，请在设置中检查登录账号和账号池。"
+_WEIGHTED_EMPTY_ERROR = "该引擎的账号池当前没有权重大于 0 的可用账号，请在设置中检查登录账号、账号池和权重。"
 AGY_HOME = Path(".gemini/antigravity-cli")
 AGY_FILE_MODE = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 # Token file names under AGY_HOME, primary first. The session companion is empty, never a login.
@@ -394,17 +399,22 @@ class AccountSelection:
     """Which login a new launch uses and why. Only ids and counts, never a path or token."""
 
     account_id: str  # "" for the system default, else an extra account's id
-    strategy: str  # "fixed", "round_robin" or "default"
-    reason: str  # "model_binding", "pool_round_robin" or "system_default"
+    strategy: str  # "fixed", "round_robin", "weighted_random" or "default"
+    reason: str  # "model_binding", "pool_round_robin", "pool_weighted_random" or "system_default"
     rule_version: int
     selected: str  # DEFAULT_POOL_MEMBER or the account id
     pool_size: int = 0
     eligible_count: int = 0
+    weight: int | None = None  # weighted_random only: the pick's weight and the draw's total
+    total_weight: int | None = None
 
     def to_snapshot_routing(self) -> dict:
-        return {"strategy": self.strategy, "reason": self.reason, "rule_version": self.rule_version,
-                "selected": self.selected, "pool_size": self.pool_size,
-                "eligible_count": self.eligible_count}
+        routing = {"strategy": self.strategy, "reason": self.reason, "rule_version": self.rule_version,
+                   "selected": self.selected, "pool_size": self.pool_size,
+                   "eligible_count": self.eligible_count}
+        if self.weight is not None:
+            routing.update(weight=self.weight, total_weight=self.total_weight)
+        return routing
 
 
 _DEFAULT_SELECTION = AccountSelection("", "default", "system_default", ROUTING_RULE_VERSION,
@@ -415,18 +425,25 @@ def _valid_model(model) -> bool:
     return isinstance(model, str) and 0 < len(model) <= 250 and model.isprintable()
 
 
+def _valid_weight(weight) -> bool:
+    """A plain int in 0..MAX_WEIGHT. bool is an int subclass and is refused."""
+    return type(weight) is int and 0 <= weight <= MAX_WEIGHT
+
+
 def _check_routing(value: dict) -> None:
     """Fill the additive pool fields of a version 1 index, refusing any malformed one.
 
     Absent fields mean an empty pool and no policy, so accounts from an older index never join one.
+    Absent weights mean every member weighs DEFAULT_WEIGHT; a weight for a non-member is corrupt.
     """
     accounts = value["accounts"]
     pools = value.setdefault("pools", {})
     policies = value.setdefault("policies", {})
     cursors = value.setdefault("cursors", {})
-    if not all(isinstance(x, dict) for x in (pools, policies, cursors)):
+    weights = value.setdefault("weights", {})
+    if not all(isinstance(x, dict) for x in (pools, policies, cursors, weights)):
         raise ValueError
-    if set(pools) - set(ENGINES) or set(policies) - set(ENGINES) or set(cursors) - set(ENGINES):
+    if any(set(x) - set(ENGINES) for x in (pools, policies, cursors, weights)):
         raise ValueError
     for engine in ENGINES:
         members = pools.setdefault(engine, [])
@@ -438,6 +455,11 @@ def _check_routing(value: dict) -> None:
             if member != DEFAULT_POOL_MEMBER and (
                     not _ID.fullmatch(member) or accounts[member]["engine"] != engine):
                 raise ValueError
+        sizes = weights.setdefault(engine, {})  # An explicit null is corrupt, not absent.
+        if not isinstance(sizes, dict) or set(sizes) - set(members):
+            raise ValueError
+        if not all(_valid_weight(w) for w in sizes.values()):
+            raise ValueError
         rules = policies.setdefault(engine, {})
         if not isinstance(rules, dict):
             raise ValueError
@@ -459,7 +481,7 @@ def _check_routing(value: dict) -> None:
 class EngineAccounts:
     """A single Hub owns the index. No token data goes into this file or HTTP responses."""
 
-    def __init__(self, data_dir: Path, *, root=None, launch_login=_start_login):
+    def __init__(self, data_dir: Path, *, root=None, launch_login=_start_login, rng=None):
         self.index = data_dir / "engine_accounts.json"
         # Windows AF_UNIX has just 107 bytes for the complete daemon socket path.
         self.root = Path(root) if root else Path.home() / ".hub-accounts"
@@ -467,6 +489,8 @@ class EngineAccounts:
         self.lock = threading.RLock()
         self.pending = {}
         self._recent_selections: OrderedDict = OrderedDict()
+        # Only .random() is used, so tests can inject random.Random(seed) or a scripted stub.
+        self._rng = rng if rng is not None else random.SystemRandom()
 
     def _read(self):
         try:
@@ -487,7 +511,7 @@ class EngineAccounts:
         except FileNotFoundError:
             return {"version": 1, "accounts": {}, "bindings": {e: {} for e in ENGINES},
                     "pools": {e: [] for e in ENGINES}, "policies": {e: {} for e in ENGINES},
-                    "cursors": {}}
+                    "cursors": {}, "weights": {e: {} for e in ENGINES}}
         except (ValueError, KeyError, AttributeError, TypeError, OSError):
             raise ValueError(_INDEX_ERROR) from None
 
@@ -509,11 +533,17 @@ class EngineAccounts:
 
     def view(self):
         with self.lock:
-            doc = self._read()
-            return {"accounts": [
-                {"id": key, "name": row["name"], "engine": row["engine"], "status": self._status(key, row)}
-                for key, row in doc["accounts"].items()
-            ], "bindings": doc["bindings"], "pools": doc["pools"], "policies": doc["policies"]}
+            return self._view(self._read())
+
+    def _view(self, doc):
+        """The settings view of an index document. Every account's status is read, so a planted
+        link anywhere raises here; change() builds it before saving so a refusal persists nothing."""
+        return {"accounts": [
+            {"id": key, "name": row["name"], "engine": row["engine"], "status": self._status(key, row)}
+            for key, row in doc["accounts"].items()
+        ], "bindings": doc["bindings"], "pools": doc["pools"], "policies": doc["policies"],
+            "weights": {engine: {m: doc["weights"][engine].get(m, DEFAULT_WEIGHT) for m in doc["pools"][engine]}
+                        for engine in ENGINES}}
 
     def _watch(self, key, process, before):
         try:
@@ -553,20 +583,30 @@ class EngineAccounts:
         return home
 
     def _eligible(self, doc, engine):
-        """Pool members a round-robin pick may use now. A planted link raises, never skips."""
+        """Pool members a pool pick may use now. A planted link raises, never skips."""
         return [m for m in doc["pools"][engine]
                 if m == DEFAULT_POOL_MEMBER or self._status(m, doc["accounts"][m]) == "ready"]
 
-    def change(self, action, engine, *, account="", name="", model="", members=None, policy=None):
+    def _weighted(self, doc, engine):
+        """Eligible members with a positive weight, in pool order, as (member, weight) pairs.
+
+        Every member's status is still read first, so a tampered zero-weight member also fails closed.
+        """
+        weights = doc["weights"][engine]
+        return [(m, w) for m in self._eligible(doc, engine) if (w := weights.get(m, DEFAULT_WEIGHT)) > 0]
+
+    def change(self, action, engine, *, account="", name="", model="", members=None, policy=None,
+               member=None, weight=None):
         if (engine not in ENGINES or not all(isinstance(x, str) for x in (action, account, name, model))
                 or (members is not None and action != "pool")
-                or (policy is not None and (action != "policy" or not isinstance(policy, str)))):
+                or (policy is not None and (action != "policy" or not isinstance(policy, str)))
+                or ((member is not None or weight is not None) and action != "weight")):
             raise ValueError("账号参数无效。")
         with self.lock:
             doc = self._read()
             rows = doc["accounts"]
             row = rows.get(account)
-            if action not in ("add", "pool", "policy") and not (action == "bind" and not account):
+            if action not in ("add", "pool", "policy", "weight") and not (action == "bind" and not account):
                 if row is None or row["engine"] != engine:
                     raise ValueError("找不到该引擎的账号。")
             if action in ("add", "rename"):
@@ -603,6 +643,8 @@ class EngineAccounts:
                 if not policy:
                     doc["policies"][engine].pop(model, None)
                 elif policy in POLICIES:
+                    if policy == "weighted_random" and not self._weighted(doc, engine):
+                        raise ValueError("请先在账号池中加入至少一个权重大于 0 的可用账号。")
                     if not self._eligible(doc, engine):
                         raise ValueError("请先在账号池中加入至少一个可用账号。")
                     doc["policies"][engine][model] = policy
@@ -623,8 +665,16 @@ class EngineAccounts:
                     if member not in current and self._status(member, rows[member]) != "ready":
                         raise ValueError("只有已登录的账号才能加入账号池。")
                 if not members and doc["policies"][engine]:
-                    raise ValueError("请先取消使用轮询策略的模型，再清空账号池。")
+                    raise ValueError("请先取消使用账号池策略的模型，再清空账号池。")
                 doc["pools"][engine] = list(members)
+                # Kept members keep their weight; a removed member's weight goes with it.
+                doc["weights"][engine] = {m: w for m, w in doc["weights"][engine].items() if m in members}
+            elif action == "weight":
+                if (account or name or model or not isinstance(member, str) or not _valid_weight(weight)):
+                    raise ValueError("账号权重无效，请填写 0 至 100 的整数。")
+                if member not in doc["pools"][engine]:
+                    raise ValueError("该账号不在账号池中。")
+                doc["weights"][engine][member] = weight
             elif account in self.pending:
                 raise ValueError("请先完成或取消已打开的登录。")
             elif action in ("disable", "enable"):
@@ -639,6 +689,7 @@ class EngineAccounts:
                 old = row.copy()
                 # Fail closed even if Hub is restarted before the terminal exits.
                 row.update(verified=False, failed=True)
+                self._view(doc)  # A planted link elsewhere refuses before anything is written.
                 self._save(doc)
                 try:
                     process = self.launch_login(engine, home)
@@ -648,11 +699,13 @@ class EngineAccounts:
                     raise
                 self.pending[account] = process
                 threading.Thread(target=self._watch, args=(account, process, before), daemon=True).start()
-                return self.view()
+                return self._view(doc)
             else:
                 raise ValueError("未知账号操作。")
+            # Build the reply first: a refusal while reading any account leaves the index untouched.
+            result = self._view(doc)
             self._save(doc)
-            return self.view()
+            return result
 
     def lookup(self, engine, model):
         """The model's fixed account only; never consults or moves a pool."""
@@ -669,14 +722,17 @@ class EngineAccounts:
             doc = self._read()
             if doc["bindings"][engine].get(model):
                 return
-            if doc["policies"][engine].get(model) == "round_robin" and not self._eligible(doc, engine):
+            policy = doc["policies"][engine].get(model)
+            if policy == "round_robin" and not self._eligible(doc, engine):
                 raise ValueError(_POOL_EMPTY_ERROR)
+            if policy == "weighted_random" and not self._weighted(doc, engine):
+                raise ValueError(_WEIGHTED_EMPTY_ERROR)
 
     def select(self, engine, model, *, request_key: str = "") -> AccountSelection:
         """The account a newly admitted launch uses: fixed binding, then pool policy, then default.
 
-        Only a round-robin pick moves the persisted cursor. A repeated request_key returns its
-        first pick unchanged, so a duplicate submit never counts twice.
+        Only a round-robin pick moves the persisted cursor; a weighted draw writes nothing. A repeated
+        request_key returns its first pick unchanged, so a duplicate submit never counts or rolls twice.
         """
         if engine not in ENGINES:
             return _DEFAULT_SELECTION
@@ -690,7 +746,10 @@ class EngineAccounts:
             key = doc["bindings"][engine].get(model, "")
             if key:
                 return AccountSelection(key, "fixed", "model_binding", ROUTING_RULE_VERSION, key)
-            if doc["policies"][engine].get(model) != "round_robin":
+            policy = doc["policies"][engine].get(model)
+            if policy == "weighted_random":
+                return self._remember(cache_key, self._draw(doc, engine))
+            if policy != "round_robin":
                 return _DEFAULT_SELECTION
             pool = doc["pools"][engine]
             eligible = self._eligible(doc, engine)
@@ -706,14 +765,36 @@ class EngineAccounts:
                 picked = eligible[index % len(eligible)]
             doc["cursors"][engine] = {"index": (pool.index(picked) + 1) % len(pool), "last": picked}
             self._save(doc)
-            selection = AccountSelection(
+            return self._remember(cache_key, AccountSelection(
                 "" if picked == DEFAULT_POOL_MEMBER else picked, "round_robin", "pool_round_robin",
-                ROUTING_RULE_VERSION, picked, pool_size=len(pool), eligible_count=len(eligible))
-            if request_key:
-                self._recent_selections[cache_key] = selection
-                while len(self._recent_selections) > _RECENT_SELECTIONS:
-                    self._recent_selections.popitem(last=False)
-            return selection
+                ROUTING_RULE_VERSION, picked, pool_size=len(pool), eligible_count=len(eligible)))
+
+    def _remember(self, cache_key, selection: AccountSelection) -> AccountSelection:
+        if cache_key[2]:
+            self._recent_selections[cache_key] = selection
+            while len(self._recent_selections) > _RECENT_SELECTIONS:
+                self._recent_selections.popitem(last=False)
+        return selection
+
+    def _draw(self, doc, engine) -> AccountSelection:
+        """One weighted draw over eligible positive-weight members. Round-robin cursors stay put."""
+        weighted = self._weighted(doc, engine)
+        total = sum(w for _, w in weighted)
+        if total <= 0:
+            raise ValueError(_WEIGHTED_EMPTY_ERROR)
+        pick = self._rng.random() * total
+        # A stub returning 1.0 (or more) lands on the last member instead of falling off the end.
+        chosen, chosen_weight = weighted[-1]
+        upper = 0
+        for member, weight in weighted:
+            upper += weight
+            if pick < upper:
+                chosen, chosen_weight = member, weight
+                break
+        return AccountSelection(
+            "" if chosen == DEFAULT_POOL_MEMBER else chosen, "weighted_random", "pool_weighted_random",
+            ROUTING_RULE_VERSION, chosen, pool_size=len(doc["pools"][engine]), eligible_count=len(weighted),
+            weight=chosen_weight, total_weight=total)
 
     def prepare(self, engine, key, args, env, ref=None, command=None):
         if not key:

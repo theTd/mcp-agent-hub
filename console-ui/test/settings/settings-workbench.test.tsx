@@ -99,7 +99,8 @@ describe('登录账号', () => {
     mount({ page: 'engines', overrides: { accounts, load } });
     await flush();
     const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
-    expect([...field.options].map(o => o.textContent)).toEqual(['系统默认', '轮询（先配置账号池）', '工作', '管理账号…']);
+    expect([...field.options].map(o => o.textContent)).toEqual(
+      ['系统默认', '轮询（先配置账号池）', '权重随机（先配置账号池）', '工作', '管理账号…']);
     field.value = 'one';
     field.dispatchEvent(new Event('change', { bubbles: true }));
     await flush();
@@ -119,7 +120,7 @@ describe('登录账号', () => {
   });
 });
 
-/** A Hub stand-in that keeps pools, policies and bindings the way the backend does. */
+/** A Hub stand-in that keeps pools, policies, weights and bindings the way the backend does. */
 function poolHub(seed: Partial<AccountState> = {}) {
   const state: Required<AccountState> = {
     accounts: [
@@ -130,14 +131,19 @@ function poolHub(seed: Partial<AccountState> = {}) {
     bindings: { agy: {}, codex: {} },
     pools: { agy: [], codex: [] },
     policies: { agy: {}, codex: {} },
+    weights: { agy: {}, codex: {} },
     ...seed,
   };
   const port = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
     if (op?.action === 'pool') {
       if (!op.members?.length && Object.keys(state.policies[op.engine]).length) {
-        throw new Error('请先取消使用轮询策略的模型，再清空账号池。');
+        throw new Error('请先取消使用账号池策略的模型，再清空账号池。');
       }
       state.pools = { ...state.pools, [op.engine]: [...op.members!] };
+      state.weights = { ...state.weights, [op.engine]: Object.fromEntries(
+        Object.entries(state.weights[op.engine]).filter(([m]) => op.members!.includes(m))) };
+    } else if (op?.action === 'weight') {
+      state.weights = { ...state.weights, [op.engine]: { ...state.weights[op.engine], [op.member!]: op.weight! } };
     } else if (op?.action === 'policy') {
       const policies = { ...state.policies[op.engine] };
       const bindings = { ...state.bindings[op.engine] };
@@ -167,7 +173,7 @@ function agyCard(): HTMLElement {
 }
 
 function poolBox(name: string): HTMLInputElement {
-  return agyCard().querySelector<HTMLInputElement>(`input[aria-label="${name} 加入轮询池"]`)!;
+  return agyCard().querySelector<HTMLInputElement>(`input[aria-label="${name} 加入账号池"]`)!;
 }
 
 function poolOrder(): string[] {
@@ -180,7 +186,7 @@ async function choose(field: HTMLSelectElement, value: string): Promise<void> {
   await flush();
 }
 
-describe('登录账号 · 轮询池', () => {
+describe('登录账号 · 账号池', () => {
   it('reads an older Hub without pools as empty and keeps the system default opt-in', async () => {
     const accounts = vi.fn(async (): Promise<AccountState> => ({
       accounts: [{ id: 'one', name: '工作', engine: 'agy', status: 'ready' }],
@@ -191,7 +197,7 @@ describe('登录账号 · 轮询池', () => {
     expect(poolBox('系统默认').checked).toBe(false);
     expect(poolBox('工作').checked).toBe(false);
     expect(agyCard().querySelector('.swb-account-pool')).toBeNull();
-    expect(agyCard().querySelector('.swb-meta')?.textContent).not.toContain('轮询池');
+    expect(agyCard().querySelector('.swb-meta')?.textContent).not.toContain('账号池');
   });
 
   it('adds the opt-in system default and ready accounts, never a login that is not ready', async () => {
@@ -208,7 +214,7 @@ describe('登录账号 · 轮询池', () => {
     expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'pool', members: ['default', 'one'] });
     expect(poolBox('系统默认').checked).toBe(true);
     expect(poolBox('工作').checked).toBe(true);
-    expect(agyCard().querySelector('.swb-meta')?.textContent).toContain('轮询池 2 个');
+    expect(agyCard().querySelector('.swb-meta')?.textContent).toContain('账号池 2 个');
     expect(poolOrder()).toEqual(['系统默认', '工作']);
     expect(agyCard().querySelector('.swb-account-pool [role=status]')).toBeNull();
   });
@@ -247,10 +253,10 @@ describe('登录账号 · 轮询池', () => {
     await flush();
     poolBox('工作').click();
     await flush();
-    expect(host.querySelector('#swb-panel-accounts [role=alert]')?.textContent).toContain('请先取消使用轮询策略的模型');
+    expect(host.querySelector('#swb-panel-accounts [role=alert]')?.textContent).toContain('请先取消使用账号池策略的模型');
     expect(poolBox('工作').checked).toBe(true);
     const chip = agyCard().querySelector<HTMLButtonElement>('button[aria-label="取消 helium 的轮询"]')!;
-    expect(chip.textContent).toContain('helium');
+    expect(chip.textContent).toBe('helium · 轮询 ×');
     chip.click();
     await flush();
     expect(port).toHaveBeenLastCalledWith({ action: 'policy', engine: 'agy', model: 'helium', policy: '' });
@@ -277,7 +283,8 @@ describe('登录账号 · 轮询池', () => {
     mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
     await flush();
     const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
-    expect([...field.options].map(o => o.textContent)).toEqual(['系统默认', '轮询（账号池 · 2 可用）', '工作', '管理账号…']);
+    expect([...field.options].map(o => o.textContent)).toEqual(
+      ['系统默认', '轮询（账号池 · 2 可用）', '权重随机（账号池 · 2 可用）', '工作', '管理账号…']);
     expect(field.value).toBe('');
     await choose(field, 'policy:round_robin');
     expect(port).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'policy', policy: 'round_robin' });
@@ -349,6 +356,177 @@ describe('登录账号 · 轮询池', () => {
       expect(field.value).toBe(value);
       render(null, host);
     }
+  });
+});
+
+function weightBox(name: string): HTMLInputElement {
+  return agyCard().querySelector<HTMLInputElement>(`input[aria-label="${name} 的权重"]`)!;
+}
+
+async function commitWeight(input: HTMLInputElement, value: string, how: 'blur' | 'enter' = 'blur'): Promise<void> {
+  type(input, value);
+  if (how === 'enter') input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  else input.dispatchEvent(new Event('blur'));
+  await flush();
+}
+
+describe('登录账号 · 权重随机', () => {
+  it('edits a member weight inline, on blur or Enter, and keeps it across reorders', async () => {
+    const { port } = poolHub({ pools: { agy: ['default', 'one'], codex: [] } });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    const items = [...agyCard().querySelectorAll<HTMLElement>('.swb-account-pool-item')];
+    // Each row: index, name, weight, then the ↑/↓ pair, in that order.
+    expect(items.map(item => [...item.children].map(c => c.className))).toEqual(items.map(() => [
+      'swb-account-pool-index', 'swb-account-pool-name', 'swb-account-pool-weight', 'swb-card-actions']));
+    const box = weightBox('工作');
+    expect([box.type, box.min, box.max, box.step, box.value]).toEqual(['number', '0', '100', '1', '1']);
+    expect(weightBox('系统默认').value).toBe('1');
+    await commitWeight(box, '3');
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'weight', member: 'one', weight: 3 });
+    expect(weightBox('工作').value).toBe('3');
+    await commitWeight(weightBox('系统默认'), '0', 'enter');
+    expect(port).toHaveBeenLastCalledWith({ engine: 'agy', action: 'weight', member: 'default', weight: 0 });
+    expect(weightBox('系统默认').value).toBe('0');
+    // An unchanged value, a fraction, an out-of-range or an empty entry sends nothing and snaps back.
+    const calls = port.mock.calls.length;
+    for (const value of ['3', '1.5', '101', '-1', '']) {
+      await commitWeight(weightBox('工作'), value);
+      expect(weightBox('工作').value).toBe('3');
+    }
+    // Escape drops an edit without leaving the page.
+    type(weightBox('工作'), '50');
+    weightBox('工作').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await flush();
+    expect(weightBox('工作').value).toBe('3');
+    expect(host.querySelector<HTMLElement>('#swb-panel-accounts')?.hidden).toBe(false);
+    expect(port.mock.calls.length).toBe(calls);
+    agyCard().querySelector<HTMLButtonElement>('button[aria-label="下移 系统默认"]')!.click();
+    await flush();
+    expect(poolOrder()).toEqual(['工作', '系统默认']);
+    expect([weightBox('工作').value, weightBox('系统默认').value]).toEqual(['3', '0']);
+  });
+
+  it('rolls a refused weight back, shows the error, and locks the field while saving', async () => {
+    const { port } = poolHub({ pools: { agy: ['one'], codex: [] } });
+    let gate: (() => void) | undefined;
+    let refuse = false;
+    const accounts = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
+      if (op?.action === 'weight') {
+        await new Promise<void>(resolve => { gate = resolve; });
+        if (refuse) throw new Error('该账号不在账号池中。');
+      }
+      return port(op);
+    });
+    mount({ page: 'accounts', overrides: { accounts } });
+    await flush();
+    type(weightBox('工作'), '7');
+    weightBox('工作').dispatchEvent(new Event('blur'));
+    await flush();
+    expect(weightBox('工作').disabled).toBe(true);
+    gate!();
+    await flush();
+    expect(weightBox('工作').disabled).toBe(false);
+    expect(weightBox('工作').value).toBe('7');
+    refuse = true;
+    type(weightBox('工作'), '9');
+    weightBox('工作').dispatchEvent(new Event('blur'));
+    await flush();
+    gate!();
+    await flush();
+    expect(weightBox('工作').value).toBe('7');
+    expect(host.querySelector('#swb-panel-accounts [role=alert]')?.textContent).toContain('该账号不在账号池中');
+  });
+
+  it('labels model chips by policy and warns when no usable member has a positive weight', async () => {
+    const { port } = poolHub({
+      pools: { agy: ['one', 'two'], codex: [] },
+      policies: { agy: { helium: 'weighted_random', neon: 'round_robin' }, codex: {} },
+      weights: { agy: { one: 0, two: 5 }, codex: {} },
+    });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    const chips = [...agyCard().querySelectorAll<HTMLButtonElement>('.swb-account-pool .swb-account-bindings .btn')];
+    expect(chips.map(c => c.textContent)).toEqual(['helium · 权重随机 ×', 'neon · 轮询 ×']);
+    expect(chips.map(c => c.getAttribute('aria-label'))).toEqual(['取消 helium 的权重随机', '取消 neon 的轮询']);
+    // 'one' is usable at weight 0, 'two' has weight but is disabled: nothing a draw could pick.
+    const warning = agyCard().querySelector('.swb-account-pool [role=status]');
+    expect(warning?.classList.contains('is-warn')).toBe(true);
+    expect(warning?.textContent).toContain('没有权重大于 0 的可用账号');
+    await commitWeight(weightBox('工作'), '2');
+    expect(agyCard().querySelector('.swb-account-pool [role=status]')).toBeNull();
+    // Without a weighted model, a zero weight is not a problem worth a banner.
+    chips[0].click();
+    await flush();
+    await commitWeight(weightBox('工作'), '0');
+    expect(agyCard().querySelector('.swb-account-pool [role=status]')).toBeNull();
+  });
+
+  it('offers weighted random beside round-robin with its own availability count', async () => {
+    for (const [seed, label, disabled, value] of [
+      [{}, '权重随机（先配置账号池）', true, ''],
+      [{ pools: { agy: ['one'], codex: [] }, weights: { agy: { one: 0 }, codex: {} } },
+        '权重随机（无可用正权重）', true, ''],
+      [{ pools: { agy: ['two'], codex: [] } }, '权重随机（无可用正权重）', true, ''],
+      [{ pools: { agy: ['one'], codex: [] }, weights: { agy: { one: 0 }, codex: {} },
+        policies: { agy: { helium: 'weighted_random' }, codex: {} } }, '权重随机（无可用正权重）', false,
+      'policy:weighted_random'],
+      [{ pools: { agy: ['default', 'one', 'two'], codex: [] }, weights: { agy: { default: 0, one: 4 }, codex: {} } },
+        '权重随机（账号池 · 1 可用）', false, ''],
+    ] as const) {
+      const { port } = poolHub(seed as Partial<AccountState>);
+      mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
+      await flush();
+      const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+      const option = field.querySelector<HTMLOptionElement>('option[value="policy:weighted_random"]')!;
+      expect(option.textContent).toBe(label);
+      expect(option.disabled).toBe(disabled);
+      expect(field.value).toBe(value);
+      render(null, host);
+    }
+    // A zero weight leaves round-robin's count alone.
+    const { port } = poolHub({ pools: { agy: ['one'], codex: [] }, weights: { agy: { one: 0 }, codex: {} } });
+    mount({ page: 'engines', overrides: { accounts: port, load: heliumEngines } });
+    await flush();
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+    expect(field.querySelector('option[value="policy:round_robin"]')?.textContent).toBe('轮询（账号池 · 1 可用）');
+  });
+
+  it('switches a model to weighted random and rolls back when the Hub refuses', async () => {
+    const { port } = poolHub({ pools: { agy: ['one'], codex: [] } });
+    let refuse = false;
+    const accounts = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
+      if (op && refuse) throw new Error('请先在账号池中加入至少一个权重大于 0 的可用账号。');
+      return port(op);
+    });
+    mount({ page: 'engines', overrides: { accounts, load: heliumEngines } });
+    await flush();
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="helium 的登录账号"]')!;
+    const banner = () => host.querySelector('#swb-panel-engines [role=alert]')?.textContent ?? '';
+    refuse = true;
+    await choose(field, 'policy:weighted_random');
+    expect(accounts).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'policy', policy: 'weighted_random' });
+    expect(field.value).toBe('');
+    expect(banner()).toContain('权重大于 0');
+    refuse = false;
+    await choose(field, 'policy:weighted_random');
+    expect(field.value).toBe('policy:weighted_random');
+    expect(banner()).toBe('');
+    await choose(field, 'policy:round_robin');
+    expect(accounts).toHaveBeenLastCalledWith({ engine: 'agy', model: 'helium', action: 'policy', policy: 'round_robin' });
+    expect(field.value).toBe('policy:round_robin');
+  });
+
+  it('reads an older Hub without weights as weight 1 for every pool member', async () => {
+    const accounts = vi.fn(async (): Promise<AccountState> => ({
+      accounts: [{ id: 'one', name: '工作', engine: 'agy', status: 'ready' }],
+      bindings: { agy: {}, codex: {} },
+      pools: { agy: ['default', 'one'], codex: [] },
+      policies: { agy: {}, codex: {} },
+    }));
+    mount({ page: 'accounts', overrides: { accounts } });
+    await flush();
+    expect([weightBox('系统默认').value, weightBox('工作').value]).toEqual(['1', '1']);
   });
 });
 

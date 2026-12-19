@@ -967,3 +967,273 @@ class PoolTests(StoreCase):
             restarted.select("codex", "m", request_key="x3")
             restarted.select("codex", "m", request_key="x4")
             self.assertEqual(list(restarted._recent_selections), [("codex", "m", "x3"), ("codex", "m", "x4")])
+
+
+class Scripted:
+    """A deterministic rng stub: returns the queued draws in order."""
+
+    def __init__(self, *draws):
+        self.draws = list(draws)
+        self.calls = 0
+
+    def random(self):
+        self.calls += 1
+        return self.draws.pop(0)
+
+
+class WeightedTests(StoreCase):
+    """Member weights and the weighted_random rule."""
+
+    def weighted(self, engine="codex", count=2, weights=None, rng=None):
+        if rng is not None:
+            self.store._rng = rng
+        keys = [ready(self.store, engine, name=f"W{i}")[0] for i in range(count)]
+        self.store.change("pool", engine, members=keys)
+        for key, weight in zip(keys, weights or ()):
+            self.store.change("weight", engine, member=key, weight=weight)
+        self.store.change("policy", engine, model="m", policy="weighted_random")
+        return keys
+
+    def test_weighted_distribution_follows_weights(self):
+        import random
+        a, b = self.weighted(weights=(3, 1), rng=random.Random(20261219))
+        picks = [self.store.select("codex", "m").selected for _ in range(4000)]
+        share = picks.count(a) / len(picks)
+        self.assertAlmostEqual(share, 0.75, delta=0.03)
+        self.assertEqual(set(picks), {a, b})
+        # Weighted draws never touch the round-robin cursor or write the index.
+        self.assertNotIn("codex", self.store._read()["cursors"])
+
+    def test_weighted_boundaries_are_deterministic(self):
+        a, b = self.weighted(weights=(3, 1))
+        # total 4: [0, 3) is a, [3, 4) is b; out-of-range stubs clamp to the ends.
+        draws = (0.0, 0.7499, 0.75, 0.9999, 1.0, 1.5, -0.1)
+        self.store._rng = Scripted(*draws)
+        picks = [self.store.select("codex", "m") for _ in draws]
+        self.assertEqual([p.selected for p in picks], [a, a, b, b, b, b, a])
+        self.assertEqual(picks[0].to_snapshot_routing(), {
+            "strategy": "weighted_random", "reason": "pool_weighted_random", "rule_version": 1,
+            "selected": a, "pool_size": 2, "eligible_count": 2, "weight": 3, "total_weight": 4})
+        self.assertEqual((picks[2].weight, picks[2].total_weight, picks[2].account_id), (1, 4, b))
+        self.assertNotIn(str(self.store.root), repr(picks[0].to_snapshot_routing()))
+
+    def test_zero_weight_skipped_only_by_weighted_random(self):
+        a, b, c = self.weighted(count=3, weights=(1, 0, 2))
+        self.store._rng = Scripted(0.0, 0.34, 0.99)
+        picks = [self.store.select("codex", "m") for _ in range(3)]
+        self.assertEqual([p.selected for p in picks], [a, c, c])
+        self.assertEqual({(p.eligible_count, p.pool_size, p.total_weight) for p in picks}, {(2, 3, 3)})
+        # Round-robin still rotates over the whole pool, zero weight included.
+        self.store.change("policy", "codex", model="rr", policy="round_robin")
+        self.assertEqual([self.store.select("codex", "rr").selected for _ in range(4)], [a, b, c, a])
+
+    def test_single_positive_member_and_default_member(self):
+        a, b = self.weighted(weights=(0, 5))
+        self.store._rng = Scripted(0.0, 0.5, 0.999)
+        for _ in range(3):
+            pick = self.store.select("codex", "m")
+            self.assertEqual((pick.selected, pick.weight, pick.total_weight, pick.eligible_count), (b, 5, 5, 1))
+        self.store.change("pool", "codex", members=["default", a])
+        self.assertEqual(self.store.view()["weights"]["codex"], {"default": 1, a: 0})
+        self.store._rng = Scripted(0.3)
+        pick = self.store.select("codex", "m")
+        self.assertEqual((pick.account_id, pick.selected, pick.strategy), ("", "default", "weighted_random"))
+
+    def test_all_zero_or_paused_fails_closed(self):
+        a, b = self.weighted(weights=(2, 0))
+        self.store.change("disable", "codex", account=a)
+        for call in (lambda: self.store.select("codex", "m"), lambda: self.store.validate_selection("codex", "m")):
+            with self.assertRaisesRegex(ValueError, "权重大于 0 的可用账号"):
+                call()
+        self.store.change("enable", "codex", account=a)
+        self.store.change("weight", "codex", member=a, weight=0)
+        rng = Scripted()
+        self.store._rng = rng
+        for call in (lambda: self.store.select("codex", "m"), lambda: self.store.validate_selection("codex", "m")):
+            with self.assertRaisesRegex(ValueError, "权重大于 0 的可用账号"):
+                call()
+        self.assertEqual(rng.calls, 0)
+        # A new weighted policy needs a positive usable member up front; round-robin does not.
+        with self.assertRaisesRegex(ValueError, "权重大于 0"):
+            self.store.change("policy", "codex", model="other", policy="weighted_random")
+        self.store.change("policy", "codex", model="other", policy="round_robin")
+        self.assertEqual(self.store.select("codex", "other").selected, a)
+
+    def test_request_key_reuses_first_draw(self):
+        a, b = self.weighted(weights=(1, 1))
+        rng = Scripted(0.9, 0.1)
+        self.store._rng = rng
+        first = self.store.select("codex", "m", request_key="req-1")
+        self.assertEqual(first.selected, b)
+        for _ in range(3):
+            self.assertEqual(self.store.select("codex", "m", request_key="req-1"), first)
+        self.assertEqual(rng.calls, 1)
+        self.assertEqual(self.store.select("codex", "m", request_key="req-2").selected, a)
+        # validate_selection never draws or writes.
+        before = self.store.index.read_bytes()
+        for _ in range(3):
+            self.store.validate_selection("codex", "m")
+        self.assertEqual((rng.calls, self.store.index.read_bytes()), (2, before))
+        # A replayed request still reads the index first.
+        self.store.index.write_text("{}", "utf-8")
+        with self.assertRaisesRegex(ValueError, "未回退到系统账号"):
+            self.store.select("codex", "m", request_key="req-1")
+        self.store.index.write_bytes(before)
+        self.assertEqual(self.store.select("codex", "m", request_key="req-1"), first)
+
+    def test_weight_action_validation_and_pruning(self):
+        a, b = (ready(self.store, "codex", name=n)[0] for n in ("A", "B"))
+        agy, _ = ready(self.store, "agy", name="G")
+        self.store.change("pool", "codex", members=[a, b])
+        self.assertEqual(self.store.view()["weights"], {"agy": {}, "codex": {a: 1, b: 1}})
+        before = self.store.index.read_bytes()
+        for kwargs in (dict(member=a, weight=True), dict(member=a, weight=False), dict(member=a, weight=1.0),
+                       dict(member=a, weight=-1), dict(member=a, weight=101), dict(member=a, weight="3"),
+                       dict(member=a, weight=None), dict(member=None, weight=3), dict(member=agy, weight=3),
+                       dict(member="default", weight=3), dict(member="f" * 20, weight=3),
+                       dict(member=a, weight=3, model="m"), dict(member=a, weight=3, account=a)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.store.change("weight", "codex", **kwargs)
+        # member and weight belong to the weight action only; members and policy never go with it.
+        for action, kwargs in (("pool", dict(members=[a], member=a)), ("pool", dict(members=[a], weight=2)),
+                               ("policy", dict(model="m", policy="round_robin", weight=2)),
+                               ("bind", dict(model="m", account="", member=a)),
+                               ("rename", dict(account=a, name="x", weight=0)),
+                               ("weight", dict(member=a, weight=2, members=[a])),
+                               ("weight", dict(member=a, weight=2, policy="round_robin"))):
+            with self.subTest(action=action, kwargs=kwargs), self.assertRaisesRegex(ValueError, "参数无效"):
+                self.store.change(action, "codex", **kwargs)
+        self.assertEqual(self.store.index.read_bytes(), before)
+        for weight in (0, 100, 7):
+            view = self.store.change("weight", "codex", member=b, weight=weight)
+            self.assertEqual(view["weights"]["codex"], {a: 1, b: weight})
+        # Reordering keeps weights; removing a member prunes its weight; re-adding starts at 1.
+        self.store.change("pool", "codex", members=[b, "default", a])
+        self.assertEqual(self.store.view()["weights"]["codex"], {b: 7, "default": 1, a: 1})
+        self.store.change("pool", "codex", members=[a])
+        self.assertEqual(self.store._read()["weights"]["codex"], {})
+        self.store.change("pool", "codex", members=[a, b])
+        self.assertEqual(self.store.view()["weights"]["codex"], {a: 1, b: 1})
+
+    def test_legacy_index_without_weights(self):
+        a, b = self.weighted(weights=(4, 2))
+        doc = json.loads(self.store.index.read_text("utf-8"))
+        doc.pop("weights")
+        self.store.index.write_text(json.dumps(doc), "utf-8")
+        self.assertEqual(self.store.view()["weights"], {"agy": {}, "codex": {a: 1, b: 1}})
+        self.store._rng = Scripted(0.49, 0.5)
+        pick = self.store.select("codex", "m")
+        self.assertEqual((pick.selected, pick.weight, pick.total_weight), (a, 1, 2))
+        self.assertEqual(self.store.select("codex", "m").selected, b)
+        # A legacy round-robin index with an engine missing from weights also loads.
+        doc["weights"] = {"agy": {}}
+        self.store.index.write_text(json.dumps(doc), "utf-8")
+        self.assertEqual(self.store.view()["weights"]["codex"], {a: 1, b: 1})
+
+    def test_corrupt_weights_fail_closed(self):
+        a, b = self.weighted(weights=(2, 1))
+        agy, _ = ready(self.store, "agy", name="G")
+        good = json.loads(self.store.index.read_text("utf-8"))
+        for value in (None, [], {"codex": None}, {"codex": []}, {"other": {}}, {"codex": {a: True}},
+                      {"codex": {a: False}}, {"codex": {a: -1}}, {"codex": {a: 101}}, {"codex": {a: None}},
+                      {"codex": {a: 1.0}}, {"codex": {a: "1"}}, {"codex": {"default": 1}},
+                      {"codex": {"f" * 20: 1}}, {"codex": {agy: 1}}, {"agy": {agy: 1}}):
+            with self.subTest(value=value):
+                self.store.index.write_text(json.dumps({**good, "weights": value}), "utf-8")
+                for call in (self.store.view, lambda: self.store.select("codex", "m"),
+                             lambda: self.store.validate_selection("codex", "m"),
+                             lambda: self.store.lookup("codex", "m"),
+                             lambda: self.store.change("weight", "codex", member=a, weight=1)):
+                    with self.assertRaisesRegex(ValueError, "未回退到系统账号"):
+                        call()
+        self.store.index.write_text(json.dumps(good), "utf-8")
+        self.assertEqual(self.store.view()["weights"]["codex"], {a: 2, b: 1})
+
+    def test_planted_link_fails_closed_even_on_zero_weight_member(self):
+        a, b = self.weighted(weights=(1, 0))
+        path = _auth_path("codex", self.store.root / b)
+        path.unlink()
+        target = self.root / "elsewhere"
+        target.mkdir()
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(path))
+        else:
+            path.symlink_to(target, target_is_directory=True)
+        self.addCleanup(os.unlink, path)
+        rng = Scripted()
+        self.store._rng = rng
+        before = self.store.index.read_bytes()
+        for call in (lambda: self.store.select("codex", "m", request_key="r"),
+                     lambda: self.store.validate_selection("codex", "m"),
+                     lambda: self.store.change("policy", "codex", model="n", policy="weighted_random")):
+            with self.assertRaisesRegex(ValueError, "链接"):
+                call()
+        self.assertEqual((rng.calls, self.store.index.read_bytes()), (0, before))
+        self.assertEqual(self.store._recent_selections, {})
+
+    def test_change_builds_view_before_saving(self):
+        a, b = self.weighted(weights=(1, 1))
+        other, home = ready(self.store, "codex", name="Other")
+        before = self.store.index.read_bytes()
+        path = _auth_path("codex", home)
+        path.unlink()
+        target = self.root / "planted"
+        target.mkdir()
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(path))
+        else:
+            path.symlink_to(target, target_is_directory=True)
+        self.addCleanup(os.unlink, path)
+        # None of these touch the tampered account, but each reply reads every account's status.
+        for action, kwargs in (("weight", dict(member=a, weight=9)), ("rename", dict(account=a, name="Renamed")),
+                               ("add", dict(name="Fresh")), ("bind", dict(model="x", account="")),
+                               ("policy", dict(model="m", policy="")), ("disable", dict(account=b))):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "链接"):
+                self.store.change(action, "codex", **kwargs)
+            self.assertEqual(self.store.index.read_bytes(), before)
+
+    def test_concurrent_weight_updates_and_draws(self):
+        import random
+        a, b = self.weighted(weights=(1, 1), rng=random.Random(7))
+        barrier = threading.Barrier(16)
+        picks, errors = [], []
+
+        def draw():
+            barrier.wait()
+            try:
+                for _ in range(10):
+                    pick = self.store.select("codex", "m")
+                    picks.append(pick)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        def reweigh(weight):
+            barrier.wait()
+            try:
+                for _ in range(10):
+                    self.store.change("weight", "codex", member=b, weight=weight)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=draw) for _ in range(12)]
+        threads += [threading.Thread(target=reweigh, args=(w,)) for w in (0, 3, 0, 3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(picks), 120)
+        # Every draw saw one consistent weight for b: 1 (initial), 0 or 3.
+        for pick in picks:
+            self.assertIn((pick.total_weight, pick.eligible_count), {(2, 2), (1, 1), (4, 2)})
+            self.assertEqual(pick.weight, {a: 1, b: pick.total_weight - 1}[pick.selected])
+        self.assertIn(self.store.view()["weights"]["codex"][b], (0, 3))
+        self.assertNotIn("codex", self.store._read()["cursors"])
+
+    def test_default_rng_is_system_random(self):
+        import random
+        self.assertIsInstance(EngineAccounts(self.root, root=self.store.root)._rng, random.SystemRandom)
+        rng = random.Random(1)
+        self.assertIs(EngineAccounts(self.root, root=self.store.root, rng=rng)._rng, rng)

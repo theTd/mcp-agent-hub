@@ -262,6 +262,96 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         restarted = EngineAccounts(self.root, root=store.root)
         self.assertEqual(restarted.select("codex", "fixture").account_id, b)
 
+    async def test_weighted_random_pick_pinned_for_queue_dequeue_and_resume(self):
+        from test_engine_accounts import Scripted, ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        a, home_a = ready(store, "codex", "A")
+        b, home_b = ready(store, "codex", "B")
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "defaults")}))
+
+        def factory():
+            daemon = Daemon(self.root)
+            connect = daemon.connect
+
+            async def connect_home(socket, *, expected_codex_home):
+                daemon.root = Path(expected_codex_home) / "sessions"
+                daemon.root.mkdir(exist_ok=True)
+                await connect(socket, expected_codex_home=expected_codex_home)
+            daemon.connect = connect_home
+            return daemon
+
+        self.hub._codex_daemon_factory = factory
+        self.ready.return_value = None
+        self.ready.side_effect = lambda *_, codex_home, **__: DaemonEndpointInfo(
+            str(Path(codex_home) / "test.sock"), "1", "1")
+        self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 1})
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+        store.change("pool", "codex", members=[a, b])
+        store.change("weight", "codex", member=a, weight=3)
+        store.change("policy", "codex", model="fixture", policy="weighted_random")
+        # total 4: a draw below 0.75 is A, at or above is B.
+        rng = Scripted(0.1, 0.9)
+        store._rng = rng
+
+        def home_of(sess):
+            return Path(sess.profile_snapshot["env"]["CODEX_HOME"])
+
+        first = await self.spawn(task="active", model="fixture")
+        self.assertEqual((first.profile_snapshot["account_id"], home_of(first)), (a, home_a))
+        self.assertEqual(first.profile_snapshot["account_routing"], {
+            "strategy": "weighted_random", "reason": "pool_weighted_random", "rule_version": 1,
+            "selected": a, "pool_size": 2, "eligible_count": 2, "weight": 3, "total_weight": 4})
+        queued = await self.spawn(task="waiting", model="fixture", launch_source="agent")
+        self.assertIsInstance(queued, QueuedLaunch)
+        self.assertEqual(queued.profile_snapshot["account_id"], b)
+        self.assertEqual(queued.profile_snapshot["account_routing"], {
+            "strategy": "weighted_random", "reason": "pool_weighted_random", "rule_version": 1,
+            "selected": b, "pool_size": 2, "eligible_count": 2, "weight": 1, "total_weight": 4})
+        self.assertEqual(rng.calls, 2)
+        # The weights change while the ticket waits; the dequeue keeps its pinned draw, rolling nothing.
+        store.change("weight", "codex", member=b, weight=0)
+        self.append(self.daemon_path(first), "session_meta", id=first.codex_thread_id)
+        await self.hub.close_session(first.session_id)
+        await self.until(lambda: queued.session_id in self.hub.sessions)
+        live = self.hub.sessions[queued.session_id]
+        self.assertEqual((live.profile_snapshot["account_id"], home_of(live)), (b, home_b))
+        self.assertEqual(live.profile_snapshot["account_routing"], queued.profile_snapshot["account_routing"])
+        self.assertEqual(rng.calls, 2)
+        await self.hub.close_session(live.session_id)
+        # A resume keeps the original pick and draws nothing, even when the policy moved on.
+        store.change("policy", "codex", model="fixture", policy="round_robin")
+        result = await self.hub.resume_subagent(first.session_id, text="revive")
+        self.assertTrue(result["resumed"])
+        revived = self.hub.sessions[first.session_id]
+        self.assertEqual((revived.profile_snapshot["account_id"], home_of(revived)), (a, home_a))
+        self.assertEqual(revived.profile_snapshot["account_routing"], first.profile_snapshot["account_routing"])
+        self.assertEqual(rng.calls, 2)
+        self.assertNotIn("codex", store._read()["cursors"])
+        await self.hub.close_session(first.session_id)
+
+    async def test_weighted_random_without_positive_weight_fails_before_admission(self):
+        from test_engine_accounts import Scripted, ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        key, _ = ready(store, "codex")
+        self.use_fixture_model()
+        store.change("pool", "codex", members=[key, "default"])
+        store.change("weight", "codex", member="default", weight=0)
+        store.change("policy", "codex", model="fixture", policy="weighted_random")
+        store.change("weight", "codex", member=key, weight=0)
+        rng = Scripted()
+        store._rng = rng
+        for source in ("console", "agent"):
+            with self.subTest(source):
+                with self.assertRaisesRegex(ValueError, "权重大于 0"):
+                    await self.spawn(task="nothing", model="fixture", launch_source=source)
+        self.assertEqual(rng.calls, 0)
+        self.assertEqual(self.hub._launch_reservations, {})
+        self.assertEqual(self.hub._starting_queued, {})
+        self.assertFalse(self.hub.queued_launches)
+
     def daemon_path(self, sess):
         return Path(sess.profile_snapshot["env"]["CODEX_HOME"]) / "sessions" / f"rollout-{sess.codex_thread_id}.jsonl"
 
