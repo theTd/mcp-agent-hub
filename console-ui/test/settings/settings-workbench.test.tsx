@@ -720,6 +720,26 @@ describe('登录账号 · 用量均衡与冷却', () => {
     expect(codexCard().querySelector('.swb-account-pool [role=status]')).toBeNull();
     expect(host.querySelector('#swb-panel-accounts [role=alert]')).toBeNull();
   });
+
+  it('warns that positive-weight members are cooling when only a zero-weight member is usable', async () => {
+    const until = Date.now() / 1000 + 1200;
+    const { port } = poolHub({
+      accounts: codexAccounts,
+      pools: { agy: [], codex: ['cx1', 'cx2'] },
+      policies: { agy: {}, codex: { 'gpt-5': 'weighted_random' } },
+      weights: { agy: {}, codex: { cx1: 0, cx2: 3 } },
+      usage: { agy: {}, codex: {
+        cx2: usageRow({ cooldown_until: until, cooldown_reason: 'quota_exhausted' }),
+      } },
+    });
+    mount({ page: 'accounts', overrides: { accounts: port } });
+    await flush();
+    const warning = codexCard().querySelector<HTMLElement>('.swb-account-pool [role=status]')!;
+    expect(warning.classList.contains('is-warn')).toBe(true);
+    expect(warning.textContent).toContain('账号池中权重大于 0 的可用账号均因额度用尽处于冷却中，最早 '
+      + hhmm(until) + ' 恢复，使用权重随机的模型暂时无法新建会话。可稍后重试，或点「解除冷却」。');
+    expect(warning.textContent).not.toContain('没有权重大于 0 的可用账号');
+  });
 });
 
 describe('SettingsWorkbench · rail and deep links', () => {

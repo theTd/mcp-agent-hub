@@ -76,16 +76,18 @@ function poolMember(state: LoadedAccountState, engine: AccountEngine, id: string
 /**
  * Pool members with a working login (`ready`, and `weightedReady` of them with weight > 0), those a
  * new session can take now that cooling members sit out (`usable`, `weighted`), and the earliest time
- * a cooling member recovers.
+ * a cooling member recovers (`recovers`, plus `weightedRecovers` for positive-weight members).
  */
 function poolCounts(state: LoadedAccountState, engine: AccountEngine) {
   const ready = state.pools[engine].map(id => poolMember(state, engine, id)).filter(m => m.usable);
   const usable = ready.filter(m => !m.cooling);
   const recover = ready.flatMap(m => m.until === null ? [] : [m.until]);
+  const weightedRecover = ready.flatMap(m => m.weight > 0 && m.until !== null ? [m.until] : []);
   return {
     ready: ready.length, weightedReady: ready.filter(m => m.weight > 0).length,
     usable: usable.length, weighted: usable.filter(m => m.weight > 0).length,
     recovers: recover.length ? Math.min(...recover) : null,
+    weightedRecovers: weightedRecover.length ? Math.min(...weightedRecover) : null,
   };
 }
 
@@ -265,7 +267,7 @@ function PoolBlock({ engine, accounts }: { engine: AccountEngine; accounts: Acco
   const models = poolModels(state, engine);
   if (!pool.length && !models.length) return null;
   const members = pool.map(id => poolMember(state, engine, id));
-  const { ready, usable, weighted, recovers } = poolCounts(state, engine);
+  const { ready, weightedReady, usable, weighted, recovers, weightedRecovers } = poolCounts(state, engine);
   const drawing = models.some(([, policy]) => policy === 'weighted_random');
   const move = (index: number, step: number) => {
     const next = [...pool];
@@ -285,7 +287,11 @@ function PoolBlock({ engine, accounts }: { engine: AccountEngine; accounts: Acco
         账号池中的可用账号均因额度用尽处于冷却中{recovers !== null ? '，最早 ' + clockTime(recovers) + ' 恢复' : ''}，使用账号池的模型暂时无法新建会话。可稍后重试，或点「解除冷却」。
       </div>}
       {!!usable && drawing && !weighted && <div class="swb-inline-note is-warn" role="status">
-        账号池中没有权重大于 0 的可用账号，使用权重随机的模型暂时无法新建会话。
+        {weightedReady > 0
+          ? '账号池中权重大于 0 的可用账号均因额度用尽处于冷却中'
+            + (weightedRecovers !== null ? '，最早 ' + clockTime(weightedRecovers) + ' 恢复' : '')
+            + '，使用权重随机的模型暂时无法新建会话。可稍后重试，或点「解除冷却」。'
+          : '账号池中没有权重大于 0 的可用账号，使用权重随机的模型暂时无法新建会话。'}
       </div>}
       {!!members.length && <ol class="swb-account-pool-list">
         {members.map((m, index) => <li key={m.id} class={'swb-account-pool-item' + (m.usable ? '' : ' is-paused')}>

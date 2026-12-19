@@ -5806,6 +5806,8 @@ class HubSessionManager:
         # The account a just-admitted launch picked, `session id -> (engine, account id)`, so its held
         # slot counts as in flight on that account before the session registers.
         self._account_picks: Dict[str, Tuple[str, str]] = {}
+        # Serializes each engine's in-flight snapshot + pick (see `_select_account_for_launch`).
+        self._account_select_locks: Dict[str, asyncio.Lock] = {}
         self._starting_accounts: Dict[str, str] = {}
         self._account_logins: Set[str] = set()
         self.runtime_configs_dir = self.data_dir / ".runtime_mcp_configs"
@@ -6717,15 +6719,26 @@ class HubSessionManager:
         task.add_done_callback(lambda _: self._account_logins.discard(account))
         return await asyncio.shield(task)
 
-    def _apply_account_selection(self, launch, engine, base, session_id, inflight=None) -> None:
+    def _account_select_lock(self, engine: str) -> asyncio.Lock:
+        """One lock per engine around its in-flight snapshot and account pick."""
+        return self._account_select_locks.setdefault(engine, asyncio.Lock())
+
+    async def _select_account_for_launch(self, launch, engine, base, session_id) -> None:
         """Pick the account for an admitted new launch and record why (ids and counts only).
 
-        ``inflight`` is the engine's {member: running or queued sessions}, counted on the loop.
+        Per engine, the in-flight snapshot, the pick and its record run as one step, so a launch
+        admitted in the same tick as another sees that one's pick in its counts. The counts and
+        `_account_picks` are read and written on the loop; only `select` (which waits on the account
+        store's lock) runs in a worker thread. Lock order: `_admission_lock` (when the caller holds
+        it, for a queued ticket) before this lock, never the reverse.
         """
-        selection = self.engine_accounts.select(engine, base, request_key=session_id, inflight=inflight)
-        launch["account_id"] = selection.account_id
-        launch["account_routing"] = selection.to_snapshot_routing()
-        self._account_picks[session_id] = (engine, selection.account_id)
+        async with self._account_select_lock(engine):
+            inflight = self.account_inflight_counts(engine)
+            selection = await asyncio.to_thread(
+                self.engine_accounts.select, engine, base, request_key=session_id, inflight=inflight)
+            launch["account_id"] = selection.account_id
+            launch["account_routing"] = selection.to_snapshot_routing()
+            self._account_picks[session_id] = (engine, selection.account_id)
 
     def account_inflight_counts(self, engine: Optional[str] = None) -> Dict[str, Any]:
         """Sessions running, starting or queued on each pooled login: {engine: {member: n}}.
@@ -12939,11 +12952,7 @@ class HubSessionManager:
         """
         if self._shutdown_task is None:
             self._shutdown_task = asyncio.create_task(self._shutdown(planned=planned))
-        try:
-            return await asyncio.shield(self._shutdown_task)
-        finally:
-            # Usage observations still queued are written before the data folder can go away.
-            await asyncio.to_thread(self.flush_account_usage)
+        return await asyncio.shield(self._shutdown_task)
 
     async def _cancel_codex_for_shutdown(self, deadline: float) -> None:
         """Stop Codex turns in parallel and finish the control tasks before killing the PTYs."""
@@ -12981,6 +12990,21 @@ class HubSessionManager:
                 logger.warning("Timed out cancelling shared Codex turns during shutdown")
 
     async def _shutdown(self, *, planned: Optional[bool] = None) -> int:
+        """Run the stop and, only once it is finished, drain and close the usage writer.
+
+        The cleanup belongs to the shared `_shutdown` task, not a caller's `finally`: cancelling
+        an `archive_all_sessions_on_shutdown` caller while the task is shielded leaves the stop
+        running, and must not close the writer before the stop finishes.
+        """
+        try:
+            return await self._shutdown_impl(planned=planned)
+        finally:
+            # Usage observations still queued are written before the data folder can go away.
+            await asyncio.to_thread(self.flush_account_usage)
+            # Then the idle writer thread ends; a later observation is dropped (submit raises, caught).
+            self._account_usage_writer.shutdown(wait=False)
+
+    async def _shutdown_impl(self, *, planned: Optional[bool] = None) -> int:
         """graceful-budget, in §6.6's order: snapshot the screens, then kill, then archive and drain.
 
         The snapshot is taken before the kill, so the archived rows carry the last screen and
@@ -26211,9 +26235,7 @@ class HubSessionManager:
                         # pick, and its dequeue reads it back without selecting again. The pick
                         # waits on the account store's lock in a worker thread, never on the loop.
                         if account_base is not None:
-                            await asyncio.to_thread(
-                                self._apply_account_selection, launch, engine, account_base, session_id,
-                                self.account_inflight_counts(engine))
+                            await self._select_account_for_launch(launch, engine, account_base, session_id)
                         return make_ticket()
                 admitted, queued_entry = await self._admit_launch(
                     session_id=session_id, engine=engine, group=group,
@@ -26226,8 +26248,7 @@ class HubSessionManager:
         try:
             if account_base is not None:
                 # Admitted now (a slot or a no-work start): only here may a new request move the cursor.
-                await asyncio.to_thread(self._apply_account_selection, launch, engine, account_base, session_id,
-                                        self.account_inflight_counts(engine))
+                await self._select_account_for_launch(launch, engine, account_base, session_id)
             if compaction and engine == 'omp':
                 # Before the snapshot copy below, so a resume passes the same overlay again.
                 overlay = write_omp_compaction_overlay(self.runtime_configs_dir, session_id, compaction)

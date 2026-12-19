@@ -420,11 +420,12 @@ class UsageBalancedTests(BalancedCase):
         # A big average session weighs more than the floor.
         self.tokens(b, 200_000, sid="big")
         self.assertEqual(self.store.select("agy", "m", inflight={a: 1}).selected, a)  # 100k+115k... vs 230k
-        # Fresh quota readings for every candidate switch AGY to the percentage metric.
+        # Fresh quota readings for every candidate switch AGY to the percentage metric, labelled
+        # distinctly from Codex's rate-limit metric.
         self.usage.record_passive_quota_snapshot("agy", a, primary_used_pct=80)
         self.usage.record_passive_quota_snapshot("agy", b, primary_used_pct=10)
         pick = self.store.select("agy", "m")
-        self.assertEqual((pick.selected, pick.metric, pick.effective_load), (b, "codex_rate_limit", 10.0))
+        self.assertEqual((pick.selected, pick.metric, pick.effective_load), (b, "rate_limit", 10.0))
 
     def test_request_key_reuses_the_first_pick(self):
         a, b = self.pooled()

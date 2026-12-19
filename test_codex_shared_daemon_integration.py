@@ -451,6 +451,107 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hub._launch_reservations, {})
         self.assertFalse(self.hub.queued_launches)
 
+    async def test_same_tick_usage_balanced_picks_serialize_inflight_counts(self):
+        from test_engine_accounts import ready
+        store = self.hub.engine_accounts
+        store.root = self.root / "accounts"
+        usage = self.hub.account_usage
+        a, _ = ready(store, "codex", "A")
+        b, _ = ready(store, "codex", "B")
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root / "defaults")}))
+        self.per_account_daemons()
+
+        async def thread_start(daemon, **params):
+            tid = f"native-{daemon.root.parent.name}-{len(daemon.paths) + 1}"
+            daemon.paths[tid] = daemon.root / f"rollout-{tid}.jsonl"
+            daemon.calls.append(("thread/start", tid, params))
+            return {"thread_id": tid, "rollout_path": str(daemon.paths[tid]),
+                    "model": "daemon-model", "reasoning_effort": params["config"].get("model_reasoning_effort")}
+
+        self.enterContext(patch.object(Daemon, "thread_start", thread_start))
+        self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 2})
+        self.enterContext(patch.object(self.hub, "engine_model_options",
+                                       return_value=[{"id": "fixture", "enabled": True}]))
+        store.change("pool", "codex", members=[a, b])
+        store.change("policy", "codex", model="fixture", policy="usage_balanced")
+
+        def rate(member, pct, sid):
+            usage.observe_record("codex", member, "fixture", sid, {"type": "event_msg", "payload": {
+                "type": "token_count", "rate_limits": {"primary": {
+                    "used_percent": pct, "resets_at": time.time() + 3 * 3600}}}})
+
+        rate(a, 10, "seed-a")
+        rate(b, 12, "seed-b")
+        import threading
+        original, calls, entered_calls = store.select, [], []
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def select(engine, model, *, request_key="", inflight=None):
+            entered_calls.append(request_key)
+            if len(entered_calls) == 1:
+                entered.set()
+                release.wait(3)
+            snapshot = dict(inflight or {})
+            selection = original(engine, model, request_key=request_key, inflight=inflight)
+            calls.append((snapshot, selection.account_id))
+            return selection
+
+        self.enterContext(patch.object(store, "select", select))
+        first_task = asyncio.create_task(self.spawn(task="one", model="fixture"))
+        second_task = asyncio.create_task(self.spawn(task="two", model="fixture"))
+        await self.until(lambda: entered.is_set() and len(self.hub._launch_reservations) == 2)
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+        # Without the per-engine lock the second launch would enter select() beside the first.
+        self.assertEqual(len(entered_calls), 1)
+        self.assertEqual(calls, [])
+        release.set()
+        first, second = await asyncio.gather(first_task, second_task)
+        # The second launch saw the first launch's held slot as in flight on A, so 10 + 5 > 12 picked B.
+        self.assertEqual(calls, [({}, a), ({a: 1}, b)])
+        accounts = sorted(s.profile_snapshot["account_id"] for s in (first, second))
+        self.assertEqual(accounts, sorted([a, b]))
+        by_account = {s.profile_snapshot["account_id"]: s for s in (first, second)}
+        self.assertEqual(by_account[a].profile_snapshot["account_routing"]["effective_load"], 10.0)
+        self.assertEqual(by_account[b].profile_snapshot["account_routing"]["effective_load"], 12.0)
+        self.assertEqual(self.hub.account_inflight_counts("codex"), {a: 1, b: 1})
+        await self.hub.close_session(first.session_id)
+        await self.hub.close_session(second.session_id)
+
+    async def test_shutdown_flushes_usage_observations_and_drops_later_ones(self):
+        import threading
+        hub = self.hub
+        entered, release = threading.Event(), threading.Event()
+        hub._account_usage_writer.submit(lambda: (entered.set(), release.wait(3)))
+        self.assertTrue(entered.wait(2))
+        session = SimpleNamespace(
+            session_id="shutdown-usage", engine="codex", effective_model="fixture",
+            profile_snapshot={"account_id": "default"}, args=[], _context_tracker=None)
+        record = {"type": "event_msg", "payload": {
+            "type": "token_count",
+            "info": {"total_token_usage": {"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000}},
+            "rate_limits": {"primary": {"used_percent": 2, "resets_at": time.time() + 3600}}}}
+        hub._observe_context_record(session, record)
+        self.assertEqual(
+            hub.account_usage.snapshot_for_engine("codex", ["default"])["default"]["window_tokens"], 0)
+        stop = asyncio.create_task(hub.archive_all_sessions_on_shutdown())
+        await asyncio.sleep(0.05)
+        self.assertFalse(stop.done())
+        release.set()
+        await asyncio.wait_for(stop, 5)
+        info = hub.account_usage.snapshot_for_engine("codex", ["default"])["default"]
+        self.assertEqual((info["window_tokens"], info["primary_used_pct"]), (1000, 2.0))
+        with self.assertRaises(RuntimeError):
+            hub._account_usage_writer.submit(lambda: None)
+        later = {"type": "event_msg", "payload": {
+            "type": "token_count",
+            "info": {"total_token_usage": {"input_tokens": 4500, "output_tokens": 500, "total_tokens": 5000}}}}
+        self.assertIsInstance(hub._observe_context_record(session, later), bool)
+        await asyncio.sleep(0.05)
+        self.assertEqual(
+            hub.account_usage.snapshot_for_engine("codex", ["default"])["default"]["window_tokens"], 1000)
+
     async def test_weighted_random_without_positive_weight_fails_before_admission(self):
         from test_engine_accounts import Scripted, ready
         store = self.hub.engine_accounts
@@ -544,7 +645,12 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         import threading
         store = self.hub.engine_accounts
         self.use_fixture_model()
+        blocker = await self.spawn(task="active", model="fixture")
+        queued = await self.spawn(task="waiting", model="fixture", launch_source="agent")
+        self.assertIsInstance(queued, QueuedLaunch)
+        self.assertEqual(set(self.hub.queued_launches), {queued.session_id})
         original, gate, keys = store.select, threading.Event(), []
+        self.addCleanup(gate.set)
 
         def select(engine, model, *, request_key="", inflight=None):
             keys.append(request_key)
@@ -554,10 +660,12 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
             return original(engine, model, request_key=request_key, inflight=inflight)
 
         self.enterContext(patch.object(store, "select", select))
+        # A free second slot admits doomed without kicking the already registered ticket.
+        self.hub.concurrency_config = ConcurrencyConfig(engines={"codex": 2})
         doomed = asyncio.create_task(self.spawn(task="doomed", model="fixture"))
         await self.until(lambda: len(keys) == 1)
-        queued = await self.spawn(task="waiting", model="fixture", launch_source="agent")
-        self.assertIsInstance(queued, QueuedLaunch)
+        self.assertFalse(doomed.done())
+        self.assertIn(queued.session_id, self.hub.queued_launches)
         gate.set()
         with self.assertRaisesRegex(ValueError, "没有可用账号"):
             await doomed
@@ -565,6 +673,7 @@ class SharedCodexTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.hub.queued_launches)
         self.assertEqual(set(self.hub._launch_reservations), set())
         await self.hub.close_session(queued.session_id)
+        await self.hub.close_session(blocker.session_id)
 
     async def test_bad_startup_delay_spends_no_turn_and_no_slot(self):
         store = self.hub.engine_accounts

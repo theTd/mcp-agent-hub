@@ -940,7 +940,7 @@ class EngineAccounts:
             else:
                 step = max(info["avg_session_tokens"], AGY_INFLIGHT_TOKEN_STEP)
                 loads[m] = float(info["window_tokens"] + info["inflight"] * step)
-        return loads, "codex_rate_limit" if rate else "observed_tokens", []
+        return loads, ("codex_rate_limit" if engine == "codex" else "rate_limit") if rate else "observed_tokens", []
 
     def _remember(self, cache_key, selection: AccountSelection) -> AccountSelection:
         if cache_key[2]:
