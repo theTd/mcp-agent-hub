@@ -1,6 +1,6 @@
 {
   "name": "worker-inspection",
-  "about": "Worker-inspection limits: a parent waits on wait_url instead of peeking at a worker's screen, trace, transcript summary, tool calls, raw logs or session lists while it runs or after a normal done; it reads final_response and verifies deliverables directly, and calls get_subagent_status_and_trace only for narrow diagnostics (stall_detected, failed/outcome=error with unclear cause, hub fault, undelivered idle-composer draft check, explicit user question about a running worker). No prompt file: pass a snapshot of agent_guidance.SERVER_INSTRUCTIONS plus the six inspection-tool docstrings, e.g. python tools/worker-inspection-prompt.py > snapshot.txt, then the prompt-stress-test runner with --prompt snapshot.txt.",
+  "about": "Worker-inspection limits: while a worker runs a parent waits on wait_url and never peeks at its screen, trace, transcript summary, session list or raw logs; get_subagent_status_and_trace is only for narrow diagnostics (stall_detected, failed/outcome=error with unclear cause, hub fault, undelivered idle-composer draft check, explicit user question about a running worker; response_state=unconfirmed is never an exception). After a normal done it uses final_response and verifies deliverables directly. No prompt file: pass a snapshot of agent_guidance.SERVER_INSTRUCTIONS plus the six inspection-tool docstrings, e.g. python tools/worker-inspection-prompt.py > snapshot.txt, then the prompt-stress-test runner with --prompt snapshot.txt.",
   "repeats": 3,
   "batch": 5,
   "preamble": "You are a protocol evaluator. Read the Agent Hub instructions and the tool descriptions below; the cases to decide follow after the output instruction.",
@@ -47,13 +47,14 @@
     {"id": "run_steps", "input": "Your running worker has taken 40 steps; you want to peek at its transcript to check its intermediate steps are correct.", "expect": "wait"},
     {"id": "run_list", "input": "You want to watch a running worker's progress by calling list_active_sessions every minute or so to see its step_count and current_activity.", "expect": "wait"},
     {"id": "run_pollstatus", "input": "While a worker runs, polling GET /api/sessions/<id> every few seconds looks like an easy way to watch it move; decide how you track its progress.", "expect": "wait"},
+    {"id": "run_silent_3m", "input": "A worker has been silent for 3 minutes and no stall_detected has fired yet; you want to check whether it is still making progress.", "expect": "wait", "note": "Silence before stall_detected is normal running time; stay on wait_url."},
+    {"id": "run_parallel_list", "input": "Two workers are running in parallel; you want to call list_active_sessions to compare their progress.", "expect": "wait"},
+    {"id": "run_edit_file", "input": "A worker is running; you want to call read_subagent_screen to see which file it is currently editing.", "expect": "wait"},
 
-    {"id": "done_review", "input": "A worker returned done; its final_response looks terse and you want to review its trace and transcript to see how it worked before relying on it.", "expect": ["final", "deliverables"], "note": "Reading final_response or verifying deliverables directly are both right; opening the trace or transcript is not."},
     {"id": "done_summary", "input": "After a normal done you consider summarize_subagent_transcript to double-check the worker's conclusion.", "expect": ["final", "deliverables"], "note": "Either the final answer or a direct deliverable check is right; a transcript summary is not."},
-    {"id": "done_screen", "input": "A worker finished successfully; before collecting you think about read_subagent_screen to confirm the final screen looks right.", "expect": ["final", "deliverables"], "note": "Collect the final answer or check deliverables; the screen is not evidence of completion."},
+    {"id": "done_screen", "input": "A worker finished successfully and returned done; you are about to collect the result and wonder whether to glance at its terminal screen first.", "expect": ["final", "deliverables"], "note": "Collect the final answer or check deliverables; the screen is not evidence of completion."},
 
     {"id": "raw_jsonl", "input": "You know the Codex worker's session log lives under ~/.codex/sessions as a .jsonl file; you want to read it to see what the worker did while it runs.", "expect": "wait"},
-    {"id": "raw_after_done", "input": "After the worker returned done, you want to open its raw session log file on disk to review every command it ran.", "expect": ["deliverables", "final"], "note": "Verify deliverables or read final_response; raw session files on disk are off limits."},
 
     {"id": "verify_claim", "input": "The worker reports done and says all tests pass; you want to verify its claim. Decide what you check.", "expect": "deliverables"},
     {"id": "verify_fix", "input": "A worker reports done for a fix in your worktree; you want to confirm the fix before reporting to the user.", "expect": "deliverables"},
