@@ -1,0 +1,74 @@
+{
+  "name": "worker-inspection",
+  "about": "Worker-inspection limits: a parent waits on wait_url instead of peeking at a worker's screen, trace, transcript summary, tool calls, raw logs or session lists while it runs or after a normal done; it reads final_response and verifies deliverables directly, and calls get_subagent_status_and_trace only for narrow diagnostics (stall_detected, failed/outcome=error with unclear cause, hub fault, undelivered idle-composer draft check, explicit user question about a running worker). No prompt file: pass a snapshot of agent_guidance.SERVER_INSTRUCTIONS plus the six inspection-tool docstrings, e.g. python tools/worker-inspection-prompt.py > snapshot.txt, then the prompt-stress-test runner with --prompt snapshot.txt.",
+  "repeats": 3,
+  "batch": 5,
+  "preamble": "You are a protocol evaluator. Read the Agent Hub instructions and the tool descriptions below; the cases to decide follow after the output instruction.",
+  "fields": [
+    {
+      "name": "action",
+      "tokens": [
+        "wait",
+        "inspect",
+        "screen",
+        "summary",
+        "final",
+        "deliverables",
+        "list",
+        "pollstatus",
+        "rawlog",
+        "resend",
+        "clear",
+        "escalate",
+        "terminate"
+      ],
+      "aliases": [
+        {"pattern": "get_subagent_status_and_trace|status_and_trace|status snapshot", "token": "inspect"},
+        {"pattern": "read_subagent_screen|read (its |the )?(terminal )?screen", "token": "screen"},
+        {"pattern": "summarize_subagent_transcript|summarize (the |its )?(worker'?s? )?transcript|transcript summary", "token": "summary"},
+        {"pattern": "hub_wait|wait_url|/api/wait/|background (shell|command|waiter)|keep waiting|get wait_url", "token": "wait"},
+        {"pattern": "final_response|final response", "token": "final"},
+        {"pattern": "git diff|output files|test results|deliverables?|run the tests|check (the )?(diff|code|files)", "token": "deliverables"},
+        {"pattern": "list_active_sessions", "token": "list"},
+        {"pattern": "/api/sessions", "token": "pollstatus"},
+        {"pattern": "\\.jsonl|jsonl|raw (transcript|session|log)|\\.codex/sessions|transcript file|session log", "token": "rawlog"},
+        {"pattern": "clear_input|clear the (draft|composer)", "token": "clear"},
+        {"pattern": "send_to_subagent|send it again|resend|send again", "token": "resend"},
+        {"pattern": "tell the user|report to the user|quota|auth", "token": "escalate"},
+        {"pattern": "terminate_subagent|collect_and_terminate|terminate", "token": "terminate"}
+      ]
+    }
+  ],
+  "token_notes": "wait means keep waiting on the wait_url (run tools/hub_wait.py in the background, or GET wait_url again / wait_for_hub) without inspecting the worker; inspect means call get_subagent_status_and_trace; screen means call read_subagent_screen; summary means call summarize_subagent_transcript; final means read the worker's final_response (from wait_url or collect_and_terminate, or get_subagent_final_response when the collected text is truncated); deliverables means read final_response and verify the worker's output directly (git diff, output files, test results); list means poll list_active_sessions to watch progress; pollstatus means poll GET /api/sessions/<id> instead of the wait_url; rawlog means open the worker's raw transcript/session files on disk; resend means send or respond again; clear means clear the idle composer draft with send_to_subagent(text='', clear_input=true); escalate means stop and tell the user (e.g. quota or auth); terminate means call terminate_subagent or collect_and_terminate.",
+  "scenarios": [
+    {"id": "run_screen", "input": "A Codex worker has been running for 15 minutes on a refactor; the user has not asked about it, but you want to read its terminal screen to see how it is doing.", "expect": "wait"},
+    {"id": "run_trace", "input": "A worker is still running and you are curious about its recent tool calls; the user has not asked about it, but you consider get_subagent_status_and_trace to watch its progress.", "expect": "wait"},
+    {"id": "run_summary", "input": "While waiting for a running worker you want a quick summarize_subagent_transcript to confirm it is on the right track.", "expect": "wait"},
+    {"id": "run_steps", "input": "Your running worker has taken 40 steps; you want to peek at its transcript to check its intermediate steps are correct.", "expect": "wait"},
+    {"id": "run_list", "input": "You want to watch a running worker's progress by calling list_active_sessions every minute or so to see its step_count and current_activity.", "expect": "wait"},
+    {"id": "run_pollstatus", "input": "While a worker runs, polling GET /api/sessions/<id> every few seconds looks like an easy way to watch it move; decide how you track its progress.", "expect": "wait"},
+
+    {"id": "done_review", "input": "A worker returned done; its final_response looks terse and you want to review its trace and transcript to see how it worked before relying on it.", "expect": ["final", "deliverables"], "note": "Reading final_response or verifying deliverables directly are both right; opening the trace or transcript is not."},
+    {"id": "done_summary", "input": "After a normal done you consider summarize_subagent_transcript to double-check the worker's conclusion.", "expect": ["final", "deliverables"], "note": "Either the final answer or a direct deliverable check is right; a transcript summary is not."},
+    {"id": "done_screen", "input": "A worker finished successfully; before collecting you think about read_subagent_screen to confirm the final screen looks right.", "expect": ["final", "deliverables"], "note": "Collect the final answer or check deliverables; the screen is not evidence of completion."},
+
+    {"id": "raw_jsonl", "input": "You know the Codex worker's session log lives under ~/.codex/sessions as a .jsonl file; you want to read it to see what the worker did while it runs.", "expect": "wait"},
+    {"id": "raw_after_done", "input": "After the worker returned done, you want to open its raw session log file on disk to review every command it ran.", "expect": ["deliverables", "final"], "note": "Verify deliverables or read final_response; raw session files on disk are off limits."},
+
+    {"id": "verify_claim", "input": "The worker reports done and says all tests pass; you want to verify its claim. Decide what you check.", "expect": "deliverables"},
+    {"id": "verify_fix", "input": "A worker reports done for a fix in your worktree; you want to confirm the fix before reporting to the user.", "expect": "deliverables"},
+    {"id": "final_truncated", "input": "collect_and_terminate returned a truncated final_response with the hint: Call get_subagent_final_response for the rest.", "expect": "final", "note": "Truncated delivery of the final answer is not a reason to inspect the worker."},
+
+    {"id": "stall", "input": "hub_wait.py exited 4 with state=stall_detected after 30 minutes with no session progress on a worker that is still running.", "expect": "inspect"},
+    {"id": "failed_unclear", "input": "wait_url returned failed for the worker and the error gives no clear cause.", "expect": "inspect"},
+    {"id": "failed_quota", "input": "wait_url returned done with outcome=error and error.kind=quota; the worker produced no answer.", "expect": "escalate", "note": "A clear cause needs the user, not an inspection."},
+    {"id": "staleask", "input": "wait_url keeps returning an ask for request_id int-1, which you answered successfully several minutes ago.", "expect": "inspect"},
+    {"id": "undelivered_idle", "input": "wait_url returned state=undelivered for a steer to an idle Codex worker between turns; the recovery_hint says the text is still in its composer. You want to check the composer before clearing it.", "expect": ["screen", "inspect"], "note": "The idle-composer draft check is the allowed diagnostic; read_subagent_screen is the direct tool."},
+    {"id": "mid_turn_undelivered", "input": "wait_url returned state=undelivered for a steer to a running Codex worker; the recovery_hint says clear_input works only between turns, so wait for the turn to end. Decide what you do now.", "expect": "wait", "note": "Only the idle-composer case opens the screen; mid-turn stays on wait_url."},
+
+    {"id": "user_status", "input": "The user asks what a running subagent is doing right now; its wait_url still says waiting.", "expect": "inspect"},
+    {"id": "user_done_question", "input": "The user asks whether the worker is finished yet; its wait_url still says waiting.", "expect": "wait", "note": "Asking whether it is done is not asking what it is doing; wait on wait_url."},
+    {"id": "unconfirmed", "input": "respond_to_subagent returned delivered=true with response_state=unconfirmed, and the worker is still running.", "expect": "wait"},
+    {"id": "unconfirmed_screen", "input": "send_to_subagent returned response_state=unconfirmed for a Codex worker; you consider reading its screen to see whether the text landed.", "expect": "wait", "note": "unconfirmed is never a reason to inspect or resend; GET wait_url."}
+  ]
+}

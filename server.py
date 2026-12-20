@@ -1302,7 +1302,12 @@ async def get_subagent_status_and_trace(
     recent_messages_limit: int = 10,
     routing_turn_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Read a compact status snapshot when diagnosis is explicitly needed."""
+    """Diagnostic status snapshot only: never watch a running worker's progress (wait on wait_url)
+    or review a finished one (use final_response; verify deliverables directly). Call only on an
+    actual fault: stall_detected (waiter exit 4), failed or outcome=error with unclear cause,
+    hub fault (an answered request_id reappears), undelivered idle-composer draft check, or the
+    user explicitly asks what a running worker is doing right now.
+    """
     result = await _compact_trace(session_id)
     if routing_turn_id is None:
         await _decorate_sessions([result])
@@ -1372,7 +1377,8 @@ async def _compact_trace(session_id):
 
 @mcp.tool()
 async def get_subagent_final_response(session_id: str) -> Dict[str, Any]:
-    """Compatibility read for callers that did not use the wait URL."""
+    """Compatibility read for callers that did not use the wait URL: the final answer only, never
+    worker internals."""
     queued = hub.queued_launches.get(session_id)
     if queued is not None:
         # Never answer "no result" for a launch that simply has not started yet.
@@ -1789,7 +1795,9 @@ async def respond_to_subagents(
 @mcp.tool()
 async def summarize_subagent_transcript(session_id: str) -> Dict[str, Any]:
     """
-    Summarize native records as key_thoughts, recent_actions, latest_conclusion and digest_markdown.
+    Diagnostic only, after get_subagent_status_and_trace: never to watch a running worker's
+    progress or review a finished worker; never raw transcript files on disk.
+    Summarizes native records as key_thoughts, recent_actions, latest_conclusion and digest_markdown.
     Terminal borders, spinners and status bars are filtered. A summary alone does not prove completion.
     """
     return await hub.summarize_transcript(session_id=session_id)
@@ -1802,8 +1810,12 @@ async def read_subagent_screen(
     include_raw_tui: bool = False,
 ) -> Dict[str, Any]:
     """
-    Read status, a transcript summary and sanitized terminal output.
-    Set include_raw_tui=true only when raw terminal characters are needed for diagnosis.
+    Diagnostic only: never call it to watch a running worker's progress or to review how a
+    finished worker worked (wait on wait_url; use final_response and verify deliverables directly).
+    Reads status, a transcript summary and sanitized terminal output; allowed only after
+    get_subagent_status_and_trace is still not enough, or for an undelivered idle-composer draft
+    check. Set include_raw_tui=true only when raw terminal characters are needed for diagnosis.
+    Never read raw transcript files on disk.
     """
     transcript_summary = await hub.summarize_transcript(session_id=session_id)
     session = hub.sessions.get(session_id)
@@ -1889,7 +1901,8 @@ async def list_active_sessions(
     not history) and only the waiting ones are counted in queued_count. Every entry -- compact or
     full -- carries status, group, turn_open, and queue (the place in line for a queued one, null
     for a live session or one that is starting). mine=true filters queued entries by the same
-    spawned_by rule.
+    spawned_by rule. Not a progress poll: watching a worker is wait_url's job, never repeated
+    list_active_sessions calls.
     """
     if view not in {"compact", "full"}:
         raise ValueError("view must be compact or full")
@@ -2086,6 +2099,9 @@ async def collect_and_terminate(
     accidentally. only_completed=True therefore leaves it alone (it lands in skipped with
     reason="queued"); only_completed=False does cancel its ticket and returns it with
     interrupted=true, cancelled=true and final_response="".
+
+    The collected final_response is the deliverable: verify it directly (git diff, output files,
+    test results), never by inspecting the worker's trace, transcript, screen or logs.
     """
     if bool(wait_handle) == bool(session_ids):
         raise ValueError("provide exactly one of wait_handle or session_ids")
@@ -2277,7 +2293,8 @@ async def _terminate_mid_turn(session) -> Dict[str, Any]:
 async def terminate_subagent(session_id: str) -> Dict[str, Any]:
     """
     Stop a subagent process and queue its answer, terminal history and tool trace for persistence.
-    Results remain readable with get_subagent_final_response or get_subagent_status_and_trace.
+    Results remain readable with get_subagent_final_response; never inspect the worker's trace,
+    transcript or screen to review it.
     A session stopped mid-turn returns interrupted=true, final_response=null and a progress block
     (last assistant text and how old it is, recent actions, activity, files changed, the cwd's git
     status): how far the worker got, not its answer. If the turn ends on its own during the call,

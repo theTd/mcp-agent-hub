@@ -40,9 +40,22 @@ WAIT_HANDLE_HINT = (
     "request_id (that hides the next); a repeated answered ask is a hub fault: call get_subagent_status_and_trace "
     "and report it, never change or filter the waiter. done outcome=error (engine_errors too) = engine stopped: "
     "quota/auth need the user; rate_limit/network/server retry by message; request: smaller/changed request. "
-    "Wait only on wait_url or wait_for_hub; /api/sessions polling never waits; get_subagent_status_and_trace "
-    "only for progress. "
+    "Wait only on wait_url or wait_for_hub; /api/sessions polling never waits. "
     + CLEANUP_HINT
+)
+
+# Peeking at a worker's internals pulls its work back into the parent's context; the parent waits on
+# the wait_url and judges deliverables. Diagnostic calls stay narrow and explicit.
+INSPECTION_HINT = (
+    "Never inspect a worker's internals: while it runs, don't call read_subagent_screen, "
+    "get_subagent_status_and_trace, summarize_subagent_transcript or list_active_sessions to watch progress, "
+    "check steps or see how it is doing, and never read raw session logs or transcript files; wait on wait_url "
+    "only. After a normal done, use final_response and verify deliverables directly (git diff, output files, "
+    "test results), never its trace, transcript, screen or logs. Call get_subagent_status_and_trace "
+    "(summarize_subagent_transcript / read_subagent_screen only if still unclear; never raw transcript files) "
+    "only for: stall_detected (waiter exit 4), failed or outcome=error with unclear cause, hub fault (an "
+    "answered request_id reappears), undelivered idle-composer draft check (response_state=unconfirmed is not "
+    "one: keep waiting, never inspect), or the user explicitly asks what a running worker is doing right now."
 )
 
 # list_active_sessions is intentionally compact for routine orchestration; request the legacy payload only
@@ -89,6 +102,7 @@ ROUTING_RULES = (
     "GET /api/sessions/{id}/approval-principles, DELETE + principle_id withdraws, approval_principle_recorded "
     "per answer. No principle: reviewer keeps asking (safe default).",
     WAIT_HANDLE_HINT,
+    INSPECTION_HINT,
     SESSION_LIST_HINT,
     "Layout: create the task's own worktree, scratch, logs, results under cwd before spawning; cwd-only "
     "sandbox/auto-accept makes outside work an approval (auto: reviewer; ask: yours). Only task-created files "
