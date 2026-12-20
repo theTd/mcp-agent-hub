@@ -323,6 +323,132 @@ class CompletionStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done[0]["data"]["approval_review_digest"],
                          {"approved": 0, "escalated": 0, "review_ids": []})
 
+    async def test_agy_cancelled_background_task_allows_turn_completion(self):
+        """Repro of agy-865b4563: a cancelled background task must leave the ledger so the turn ends."""
+        sess, path, watch = await self.agy_session("brain-cancelled")
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run the long demo"})
+            self.append(path, self.agy_planner([{"name": "run_command",
+                                                 "args": {"CommandLine": "python -m demo"}}]))
+            self.append(path, {"type": "GENERIC", "status": "RUNNING", "content": (
+                "Tool is running as a background task with task id: conversation-1/task-65")})
+            self.append(path, self.agy_planner(content="I have launched task-65 and will wait for it."))
+            await asyncio.sleep(0.6)
+            # Held while the task is outstanding.
+            self.assertEqual(sess.status, "running")
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            # The user cancels: GENERIC reports the cancellation, then the callback confirms it.
+            self.append(path, {"type": "GENERIC", "status": "COMPLETED", "content": (
+                'Task "conversation-1/task-65" cancelled.')})
+            self.append(path, {"type": "SYSTEM_MESSAGE", "content": (
+                "[Message] timestamp=2026-12-20T00:00:01Z sender=conversation-1/task-65 "
+                'priority=MESSAGE_PRIORITY_LOW content=Task id "conversation-1/task-65" '
+                "was canceled with result:\nTool execution was canceled")})
+            self.append(path, self.agy_planner(content="The background task was cancelled."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.status, "completed")
+        self.assertEqual(sess.final_response, "The background task was cancelled.")
+        done = self.events(sess.session_id, "turn_completed")
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["content"], "The background task was cancelled.")
+
+    async def test_agy_cancelled_background_task_generic_only(self):
+        """The manage_task(kill) GENERIC row alone clears the ledger, with no SYSTEM_MESSAGE yet."""
+        sess, path, watch = await self.agy_session("brain-cancel-generic")
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run the long demo"})
+            self.append(path, {"type": "GENERIC", "status": "RUNNING", "content": (
+                "Tool is running as a background task with task id: conversation-1/task-65")})
+            self.append(path, self.agy_planner(content="I have launched task-65 and will wait for it."))
+            await asyncio.sleep(0.6)
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            self.append(path, {"type": "GENERIC", "status": "COMPLETED", "content": (
+                'Task "conversation-1/task-65" cancelled.')})
+            self.append(path, self.agy_planner(content="Stopped as requested."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.final_response, "Stopped as requested.")
+        self.assertEqual(len(self.events(sess.session_id, "turn_completed")), 1)
+
+    async def test_agy_cancelled_background_task_system_message_only(self):
+        """The SYSTEM_MESSAGE cancellation callback alone clears the ledger."""
+        sess, path, watch = await self.agy_session("brain-cancel-sysmsg")
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run the long demo"})
+            self.append(path, {"type": "GENERIC", "status": "RUNNING", "content": (
+                "Tool is running as a background task with task id: conversation-1/task-65")})
+            self.append(path, self.agy_planner(content="I have launched task-65 and will wait for it."))
+            await asyncio.sleep(0.6)
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            self.append(path, {"type": "SYSTEM_MESSAGE", "content": (
+                "[Message] timestamp=2026-12-20T00:00:01Z sender=conversation-1/task-65 "
+                'priority=MESSAGE_PRIORITY_LOW content=Task id "conversation-1/task-65" '
+                "was canceled with result:\nTool execution was canceled")})
+            self.append(path, self.agy_planner(content="Stopped as requested."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.final_response, "Stopped as requested.")
+        self.assertEqual(len(self.events(sess.session_id, "turn_completed")), 1)
+
+    async def test_agy_server_restart_notice_clears_background_tasks(self):
+        sess, path, watch = await self.agy_session("brain-restart")
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run two long tasks"})
+            self.append(path, {"type": "GENERIC", "status": "RUNNING", "content": (
+                "Tool is running as a background task with task id: conversation-1/task-7\n"
+                "Tool is running as a background task with task id: conversation-1/task-8")})
+            self.append(path, self.agy_planner(content="I have launched task-7 and task-8."))
+            await asyncio.sleep(0.6)
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            self.append(path, {"type": "SYSTEM_MESSAGE", "content": (
+                "[Notice] timestamp=2026-12-20T00:00:02Z sender=system priority=MESSAGE_PRIORITY_LOW "
+                "content=All your subagents and background tasks have been stopped due to server restart. "
+                "You can resume them later.")})
+            self.append(path, self.agy_planner(content="The restart stopped both tasks."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.final_response, "The restart stopped both tasks.")
+        self.assertEqual(len(self.events(sess.session_id, "turn_completed")), 1)
+
+    async def test_agy_still_running_notification_does_not_clear_background_task(self):
+        sess, path, watch = await self.agy_session("brain-still-running")
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run the long demo"})
+            self.append(path, {"type": "GENERIC", "status": "RUNNING", "content": (
+                "Tool is running as a background task with task id: conversation-1/task-7")})
+            self.append(path, self.agy_planner(content="I have launched task-7 and will wait for it."))
+            # A NotificationTimeoutSeconds notice names the task as sender but is not terminal.
+            self.append(path, {"type": "SYSTEM_MESSAGE", "content": (
+                "[Message] timestamp=2026-12-20T00:02:00Z sender=conversation-1/task-7 "
+                "priority=MESSAGE_PRIORITY_LOW content=Background command is still running after 120s: "
+                "python -m demo")})
+            self.append(path, self.agy_planner(content="Still waiting for task-7."))
+            await asyncio.sleep(0.8)
+
+            self.assertEqual(sess.status, "running")
+            self.assertFalse(sess.final_response)
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
     # ---- collect_and_terminate full dump + head/tail preview ------------------------------
 
     def collect_server(self):

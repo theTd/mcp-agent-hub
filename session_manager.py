@@ -857,7 +857,18 @@ AGY_ERROR_TURN_END_SEC = 60.0
 # sender is that task and whose text says it finished.
 AGY_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 AGY_MESSAGE_SENDER_RE = re.compile(r"sender=(\S+)")
-AGY_BG_TASK_DONE_RE = re.compile(r"\bfinished with result\b")
+# agy reports a background task leaving the ledger either as "finished with result" or, when
+# the task was cancelled, "was canceled with result" (US/UK spellings). The still-running
+# notice ("Background command is still running after Ns:") has sender=<task id> too, so the
+# task id alone never clears the ledger: only an explicit terminal state does.
+AGY_BG_TASK_DONE_RE = re.compile(r"\b(?:finished|was cancell?ed)\s+with result\b")
+# manage_task(kill) prints this on its own GENERIC row, so the ledger clears at once even if
+# the SYSTEM_MESSAGE callback that follows is delayed or never written.
+AGY_BG_TASK_CANCEL_GENERIC_RE = re.compile(r'Task\s+"(\S+)"\s+cancell?ed\.')
+# A server restart stops every subagent and background task; its notice clears the whole ledger.
+AGY_BG_TASKS_STOPPED_RE = re.compile(
+    r"All your subagents and background tasks have been stopped due to server restart"
+)
 AGY_USER_REQUEST_RE = re.compile(
     r"\A(?:\s*<(?P<leading>(?!USER_REQUEST>)[A-Z0-9_]+)>.*?</(?P=leading)>)*"
     r"\s*<USER_REQUEST>\r?\n(?P<request>.*)</USER_REQUEST>"
@@ -19933,9 +19944,13 @@ class HubSessionManager:
                     if obj.get("type") == "SYSTEM_MESSAGE":
                         # agy delivers a background task's result as a system message naming the
                         # task as its sender. That task is no longer outstanding; the planner row
-                        # the callback triggers is the one that can end the turn.
+                        # the callback triggers is the one that can end the turn. A still-running
+                        # notice names the same sender but is not terminal, so only an explicit
+                        # finish/cancel wording (or the server-restart notice) touches the ledger.
                         msg_text = str(obj.get("content") or "")
-                        if AGY_BG_TASK_DONE_RE.search(msg_text):
+                        if AGY_BG_TASKS_STOPPED_RE.search(msg_text):
+                            bg_tasks.clear()
+                        elif AGY_BG_TASK_DONE_RE.search(msg_text):
                             for task_id in AGY_MESSAGE_SENDER_RE.findall(msg_text):
                                 bg_tasks.discard(task_id)
                         continue
@@ -19975,8 +19990,11 @@ class HubSessionManager:
                             await self.clear_pending_interaction(session)
                         gen_content = str(obj.get("content") or "").strip()
                         # A long command agy moved to its own background runner: the row that
-                        # starts it names the task its callback will carry.
+                        # starts it names the task its callback will carry. A cancelled task's
+                        # GENERIC row names it too: drop it without waiting for the callback.
                         bg_tasks.update(AGY_BG_TASK_START_RE.findall(gen_content))
+                        for task_id in AGY_BG_TASK_CANCEL_GENERIC_RE.findall(gen_content):
+                            bg_tasks.discard(task_id)
                         await self.record_telemetry(
                             session.session_id,
                             {
