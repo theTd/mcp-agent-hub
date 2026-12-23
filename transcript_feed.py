@@ -58,7 +58,7 @@ HIDDEN_MESSAGE_SOURCES = frozenset({"parent_approval_proxy"})
 # Engines whose record readers used to join the model's thinking and its reply into one message
 # (now recorded as separate reasoning events): in older records the text in front of a repeated
 # final reply is that thinking.
-THINKING_JOINED_ENGINES = frozenset({"claude", "kimi", "omp", "agy"})
+THINKING_JOINED_ENGINES = frozenset({"claude", "qoder", "kimi", "omp", "agy"})
 # The note the hub appends to text it clipped before storing it (session_manager._clip_detail).
 CLIP_NOTE = re.compile(r"\s*…（已截断，原文 \d+ 字符）\s*$")
 TASK_SUFFIXES = (

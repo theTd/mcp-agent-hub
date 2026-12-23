@@ -118,6 +118,7 @@ SHELL_TOOL_NAMES = {
     "agy": {"run_command"},
     "doubao": {"bash", "shell", "powershell", "cmd"},
     "claude": {"bash", "shell", "powershell"},
+    "qoder": {"bash", "shell", "powershell"},
     "codex": {"exec_command", "shell_command"},
     "kimi": {"bash", "shell", "powershell"},
 }
@@ -171,7 +172,7 @@ def approve_once_option(interaction):
 def subject_hash(engine, cwd, metadata):
     subject = [engine, str(cwd), metadata.get("tool") or metadata.get("transcript_tool"),
                metadata.get("command"), metadata.get("tool_input_json")]
-    if engine in ("claude", "codex", "kimi"):
+    if engine in ("claude", "qoder", "codex", "kimi"):
         subject += [metadata.get("command_source"), metadata.get("execution_cwd")]
     return hashlib.sha256(json.dumps(subject, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
@@ -463,6 +464,8 @@ def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped, legacy_sh
             return Gate("special_prompt")
         if engine == "claude" and inter.get("source") != "claude_permission_hook":
             return Gate("special_prompt")
+        if engine == "qoder" and inter.get("source") != "qoder_permission_hook":
+            return Gate("special_prompt")
         if engine == "kimi" and inter.get("source") != "kimi_wire_jsonl_interaction_request":
             return Gate("special_prompt")
         if engine == "omp" and meta.get("omp_prompt") != "tool":
@@ -492,9 +495,9 @@ def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped, legacy_sh
     if legacy_shape and tool not in SHELL_TOOL_NAMES[engine]:
         return Gate("special_prompt")
     args = meta.get("tool_input_json")
-    if engine in ("claude", "codex", "kimi"):
+    if engine in ("claude", "qoder", "codex", "kimi"):
         source, id_field = {
-            "claude": ("hook", "call_id"), "codex": ("rollout", "call_id"), "kimi": ("wire", "wire_id"),
+            "claude": ("hook", "call_id"), "qoder": ("hook", "call_id"), "codex": ("rollout", "call_id"), "kimi": ("wire", "wire_id"),
         }[engine]
         if (meta.get("command_source") != source or meta.get("command_truncated") is not False
                 or not meta.get(id_field) or meta[id_field] != inter.get("request_id")
@@ -508,7 +511,7 @@ def _legacy_check(engine, inter, cwd, extra_roots, forbidden, clipped, legacy_sh
                 return Gate("insufficient_evidence")
         elif args.get("command") != command:
             return Gate("insufficient_evidence")
-        if engine == "claude" and meta.get("tool_use_id") not in (None, "", meta["call_id"]):
+        if engine in ("claude", "qoder") and meta.get("tool_use_id") not in (None, "", meta["call_id"]):
             return Gate("insufficient_evidence")
     if not isinstance(cwd, (str, os.PathLike)):
         return Gate("path_boundary")
@@ -1144,10 +1147,10 @@ def _native_evidence_reason(engine, inter, meta):
         return "incomplete_command", "agy's prompt text is its cut screen copy"
     if engine == "omp" and (not meta.get("call_id") or not meta.get("screen_matched")):
         return "insufficient_evidence", "omp's box is not matched to its transcript call"
-    if engine not in ("claude", "codex", "kimi"):
+    if engine not in ("claude", "qoder", "codex", "kimi"):
         return "", ""
     source, id_field = {
-        "claude": ("hook", "call_id"), "codex": ("rollout", "call_id"), "kimi": ("wire", "wire_id"),
+        "claude": ("hook", "call_id"), "qoder": ("hook", "call_id"), "codex": ("rollout", "call_id"), "kimi": ("wire", "wire_id"),
     }[engine]
     tool = str(meta.get("tool") or meta.get("transcript_tool") or "").casefold().rsplit(":", 1)[-1]
     args = meta.get("tool_input_json")
@@ -1163,7 +1166,7 @@ def _native_evidence_reason(engine, inter, meta):
             return "insufficient_evidence", "the rollout call names another command or workdir"
     elif args.get("command") != meta.get("command"):
         return "insufficient_evidence", f"{engine}'s record names another command"
-    if engine == "claude" and meta.get("tool_use_id") not in (None, "", meta.get("call_id")):
+    if engine in ("claude", "qoder") and meta.get("tool_use_id") not in (None, "", meta.get("call_id")):
         return "insufficient_evidence", "the hook's tool_use_id is not the recorded call"
     return "", ""
 

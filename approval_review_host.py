@@ -473,11 +473,18 @@ class HubApprovalReviewHost:
                     and sum(row["shortcut"] == "y" or row["key"] == "1" for row in rows) == 1
                     and any(row["action"] == "deny" for row in rows)):
                 return parsed, "y"
-        elif session.engine == "claude":
+        elif session.engine in ("claude", "qoder"):
             request = getattr(session, "_claude_review_request", None)
             if (not request or request[0] != inter["request_id"]
-                    or any(meta.get(field) != value for field, value in request[1].items())
-                    or parsed.get("header") != "Do you want to proceed?"
+                    or any(meta.get(field) != value for field, value in request[1].items())):
+                return None
+            if session.engine == "qoder":
+                if (parsed.get("header") != "Allow this command to run?"
+                        or parsed.get("tool", "").casefold() != str(meta.get("tool") or "").casefold()
+                        or parsed.get("command") != command
+                        or parsed.get("screen_command_clipped")):
+                    return None
+            elif (parsed.get("header") != "Do you want to proceed?"
                     or parsed.get("shell_title") not in ("command", f"{meta['tool'].lower()} command")):
                 return None
             log = self.hub._claude_hook_log_path(session)
@@ -491,7 +498,12 @@ class HubApprovalReviewHost:
                     return None
             rows = parsed["screen_options"]
             once = [row for row in rows if row["action"] == "approve_once"]
-            if (rows == parsed["options"] and len(once) == 1
+            if session.engine == "qoder":
+                if (rows == parsed["options"] and len(once) == 1
+                        and once[0] == {"key": "1", "label": "Allow once", "action": "approve_once"}
+                        and sum(row["key"] == "1" for row in rows) == 1):
+                    return parsed, "1"
+            elif (rows == parsed["options"] and len(once) == 1
                     and once[0] == {"key": "1", "label": "Yes", "action": "approve_once"}
                     and sum(row["key"] == "1" for row in rows) == 1):
                 return parsed, "1"
@@ -616,7 +628,7 @@ class HubApprovalReviewHost:
         self._agy_prompt_mismatch.pop(str(inter.get("request_id") or ""), None)
         if not parsed:
             return None
-        if session.engine in ("claude", "codex", "kimi"):
+        if session.engine in ("claude", "qoder", "codex", "kimi"):
             return self._native_prompt(session, inter, parsed)
         meta = inter["metadata"]
         if session.engine == "agy":
@@ -675,7 +687,7 @@ class HubApprovalReviewHost:
             return False
         engine = target[0].engine
         match = self._matching_prompt(*target)
-        if engine in ("claude", "kimi"):
+        if engine in ("claude", "qoder", "kimi"):
             # The native request is logged before the terminal draws its panel.
             for _ in range(8):
                 if match:
@@ -718,7 +730,7 @@ class HubApprovalReviewHost:
         match = self._matching_prompt(session, inter)
         if not match:
             return "blocked:" + (self._prompt_mismatch(inter) or "no_match")
-        compare_live_prompt = session.engine in ("claude", "codex", "kimi") or (
+        compare_live_prompt = session.engine in ("claude", "qoder", "codex", "kimi") or (
             session.engine == "omp" and match[0]["tool"].casefold() in _OMP_EVAL_TOOLS
         )
         if compare_live_prompt and match != inter["metadata"].get("review_live_prompt"):

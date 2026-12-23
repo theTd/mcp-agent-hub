@@ -34,7 +34,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(validate_config({}).engines, dict.fromkeys(ENGINES, True))
         upgraded = validate_config({"engines": {"omp": False, "agy": True, "doubao": False, "kimi": False}})
         self.assertEqual(upgraded.engines, {"omp": False, "agy": True, "doubao": False,
-                                            "claude": True, "codex": True, "kimi": False})
+                                            "claude": True, "qoder": True, "codex": True, "kimi": False})
 
     def test_default_enabled_is_off_for_legacy_documents_and_requires_a_boolean(self):
         saved = {"enabled": True, "backend": {"base_url": "https://stub.invalid/v1", "model": "review-test"}}

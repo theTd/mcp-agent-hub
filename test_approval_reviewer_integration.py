@@ -42,6 +42,20 @@ CLAUDE_COMMAND_PANEL = """──────────────────
    3. No
 ──────────────────────────────────"""
 
+QODER_COMMAND_PANEL = """ Permission Required
+──────────────────────────────────────────────────
+ Tool: Bash
+
+ Remove a file
+ Command: {command}
+
+ Allow this command to run?
+
+  ❯ 1. Allow once
+    2. Always allow "rm" for future sessions [local]
+    3. Reject and type something
+    4. No"""
+
 KIMI_COMMAND_PANEL = """──────────────────────────────────────────────────
   ▶ Run this command?
 
@@ -147,6 +161,13 @@ class IntegrationCase(unittest.IsolatedAsyncioTestCase):
                                  "tool_input": args, "cwd": str(self.work),
                                  "tool_use_id": None if omit_id else call_id, **(hook or {})})
         return await self.hub.poll_tui_screen_interactions_once(session)
+
+    async def qoder(self, session, call_id="toolu_1", command="git status", *, screen=None,
+                    hook=None, omit_id=False):
+        if screen is None:
+            screen = QODER_COMMAND_PANEL.format(command=command)
+        return await self.claude(session, call_id=call_id, command=command,
+                                 screen=screen, hook=hook, omit_id=omit_id)
 
     async def codex(self, session, call_id="call_1", command="git status", *, screen=None, append_call=True):
         self.screen[session.session_id] = screen if screen is not None else CODEX_COMMAND_PANEL.format(command=command)
@@ -525,7 +546,7 @@ class IntegrationTests(IntegrationCase):
 
     async def test_default_enabled_matrix_applies_only_when_every_condition_holds(self):
         self.default_on()
-        for engine in ("omp", "agy", "doubao", "claude", "codex", "kimi"):
+        for engine in ("omp", "agy", "doubao", "claude", "qoder", "codex", "kimi"):
             with self.subTest(engine=engine):
                 self.assertIs(self.hub.resolve_launch(engine)["approval_reviewer"]["enabled"], True)
         # No supported engine, no error either: pwsh simply stays closed.

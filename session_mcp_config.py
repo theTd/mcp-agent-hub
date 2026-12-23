@@ -90,16 +90,16 @@ def mcp_config_active(config):
 
 
 def validate_mcp_engine(engine, kind, config):
-    if mcp_config_active(config) and (engine not in ("codex", "claude", "doubao") or kind != "tui"):
-        raise ValueError("会话级 MCP 配置仅支持 Codex / Claude / Doubao TUI")
+    if mcp_config_active(config) and (engine not in ("codex", "claude", "qoder", "doubao") or kind != "tui"):
+        raise ValueError("会话级 MCP 配置仅支持 Codex / Claude / Qoder / Doubao TUI")
     if engine == "doubao":
         # Doubao has no inherited MCP source to disable, and its servers are proxied by the Hub pool.
         if config["disabled_mcp_servers"]:
             raise ValueError("豆包 CLI 桥接模式没有继承 MCP 来源，不支持 disabled_mcp_servers")
         if config["mcp_servers"]:
             validate_bridge_mcp_servers(config["mcp_servers"])
-    if config["strict_mcp_config"] and engine not in ("claude", "doubao"):
-        raise ValueError("strict_mcp_config 仅支持 Claude / Doubao；Codex 不提供完整 MCP 白名单")
+    if config["strict_mcp_config"] and engine not in ("claude", "qoder", "doubao"):
+        raise ValueError("strict_mcp_config 仅支持 Claude / Qoder / Doubao；Codex 不提供完整 MCP 白名单")
 
 
 def _settings_tokens(args):
@@ -135,7 +135,7 @@ def _read_settings(value, cwd):
 
 def check_mcp_arg_conflicts(engine, args, cwd):
     """Do not silently combine native MCP controls with structured controls."""
-    if engine == "claude":
+    if engine in ("claude", "qoder"):
         flags = {"--mcp-config", "--strict-mcp-config", "--plugin-dir", "--plugin-url",
                  "--chrome", "--no-chrome", "--safe-mode", "--bare"}
         if any(a.split("=", 1)[0] in flags for a in args):
@@ -676,7 +676,7 @@ def build_mcp_args(engine, config, *, cwd=None, env=None, profile_args=None,
             # Codex splits -c paths on dots without decoding quoted keys. Put literal
             # server names inside one TOML value, where the real TOML parser handles them.
             args.extend(["-c", "mcp_servers=" + _toml(servers)])
-    elif engine == "claude":
+    elif engine in ("claude", "qoder"):
         if config["mcp_servers"] or config["strict_mcp_config"]:
             servers = {name: dict(spec, type="http" if "url" in spec else "stdio")
                        for name, spec in config["mcp_servers"].items()}

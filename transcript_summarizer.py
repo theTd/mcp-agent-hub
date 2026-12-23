@@ -20,6 +20,7 @@ ENGINE_BUSY_PHRASES = {
     "omp": ("Connecting to MCP servers", "Still connecting", "Working…", "Working..."),
     "codex": ("Starting MCP servers", "esc to interrupt"),
     "claude": ("esc to interrupt", "Thinking…", "Thinking...", "Starting MCP servers"),
+    "qoder": ("esc to interrupt", "Thinking…", "Thinking...", "Starting MCP servers"),
     "agy": ("Signing in", "Generating", "Accessing workspace:"),
     # Doubao pauses input while it loads, then reports each turn; "Worked for" is deliberately
     # absent, because it can be drawn mid-turn (see TUI_BUSY_PHRASES).
@@ -39,6 +40,7 @@ ENGINE_BUSY_LINE_RES = {
     "agy": re.compile(r"^\s*[\u2800-\u28FF]\s+\S"),
     "codex": re.compile(r"^\s*loading\s*$", re.IGNORECASE),
     "claude": re.compile(r"^\s*[\u2800-\u28FF✻✽✶✢]\s+\S.*(?:…|\.\.\.)"),
+    "qoder": re.compile(r"^\s*[\u2800-\u28FF✻✽✶✢]\s+\S.*(?:…|\.\.\.)"),
     # Braille spinner at the start of a status row ("⠙ Loading…", "⠋ Responding…"). The message
     # glyphs ◆/◇ are not spinners: a tool row must not look like a working engine.
     "doubao": re.compile(r"^\s*[\u2800-\u28FF]\s+\S"),
@@ -821,7 +823,7 @@ class ClaudeTranscriptSummarizer(BaseTranscriptSummarizer):
                         req_effort = str(out_cfg.get("effort") or thinking_level or "")
                         if req_effort and not thinking_level:
                             thinking_level = req_effort
-                        req_model = model_info or "claude"
+                        req_model = model_info or self.cli_type
                         inference_actions.append(
                             f"`llm_inference`(model={req_model}{', effort=' + req_effort if req_effort else ''})"
                         )
@@ -955,7 +957,7 @@ class ClaudeTranscriptSummarizer(BaseTranscriptSummarizer):
                     thoughts.append(f"[Summary] {_compact_str(first_line, 200)}")
 
         if session_meta.get("status") in ("starting", "running") and raw_screen_fallback:
-            clean_scr = sanitize_tui_screen_text(raw_screen_fallback, max_lines=6, engine="claude")
+            clean_scr = sanitize_tui_screen_text(raw_screen_fallback, max_lines=6, engine=self.cli_type)
             if clean_scr:
                 thoughts.append("[Live screen] " + " / ".join(clean_scr[-3:]))
 
@@ -975,9 +977,9 @@ class ClaudeTranscriptSummarizer(BaseTranscriptSummarizer):
         )
         task = user_prompts[-1] if user_prompts else session_meta.get("last_task", "")
         label = (
-            f"claude ({model_info}:{thinking_level})"
+            f"{self.cli_type} ({model_info}:{thinking_level})"
             if (model_info and thinking_level)
-            else f"claude ({model_info or session_meta.get('profile_id', 'claude')})"
+            else f"{self.cli_type} ({model_info or session_meta.get('profile_id', self.cli_type)})"
         )
         digest = self.build_digest_markdown(
             cli_type=label,
@@ -989,7 +991,7 @@ class ClaudeTranscriptSummarizer(BaseTranscriptSummarizer):
             latest_conclusion=latest_conclusion,
         )
         return {
-            "cli_type": "claude",
+            "cli_type": self.cli_type,
             "transcript_file": str(transcript_path) if transcript_path else None,
             "model": model_info,
             "thinking_level": thinking_level,
@@ -999,6 +1001,16 @@ class ClaudeTranscriptSummarizer(BaseTranscriptSummarizer):
             "latest_conclusion": latest_conclusion,
             "digest_markdown": digest,
         }
+
+
+class QoderTranscriptSummarizer(ClaudeTranscriptSummarizer):
+    """Summarizer for QwenWork's bundled Qoder CLI CN (`qoder`).
+
+    Its session JSONL under `~/.qoder-cn/projects/<project-slug>/<session-uuid>.jsonl` uses the
+    same user/assistant/active-leaf event shapes as Claude Code, so the Claude parser applies.
+    """
+
+    cli_type = "qoder"
 
 
 class GenericTelemetrySummarizer(BaseTranscriptSummarizer):
@@ -1059,6 +1071,7 @@ class TranscriptSummarizerRegistry:
         self._kimi = KimiTranscriptSummarizer()
         self._codex = CodexTranscriptSummarizer()
         self._claude = ClaudeTranscriptSummarizer()
+        self._qoder = QoderTranscriptSummarizer()
         self._agy = AGYTranscriptSummarizer()
         self._generic = GenericTelemetrySummarizer()
 
@@ -1073,6 +1086,8 @@ class TranscriptSummarizerRegistry:
             return self._codex
         if pid.startswith("claude") or eng == "claude":
             return self._claude
+        if pid.startswith("qoder") or eng == "qoder":
+            return self._qoder
         if pid.startswith("agy") or eng == "agy":
             return self._agy
         return self._generic

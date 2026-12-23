@@ -4,9 +4,9 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 PROTOCOL_PATHS = {"chat_completions": "/chat/completions", "responses": "/responses"}
-SUPPORTED_ENGINES = ("omp", "agy", "doubao", "claude", "codex", "kimi")
+SUPPORTED_ENGINES = ("omp", "agy", "doubao", "claude", "codex", "qoder", "kimi")
 ENGINES = frozenset(SUPPORTED_ENGINES)
-NATIVE_AUTO_ENGINES = frozenset({"claude", "codex"})
+NATIVE_AUTO_ENGINES = frozenset({"claude", "codex", "qoder"})
 DEFAULT_ENGINES = {engine: True for engine in SUPPORTED_ENGINES}
 
 
@@ -118,7 +118,7 @@ def _validate_engines(raw):
             engines[name] = enabled
         else:
             raise ValueError("Unknown approval reviewer engine")
-    for engine in ("claude", "codex", "kimi"):
+    for engine in ("claude", "codex", "qoder", "kimi"):
         engines.setdefault(engine, True)
     for engine in SUPPORTED_ENGINES:
         engines.setdefault(engine, False)

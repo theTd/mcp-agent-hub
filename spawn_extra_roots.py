@@ -11,7 +11,7 @@ from typing import Any, Iterable, List, Optional
 
 from windows_paths import canonical_windows_path
 
-EXTRA_ROOT_ENGINES = ("claude", "codex", "omp", "kimi", "agy")
+EXTRA_ROOT_ENGINES = ("claude", "codex", "qoder", "omp", "kimi", "agy")
 EXTRA_ROOTS_MAX = 8
 # Credential and engine-config folders directly under the user's home: never a root, nor inside one.
 HOME_PRIVATE_FOLDERS = (

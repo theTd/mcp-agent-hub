@@ -74,6 +74,7 @@ from restart_resume_request import (REQUEST_NAME as RESTART_REQUEST_NAME,
 from native_session_launch import normalize_extra_args, strip_legacy_worker_bridge_args
 from spawn_extra_roots import extra_root_args, normalize_extra_roots
 from claude_trust import apply_claude_pretrust
+from qoder_trust import apply_qoder_pretrust, qoder_config_dir
 from windows_paths import (canonical_windows_path, display_path_head, display_path_matches,
                            is_display_truncated, normalize_windows_tool_path)
 from compaction_threshold import (
@@ -158,7 +159,7 @@ from doubao_recovery import (
 )
 from doubao_service_recycle import DoubaoServiceRecycler, WindowsDoubaoProcessOps, incident_key
 
-from model_discovery import AgentModelDiscovery
+from model_discovery import AgentModelDiscovery, resolve_qoder_binary
 from context_window_usage import (
     ContextWindowCatalog,
     ContextWindowTracker,
@@ -270,7 +271,7 @@ TUI_TOOL_PATTERN = re.compile(
 )
 
 DEFAULT_HUB_PORT = 4444
-KNOWN_ENGINES = ("omp", "kimi", "agy", "codex", "claude", "doubao", "pwsh")
+KNOWN_ENGINES = ("omp", "kimi", "agy", "codex", "claude", "qoder", "doubao", "pwsh")
 AGY_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 AGY_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$")
 # A profile with an absurdly long argument list is a mistake, not a launch recipe.
@@ -754,7 +755,7 @@ def normalize_subagent_idle_timeout(value: Any) -> int:
         raise ValueError("subagent_idle_timeout_minutes 必须是非负整数（分钟，0 表示禁用自动关闭）。")
     return value
 # Engines with a revive recipe (spec §4). Anything else cannot be resumed.
-RESUME_ENGINES = ("omp", "kimi", "agy", "codex", "claude", "doubao")
+RESUME_ENGINES = ("omp", "kimi", "agy", "codex", "claude", "qoder", "doubao")
 ENGINE_RESUME_BLOCK_REASONS = {
     "pwsh": "PowerShell 会话结束后无法找回上下文",
     # The engine was dropped on 2026-11-15. Its rows are purged at the next start, but a start
@@ -914,6 +915,7 @@ TUI_COMPOSER_SHAPES = {
     "codex": "glyph",
     "agy": "glyph",
     "claude": "glyph",
+    "qoder": "glyph",
     "doubao": "glyph",
 }
 # Owner decision engines-checked (2026-11-06, decision page kimi-injection-2026-11-06; revised
@@ -922,7 +924,7 @@ TUI_COMPOSER_SHAPES = {
 # saw codex leave a live message in its composer 2 of 5 times. omp and agy keep the old write +
 # Enter, recorded as ok:null "live_write_unchecked". Their composers stay in TUI_COMPOSER_SHAPES for
 # reading the screen.
-TUI_LIVE_SUBMIT_CHECKED = frozenset({"kimi", "codex", "claude", "omp", "agy", "doubao"})
+TUI_LIVE_SUBMIT_CHECKED = frozenset({"kimi", "codex", "claude", "qoder", "omp", "agy", "doubao"})
 # K7 (fix 9d): a "glyph" composer wraps a long text onto the rows under its prompt row, and those
 # rows end at the engine's own closing row (real screens of the 22b0573 live check):
 #   omp    rule, "❯ …", wrapped rows indented two columns, rule, status line   (o1l2_screens.txt)
@@ -943,6 +945,7 @@ TUI_GLYPH_COMPOSER_FRAMES = {
     "agy": {"top": "rule", "bottom": "rule"},
     "codex": {"top": "", "bottom": "blank"},
     "claude": {"top": "rule", "bottom": "rule", "require_frame": True},
+    "qoder": {"top": "rule", "bottom": "rule", "require_frame": True},
 }
 TUI_RULE_ROW_RE = re.compile(r"^\s*[─━═]{8,}")
 # K8/F1: the divider a selector may draw between its numbered options and its footer ("────" /
@@ -982,6 +985,11 @@ TUI_AGY_TASK_ROW_RE = re.compile(r"^\s*(?:●\s+\[\d{2}:\d{2}:\d{2}\]\s+|↓\s+\
 TUI_PASTE_PLACEHOLDER_RES = {
     "codex": re.compile(r"\[Pasted Content (\d+) chars\]"),
     "claude": re.compile(
+        r"\[(?:Pasted (?:text|Content)|\.{3}Truncated text)\s*#\d+(?:\s+\+\d+\s*(?:lines|chars)(?:\.{3})?)?\]"
+        r"|\[Pasted (?:text|Content)[^\]]*?(\d+)\s*(?:chars|lines)\]",
+        re.IGNORECASE,
+    ),
+    "qoder": re.compile(
         r"\[(?:Pasted (?:text|Content)|\.{3}Truncated text)\s*#\d+(?:\s+\+\d+\s*(?:lines|chars)(?:\.{3})?)?\]"
         r"|\[Pasted (?:text|Content)[^\]]*?(\d+)\s*(?:chars|lines)\]",
         re.IGNORECASE,
@@ -1614,6 +1622,12 @@ TUI_SUBMIT_PROOF_RULES = {
         "history_glyph": "",
         "reject_phrases": (),
     },
+    "qoder": {
+        "cleared_composer": False,
+        "transcript": "exact_user_message",
+        "history_glyph": "",
+        "reject_phrases": (),
+    },
     "omp": {
         "cleared_composer": False,
         "transcript": "exact_user_message",
@@ -1750,6 +1764,15 @@ def claude_projects_root(config_dir: Optional[str] = None) -> Path:
     if config_dir and str(config_dir).strip():
         return claude_config_dir(str(config_dir)) / "projects"
     return claude_config_dir() / "projects"
+
+
+def qoder_projects_root(config_dir: Optional[str] = None) -> Path:
+    env_override = (os.environ.get("HUB_QODER_PROJECTS_ROOT") or "").strip()
+    if env_override:
+        return Path(os.path.expanduser(env_override))
+    if config_dir and str(config_dir).strip():
+        return qoder_config_dir(str(config_dir)) / "projects"
+    return qoder_config_dir() / "projects"
 
 
 def agy_brain_root() -> Path:
@@ -2033,6 +2056,17 @@ def _injected_flag_tokens(engine: str, args: List[str]):
                 yield i, a.split("=", 1)[0] + "="
                 i += 1
                 continue
+        elif eng == "qoder":
+            if a in ("--model", "--reasoning-effort"):
+                yield i, a
+                if i + 1 < total:
+                    yield i + 1, a
+                i += 2
+                continue
+            if a.startswith("--model=") or a.startswith("--reasoning-effort="):
+                yield i, a.split("=", 1)[0] + "="
+                i += 1
+                continue
         i += 1
 
 
@@ -2094,6 +2128,8 @@ OMP_APPROVAL_EXTENSION_NAME = "omp_approval_event_log.ts"
 OMP_APPROVAL_LOG_ENV = "HUB_OMP_APPROVAL_LOG"
 CLAUDE_APPROVAL_SETTINGS_NAME = "claude-approval.json"
 CLAUDE_AUTO_SETTINGS_NAME = "claude-auto-approval.json"
+QODER_APPROVAL_SETTINGS_NAME = "qoder-approval.json"
+QODER_AUTO_SETTINGS_NAME = "qoder-auto-approval.json"
 APPROVAL_MODES = ("auto", "ask", "bypass")
 # D5: agy's `--mode auto` falls back to `default` at launch (its check runs before sign-in ends);
 # `--settings` (this session only, never saved) applies agentMode after sign-in, before turn one.
@@ -2188,6 +2224,24 @@ def claude_overlay_path(mode: Optional[str]) -> Optional[Path]:
     return claude_auto_settings_path() if mode == "auto" else claude_approval_settings_path()
 
 
+def qoder_approval_settings_path() -> Path:
+    """The Qoder CLI settings overlay for ask mode (same Claude-compatible hooks)."""
+    return _render_claude_overlay(
+        QODER_APPROVAL_SETTINGS_NAME, (("PreToolUse", "Bash|PowerShell"), ("PermissionRequest", "")))
+
+
+def qoder_auto_settings_path() -> Path:
+    """The Qoder CLI overlay for auto mode: only the PermissionRequest hook."""
+    return _render_claude_overlay(QODER_AUTO_SETTINGS_NAME, (("PermissionRequest", ""),))
+
+
+def qoder_overlay_path(mode: Optional[str]) -> Optional[Path]:
+    """The hub settings overlay a Qoder launch carries in `mode` (none when bypassed)."""
+    if mode == "bypass":
+        return None
+    return qoder_auto_settings_path() if mode == "auto" else qoder_approval_settings_path()
+
+
 def _is_omp_overlay_path(value: str) -> bool:
     raw = str(value or "").strip().strip('"').strip("'")
     return bool(raw) and os.path.basename(raw.replace("\\", "/")).lower() == OMP_APPROVAL_OVERLAY_NAME
@@ -2201,7 +2255,8 @@ def _is_omp_approval_extension_path(value: str) -> bool:
 def _is_claude_approval_settings_path(value: str) -> bool:
     raw = str(value or "").strip().strip('"').strip("'")
     return bool(raw) and os.path.basename(raw.replace("\\", "/")).lower() in (
-        CLAUDE_APPROVAL_SETTINGS_NAME, CLAUDE_AUTO_SETTINGS_NAME)
+        CLAUDE_APPROVAL_SETTINGS_NAME, CLAUDE_AUTO_SETTINGS_NAME,
+        QODER_APPROVAL_SETTINGS_NAME, QODER_AUTO_SETTINGS_NAME)
 
 
 def _approval_flag_tokens(engine: str, args: List[str]):
@@ -2258,7 +2313,7 @@ def _approval_flag_tokens(engine: str, args: List[str]):
                 width = 2
             elif a.startswith("--permission-mode="):
                 width, label = 1, "--permission-mode"
-        elif eng == "claude":
+        elif eng == "claude" or eng == "qoder":
             if a in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"):
                 width = 1
             elif a == "--permission-mode":
@@ -2336,6 +2391,12 @@ def approval_launch_flags(engine: str, profile_args: Optional[List[str]] = None)
             "acceptEdits",
             f"--settings={claude_approval_settings_path()}",
         ]
+    if eng == "qoder":
+        return [
+            "--permission-mode",
+            "default",
+            f"--settings={qoder_approval_settings_path()}",
+        ]
     if eng == "agy":
         settings = _agy_profile_settings(list(profile_args or []))
         settings.update(AGY_SESSION_SETTINGS)
@@ -2355,13 +2416,16 @@ def auto_approval_launch_flags(engine: str) -> List[str]:
     if eng == "claude":
         # The classifier decides each tool call; the overlay only relays what it escalates.
         return ["--permission-mode", "auto", f"--settings={claude_auto_settings_path()}"]
+    if eng == "qoder":
+        # Qoder CLI has a native auto permission mode; the overlay only relays escalations.
+        return ["--permission-mode", "auto", f"--settings={qoder_auto_settings_path()}"]
     return []
 
 
 # Round 2 (owner, decision page approval-by-default-2026-11-07): a profile may switch approval off
 # with `bypass_approvals: true`. The hub then injects that engine's full-bypass flag instead of the
 # approval flags. Only the engines below have approval flags; pwsh ignores the key.
-APPROVAL_ENGINES = ("omp", "kimi", "codex", "claude", "agy", "doubao")
+APPROVAL_ENGINES = ("omp", "kimi", "codex", "claude", "qoder", "agy", "doubao")
 BYPASS_APPROVALS_KEY = "bypass_approvals"
 BYPASS_ON_NOTE = "bypass_approvals is on：本次会话已关闭高风险审批（全自动），高风险操作不会暂停等待审批"
 AUTO_ON_NOTE = "approval_mode=auto：由引擎自带的自动审批审核每次操作，只有它升级出来的审批才会交给主 Agent"
@@ -2470,6 +2534,8 @@ def bypass_launch_flags(engine: str, profile_args: Optional[List[str]] = None) -
     if eng == "codex":
         return ["--dangerously-bypass-approvals-and-sandbox"]
     if eng == "claude":
+        return ["--dangerously-skip-permissions"]
+    if eng == "qoder":
         return ["--dangerously-skip-permissions"]
     if eng == "agy":
         # The profile's own --settings keys survive; agentMode is the bypass flag's business now.
@@ -4175,6 +4241,91 @@ def parse_claude_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_qoder_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
+    """Qoder CLI's TUI permission prompt (`Permission Required` + numbered actions).
+
+    Qoder renders four rows: `1. Allow once`, `2. Always allow ... [local]`,
+    `3. Reject and type something`, `4. No`. Returns {header, tool, reason, command, options}
+    or None. Row 3 is not offered to the parent (feedback travels as a following message).
+    """
+    lines = str(screen or "").splitlines()
+    head = None
+    for idx, line in enumerate(lines):
+        s = line.strip().strip("│┃║").strip()
+        if s.startswith("Permission Required"):
+            head = idx
+    if head is None:
+        return None
+    tool = ""
+    command = ""
+    header = "Allow this command to run?"
+    opts: List[Dict[str, Any]] = []
+    for raw in lines[head + 1:]:
+        s = raw.strip().strip("│┃║").strip()
+        if s.startswith("Tool:"):
+            tool = s.split(":", 1)[1].strip()
+            continue
+        if s.startswith("Command:"):
+            command = s.split(":", 1)[1].strip()
+            continue
+        if s.endswith("?") and ("allow" in s.lower() or "proceed" in s.lower()):
+            header = s
+            continue
+        m = re.match(r"^\s*(?:❯|>)?\s*(\d+)\.\s+(.+?)\s*$", raw)
+        if m:
+            label = m.group(2).strip()
+            low = label.lower()
+            if "reject and type" in low or "tell qoder" in low:
+                continue
+            if low.startswith("allow once"):
+                action = "approve_once"
+            elif "always allow" in low or low.startswith("always"):
+                action = "approve_session"
+            elif low.startswith(("no", "reject", "deny")):
+                action = "deny"
+            else:
+                action = classify_approval_label(label)
+            entry: Dict[str, Any] = {"key": m.group(1), "label": label, "action": action}
+            if action == "approve_session":
+                entry["persists"] = True
+            opts.append(entry)
+            continue
+        if opts and not s:
+            break
+        if opts and s and not raw.startswith((" ", "\t")):
+            break
+    if not opts:
+        opts = [
+            {"key": "1", "label": "Allow once", "action": "approve_once"},
+            {"key": "2", "label": "Always allow (local)", "action": "approve_session", "persists": True},
+            {"key": "4", "label": "No", "action": "deny"},
+        ]
+    # The description is the first non-empty line between Tool and Command/header.
+    body = [ln.strip().strip("│┃║").strip() for ln in lines[head + 1:]]
+    reason = ""
+    seen_tool = False
+    for s in body:
+        if s.startswith("Tool:"):
+            seen_tool = True
+            continue
+        if not seen_tool or not s:
+            continue
+        if s.startswith("Command:") or s.startswith("Allow ") or s.endswith("?"):
+            break
+        reason = s
+        break
+    return {
+        "header": header,
+        "tool": tool,
+        "reason": reason,
+        "command": command,
+        "options": opts,
+        "screen_options": [dict(option) for option in opts],
+        "screen_command_clipped": False,
+        "shell_title": "command",
+    }
+
+
 def _one_line(text: Optional[str]) -> str:
     """Feedback typed into an approval prompt: a line break there would press Enter too early."""
     return re.sub(r"[\r\n]+", " ", str(text or "")).strip()
@@ -4854,7 +5005,7 @@ class AgentSession:
     def _wants_tool_line_scan(self) -> bool:
         """Only a generic terminal has no native transcript watcher (design §4, §5.6)."""
         return (self.engine or "").strip().lower() not in (
-            "claude", "codex", "omp", "kimi", "agy", "doubao",
+            "claude", "codex", "qoder", "omp", "kimi", "agy", "doubao",
         )
 
     def start_pty(
@@ -5637,6 +5788,7 @@ def console_conversation_ref(engine: str, ref: Any) -> Optional[Dict[str, str]]:
         "codex": ("session_id", "thread_id"),
         "agy": ("conversation_id",),
         "claude": ("session_id",),
+        "qoder": ("session_id",),
         "kimi": ("session_id",),
         "omp": ("session_id",),
         "doubao": ("session_id", "conversation_id"),
@@ -5876,6 +6028,7 @@ class HubSessionManager:
         self.review_host = ConditionalReviewHost(
             self, parsers={"omp": parse_omp_approval_prompt, "agy": parse_agy_approval_prompt,
                            "doubao": parse_doubao_prompt, "claude": parse_claude_approval_prompt,
+                           "qoder": parse_qoder_approval_prompt,
                            "codex": parse_codex_approval_prompt, "kimi": parse_kimi_reviewer_panel},
             clipped=screen_command_clipped,
             agy_binding=lambda session, parsed: agy_prompt_binding(parsed, agy_open_calls(session)),
@@ -7968,6 +8121,8 @@ class HubSessionManager:
                 return {"session_id": sid or "", "rollout_path": str(p)}
             if eng == "claude":
                 return {"session_id": p.stem, "transcript_path": str(p)}
+            if eng == "qoder":
+                return {"session_id": p.stem, "transcript_path": str(p)}
             if eng == "doubao":
                 # .../.sessions/<conversation_id>/agents/<agent_id>/system/trajectory.jsonl
                 conversation = p.parents[3]
@@ -8113,7 +8268,7 @@ class HubSessionManager:
         if prof.get("engine"):
             return str(prof["engine"]).lower()
         pid = profile_id.lower()
-        for prefix in ("omp", "kimi", "agy", "codex", "claude", "doubao", "pwsh"):
+        for prefix in ("omp", "kimi", "agy", "codex", "claude", "qoder", "doubao", "pwsh"):
             if pid.startswith(prefix):
                 return prefix
         return "generic"
@@ -8337,6 +8492,8 @@ class HubSessionManager:
                 or shutil.which("claude.cmd")
                 or str(home / ".local" / "bin" / "claude.exe")
             )
+        if engine == "qoder":
+            return resolve_qoder_binary()
         if engine == "doubao":
             return resolve_doubao_binary()
         return "pwsh.exe"
@@ -8408,6 +8565,19 @@ class HubSessionManager:
                 "enabled": True,
                 "description": "Anthropic Claude Code CLI。模型与思考等级在启动时传入（--model / --effort），默认以 Claude 自带的 auto 模式运行（由分类器逐次批准或拦截工具调用）。",
             },
+            "qoder": {
+                "id": "qoder",
+                "name": "千问办公（Qoder CLI）",
+                "engine": "qoder",
+                "kind": "tui",
+                "command": self._default_engine_binary("qoder"),
+                "args": [],
+                "task_mode": "qoder_positional",
+                "startup_delay_sec": 2.0,
+                "submit_key": "\r",
+                "enabled": True,
+                "description": "千问办公内置的 Qoder CLI CN（qoderclicn）。模型用 --model（auto），思考等级用 --reasoning-effort；默认以 CLI 原生 auto 权限模式运行。",
+            },
             "doubao": {
                 "id": "doubao",
                 "name": "豆包 CLI",
@@ -8471,6 +8641,22 @@ class HubSessionManager:
                         binary_override=claude_bin_override,
                         config_dir_override=claude_cfg_override,
                     )
+                except Exception:
+                    pass
+        qoder_entries = [
+            p_entry
+            for p_entry in file_profiles.values()
+            if isinstance(p_entry, dict) and str(p_entry.get("engine") or "").strip().lower() == "qoder"
+        ]
+        named_qoder = file_profiles.get("qoder") if isinstance(file_profiles.get("qoder"), dict) else None
+        qoder_prof = named_qoder if named_qoder is not None and named_qoder.get("enabled", True) is not False else (
+            next((p for p in qoder_entries if p.get("enabled", True) is not False), named_qoder or (qoder_entries[0] if qoder_entries else None))
+        )
+        if isinstance(qoder_prof, dict) and "qoder" in raw_engines:
+            qoder_bin_override = str(qoder_prof.get("command") or "").strip() or None
+            if qoder_bin_override:
+                try:
+                    raw_engines["qoder"] = self.model_discovery._discover_qoder(binary_override=qoder_bin_override)
                 except Exception:
                     pass
 
@@ -8600,7 +8786,7 @@ class HubSessionManager:
             prof[BYPASS_APPROVALS_KEY] = profile_bypasses_approvals(prof)
             eng_info = self.engines_catalog.get(eng) or {}
             file_entry = file_profiles.get(pid) if isinstance(file_profiles.get(pid), dict) else {}
-            if not file_entry.get("command") and eng in ("omp", "kimi", "agy", "codex", "claude") and eng_info.get("binary"):
+            if not file_entry.get("command") and eng in ("omp", "kimi", "agy", "codex", "claude", "qoder") and eng_info.get("binary"):
                 prof["command"] = eng_info["binary"]
             # B4: remember whether the default came from the profile file or from the engine.
             explicit_model = str(prof.get("default_model") or "").strip()
@@ -11083,6 +11269,24 @@ class HubSessionManager:
                 )
                 if alive:
                     return False, "该 claude 会话正被另一个运行中的会话使用"
+        elif engine == "qoder":
+            sid = str(ref.get("session_id") or "")
+            path = str(ref.get("transcript_path") or "")
+            if not sid:
+                return False, "未记录到 qoder 会话 ID，无法恢复"
+            if not path or not os.path.isfile(path):
+                return False, f"qoder 会话文件已不存在：{path}"
+            if context is None:
+                with self._transcript_lock:
+                    owner = self._claimed_transcripts.get(self._transcript_key(Path(path)))
+            else:
+                owner = context["claimed"].get(self._transcript_key(Path(path)))
+            if owner and owner != session_id:
+                alive = owner in context["live_ids"] if context is not None else (
+                    owner in self.sessions and self.sessions[owner].is_process_alive()
+                )
+                if alive:
+                    return False, "该 qoder 会话正被另一个运行中的会话使用"
         elif engine == "doubao":
             # The CLI resumes by conversation id inside `-C <cwd>`; the local trajectory file is
             # optional (a pure-text turn may never have written one).
@@ -11107,12 +11311,12 @@ class HubSessionManager:
         cwd = canonical_windows_path(str(snapshot.get("cwd") or record.get("cwd") or ""))
         command = str(snapshot.get("command") or "")
         base_args = strip_legacy_worker_bridge_args([str(a) for a in (snapshot.get("args") or [])], self.runtime_configs_dir)
-        structured_claude = engine == "claude" and "mcp_settings_base" in snapshot
+        structured_claude = engine in ("claude", "qoder") and "mcp_settings_base" in snapshot
         if structured_claude:
             # The saved argv has the old merged approval overlay. Rebuild settings from the
             # saved user/MCP settings before the current approval policy is applied.
             base_args = replace_claude_settings(base_args, snapshot["mcp_settings_base"])
-        if engine == "claude":
+        if engine in ("claude", "qoder"):
             # Legacy snapshots also carry inline JSON, sometimes as a separate argument.
             for i, arg in enumerate(base_args):
                 if arg.startswith("--mcp-config="):
@@ -11160,7 +11364,9 @@ class HubSessionManager:
             base_args = apply_approval_flags(engine, base_args, mode=mode)
             built["notes"].extend(approval_mode_notes(engine, policy))
         if structured_claude:
-            base_args, _ = merge_claude_settings(base_args, cwd, approval_path=claude_overlay_path(mode))
+            base_args, _ = merge_claude_settings(
+                base_args, cwd,
+                approval_path=(claude_overlay_path(mode) if engine == "claude" else qoder_overlay_path(mode)))
         if engine == "omp":
             built["args"] = [
                 f"--session-dir={ref.get('session_dir')}",
@@ -11206,6 +11412,16 @@ class HubSessionManager:
                 )
             built["args"] = ["--resume", str(ref.get("session_id"))] + base_args
             built["message_mode"] = "positional"
+        elif engine == "qoder":
+            if prof_cur.get("command"):
+                built["command"] = os.path.expandvars(os.path.expanduser(str(prof_cur["command"]).strip()))
+            cfg_dir = str(prof_cur.get("config_dir") or snapshot.get("config_dir") or "").strip()
+            if cfg_dir:
+                built["env"]["QODERCN_CONFIG_DIR"] = os.path.abspath(
+                    os.path.expandvars(os.path.expanduser(cfg_dir))
+                )
+            built["args"] = ["--resume", str(ref.get("session_id"))] + base_args
+            built["message_mode"] = "positional"
         elif engine == "doubao":
             # `-C <cwd>` leads, exactly as a fresh launch; the saved args already hold the model,
             # effort and approval flags resolve_launch injected (and apply_approval_flags renewed).
@@ -11234,6 +11450,8 @@ class HubSessionManager:
         elif engine == "codex":
             path = str(ref.get("rollout_path") or "")
         elif engine == "claude":
+            path = str(ref.get("transcript_path") or "")
+        elif engine == "qoder":
             path = str(ref.get("transcript_path") or "")
         elif engine == "doubao":
             path = str(ref.get("transcript_path") or "")
@@ -12054,7 +12272,7 @@ class HubSessionManager:
             self.sessions[session_id] = sess
             sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
             resume_env = dict(built.get("env") or {})
-            if engine == "claude":
+            if engine in ("claude", "qoder"):
                 hook_log = self._claude_hook_log_path(sess)
                 if hook_log is not None:
                     resume_env.setdefault("HUB_CLAUDE_HOOK_LOG", str(hook_log))
@@ -12068,6 +12286,14 @@ class HubSessionManager:
                 # A resume draws the same two pages again (`cwd` and every replayed --add-dir); the
                 # launch dict is `built`, which already carries the finalized command/args/env/cwd.
                 self._pretrust_claude_folders(
+                    session_id,
+                    {"engine": engine, "command": built.get("command"),
+                     "args": list(built.get("args") or []), "env": dict(built.get("env") or {}),
+                     "cwd": built.get("cwd")},
+                    snapshot.get("config_dir"),
+                )
+            if engine == "qoder" and session_kind == "tui":
+                self._pretrust_qoder_folders(
                     session_id,
                     {"engine": engine, "command": built.get("command"),
                      "args": list(built.get("args") or []), "env": dict(built.get("env") or {}),
@@ -12180,6 +12406,8 @@ class HubSessionManager:
             self._schedule(self._watch_agy_transcript(sess))
         elif engine == "claude":
             self._schedule(self._watch_claude_session(sess))
+        elif engine == "qoder":
+            self._schedule(self._watch_qoder_session(sess))
         elif engine == "doubao":
             self._schedule(self._watch_doubao_session(sess))
 
@@ -15763,7 +15991,17 @@ class HubSessionManager:
     ) -> tuple:
         """Claude Code permission prompt: digits select an option at once; Escape cancels."""
         feedback = (custom_input or "").strip()
+        eng = (sess.engine or "claude").strip().lower()
         opts = [o for o in (meta.get("claude_options") or []) if isinstance(o, dict)]
+        if eng == "qoder":
+            # Re-read the live prompt: option numbers are the source of truth (Qoder's No is 4).
+            try:
+                screen = sess.read_screen(max_lines=max(38, int(getattr(sess, "rows", 38) or 38)))
+                parsed = parse_qoder_approval_prompt(getattr(screen, "text", ""))
+            except Exception:
+                parsed = None
+            if parsed and parsed.get("options"):
+                opts = [dict(o) for o in parsed["options"]]
         if not opts:
             opts = [
                 {"key": "1", "label": "Yes", "action": "approve_once"},
@@ -15777,19 +16015,20 @@ class HubSessionManager:
             chosen = next((o for o in sendable if o.get("action") == want), None)
         note = ""
         downgraded = False
+        eng_name = "qoder" if eng == "qoder" else "claude"
         if chosen is None and want == "approve_session":
             chosen = next((o for o in sendable if o.get("action") == "approve_once"), None)
             downgraded = True
-            note = "这个 claude 提示没有「本会话允许/不再询问」选项（由高风险审批规则触发的提示只有 Yes / No）：本次只允许了一次"
+            note = f"这个 {eng_name} 提示没有「本会话允许/不再询问」选项（由高风险审批规则触发的提示只有 Yes / No）：本次只允许了一次"
         elif chosen is not None and want == "approve_session" and chosen.get("persists"):
-            note = f"已发送 {str(chosen['key'])!r}（不再询问该命令）：claude 已将该放行规则写入项目 .claude/settings.local.json"
+            note = f"已发送 {str(chosen['key'])!r}（不再询问该命令）：{eng_name} 已将该放行规则写入项目设置"
         if chosen is None and want == "deny":
             chosen = {"key": "\x1b", "label": "esc to cancel", "action": "deny"}
         if chosen is None:
-            raise ValueError("claude 审批提示里没有可用的允许选项，未发送任何按键")
+            raise ValueError(f"{eng_name} 审批提示里没有可用的允许选项，未发送任何按键")
         key_to_send = "\x1b" if action == "deny_feedback" else str(chosen["key"])
         sess.write_input(key_to_send)
-        trace = f"Claude permission prompt key {key_to_send!r} ({chosen.get('label')})"
+        trace = f"{'Qoder' if eng == 'qoder' else 'Claude'} permission prompt key {key_to_send!r} ({chosen.get('label')})"
         if action == "deny_feedback" and feedback:
             trace += f" + feedback as next message {feedback!r}"
         return trace, note, downgraded
@@ -16581,7 +16820,7 @@ class HubSessionManager:
         """Whether this call would approve the request, including an approving option_index."""
         if kind != "approval_request":
             return False
-        if eng in ("kimi", "omp", "codex", "claude", "agy", "doubao"):
+        if eng in ("kimi", "omp", "codex", "claude", "qoder", "agy", "doubao"):
             decision = "deny" if conditional_binding and custom_input else dec_norm
             try:
                 action, _label, _index = HubSessionManager._resolve_approval_choice(
@@ -16771,7 +17010,7 @@ class HubSessionManager:
         # when `decision` is empty — and the key press below uses this same resolution.
         approval_action: Optional[str] = None
         requested_approval_action: Optional[str] = None
-        if kind == "approval_request" and eng in ("kimi", "omp", "codex", "claude", "agy", "doubao"):
+        if kind == "approval_request" and eng in ("kimi", "omp", "codex", "claude", "qoder", "agy", "doubao"):
             # A permitted hub_v2 custom answer is feedback, even if its text
             # happens to match an allow label or shortcut.
             approval_action, chosen_label, chosen_idx_1based = self._resolve_approval_choice(
@@ -17155,8 +17394,8 @@ class HubSessionManager:
                     action_trace = f"AGY ask_question clamp_top + {target_0_idx}xDown + '\\r' ({chosen_label})"
                 delivered = True
 
-        # ── Engine 5: Claude Code CLI (Permission prompt & `AskUserQuestion` selector) ──────
-        elif eng == "claude":
+        # ── Engine 5: Claude Code / Qoder CLI (Permission prompt & `AskUserQuestion` selector) ──
+        elif eng in ("claude", "qoder"):
             if kind == "approval_request":
                 action_trace, note, downgraded = self._answer_claude_approval(
                     sess, loop, meta, approval_action, chosen_label, custom_input
@@ -17269,7 +17508,7 @@ class HubSessionManager:
         )
         await self.persist_session(sess, final=True)
 
-        if eng in ("agy", "claude", "codex") and approval_action == "deny_feedback" and (custom_input or "").strip():
+        if eng in ("agy", "claude", "qoder", "codex") and approval_action == "deny_feedback" and (custom_input or "").strip():
             # D7: agy, claude and codex end the turn on a deny; the feedback goes in as the next message
             # once the composer is back (after the interaction above is cleared, never into the prompt).
             feedback_text = (custom_input or "").strip()
@@ -17657,7 +17896,7 @@ class HubSessionManager:
                     )
             elif sess.write_input(
                 f"\x1b[200~{str(text).replace(chr(13), ' ').replace(chr(10), ' ').strip()}\x1b[201~"
-                if str(getattr(sess, "engine", "") or "").strip().lower() == "claude"
+                if str(getattr(sess, "engine", "") or "").strip().lower() in ("claude", "qoder")
                 else text
             ):
                 clean = str(text).replace("\r", " ").replace("\n", " ").strip()
@@ -17683,7 +17922,7 @@ class HubSessionManager:
                     written = sess.write_input(submit_key or "\r")
                     if steer and written:
                         # P2: the proof is armed only by an Enter that really reached the PTY.
-                        self._arm_steer_proof(sess, steer, clean if eng == "claude" else text, floor)
+                        self._arm_steer_proof(sess, steer, clean if eng in ("claude", "qoder") else text, floor)
                     result = self._unchecked_live_result()
                     if steer and not written:
                         result = {"ok": None, "reason": "submit_write_failed", "recovery_required": True}
@@ -18360,7 +18599,7 @@ class HubSessionManager:
                 if not line.strip():
                     continue
                 obj = json.loads(line)
-                if session.engine == "claude":
+                if session.engine in ("claude", "qoder"):
                     message = obj.get("message")
                     content = message.get("content") if isinstance(message, dict) else None
                     for part in content if isinstance(content, list) else ():
@@ -18368,7 +18607,7 @@ class HubSessionManager:
                             continue
                         if obj.get("type") == "assistant" and part.get("type") == "tool_use":
                             tool, call_id = part.get("name"), part.get("id")
-                            if (isinstance(tool, str) and tool.casefold() in SHELL_TOOL_NAMES["claude"]
+                            if (isinstance(tool, str) and tool.casefold() in SHELL_TOOL_NAMES[session.engine]
                                     and isinstance(call_id, str) and call_id):
                                 call = {"call_id": call_id, "tool": tool,
                                         "tool_input_json": part.get("input"), "cwd": obj.get("cwd")}
@@ -20417,13 +20656,39 @@ class HubSessionManager:
                 return claude_projects_root(str(cfg).strip())
         return claude_projects_root()
 
-    async def _watch_claude_session(self, session: AgentSession, root: Optional[Path] = None):
-        """Live tails Claude Code CLI's session JSONL (`~/.claude/projects/<slug>/<session-uuid>.jsonl`).
+    def _qoder_session_projects_root(self, session: Optional[AgentSession] = None) -> Path:
+        if session is not None:
+            snap = getattr(session, "profile_snapshot", None) or {}
+            env_map = snap.get("env") if isinstance(snap.get("env"), dict) else {}
+            prof = self.profiles.get(session.profile_id) or {}
+            prof_env = prof.get("env") if isinstance(prof.get("env"), dict) else {}
+            cfg = (
+                snap.get("config_dir")
+                or env_map.get("QODERCN_CONFIG_DIR")
+                or prof.get("config_dir")
+                or prof_env.get("QODERCN_CONFIG_DIR")
+            )
+            if cfg and str(cfg).strip():
+                return qoder_projects_root(str(cfg).strip())
+        return qoder_projects_root()
 
-        `root` points the watcher at a synthetic copy of the layout for tests; production uses
-        `claude_projects_root()` (honoring the profile's `config_dir` / `CLAUDE_CONFIG_DIR`).
+    async def _watch_qoder_session(self, session: AgentSession, root: Optional[Path] = None):
+        """Live tails Qoder CLI CN's session JSONL (`~/.qoder-cn/projects/<slug>/<session-uuid>.jsonl`).
+
+        The file layout and event shapes match Claude Code's, so the Claude watcher does the work.
         """
-        claude_root = Path(root) if root is not None else self._claude_session_projects_root(session)
+        qoder_root = Path(root) if root is not None else self._qoder_session_projects_root(session)
+        await self._watch_claude_session(session, root=qoder_root)
+
+    async def _watch_claude_session(self, session: AgentSession, root: Optional[Path] = None):
+        """Live tails a Claude-style session JSONL (`~/.claude/projects/<slug>/<session-uuid>.jsonl`,
+        or `~/.qoder-cn/projects/<slug>/<session-uuid>.jsonl` for `qoder`)."""
+        jsonl_source = "qoder_jsonl" if (session.engine or "") == "qoder" else "claude_jsonl"
+        hook_source = "qoder_permission_hook" if (session.engine or "") == "qoder" else "claude_permission_hook"
+        claude_root = Path(root) if root is not None else (
+            self._qoder_session_projects_root(session) if (session.engine or "") == "qoder"
+            else self._claude_session_projects_root(session)
+        )
 
         target_file: Optional[Path] = None
         offset = 0
@@ -20540,7 +20805,7 @@ class HubSessionManager:
                                     continue
                                 session._inflight_transcript_tool = None
                                 pending = session.pending_interaction or {}
-                                if pending and (pending.get("source") != "claude_permission_hook"
+                                if pending and (pending.get("source") != hook_source
                                                 or not pending["metadata"].get("call_id")):
                                     await self.clear_pending_interaction(session)
                                 await self._confirm_review_native(session, "call_id", b.get("tool_use_id"),
@@ -20554,7 +20819,7 @@ class HubSessionManager:
                                 await self.record_telemetry(
                                     session.session_id,
                                     {
-                                        "source": "claude_jsonl",
+                                        "source": jsonl_source,
                                         "hook_event": "PostToolUse",
                                         "tool_response": res_content or "",
                                         "tool_metadata": b,
@@ -20572,7 +20837,7 @@ class HubSessionManager:
                                     session.session_id,
                                     max(1, session.step_count),
                                     f"[Steer queued mid-turn] {q_txt[:240]}",
-                                    source="claude_jsonl",
+                                    source=jsonl_source,
                                 )
                                 session.current_activity = (
                                     f"Step {max(1, session.step_count)}: Steer message queued ({q_txt[:70]})"
@@ -20586,7 +20851,7 @@ class HubSessionManager:
                                 session.session_id,
                                 max(1, session.step_count),
                                 "[Steer dequeued] Processing queued parent instruction",
-                                source="claude_jsonl",
+                                source=jsonl_source,
                             )
                             session.current_activity = (
                                 f"Step {max(1, session.step_count)}: Processing queued steer message"
@@ -20600,7 +20865,7 @@ class HubSessionManager:
                                 session.session_id,
                                 max(1, session.step_count),
                                 f"[Topic] {ai_title}",
-                                source="claude_jsonl",
+                                source=jsonl_source,
                             )
                     elif otype == "api-request":
                         params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
@@ -20617,7 +20882,7 @@ class HubSessionManager:
                         await self.record_telemetry(
                             session.session_id,
                             {
-                                "source": "claude_jsonl",
+                                "source": jsonl_source,
                                 "hook_event": "ReportStep",
                                 "tool_name": "llm_inference",
                                 "tool_input": {
@@ -20705,7 +20970,7 @@ class HubSessionManager:
                                 await self.record_telemetry(
                                     session.session_id,
                                     {
-                                        "source": "claude_jsonl",
+                                        "source": jsonl_source,
                                         "hook_event": "PreToolUse",
                                         "tool_name": tname,
                                         "tool_input": tinput,
@@ -20728,7 +20993,7 @@ class HubSessionManager:
                                         title=q_header,
                                         prompt=q_prompt,
                                         options=opt_labels + ["Other (custom text input)"],
-                                        source="claude_jsonl_ask_user_question",
+                                        source=f"{jsonl_source}_ask_user_question",
                                         request_id=str(part.get("id") or f"claude-q-{uuid.uuid4().hex[:6]}"),
                                         metadata={
                                             "raw_options_count": len(opt_labels),
@@ -20741,7 +21006,7 @@ class HubSessionManager:
                             await self.record_telemetry(
                                 session.session_id,
                                 {
-                                    "source": "claude_jsonl",
+                                    "source": jsonl_source,
                                     "hook_event": "ReportStep",
                                     "tool_name": "llm_inference",
                                     "tool_input": {"model": req_model},
@@ -20762,12 +21027,12 @@ class HubSessionManager:
                         if is_end_turn:
                             turn_completed_emitted = True
                         final_txt = "\n".join(texts).strip() if is_end_turn else None
-                        await self.record_reasoning_parts(session.session_id, "claude_jsonl", readable_thoughts)
+                        await self.record_reasoning_parts(session.session_id, jsonl_source, readable_thoughts)
                         if inter or is_end_turn:
                             await self.record_telemetry(
                                 session.session_id,
                                 {
-                                    "source": "claude_jsonl",
+                                    "source": jsonl_source,
                                     "hook_event": "TurnComplete" if is_end_turn else "AssistantMessage",
                                     "intermediate_messages": inter,
                                     "final_assistant_text": final_txt,
@@ -20781,7 +21046,7 @@ class HubSessionManager:
                             await self.record_telemetry(
                                 session.session_id,
                                 {
-                                    "source": "claude_jsonl",
+                                    "source": jsonl_source,
                                     "hook_event": "TurnComplete",
                                     "intermediate_messages": [],
                                     "final_assistant_text": fallback_final,
@@ -22523,7 +22788,7 @@ class HubSessionManager:
         pattern = TUI_PASTE_PLACEHOLDER_RES.get(eng)
         if pattern is None or line is None or typed_len <= 0:
             return False
-        if eng == "claude":
+        if eng in ("claude", "qoder"):
             return bool(pattern.search(line))
         if eng == "agy":
             if not pattern.search(line):
@@ -23277,7 +23542,7 @@ class HubSessionManager:
                 size_before = 0
         payload_to_write = (
             f"\x1b[200~{clean}\x1b[201~"
-            if engine in ("claude", "agy")
+            if engine in ("claude", "qoder", "agy")
             else clean
         )
         written = session.write_input(payload_to_write)
@@ -23735,7 +24000,7 @@ class HubSessionManager:
         # parent. Only a claim made during this launch, or the live screen, ends a typed window.
         preexisting_conv_ref = session.conversation_ref
         preexisting_transcript = bool(
-            preexisting_conv_ref and session.engine == "claude"
+            preexisting_conv_ref and session.engine in ("claude", "qoder")
             and self._session_has_transcript(session)
         )
         trust_dismissed = 0
@@ -23986,7 +24251,7 @@ class HubSessionManager:
                 claimed_now = bool(session.conversation_ref) and (
                     session.conversation_ref != preexisting_conv_ref
                     or (
-                        session.engine == "claude"
+                        session.engine in ("claude", "qoder")
                         and not preexisting_transcript
                         and self._session_has_transcript(session)
                     )
@@ -24092,7 +24357,7 @@ class HubSessionManager:
             # row below, so that row costs the loop no core call at all.
             await sess._snapshot_final_response_async()
             final_snapshot = await sess._death_snapshot_async()
-        if sess is not None and sess.engine in ("codex", "claude", "omp", "kimi", "agy") and not sess.terminated_by_user:
+        if sess is not None and sess.engine in ("codex", "claude", "qoder", "omp", "kimi", "agy") and not sess.terminated_by_user:
             # Engines can flush the last JSONL row just after the PTY closes. Let the existing
             # watcher drain it before classifying/persisting the exit and releasing ownership.
             if sess.ended_at is None:
@@ -25473,7 +25738,9 @@ class HubSessionManager:
         return now - session._omp_uncovered_box_since < OMP_SCREEN_FALLBACK_GRACE_SEC
 
     async def _register_claude_screen_approval(self, session: AgentSession, parsed: Dict[str, Any], scr: str):
-        """Claude Code permission prompt fallback: options are offered by label."""
+        """Claude/Qoder permission prompt fallback: options are offered by label."""
+        eng = (session.engine or "claude").strip().lower()
+        eng_label = "Qoder" if eng == "qoder" else "Claude Code"
         opts = [dict(o) for o in parsed.get("options") or []]
         offered_opts = [o for o in opts if o.get("action") not in ("persist", "deny_session")]
         offered = [o["label"] for o in offered_opts]
@@ -25494,19 +25761,20 @@ class HubSessionManager:
         persists_opt = next((o for o in offered_opts if o.get("action") == "approve_session" and o.get("persists")), None)
         has_session_opt = any(o.get("action") == "approve_session" for o in offered_opts)
         if persists_opt is not None:
+            where = "Qoder local settings" if eng == "qoder" else "the project's .claude settings"
             lines.append(
                 f"approve_session sends {persists_opt.get('key', '2')}: persist this command's "
-                "allow rule in the project's .claude/settings.local.json."
+                f"allow rule in {where}."
             )
         elif not has_session_opt:
             lines.append("No session approval option is offered; approve_session approves once.")
         return await self.register_pending_interaction(
             session=session,
             kind="approval_request",
-            title="Claude Code Permission Prompt",
+            title=f"{eng_label} Permission Prompt",
             prompt="\n".join(lines) if lines else scr.strip()[-600:],
             options=offered,
-            source="claude_tui_screen_detector",
+            source=("qoder_tui_screen_detector" if eng == "qoder" else "claude_tui_screen_detector"),
             metadata={
                 "claude_options": opts,
                 "option_actions": [o.get("action") for o in offered_opts],
@@ -25528,17 +25796,21 @@ class HubSessionManager:
             except Exception:
                 claude_uuid = ""
         if claude_uuid and re.match(r"^[A-Za-z0-9_.\-]+$", claude_uuid):
-            return self.runtime_configs_dir / f"claude_hooks_{claude_uuid}.jsonl"
+            prefix = "qoder_hooks_" if (session.engine or "") == "qoder" else "claude_hooks_"
+            return self.runtime_configs_dir / f"{prefix}{claude_uuid}.jsonl"
         return None
 
     async def _register_claude_hook_approval(self, session: AgentSession, hook_ev: Dict[str, Any]):
-        """Registers a Claude Code permission prompt directly from the native PermissionRequest hook."""
+        """Registers a Claude/Qoder permission prompt directly from the native PermissionRequest hook."""
+        eng = (session.engine or "claude").strip().lower()
+        eng_label = "Qoder" if eng == "qoder" else "Claude Code"
+        hook_source = "qoder_permission_hook" if eng == "qoder" else "claude_permission_hook"
         raw_name, raw_input = hook_ev.get("tool_name"), hook_ev.get("tool_input")
         tname = str(raw_name or "Tool")
         tinput = raw_input if isinstance(raw_input, dict) else {}
         inflight = getattr(session, "_inflight_transcript_tool", None) or {}
         raw_command = tinput.get("command")
-        shell_command = (tname.casefold() in SHELL_TOOL_NAMES["claude"]
+        shell_command = (tname.casefold() in SHELL_TOOL_NAMES[eng]
                          and isinstance(raw_command, str) and bool(raw_command.strip()))
         cmd = raw_command if shell_command else str(
             tinput.get("command")
@@ -25567,7 +25839,22 @@ class HubSessionManager:
                         rule_parts.append(rc)
             if not rule_parts and s.get("type"):
                 rule_parts.append(str(s.get("type")))
-        if suggestions:
+        if eng == "qoder":
+            # Qoder's TUI prompt is always the four-row layout: 1 Allow once, 2 Always allow
+            # (local), 3 Reject and type something, 4 No. The hook carries no suggestions, so the
+            # keys are fixed here and re-read from the live screen when the parent answers.
+            first = cmd.split()[0] if cmd.split() else tname
+            opts = [
+                {"key": "1", "label": "Allow once", "action": "approve_once"},
+                {
+                    "key": "2",
+                    "label": f'Always allow "{first}" for future sessions [local]',
+                    "action": "approve_session",
+                    "persists": True,
+                },
+                {"key": "4", "label": "No", "action": "deny"},
+            ]
+        elif suggestions:
             rule_desc = ", ".join(rule_parts) if rule_parts else (f"{cmd.split()[0]}:*" if cmd else tname)
             opts = [
                 {"key": "1", "label": "Yes", "action": "approve_once"},
@@ -25598,9 +25885,10 @@ class HubSessionManager:
         )
         has_session_opt = any(o.get("action") == "approve_session" for o in offered_opts)
         if persists_opt is not None:
+            where = "Qoder local settings" if eng == "qoder" else "the project's .claude settings"
             lines.append(
                 f"approve_session sends {persists_opt.get('key', '2')}: persist this command's "
-                "allow rule in the project's .claude/settings.local.json."
+                f"allow rule in {where}."
             )
         elif not has_session_opt:
             lines.append("No session approval option is offered; approve_session approves once.")
@@ -25610,7 +25898,7 @@ class HubSessionManager:
         if (not call_id and call and call["tool"] == raw_name and call["tool_input_json"] == raw_input
                 and (not call.get("cwd") or not hook_ev.get("cwd") or call["cwd"] == hook_ev["cwd"])):
             call_id = call["call_id"]
-        req_id = call_id or f"claude-perm-{uuid.uuid4().hex}"
+        req_id = call_id or f"{'qoder' if eng == 'qoder' else 'claude'}-perm-{uuid.uuid4().hex}"
         evidence = {
             "tool": raw_name, "tool_name": raw_name, "tool_input_json": raw_input,
             "tool_use_id": raw_id, "call_id": call_id, "execution_cwd": hook_ev.get("cwd") or (call or {}).get("cwd"),
@@ -25621,10 +25909,10 @@ class HubSessionManager:
         return await self.register_pending_interaction(
             session=session,
             kind="approval_request",
-            title=f"Claude Code Permission Prompt ({tname})",
+            title=f"{eng_label} Permission Prompt ({tname})",
             prompt="\n".join(lines),
             options=offered,
-            source="claude_permission_hook",
+            source=hook_source,
             request_id=req_id,
             metadata={
                 "claude_options": opts,
@@ -25884,13 +26172,13 @@ class HubSessionManager:
             await self._refresh_codex_mcp_response(session)
         if eng == "doubao":
             await self._refresh_doubao_prompt_state(session)
-        if eng == "claude":
+        if eng in ("claude", "qoder"):
             await self._drain_claude_hook_events(session)
         elif eng == "kimi":
             await self._drain_kimi_wire_interactions_once(session)
         elif eng == "omp":
             await self._drain_omp_approval_events(session)
-        if eng in ("omp", "agy", "claude", "codex", "kimi"):
+        if eng in ("omp", "agy", "claude", "qoder", "codex", "kimi"):
             await self.review_host.refresh_shell_confirmation(session)
         if await self._retry_pending_engine_error(session):
             # The held one-shot error was this turn's end; there is nothing left to report.
@@ -26041,13 +26329,15 @@ class HubSessionManager:
         # Primary path is _drain_claude_hook_events above (native PermissionRequest hook); screen
         # parsing only runs if no hook log file exists for this session.
         hook_log = self._claude_hook_log_path(session)
-        claude_prompt = (
-            parse_claude_approval_prompt(scr)
-            if (eng == "claude" and (hook_log is None or not hook_log.is_file()))
-            else None
-        )
+        claude_prompt = None
+        if hook_log is None or not hook_log.is_file():
+            if eng == "qoder":
+                claude_prompt = (parse_qoder_approval_prompt(scr)
+                                 or parse_claude_approval_prompt(scr))
+            elif eng == "claude":
+                claude_prompt = parse_claude_approval_prompt(scr)
         if claude_prompt is not None:
-            sig = f"claude_appr:{hash(scr.strip()[-400:])}"
+            sig = f"{eng}_appr:{hash(scr.strip()[-400:])}"
             if sig not in session._seen_tui_prompt_signatures:
                 session._seen_tui_prompt_signatures.add(sig)
                 return await self._register_claude_screen_approval(session, claude_prompt, scr)
@@ -26509,6 +26799,20 @@ class HubSessionManager:
             if resolved_level:
                 injected.extend(['--effort', resolved_level])
             args = injected + args
+        elif eng == 'qoder':
+            if command:
+                command = os.path.expandvars(os.path.expanduser(command))
+            raw_cfg_dir = str(prof.get('config_dir') or '').strip()
+            if raw_cfg_dir:
+                resolved_env['QODERCN_CONFIG_DIR'] = os.path.abspath(
+                    os.path.expandvars(os.path.expanduser(raw_cfg_dir))
+                )
+            injected = []
+            if resolved_model:
+                injected.extend(['--model', resolved_model])
+            if resolved_level:
+                injected.extend(['--reasoning-effort', resolved_level])
+            args = injected + args
         elif eng == 'doubao':
             injected = []
             if resolved_model:
@@ -26538,6 +26842,10 @@ class HubSessionManager:
         if eng == 'claude' and resolved_env.get('CLAUDE_CONFIG_DIR'):
             resolved_env['CLAUDE_CONFIG_DIR'] = os.path.abspath(
                 os.path.expandvars(os.path.expanduser(str(resolved_env['CLAUDE_CONFIG_DIR']).strip()))
+            )
+        if eng == 'qoder' and resolved_env.get('QODERCN_CONFIG_DIR'):
+            resolved_env['QODERCN_CONFIG_DIR'] = os.path.abspath(
+                os.path.expandvars(os.path.expanduser(str(resolved_env['QODERCN_CONFIG_DIR']).strip()))
             )
 
         # D1/D13: every approval engine starts in the session's approval mode: the engine's own
@@ -26599,9 +26907,10 @@ class HubSessionManager:
                 args = options + build_mcp_args(
                     eng, mcp_config, cwd=work_dir, env=resolved_env, profile_args=list(base_args)
                 ) + literal
-            if eng == 'claude':
+            if eng in ('claude', 'qoder'):
                 args, settings_base = merge_claude_settings(
-                    args, work_dir, approval_path=claude_overlay_path(mode),
+                    args, work_dir,
+                    approval_path=(claude_overlay_path(mode) if eng == 'claude' else qoder_overlay_path(mode)),
                     disabled=mcp_config['disabled_mcp_servers'])
                 mcp_settings['mcp_settings_base'] = settings_base
             if shared_codex:
@@ -26634,7 +26943,10 @@ class HubSessionManager:
             'engine': eng,
             'kind': kind,
             'command': command,
-            'config_dir': resolved_env.get('CLAUDE_CONFIG_DIR') if eng == 'claude' else None,
+            'config_dir': (
+                resolved_env.get('CLAUDE_CONFIG_DIR') if eng == 'claude'
+                else resolved_env.get('QODERCN_CONFIG_DIR') if eng == 'qoder' else None
+            ),
             'args': args,
             'extra_args': caller_args,
             **mcp_config,
@@ -26671,6 +26983,18 @@ class HubSessionManager:
         )
         if outcome.get("error"):
             logger.warning("[%s] claude-trust: %s", session_id, outcome["error"])
+        return outcome
+
+    def _pretrust_qoder_folders(self, session_id: str, launch: Dict[str, Any],
+                                profile_config_dir: Optional[str] = None) -> Dict[str, Any]:
+        """Add cwd/--add-dir to Qoder's trustDirectories so its PermissionRequest hook can run."""
+        outcome = apply_qoder_pretrust(
+            launch,
+            profile_config_dir=profile_config_dir,
+            forbidden=(str(self.data_dir), str(self.runtime_configs_dir)),
+        )
+        if outcome.get("error"):
+            logger.warning("[%s] qoder-trust: %s", session_id, outcome["error"])
         return outcome
 
     async def create_session(self, profile_id: str, *args: Any,
@@ -26951,7 +27275,7 @@ class HubSessionManager:
         task_mode = str(prof.get("task_mode") or "pty_input")
         submit_key = str(prof.get("submit_key") or "\r")
         omp_sess_dir: Optional[Path] = None
-        claude_session_uuid: Optional[str] = None
+        native_session_uuid: Optional[str] = None
         brief_path = self._brief_path(session_id) if brief_text is not None else None
         # What the worker receives; the title, last_task and activity keep the parent's own task.
         # A brief is written under the hub's data dir, so the worktree stays clean; the task carries
@@ -27002,10 +27326,18 @@ class HubSessionManager:
                 if delivered_task:
                     args.append(self._task_with_session_marker(session_id, delivered_task))
             elif task_mode == "claude_positional":
-                claude_session_uuid = str(uuid.uuid4())
+                native_session_uuid = str(uuid.uuid4())
                 args.extend([
                     "--session-id",
-                    claude_session_uuid,
+                    native_session_uuid,
+                ])
+                if delivered_task:
+                    args.append(self._task_with_session_marker(session_id, delivered_task))
+            elif task_mode == "qoder_positional":
+                native_session_uuid = str(uuid.uuid4())
+                args.extend([
+                    "--session-id",
+                    native_session_uuid,
                 ])
                 if delivered_task:
                     args.append(self._task_with_session_marker(session_id, delivered_task))
@@ -27047,8 +27379,8 @@ class HubSessionManager:
             if _wait_handle:
                 # A queued spawn's handle was minted before the worker existed; the session keeps it.
                 sess.wait_handle = _wait_handle
-            if claude_session_uuid:
-                sess.conversation_ref = {"session_id": claude_session_uuid}
+            if native_session_uuid:
+                sess.conversation_ref = {"session_id": native_session_uuid}
             sess.profile_snapshot = {
                 "v2_context": dispatch_context,
                 "routing_preset": route_metadata(route),
@@ -27105,7 +27437,7 @@ class HubSessionManager:
                 shown_task = task or brief_first_line(brief_text) or delivered_task
                 sess.last_task = shown_task
                 sess.current_activity = f"Running initial task: {shown_task[:80]}"
-                if task_mode in ("claude_positional", "omp_positional", "agy_interactive_flag", "codex_positional"):
+                if task_mode in ("claude_positional", "qoder_positional", "omp_positional", "agy_interactive_flag", "codex_positional"):
                     sess.last_injection = {
                         "at": round(time.time(), 3),
                         "ok": True,
@@ -27119,7 +27451,7 @@ class HubSessionManager:
             if brief_path is not None:
                 # Written only now: every validation above has passed, so a refused spawn leaves no file.
                 self._write_session_brief(session_id, brief_text)
-            if engine == "claude":
+            if engine in ("claude", "qoder"):
                 hook_log = self._claude_hook_log_path(sess)
                 if hook_log is not None:
                     env_overrides.setdefault("HUB_CLAUDE_HOOK_LOG", str(hook_log))
@@ -27134,6 +27466,10 @@ class HubSessionManager:
                 # Pre-trust cwd and the --add-dir folders so Claude draws no trust page at all (see
                 # claude_trust); the startup watcher still answers any page this could not prevent.
                 self._pretrust_claude_folders(session_id, launch, prof.get("config_dir"))
+            if engine == "qoder" and kind == "tui":
+                # Qoder blocks hooks and forces the permission mode back to default in an untrusted
+                # folder; persist cwd/--add-dir trust before the TUI starts.
+                self._pretrust_qoder_folders(session_id, launch, prof.get("config_dir"))
 
             sess._reviewer_env_names = self.approval_reviews.config.backend.protected_env_names
             if engine == "codex":
@@ -27179,6 +27515,8 @@ class HubSessionManager:
             self._schedule(self._watch_agy_transcript(sess))
         elif engine == "claude":
             self._schedule(self._watch_claude_session(sess))
+        elif engine == "qoder":
+            self._schedule(self._watch_qoder_session(sess))
         elif engine == "doubao":
             self._schedule(self._watch_doubao_session(sess))
 

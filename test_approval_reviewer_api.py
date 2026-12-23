@@ -104,10 +104,10 @@ class ReviewerApiTests(fixtures.IntegrationCase):
         self.assertEqual(saved["secret_status"]["active_key_source"], "saved")
         self.assertEqual(json.loads(profile_before)["concurrency"], doc["concurrency"])
         meta = {entry["engine"]: entry["supported"] for entry in saved["engines_meta"]}
-        self.assertEqual(meta, dict.fromkeys(("omp", "agy", "doubao", "codex", "claude", "kimi"), True))
+        self.assertEqual(meta, dict.fromkeys(("omp", "agy", "doubao", "codex", "claude", "qoder", "kimi"), True))
         self.assertTrue(all(saved["config"]["engines"].values()))
         for entry in saved["engines_meta"]:
-            if entry["engine"] in ("claude", "codex"):
+            if entry["engine"] in ("claude", "qoder", "codex"):
                 self.assertIn("approval_mode=ask", entry["reason"])
 
         for mutation in (

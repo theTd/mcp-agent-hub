@@ -74,7 +74,7 @@ export function settingsPageLabel(id: SettingsPageId): string {
 // ------------------------------------------------------------------------------- engines
 
 /** Console order, most-used first; an unknown engine sorts last but is always listed. */
-export const ENGINE_ORDER: readonly string[] = ['omp', 'kimi', 'agy', 'codex', 'claude', 'doubao', 'pwsh'];
+export const ENGINE_ORDER: readonly string[] = ['omp', 'kimi', 'agy', 'codex', 'claude', 'qoder', 'doubao', 'pwsh'];
 
 /** Launch command a brand-new profile of an engine starts with when discovery knows no binary. */
 export const FALLBACK_COMMANDS: Readonly<Record<string, string>> = {
@@ -493,6 +493,12 @@ export function injectedFlag(engine: string, args: readonly string[]): string {
       if (arg === '--model' || arg === '--effort') return arg;
       if (arg.startsWith('--model=')) return '--model';
       if (arg.startsWith('--effort=')) return '--effort';
+    } else if (engine === 'qoder') {
+      if (arg === '--model' || arg === '--reasoning-effort') return arg;
+      if (arg.startsWith('--model=')) return '--model';
+      if (arg.startsWith('--reasoning-effort=')) return '--reasoning-effort';
+      if (arg === '--permission-mode' || arg.startsWith('--permission-mode=')) return '--permission-mode';
+      if (arg === '--dangerously-skip-permissions') return arg;
     } else if (engine === 'doubao') {
       if (arg === '--model' || arg === '--effort') return arg;
       if (arg.startsWith('--model=')) return '--model';

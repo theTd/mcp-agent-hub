@@ -894,7 +894,7 @@ async def spawn_subagent(
 
     ``approval_mode`` decides who approves the worker's risky actions:
     - omitted (the default): the engine's own auto-approval reviewer where it has one (Codex
-      ``--approve-for-me``, Claude auto mode); only what the reviewer escalates comes to you. Other
+      ``--approve-for-me``, Claude auto mode, Qoder CLI auto mode); only what the reviewer escalates comes to you. Other
       engines run ``"ask"`` (Doubao CLI with ``--permission-mode ask_risky``). Leave it omitted,
       even to be explicit or careful: auto is the safe choice.
     - ``"ask"``: high-risk actions stop and come to you (respond_to_subagent); only when you or the
@@ -909,7 +909,7 @@ async def spawn_subagent(
     ask mode). Only what the task creates belongs there: leave files it did not create
     (sources, shared or others' data, credentials) in place, and never widen ``cwd`` to a parent,
     home or drive root to cover them.
-    ``extra_roots`` (claude, codex, omp, kimi, agy) names up to 8 absolute folders beyond ``cwd``
+    ``extra_roots`` (claude, codex, qoder, omp, kimi, agy) names up to 8 absolute folders beyond ``cwd``
     that the worker may read AND write, as it does ``cwd`` (each becomes ``--add-dir``; no engine
     offers a read-only folder). List each folder the task must use there, such as a shared lock
     folder, never a parent that holds them (it grants everything inside). Refused: a drive root,
@@ -926,7 +926,7 @@ async def spawn_subagent(
     its data folder, starts the task with a one-line pointer to the file, and deletes it when the
     session closes (limit 200 000 characters).
     ``mcp_servers`` mounts this session's own MCP servers: HTTP ``{"url","headers"}`` or stdio
-    ``{"command","args","env"}``. Codex and Claude take them natively; Doubao TUI takes them through
+    ``{"command","args","env"}``. Codex, Claude and Qoder take them natively; Doubao TUI takes them through
     the Hub's session-level proxy instead (the worker is told how to call the tools),
     ``strict_mcp_config`` is accepted and ``disabled_mcp_servers`` is refused there because Doubao
     inherits no MCP source. A bare shell interpreter is refused as a stdio ``command``.

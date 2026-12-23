@@ -30,6 +30,50 @@ _TOKEN_MULTIPLIERS = {
 }
 
 
+def resolve_qoder_binary() -> str:
+    """Locate the Qoder CLI CN binary: env override, PATH, QwenWork's bundled copy, user install."""
+    for name in ("QODERCN_CLI_BIN", "QODERCLI_BIN"):
+        raw = str(os.environ.get(name) or "").strip()
+        if raw:
+            candidate = Path(os.path.expandvars(os.path.expanduser(raw)))
+            if candidate.is_file():
+                return str(candidate)
+    for which_name in ("qoderclicn.exe", "qoderclicn"):
+        which = shutil.which(which_name)
+        if which:
+            return which
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    root = Path(local) / "Programs" / "QwenWorkCN"
+    try:
+        versions = sorted(
+            (entry for entry in root.iterdir() if entry.is_dir()),
+            key=lambda entry: (entry.name, entry.stat().st_mtime),
+        )
+    except OSError:
+        versions = []
+    for version_dir in reversed(versions):
+        bundled = version_dir / "resources" / "bin" / "qoderclicn.exe"
+        if bundled.is_file():
+            return str(bundled)
+    fallback = Path.home() / ".qoder-cn" / "bin" / "qoderclicn" / "qoderclicn.exe"
+    if fallback.is_file():
+        return str(fallback)
+    return str(root / "qoderclicn.exe")
+
+
+def parse_qoder_model_list(stdout: str) -> List[str]:
+    """Model ids from `qoderclicn --list-models`; empty when the account reports none."""
+    models: List[str] = []
+    for raw in str(stdout or "").splitlines():
+        line = raw.strip()
+        if not line or line == "MODEL" or line.lower().startswith("warning:"):
+            continue
+        token = line.split()[0]
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", token) and token not in models:
+            models.append(token)
+    return models
+
+
 def parse_token_count(raw: Any) -> Optional[int]:
     """Parses an integer token count or compact suffix string (e.g. '1M', '256k', '256Ki')."""
     if isinstance(raw, bool) or raw is None:
@@ -320,6 +364,7 @@ class AgentModelDiscovery:
                 "agy": self._discover_agy(),
                 "codex": self._discover_codex(),
                 "claude": self._discover_claude(),
+                "qoder": self._discover_qoder(),
                 "doubao": self._discover_doubao(),
             }
             self._cache = {
@@ -616,6 +661,68 @@ class AgentModelDiscovery:
                 # V-4: agy has no thinking flag; the level is appended to the model name.
                 "model": "--model {model}-{thinking_level}",
                 "thinking_level": "模型名后缀 -{thinking_level}",
+            },
+        }
+        if discovery_error:
+            entry["discovery_error"] = discovery_error
+        return entry
+
+    def _discover_qoder(self, binary_override: Optional[str] = None) -> Dict[str, Any]:
+        """Qoder CLI CN models. Some accounts report none from `--list-models` yet still run with
+        `--model auto`, so `auto` is always offered and live rows are only appended when parsed."""
+        raw_binary = str(binary_override or "").strip() or resolve_qoder_binary()
+        binary = os.path.expandvars(os.path.expanduser(raw_binary))
+        binary_path = Path(binary)
+        installed = binary_path.is_file() if binary_path.is_absolute() else bool(shutil.which(binary))
+        thinking_levels = ["auto", "none", "low", "medium", "high", "xhigh", "max", "ultracode"]
+        model_ids: List[str] = []
+        discovery_error = ""
+        if not installed:
+            discovery_error = "qoderclicn binary not found"
+        else:
+            try:
+                result = subprocess.run(
+                    [binary, "--list-models"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=12.0,
+                    env=scrub_env(dict(os.environ)),
+                    **hidden_window_kwargs(),
+                )
+                model_ids = parse_qoder_model_list(result.stdout)
+            except subprocess.TimeoutExpired:
+                discovery_error = "qoderclicn --list-models timed out"
+            except Exception as exc:
+                discovery_error = f"qoderclicn --list-models failed: {exc}"
+        if not model_ids:
+            model_ids = ["Auto"]
+        if "Auto" in model_ids:
+            model_ids = ["Auto"] + [mid for mid in model_ids if mid != "Auto"]
+
+        models = [
+            {
+                "id": model_id,
+                "display_name": model_id,
+                "supported_thinking_levels": list(thinking_levels),
+                "default_thinking_level": "auto",
+            }
+            for model_id in model_ids
+        ]
+        entry: Dict[str, Any] = {
+            "engine": "qoder",
+            "name": "千问办公（Qoder CLI）",
+            "binary": binary,
+            "installed": installed,
+            "default_model": model_ids[0],
+            "default_thinking_level": "auto",
+            "available_models": list(model_ids),
+            "model_details": models,
+            "available_thinking_levels": thinking_levels,
+            "cli_flags_template": {
+                "model": "--model {model}",
+                "thinking_level": "--reasoning-effort {thinking_level}",
             },
         }
         if discovery_error:

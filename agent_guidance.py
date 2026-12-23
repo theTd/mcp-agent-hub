@@ -97,7 +97,7 @@ ROUTING_RULES = (
     "Layout: create the task's own worktree, scratch, logs, results under cwd; cwd-only sandbox/auto-accept "
     "makes outside work an approval (auto: reviewer; ask: yours). Only task-created files belong there: leave "
     "files it didn't create (sources, shared/others' data, credentials) in place; never widen cwd to parent/home/"
-    "drive root. Outside folders: extra_roots=[exact absolute folders] (claude/codex/omp/kimi/agy), read/write "
+    "drive root. Outside folders: extra_roots=[exact absolute folders] (claude/codex/qoder/omp/kimi/agy), read/write "
     "like cwd; list each folder, never its parent; drive roots, home, credential, system, hub-data refused. One "
     "outside file stays put: read on approval, never copy/widen.",
     "Repeated outside-cwd approvals = wrong layout: answer pending one, move only task-created files under cwd, "
@@ -142,6 +142,7 @@ PROFILE_DESCRIPTIONS = {
     "agy": "Antigravity CLI; the Hub appends the selected thinking level to the model name.",
     "codex": "Codex CLI; model uses -m and thinking uses -c model_reasoning_effort.",
     "claude": "Claude Code CLI; model and thinking use --model / --effort. Runs in Claude's auto mode by default: its classifier approves or blocks each tool call.",
+    "qoder": "QwenWork bundled Qoder CLI CN (qoderclicn); model uses --model (auto) and thinking uses --reasoning-effort. Runs in the CLI's auto permission mode by default.",
     "doubao": "Doubao CLI; model and effort use --model / --effort, and the working directory leads as -C <cwd>. High-risk work uses --permission-mode ask_risky.",
     "pwsh": "Interactive PowerShell 7 terminal.",
 }
