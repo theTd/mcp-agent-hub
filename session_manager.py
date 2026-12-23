@@ -903,6 +903,10 @@ TUI_STARTUP_WINDOW_SEC = 90.0
 TUI_INPUT_BOX_RE = re.compile(r"^\s*[│┃|]\s*>\s?(.*?)\s*[│┃|]\s*$")
 TUI_INPUT_BOX_OPEN_RE = re.compile(r"^\s*[│┃|]\s*>\s?(.*?)\s*$")
 TUI_INPUT_GLYPH_RE = re.compile(r"^\s*(?:[│┃|]\s*)?(?:[>❯›»])\s?(.*)$")
+# Qoder swaps its `>` composer glyph for a leading `*` while a turn runs; the row stays framed by
+# rules (TUI_GLYPH_COMPOSER_FRAMES["qoder"]). Require 2+ spaces after `*` so a markdown bullet is
+# never mistaken for the composer.
+TUI_QODER_BUSY_GLYPH_RE = re.compile(r"^\s*\*\s{2,}(.*)$")
 # K2 (fix 9): how each engine draws its composer. "box" is a framed box whose first content row is
 # "│ > …" and whose height grows with the text; every other engine draws a bare prompt glyph row.
 # K6 (fix 9c): the table is also the list of engines whose composer the hub KNOWS from real
@@ -1625,7 +1629,10 @@ TUI_SUBMIT_PROOF_RULES = {
     "qoder": {
         "cleared_composer": False,
         "transcript": "exact_user_message",
-        "history_glyph": "",
+        # Qoder steers during a turn without writing a user record to its transcript; the TUI
+        # redraws the submitted steer as a `> ...` history row. The composer row is excluded by
+        # _tui_history_rows_holding, so a still-typed draft never counts as that row.
+        "history_glyph": ">",
         "reject_phrases": (),
     },
     "omp": {
@@ -11810,6 +11817,17 @@ class HubSessionManager:
     def _task_with_session_marker(session_id: str, task: str) -> str:
         return f"{task}\n\n[Hub Session: session_id={session_id}]"
 
+    @staticmethod
+    def _qoder_safe_positional(text: str) -> str:
+        """Keep a Qoder positional prompt from being parsed as a CLI option.
+
+        Qoder CLI accepts no `--` terminator before its query, so a task or resume message starting
+        with `-` (`--help`, `-p ...`) would be read as a flag. One leading space is enough: the CLI
+        only treats tokens starting at column 0 with `-` as options and the prompt is unaffected.
+        """
+        value = str(text)
+        return f" {value}" if value.startswith("-") else value
+
     def _brief_path(self, session_id: str) -> Optional[Path]:
         """`<hub data dir>/briefs/<session_id>.md`, or None for an id that cannot name a file."""
         sid = str(session_id or "")
@@ -12173,6 +12191,8 @@ class HubSessionManager:
         if message:
             if built["message_mode"] == "positional":
                 first_text = marked(message)
+                if engine == "qoder":
+                    first_text = self._qoder_safe_positional(first_text)
                 built["args"].append(first_text)
                 injection = "argv"
             elif built["message_mode"] == "agy_interactive_flag":
@@ -15980,6 +16000,26 @@ class HubSessionManager:
             trace += f" + feedback as next message {feedback!r}"
         return trace, note
 
+    async def _wait_qoder_approval_prompt(self, sess: AgentSession, timeout: float = 2.5) -> bool:
+        """Wait until Qoder's permission panel is drawn before any approval key is sent.
+
+        Qoder fires PermissionRequest from its hook before the Ink prompt is on screen; a digit
+        pressed in that gap is swallowed and the hub would already have marked the interaction
+        answered, leaving the TUI stuck on the prompt forever.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                screen = sess.read_screen(max_lines=max(38, int(getattr(sess, "rows", 38) or 38)))
+                parsed = parse_qoder_approval_prompt(getattr(screen, "text", ""))
+            except Exception:
+                parsed = None
+            if parsed and parsed.get("options"):
+                return True
+            if not sess.is_process_alive() or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.1)
+
     def _answer_claude_approval(
         self,
         sess: AgentSession,
@@ -17090,6 +17130,10 @@ class HubSessionManager:
             chosen_idx_1based = 1
             chosen_label = options[0] if options else "Approve once"
 
+        if eng == "qoder" and kind == "approval_request":
+            if not await self._wait_qoder_approval_prompt(sess):
+                raise ValueError("Qoder 权限提示尚未显示；未发送按键，请稍后重试")
+
         key = controls.answer_key(sess, inter)
         if conditional_binding:
             instance, turn, request, expected_digest, scope = conditional_binding
@@ -17877,7 +17921,32 @@ class HubSessionManager:
                     size_before = Path(sess.transcript_path).stat().st_size
                 except OSError:
                     pass
-            if guard := self._steer_guard_result(sess, steer):
+            startup_wait: Optional[Dict[str, Any]] = None
+            # Qoder's TUI swallows typeahead until its composer is drawn. A live message or steer
+            # sent right after spawn must wait for that composer (bounded by the startup window)
+            # instead of being pasted into a booting terminal.
+            if (str(getattr(sess, "engine", "") or "").strip().lower() == "qoder"
+                    and getattr(sess, "_startup_inject_pending", False)
+                    and not self._live_submit_checked(sess)):
+                until = max(
+                    time.time() + 2.0,
+                    float(getattr(sess, "_startup_watch_until", 0.0) or 0.0),
+                )
+                while (sess.is_process_alive()
+                       and getattr(sess, "_startup_inject_pending", False)
+                       and not self._live_submit_checked(sess)
+                       and time.time() < until):
+                    await asyncio.sleep(0.2)
+                if guard := self._steer_guard_result(sess, steer):
+                    startup_wait = guard
+                elif not sess.is_process_alive():
+                    startup_wait = {"ok": False, "reason": "process_gone", "attempts": 0, "label": "失败"}
+                elif getattr(sess, "_startup_inject_pending", False) and not self._live_submit_checked(sess):
+                    startup_wait = {"ok": False, "reason": "startup_not_ready", "attempts": 0,
+                                    "label": "失败"}
+            if startup_wait is not None:
+                result = startup_wait
+            elif guard := self._steer_guard_result(sess, steer):
                 result = guard
             elif not sess.is_process_alive():
                 result = {"ok": False, "reason": "process_gone", "attempts": 0, "label": "失败"}
@@ -22305,6 +22374,8 @@ class HubSessionManager:
             if selector_start is not None and i < selector_start:
                 return None
             match = TUI_INPUT_GLYPH_RE.match(lines[i])
+            if match is None and engine == "qoder":
+                match = TUI_QODER_BUSY_GLYPH_RE.match(lines[i])
             if match is None or len(lines[i]) - len(lines[i].lstrip()) >= 2:
                 continue
             indent = max(2, match.start(1))
@@ -22829,12 +22900,24 @@ class HubSessionManager:
         return sum(text.count(phrase) for phrase in rules.get("reject_phrases") or ())
 
     @classmethod
-    def _tui_history_rows_holding(cls, screen_text: str, glyph: str, probe: str) -> int:
-        """K3 (fix 9): submitted-message rows ("❯ …" for kimi) on screen holding the text's start."""
+    def _tui_history_rows_holding(cls, screen_text: str, glyph: str, probe: str, engine: str = "") -> int:
+        """K3 (fix 9): submitted-message rows ("❯ …" for kimi) on screen holding the text's start.
+
+        The live composer is never a history row: Qoder uses the same `>` glyph for both, so its
+        composer span is excluded or an unsubmitted draft would prove its own submit.
+        """
         if not glyph or not probe:
             return 0
+        lines = str(screen_text or "").splitlines()
+        composer_rows: Set[int] = set()
+        if engine:
+            span = cls._tui_composer_span([ln.rstrip() for ln in lines], engine)
+            if span is not None:
+                composer_rows = set(range(span[1], span[2] + 1))
         count = 0
-        for row in str(screen_text or "").splitlines():
+        for index, row in enumerate(lines):
+            if index in composer_rows:
+                continue
             row = row.strip()
             if row.startswith(glyph) and cls._composer_holds(row[len(glyph):], probe, ""):
                 count += 1
@@ -22852,7 +22935,7 @@ class HubSessionManager:
         rules = cls._tui_submit_proof_rules(engine)
         return {
             "rejects": cls._tui_reject_count(screen_text, rules),
-            "history": cls._tui_history_rows_holding(screen_text, rules.get("history_glyph") or "", probe),
+            "history": cls._tui_history_rows_holding(screen_text, rules.get("history_glyph") or "", probe, engine),
             "user_seq": int(getattr(session, "transcript_user_seq", 0) or 0),
             # K6 (fix 9c): a working indicator already up before the Enter (a live message to an
             # agent mid-turn, codex's "Worked for" row of the last turn) proves nothing about it.
@@ -23344,7 +23427,7 @@ class HubSessionManager:
             if proof:
                 return "confirmed", proof
             glyph = rules.get("history_glyph") or ""
-            if glyph and self._tui_history_rows_holding(screen, glyph, probe) > int(marks.get("history") or 0):
+            if glyph and self._tui_history_rows_holding(screen, glyph, probe, engine) > int(marks.get("history") or 0):
                 return "confirmed", "history_row"
             if rules.get("transcript") != "exact_user_message" and not marks.get("active") and self._tui_agent_active(screen):
                 return "confirmed", "agent_active"
@@ -27340,7 +27423,9 @@ class HubSessionManager:
                     native_session_uuid,
                 ])
                 if delivered_task:
-                    args.append(self._task_with_session_marker(session_id, delivered_task))
+                    args.append(self._qoder_safe_positional(
+                        self._task_with_session_marker(session_id, delivered_task)
+                    ))
             elif task_mode == "agy_interactive_flag":
                 if delivered_task:
                     args.extend(["-i", self._task_with_session_marker(session_id, delivered_task)])
