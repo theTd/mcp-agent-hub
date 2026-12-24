@@ -234,27 +234,29 @@ the parent. File previews are attached after the path checks.
 
 ## Escalations need a principle
 
-When the gate refuses to decide a first-time boundary (`sandbox_bypass`, an operand outside the
-session's roots), the request is escalated to you with `escalated_by_reviewer: true`,
-`escalation_reason`, `gate_stage`, `subject_summary` and `principle_required: true`. The answer
-must carry one sentence of reasoning - `approval_principle` - saying what you vouch for: the
-scope, the risk you accept, why. A bare approve is refused with
+When `require_parent_principle` is enabled (the default), every reviewer escalation (across all
+stages L0–L4 and all reasons, including fallback handoffs such as `review_cancel_pending`) is sent
+to you with `escalated_by_reviewer: true`, `escalation_reason`, `gate_stage`, `subject_summary` and
+`principle_required: true`. BOTH `approve` and `deny`/`decline` answers from an Agent entry must
+carry one sentence of reasoning — `approval_principle` — guiding the auto-approver on what to allow
+or forbid in future similar requests (scope, reason, and boundary). A bare approve or bare deny is
+refused with
 
 ```json
 { "error": "principle_required", "message": "...", "reason_code": "sandbox_bypass", "detail": "..." }
 ```
 
-and no key is pressed. Blank text and filler ("可以", "你看着办", "lgtm") are not a principle.
+and no key is pressed. Blank text and fillers ("可以", "拒绝", "deny", "你看着办", "lgtm") are not
+a principle.
 
-A deny never needs one: stopping a request is the safe answer. Every denial is recorded, with or
-without a principle (the text falls back to the parent's own feedback, then to the subject): it
-becomes a `forbid` and revokes the permits it contradicts for the same subject family, including
-the ones its group shared (`revoke_reason: group_denied`). A later approval that comes with its own
-reasoning revokes the older `forbid` for that family, so one "no" cannot deadlock it forever.
+Every denial is recorded as a `forbid` principle (using the parent's `approval_principle` when
+supplied; a human console click without prose falls back to custom feedback and then to the subject)
+and revokes the permits it contradicts for the same subject family, including the ones its group
+shared (`revoke_reason: group_denied`). A later approval that comes with its own reasoning revokes
+the older `forbid` for that family, so one "no" cannot deadlock it forever.
 
-`principle_required` is the reviewer's own verdict, not a global switch: an L0 red line escalates
-with `principle_required: false` because no prose could make that answer safer, while a first-time
-boundary carries `true`.
+When `require_parent_principle` is `false`, reviewer escalations carry `principle_required: false`
+and Agent entries are not gated on `approval_principle`.
 
 This is enforced per entry point, not per endpoint. The MCP tools `respond_to_subagent` and
 `respond_to_subagents` always mark their call as an Agent. `POST /api/sessions/{id}/respond` does

@@ -595,11 +595,9 @@ class ApprovalReviewCoordinator:
             await self.host.review_save(row)
         except PersistenceUnavailable:
             pass
-        # A first-time boundary is the one escalation the parent can make reusable: answering it
-        # with a principle is what lets the reviewer take the next one. A hard red line never is.
-        needs_principle = (verdict.reason_code in ("sandbox_bypass", "path_boundary", "engine_code_write",
-                                                   "outside_root_needs_principle")
-                           and row.get("gate_stage") in ("L2", "L3"))
+        # When `require_parent_principle` is enabled, every reviewer escalation (all stages L0-L4
+        # and all reasons) requires the parent's `approval_principle` for both approve and deny.
+        needs_principle = bool(self.config.require_parent_principle)
         await self.host.review_escalate(snapshot, {
             "review_id": row["review_id"], "decision": "escalate", "reason_code": verdict.reason_code,
             "summary": verdict.summary, "suggestion": verdict.suggestion,

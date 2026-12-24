@@ -1,6 +1,7 @@
 """Isolated FastAPI, live manager and SQLite writer, no external agents."""
 
 import asyncio
+import contextlib
 import json
 import sqlite3
 import shutil
@@ -177,7 +178,6 @@ def setup(hub, name, setup):
             metadata=dict(
                 option_actions=[o["action"] for o in opts],
                 custom_allowed=setup.get("custom_allowed", False),
-                principles=setup.get("principles", []),
             ),
         )
         state = "waiting"
@@ -781,6 +781,23 @@ def test_body_limit_and_token_scan(server_module, tmp_path, monkeypatch):
     run_isolated(server_module, tmp_path, case)
 
 
+def _make_escalated_approval(s, *, command_text="rm -rf /tmp/out-of-scope", custom_allowed=False):
+    s.pending_interaction["metadata"].update(
+        command=command_text,
+        custom_allowed=custom_allowed,
+    )
+    s.pending_interaction["review"] = {
+        "decision": "escalate",
+        "stage": "L3",
+        "reason_code": "sandbox_bypass",
+        "detail": "BypassSandbox=true requires a parent principle",
+        "principle_required": True,
+        "subject_kind": "exec",
+        "subject_family": "exec",
+        "subject_summary": command_text,
+    }
+
+
 @pytest.mark.parametrize(
     "selector",
     [
@@ -789,38 +806,93 @@ def test_body_limit_and_token_scan(server_module, tmp_path, monkeypatch):
         {"custom_input": "Allow once"},
     ],
 )
-def test_denial_without_principle(server_module, tmp_path, selector):
+def test_denial_requires_principle_when_escalated(server_module, tmp_path, selector):
     async def case(hub, client):
+        principle = "禁止放行越界或不可核验操作，此类请求一律拒绝"
         opts = [
             OPTIONS[0],
             dict(label="Reject", action="deny"),
             dict(label="Feedback", action="deny_feedback"),
         ]
+        # No fake metadata["principles"] and no monkeypatch of _principle_refusal.
         s, _ = setup(hub, "winner", {"options": opts})
-        s.pending_interaction["metadata"].update(
-            custom_allowed=True, principle_required=True
-        )
+        _make_escalated_approval(s, custom_allowed=True)
         base = dict(request_id="request-1", scope="once", option_digest=digest(opts))
 
-        async def choose(**fields):
+        async def choose(cid="cmd-winner", **fields):
             return await client.post(
                 API + "commands",
                 headers=HEADERS,
-                json=command("winner", payload=dict(base, **fields)),
+                json=command("winner", command_id=cid, payload=dict(base, **fields)),
             )
 
-        with patch.object(
-            hub,
-            "_principle_refusal",
-            side_effect=lambda i, d, p, required: ValueError() if required else None,
-        ):
-            assert (await choose(option_index=0)).status_code == 403
-            reply = await choose(**selector)
-        assert reply.status_code == 200 and reply.json()["state"] == "succeeded"
+        bare_approve = await choose("cmd-approve-bare", option_index=0)
+        assert bare_approve.status_code == 403
+        assert bare_approve.json()["error"] == "principle_required"
+        assert bare_approve.json()["reason_code"] == "sandbox_bypass"
+
+        bare_deny = await choose("cmd-deny-bare", **selector)
+        assert bare_deny.status_code == 403
+        assert bare_deny.json()["error"] == "principle_required"
+
+        filler_deny = await choose("cmd-deny-filler", approval_principle="拒绝", **selector)
+        assert filler_deny.status_code == 403
+        assert filler_deny.json()["error"] == "principle_required"
+
+        s.write_input.assert_not_called()
+        with sqlite3.connect(hub.db.db_path) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+
+        reply = await choose(
+            "cmd-deny-with-principle", approval_principle=principle, **selector
+        )
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["state"] == "succeeded"
         s.write_input.assert_called_once_with("n")
         if "custom_input" in selector:
             assert reply.json()["result"]["approval_action"] == "custom"
             assert reply.json()["result"]["chosen_option_index"] is None
+
+        recorded = await hub.approval_principles_for_session(s.session_id)
+        assert len(recorded) == 1
+        assert recorded[0]["decision"] == "forbid"
+        assert recorded[0]["text"] == principle
+
+    run_isolated(server_module, tmp_path, case)
+
+
+def test_escalated_approve_requires_usable_principle_without_allowlist(server_module, tmp_path):
+    async def case(hub, client):
+        principle = "只放行本仓库内只读检查命令，越界写盘仍需问我"
+        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY})
+        _make_escalated_approval(s, command_text="git status --short")
+        base = dict(request_id="request-1", scope="once", option_digest=digest(APPROVE_OR_DENY))
+
+        async def choose(cid, **fields):
+            return await client.post(
+                API + "commands",
+                headers=HEADERS,
+                json=command("winner", command_id=cid, payload=dict(base, **fields)),
+            )
+
+        bare = await choose("cmd-approve-bare", option_index=0)
+        assert bare.status_code == 403
+        assert bare.json()["error"] == "principle_required"
+
+        filler = await choose("cmd-approve-filler", option_index=0, approval_principle="可以")
+        assert filler.status_code == 403
+        assert filler.json()["error"] == "principle_required"
+        s.write_input.assert_not_called()
+
+        ok = await choose("cmd-approve-ok", option_index=0, approval_principle=principle)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["state"] == "succeeded"
+        s.write_input.assert_called_once_with("y")
+
+        recorded = await hub.approval_principles_for_session(s.session_id)
+        assert len(recorded) == 1
+        assert recorded[0]["decision"] == "permit"
+        assert recorded[0]["text"] == principle
 
     run_isolated(server_module, tmp_path, case)
 
@@ -1005,7 +1077,7 @@ def test_incomplete_command_approval_is_refused_before_any_claim(server_module, 
         assert body["detail"] == field
         assert field in body["message"]
         s.write_input.assert_not_called()
-        with sqlite3.connect(hub.db.db_path) as db:
+        with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
             assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_receipts").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
@@ -1027,23 +1099,20 @@ def test_incomplete_command_refusal_precedes_principle_refusal(server_module, tm
     principle guard would also refuse (same check order as respond_to_interaction)."""
 
     async def case(hub, client):
-        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY,
-                                     "principles": ["只放行本仓库内的构建命令"]})
+        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY})
+        _make_escalated_approval(s)
         s.pending_interaction["metadata"]["command_truncated"] = True
         payload = dict(request_id="request-1", option_index=0, scope="once",
-                       option_digest=digest(APPROVE_OR_DENY),
-                       approval_principle="只放行本仓库内的构建命令")
-        with patch.object(hub, "_principle_refusal",
-                          return_value=ValueError("principle refused")):
-            reply = await client.post(API + "commands", headers=HEADERS,
-                                      json=command("winner", payload=payload))
+                       option_digest=digest(APPROVE_OR_DENY))
+        reply = await client.post(API + "commands", headers=HEADERS,
+                                  json=command("winner", payload=payload))
         assert reply.status_code == 403, reply.text
         body = reply.json()
         assert body["error"] == "incomplete_command_cannot_approve"
         assert body["reason_code"] == "incomplete_command"
         assert body["detail"] == "command_truncated"
         s.write_input.assert_not_called()
-        with sqlite3.connect(hub.db.db_path) as db:
+        with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
             assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_receipts").fetchone() == (0,)
 
@@ -1083,7 +1152,7 @@ def test_typed_refusal_after_claim_is_recorded_as_failed_and_releases_the_claim(
             response_state="undelivered",
         )
         s.write_input.assert_not_called()
-        with sqlite3.connect(hub.db.db_path) as db:
+        with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
             assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
         # No claim survives: a fresh command id (on the revision the failed receipt left) can
@@ -1127,7 +1196,7 @@ def test_incomplete_command_appearing_after_admission_races_to_a_typed_refusal(s
         assert body["result"]["detail"] == "command_truncated"
         assert body["result"]["delivered"] is False
         s.write_input.assert_not_called()
-        with sqlite3.connect(hub.db.db_path) as db:
+        with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
             assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
 

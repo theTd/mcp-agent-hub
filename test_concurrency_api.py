@@ -859,7 +859,7 @@ class SessionReportingToolTests(_ApiCase):
         self.set_limits(engines={"codex": 1})
         await self.spawn("codex-a")
         queued = await self.spawn("codex-a")
-        with patch.object(self.hub.wait_inbox, "session_ids_for", return_value=[queued.session_id]):
+        with patch.object(self.hub.wait_inbox, "session_ids_for_async", new=AsyncMock(return_value=[queued.session_id])):
             done_only = await self.call("collect_and_terminate", {"wait_handle": "wh_q"})
         self.assertEqual(done_only["collected"], [])
         self.assertEqual(done_only["skipped"],
@@ -867,7 +867,7 @@ class SessionReportingToolTests(_ApiCase):
                            "reason": "queued"}])
         self.assertIn(queued.session_id, self.hub.queued_launches)
 
-        with patch.object(self.hub.wait_inbox, "session_ids_for", return_value=[queued.session_id]):
+        with patch.object(self.hub.wait_inbox, "session_ids_for_async", new=AsyncMock(return_value=[queued.session_id])):
             all_of_them = await self.call("collect_and_terminate",
                                           {"wait_handle": "wh_q", "only_completed": False})
         entry = all_of_them["collected"][0]

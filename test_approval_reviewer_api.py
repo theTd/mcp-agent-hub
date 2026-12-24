@@ -449,17 +449,42 @@ class PrincipleApiTests(fixtures.IntegrationCase):
             "/api/sessions/no-such-session/approval-principles/pr_none")
         self.assertEqual(gone.status_code, 404)
 
-    async def test_an_agent_deny_needs_no_principle(self):
+    async def test_an_agent_deny_requires_a_principle_while_console_deny_stays_ungated(self):
         sess, inter = await self.escalated("agy-api-deny")
+        refused = await self.client.post(self.respond_url(sess), json={
+            "decision": "deny", "request_id": inter["request_id"], "agent_entry": True,
+        })
+        self.assertEqual(refused.status_code, 400, refused.text)
+        self.assertEqual(refused.json()["error"], "principle_required")
+        self.assertEqual(self.inputs(sess), [])
+
+        refused_answer = await self.client.post(self.respond_url(sess), json={
+            "answer": "deny", "request_id": inter["request_id"], "agent_entry": True,
+        })
+        self.assertEqual(refused_answer.status_code, 400, refused_answer.text)
+        self.assertEqual(refused_answer.json()["error"], "principle_required")
+        self.assertEqual(self.inputs(sess), [])
+
+        forbid_principle = "禁止绕过沙箱执行删除命令，此类请求一律拒绝"
         response = await self.client.post(self.respond_url(sess), json={
             "decision": "deny", "request_id": inter["request_id"], "agent_entry": True,
+            "approval_principle": forbid_principle,
         })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(len(self.inputs(sess)), 1)
-        # A bare deny still leaves a forbid behind: it is what stops the next identical ask (P0-2).
         body = response.json()["response"]
         self.assertEqual(body["principle_recorded"]["decision"], "forbid")
-        self.assertIn("rm", body["principle_recorded"]["text"])
+        self.assertEqual(body["principle_recorded"]["text"], forbid_principle)
+
+        # Human console (no agent_entry mark) remains one-click for deny and keeps fallback forbid.
+        sess_human, inter_human = await self.escalated("agy-api-console-deny")
+        human = await self.client.post(self.respond_url(sess_human), json={
+            "decision": "deny", "request_id": inter_human["request_id"],
+        })
+        self.assertEqual(human.status_code, 200, human.text)
+        self.assertEqual(len(self.inputs(sess_human)), 1)
+        self.assertEqual(human.json()["response"]["principle_recorded"]["decision"], "forbid")
+        self.assertIn("rm", human.json()["response"]["principle_recorded"]["text"])
 
     async def test_the_free_text_answer_is_gated_exactly_like_a_decision(self):
         # `answer="approve"` is routed through the same responder as `decision="approve"`; before

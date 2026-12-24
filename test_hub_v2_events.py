@@ -143,6 +143,7 @@ def test_native_transient_and_read_purity(server_module, tmp_path):
         ):
             await hub.respond_to_interaction(sid, option_index=2, request_id="native")
         await hub.db.flush()
+        await hub.wait_inbox._run_db(lambda: None)
 
         def state():
             db = hub.db.db_path

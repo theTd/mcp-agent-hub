@@ -6,10 +6,10 @@ Two modes, one command:
   respond then wait: python hub_wait.py --respond-session <sid> --request-id <rid> --decision approve
                      [--approval-principle "只放行本仓库内的 git 与 pytest"]
 
-An escalated request (`principle_required: true` in the ask entry) is refused without
-`--approval-principle`: the hub answers `{"error": "principle_required", "message": ...}` and no key
-is pressed, so the wait ends at state=respond_error with that body under `responses[].error`. A
-`--decision deny` never needs one.
+An escalated request (`principle_required: true` in the ask entry) requires `--approval-principle`
+for BOTH approve and deny/decline: without a usable principle, the hub answers
+`{"error": "principle_required", "message": ...}` and no key is pressed, so the wait ends at
+state=respond_error with that body under `responses[].error`.
 
 By default the waiter re-waits internally across slices (default 600 s) and never exits 2 on a
 routine poll timeout. Between slices it silently samples `GET /api/sessions?view=compact` for the
@@ -86,9 +86,10 @@ HTTP_BACKOFF_SEC = 1.0
 # respond_to_subagents accepts at most this many entries in one call; the CLI mirrors the cap.
 MAX_RESPONSES = 50
 RESPOND_KEYS = ("decision", "option_index", "answer", "custom_input")
-# A parent answering a reviewer escalation has to say what it vouches for. The keys travel only
-# when given, so an ordinary approval's payload is byte-for-byte what it was before; the request
-# itself carries `agent_entry`, which is what makes the hub enforce the principle.
+# A parent answering a reviewer escalation (approve or deny) has to state the guiding principle.
+# The keys travel only when given, so an ordinary approval's payload is byte-for-byte what it was
+# before; the request itself carries `agent_entry`, which is what makes the hub enforce the
+# principle.
 PRINCIPLE_KEYS = ("approval_principle", "principle_one_off", "principle_group_scope")
 BOOLEAN_KEYS = frozenset({"principle_one_off", "principle_group_scope"})
 
@@ -1173,7 +1174,8 @@ def main_parser() -> argparse.ArgumentParser:
     parser.add_argument("--answer", default=None, help="free-text answer")
     parser.add_argument("--custom-input", default=None, help="free text beside a decision")
     parser.add_argument("--approval-principle", default=None,
-                        help="why you vouch for an approval the reviewer escalated (required then)")
+                        help="one-sentence allow/forbid principle guiding auto-approval on a "
+                             "reviewer escalation (required for both approve and deny)")
     parser.add_argument("--principle-one-off", action="store_true",
                         help="store the principle as audit history only, never apply it")
     parser.add_argument("--principle-group-scope", action="store_true",

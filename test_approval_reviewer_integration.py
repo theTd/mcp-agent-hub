@@ -1575,27 +1575,102 @@ class PrincipleLoopTests(IntegrationCase):
         self.assertNotIn(permit_id, [item["principle_id"] for item in stored])
         self.assertEqual({item["decision"] for item in stored}, {"forbid"})
 
-    async def test_a_deny_needs_no_principle_and_can_still_record_one(self):
-        sess = self.make_session("agy", sid="agy-deny")
+    async def test_a_deny_requires_a_principle_for_agent_entry_and_records_it(self):
+        from session_manager import principle_text_is_usable
+
+        for filler in ("", "   ", "deny", "decline", "reject", "no", "拒绝", "不行",
+                       "不允许", "不同意", "不可以", "不要"):
+            with self.subTest(filler=filler):
+                self.assertFalse(principle_text_is_usable(filler))
+        self.assertTrue(principle_text_is_usable("禁止放行截断命令或越界写盘，此类请求一律拒绝"))
+
+        # Agent entry: bare deny and filler principles are refused with principle_required.
+        sess = self.make_session("agy", sid="agy-deny-gated")
         inter = await self.escalate_bypass(sess)
+        for bad in (None, "", "deny", "decline", "拒绝", "不行"):
+            with self.subTest(bad_principle=bad):
+                with self.assertRaises(ApprovalPrincipleRequired) as refused:
+                    await self.hub.respond_to_interaction(
+                        sess.session_id, decision="deny", request_id=inter["request_id"],
+                        approval_principle=bad, require_principle=True)
+                self.assertEqual(refused.exception.code, "principle_required")
+                self.assertIn("批准", refused.exception.message)
+                self.assertIn("拒绝", refused.exception.message)
+        self.assertEqual(self.inputs(sess), [])
+        self.assertIs(sess.pending_interaction, inter)
+        self.assertEqual(await self.hub.approval_principles_for_session(sess.session_id), [])
+
+        # Once a usable approval_principle is provided (even alongside custom_input), deny succeeds
+        # and records the exact approval_principle as a forbid (not overwritten by custom_input).
+        explicit_principle = "绕过沙箱跑 rm 一律拒绝，仅允许在工作区内安全清理"
         response = await self.hub.respond_to_interaction(
             sess.session_id, decision="deny", request_id=inter["request_id"],
-            approval_principle="绕过沙箱跑 rm 一律拒绝")
-        self.assertEqual(response["approval_action"], "deny")
+            custom_input="不要删这个文件",
+            approval_principle=explicit_principle, require_principle=True)
+        self.assertEqual(response["approval_action"], "deny_feedback")
         self.assertEqual(response["principle_recorded"]["decision"], "forbid")
+        self.assertEqual(response["principle_recorded"]["text"], explicit_principle)
         self.assertFalse(response["principle_recorded"]["allow_sandbox_bypass"])
         self.assertEqual(len(self.inputs(sess)), 1)  # a deny writes its own key
 
-        sess2 = self.make_session("agy", sid="agy-deny-bare")
+        # Human console (require_principle=False): bare deny stays one-click and records fallback forbid.
+        sess2 = self.make_session("agy", sid="agy-deny-console-bare")
         inter2 = await self.escalate_bypass(sess2)
         bare = await self.hub.respond_to_interaction(
-            sess2.session_id, decision="deny", request_id=inter2["request_id"], require_principle=True)
+            sess2.session_id, decision="deny", request_id=inter2["request_id"], require_principle=False)
         self.assertEqual(bare["approval_action"], "deny")
-        # A bare deny is still a deny: keeping the request stopped is the safe answer, so it is
-        # recorded as a forbid even without the parent's prose (P0-2).
         self.assertEqual(bare["principle_recorded"]["decision"], "forbid")
         self.assertFalse(bare["principle_recorded"]["allow_sandbox_bypass"])
         self.assertIn("rm", bare["principle_recorded"]["text"])
+
+    async def test_attach_escalation_view_appends_principle_required_prompt_across_all_stages(self):
+        cases = (
+            ("l0-path-boundary", "omp", "rm ../outside.txt", "L0", "path_boundary"),
+            ("l1-incomplete", "omp", "echo hello…", "L1", "incomplete_command"),
+            ("l2-low-confidence", "omp", "rm trial.txt", "L2", "low_confidence"),
+            ("l3-sandbox-bypass", "agy", None, "L3", "sandbox_bypass"),
+        )
+        for label, engine, command, expected_stage, expected_reason in cases:
+            with self.subTest(case=label):
+                sess = self.make_session(engine, sid=f"prompt-{label}")
+                handle = (await self.hub.wait_inbox.create([sess.session_id]))["wait_handle"]
+                if label == "l2-low-confidence":
+                    async def low_conf(config, payload, timeout):
+                        package = json.loads(payload)
+                        return json.dumps({
+                            "nonce": package["nonce"],
+                            "subject_hash": package["hub_facts"]["subject_hash"],
+                            "decision": "approve_once", "confidence": 0.1,
+                            "reason_code": "approved", "summary": "Low confidence",
+                        })
+
+                    with patch.object(self.backend, "review", side_effect=low_conf):
+                        inter = await self.omp(command=command, call_id=f"call-{label}", session=sess)
+                        await self.finish(sess)
+                elif engine == "agy":
+                    inter = await self.escalate_bypass(sess)
+                else:
+                    inter = await self.omp(command=command, call_id=f"call-{label}", session=sess)
+                    await self.finish(sess)
+
+                self.assertEqual(inter["review"]["stage"], expected_stage)
+                self.assertEqual(inter["review"]["reason_code"], expected_reason)
+                self.assertTrue(inter["review"]["principle_required"])
+                events = [ev for ev in self.hub.get_worker_events(sess.session_id, 0)
+                          if ev.get("type") == "approval_request"]
+                self.assertTrue(events)
+                content = events[-1]["content"]
+                self.assertIn("**principle_required**", content)
+                self.assertIn("BOTH", content)
+                self.assertIn("deny", content)
+                self.assertIn("approval_principle", content)
+                receipt = await self.hub.wait_inbox.wait(handle, 0.1)
+                self.assertEqual(receipt["state"], "ask")
+                ask_entry = receipt["requests"][0]
+                self.assertIs(ask_entry["principle_required"], True)
+                self.assertEqual(ask_entry["gate_stage"], expected_stage)
+                self.assertEqual(ask_entry["escalation_reason"], expected_reason)
+                self.assertIn("**principle_required**", ask_entry["content"])
 
 
 class IncompleteApprovalGuardTests(IntegrationCase):
@@ -1619,24 +1694,38 @@ class IncompleteApprovalGuardTests(IntegrationCase):
                     self.assertEqual(self.inputs(sess), [])
                     self.assertIs(sess.pending_interaction, inter)
 
-    async def test_incomplete_escalation_reason_blocks_approval_but_allows_deny(self):
+    async def test_incomplete_escalation_reason_blocks_approval_and_gates_deny_on_principle(self):
         sess = self.make_session("omp", sid="incomplete-escalated")
         inter = await self.omp(command="python build.py", call_id="call-escalated", session=sess)
         inter["review"] = {
             "decision": "escalate", "reason_code": "incomplete_command",
-            "stage": "input_review", "detail": "card wrapped a long command",
-            "subject_kind": "command", "subject_family": "shell",
-            "principle_required": False,
+            "stage": "L1", "detail": "card wrapped a long command",
+            "subject_kind": "exec", "subject_family": "shell",
+            "principle_required": True,
         }
+        # Guard 1: approving an incomplete command still raises incomplete_command_cannot_approve
+        # first, even when a usable approval_principle is supplied.
         with self.assertRaises(ApprovalPrincipleRequired) as caught:
             await self.hub.respond_to_interaction(
                 sess.session_id, decision="approve", require_principle=True,
                 approval_principle="只放行本仓库内的构建命令")
         self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
         self.assertEqual(self.inputs(sess), [])
+        # Guard 2: bare deny on an escalated principle_required request is refused with no key sent.
+        with self.assertRaises(ApprovalPrincipleRequired) as denied_bare:
+            await self.hub.respond_to_interaction(
+                sess.session_id, decision="deny", require_principle=True)
+        self.assertEqual(denied_bare.exception.code, "principle_required")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertIs(sess.pending_interaction, inter)
+        # Deny with a usable approval_principle succeeds, presses the deny key, and records forbid.
+        forbid_text = "禁止放行截断命令或不可核验命令，此类请求一律拒绝"
         result = await self.hub.respond_to_interaction(
-            sess.session_id, decision="deny", require_principle=True)
+            sess.session_id, decision="deny", require_principle=True,
+            approval_principle=forbid_text)
         self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["principle_recorded"]["decision"], "forbid")
+        self.assertEqual(result["principle_recorded"]["text"], forbid_text)
         await asyncio.sleep(0.8)
         self.assertTrue(self.inputs(sess))
 
@@ -1661,10 +1750,10 @@ class IncompleteApprovalGuardTests(IntegrationCase):
         await asyncio.sleep(0.8)
         self.assertTrue(self.inputs(sess))
 
-    async def test_deny_option_index_clears_both_gates_on_an_escalated_incomplete_request(self):
-        # Non-blocking #1: both guards resolve the option_index to the action it performs. Choosing
-        # the Reject row (option 3) is a denial for the incomplete-command guard AND for the
-        # escalation-principle guard, exactly as `decision="deny"` is.
+    async def test_deny_option_index_gates_on_principle_for_an_escalated_incomplete_request(self):
+        # Choosing the allow row raises incomplete_command_cannot_approve first (even with a
+        # principle); choosing the Reject row (option 3) passes Guard 1, requires a usable
+        # approval_principle at Guard 2, and records the forbid principle once provided.
         sess = self.make_session("omp", sid="incomplete-deny-option")
         inter = await self.omp(command="python build.py", call_id="call-deny-option", session=sess)
         inter["metadata"]["command_truncated"] = True
@@ -1673,8 +1762,8 @@ class IncompleteApprovalGuardTests(IntegrationCase):
         deny_index = actions.index("deny") + 1
         inter["review"] = {
             "decision": "escalate", "reason_code": "incomplete_command",
-            "stage": "input_review", "detail": "clipped command",
-            "subject_kind": "command", "subject_family": "shell",
+            "stage": "L1", "detail": "clipped command",
+            "subject_kind": "exec", "subject_family": "shell",
             "principle_required": True,
         }
         with self.assertRaises(ApprovalPrincipleRequired) as caught:
@@ -1684,9 +1773,19 @@ class IncompleteApprovalGuardTests(IntegrationCase):
         self.assertEqual(caught.exception.code, "incomplete_command_cannot_approve")
         self.assertEqual(self.inputs(sess), [])
         self.assertIs(sess.pending_interaction, inter)
+        with self.assertRaises(ApprovalPrincipleRequired) as bare_deny:
+            await self.hub.respond_to_interaction(
+                sess.session_id, option_index=deny_index, require_principle=True)
+        self.assertEqual(bare_deny.exception.code, "principle_required")
+        self.assertEqual(self.inputs(sess), [])
+        self.assertIs(sess.pending_interaction, inter)
+        forbid_text = "禁止放行截断命令，必须让子代理重发完整命令"
         result = await self.hub.respond_to_interaction(
-            sess.session_id, option_index=deny_index, require_principle=True)
+            sess.session_id, option_index=deny_index, require_principle=True,
+            approval_principle=forbid_text)
         self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["principle_recorded"]["decision"], "forbid")
+        self.assertEqual(result["principle_recorded"]["text"], forbid_text)
         await asyncio.sleep(0.8)
         self.assertTrue(self.inputs(sess))
 

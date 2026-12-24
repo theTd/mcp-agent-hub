@@ -506,11 +506,14 @@ class ApprovalPrincipleRequired(ValueError):
 
 
 # The approval principles that only look like a principle: a bare restatement of "go ahead",
-# "trust me", "ask me later" and the like asks for nothing durable and teaches the next review
-# nothing. A real principle says WHAT the parent vouches for ("这个仓库内跑 pytest 的都放行").
+# "deny", "trust me", "ask me later" and the like asks for nothing durable and teaches the next
+# review nothing. A real principle says WHAT the parent allows or forbids ("这个仓库内跑 pytest
+# 的都放行" / "禁止放行截断命令或越界写盘，此类请求一律拒绝").
 PRINCIPLE_FILLERS = frozenset({
     "ok", "okay", "yes", "y", "approve", "approved", "go", "goahead", "doyourway",
+    "deny", "denied", "decline", "declined", "reject", "rejected", "no", "nope", "cancel",
     "可以", "行", "好", "好的", "同意", "批准", "允许", "放行", "没问题", "继续",
+    "拒绝", "不行", "不允许", "不同意", "不可以", "不要", "不批准", "不通过", "不放行", "禁止",
     "随便", "你看着办", "看着办", "你决定", "你定", "不用问", "别问了", "以后都这样",
     "trustyourself", "dowhateveryouwant", "usejudgment", "askmelater", "notnow", "lgtm",
 })
@@ -520,9 +523,9 @@ def principle_text_is_usable(text: Any) -> bool:
     """Whether a parent's `approval_principle` says something a later review could apply.
 
     A principle carries the reasoning that lets the next request be judged without a person: it
-    has to say what the parent vouches for. Normalised (case, whitespace, punctuation dropped) a
-    phrase shorter than 4 characters, or one of the empty approvals in `PRINCIPLE_FILLERS`, is a
-    polite "yes" in disguise and is refused.
+    has to say what the parent allows or forbids. Normalised (case, whitespace, punctuation
+    dropped) a phrase shorter than 4 characters, or one of the empty approvals/denials in
+    `PRINCIPLE_FILLERS`, is a bare "yes" / "no" in disguise and is refused.
     """
     raw = str(text or "").strip()
     if len(raw) < 4:
@@ -540,7 +543,7 @@ def approval_escalation_view(
 
     The reviewer's row already names its stage, its reason and its detail; the subject summary is
     the sentence a later review will apply as a principle, so the parent can answer `deny` or
-    `approve` plus that principle. An empty dict for anything that is not an escalation, so a
+    `approve` with a guiding principle. An empty dict for anything that is not an escalation, so a
     normal approval's view is byte-for-byte what it was before.
     """
     if not isinstance(interaction, dict):
@@ -552,12 +555,16 @@ def approval_escalation_view(
     if not escalated:
         return {}
     meta = interaction.get("metadata") if isinstance(interaction.get("metadata"), dict) else {}
+    stored_view = meta.get("review_view") if isinstance(meta.get("review_view"), dict) else {}
     subject = meta.get("review_subject") if isinstance(meta.get("review_subject"), dict) else {}
     required = review.get("principle_required")
-    if required is None and require_parent_principle is not None:
-        # The reviewer's own verdict wins: an L0 red line returns False and no prose could ever
-        # make that answer safer, so the config-wide default must not force one there (P1-4).
-        required = bool(require_parent_principle)
+    if required is None:
+        if require_parent_principle is not None:
+            # Explicit verdict on `review` wins; fallback paths (e.g. `review_cancel_pending`)
+            # omit `principle_required` so the live config switch decides.
+            required = bool(require_parent_principle)
+        else:
+            required = stored_view.get("principle_required")
     summary = (
         str(subject.get("summary") or "").strip()
         or str(review.get("subject_summary") or "").strip()
@@ -4021,6 +4028,364 @@ def parse_kimi_reviewer_panel(screen: str) -> Optional[Dict[str, Any]]:
     return {"command": command, "header": body[0].strip(), "tool": header[1] or "Bash", "key": "1"}
 
 
+# Kimi CLI's "Cache expired" picker: a pure TUI-side modal drawn when Enter is pressed after a long
+# idle session (kimi-5ff6a4b5: idle 42m, ~297k tokens). It is never written to wire.jsonl and is
+# navigated with ↑/↓ + Enter (digits are not bound), so it is a hub question for the parent.
+KIMI_CACHE_EXPIRED_LABELS = (
+    "Compact and continue",
+    "Start a new session",
+    "Continue as-is",
+    "Don't ask me again",
+)
+KIMI_CACHE_RULE_RE = re.compile(r"^[─━═\-—_]{10,}$")
+KIMI_CACHE_IDLE_RE = re.compile(r"\bidle for\b.+\btokens?\b", re.IGNORECASE)
+KIMI_CACHE_HINT_RE = re.compile(r"\bnavigate\b.*\benter\b.{0,8}\bselect\b", re.IGNORECASE)
+KIMI_CACHE_HEADER_RE = re.compile(r"\bcache\s+expired\b", re.IGNORECASE)
+KIMI_CACHE_DETAIL_RE = re.compile(r"re-?\s?send|resend|entire history", re.IGNORECASE)
+KIMI_CACHE_CURSOR_RE = re.compile(r"^([❯>›])\s*(.+)$")
+KIMI_CACHE_FOOTER_RE = re.compile(
+    r"(?:"
+    r"\b(?:ask\s+when\s+needed|never\s+ask|always\s+ask|yolo|auto[- ]?approve|plan\s+mode|agent\s+mode)\b"
+    r"|\bcontext\s*:\s*\d+(?:\.\d+)?%"
+    r"|\bthinking\s*:\s*(?:off|low|medium|high|max|auto|none|minimal|xhigh)\b"
+    r"|\b(?:ctrl|shift|alt)[+-][a-z]+\b"
+    r"|\?\s+for\s+shortcuts"
+    r"|\bnavigate\b.*\benter\b.{0,8}\bselect\b"
+    r")",
+    re.IGNORECASE,
+)
+KIMI_CACHE_SCAN_LINES = 24
+# A registered Kimi "Cache expired" modal that vanishes from the live screen for this long was
+# answered in the terminal (or dismissed): the stale question is cleared and may be detected again.
+KIMI_CACHE_EXPIRED_ABSENT_GRACE_SEC = 1.0
+KIMI_CACHE_ARROW_STEP_SEC = 0.06
+KIMI_CACHE_ENTER_DELAY_SEC = 0.12
+
+
+def _kimi_cache_label_key(label: str) -> str:
+    return re.sub(r"\s+", " ", str(label or "").replace("’", "'").replace("‘", "'")).strip().lower()
+
+
+_KIMI_CACHE_LABEL_KEYS = {_kimi_cache_label_key(label) for label in KIMI_CACHE_EXPIRED_LABELS}
+
+
+def _kimi_cache_option_row(line: str) -> Optional[Tuple[bool, str, str]]:
+    """(cursor_on_this_row, label, description) for one known option row, else None."""
+    text = str(line or "").strip()
+    if not text:
+        return None
+    cursor = False
+    match = KIMI_CACHE_CURSOR_RE.match(text)
+    if match:
+        cursor, text = True, match.group(2).strip()
+        if not text:
+            return None
+    parts = re.split(r"\s{2,}", text, maxsplit=1)
+    label = parts[0].strip()
+    description = parts[1].strip() if len(parts) > 1 else ""
+    if _kimi_cache_label_key(label) not in _KIMI_CACHE_LABEL_KEYS:
+        # A narrow terminal that collapsed the gap between the label and its description to one
+        # space still names a known option as the leading text.
+        flat = re.sub(r"[ \t]+", " ", text)
+        flat_key = _kimi_cache_label_key(flat)
+        for known in KIMI_CACHE_EXPIRED_LABELS:
+            known_key = _kimi_cache_label_key(known)
+            if flat_key == known_key:
+                label, description = flat, ""
+                break
+            if flat_key.startswith(known_key + " "):
+                label, description = flat[:len(known)], flat[len(known):].strip()
+                break
+        else:
+            return None
+    return cursor, label, description
+
+
+def _kimi_cache_header_line(lines: List[str], index: int) -> str:
+    """The header sentence at `lines[index]`, with wrapped continuation rows joined."""
+    parts = [lines[index].strip()]
+    cursor = index + 1
+    while cursor < len(lines):
+        row = lines[cursor].strip()
+        if not row or KIMI_CACHE_RULE_RE.match(row) or KIMI_CACHE_HINT_RE.search(row):
+            break
+        if _kimi_cache_option_row(lines[cursor]) is not None or KIMI_CACHE_IDLE_RE.search(row):
+            break
+        if parts[-1].endswith((".", "!", "?", "。", "”")):
+            break
+        parts.append(row)
+        cursor += 1
+    return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+
+def _kimi_cache_idle_line(lines: List[str], index: int) -> Optional[str]:
+    """`This session has been idle for ... tokens.` near the header, if the CLI drew it."""
+    for offset in range(1, 9):
+        for pos in (index - offset, index + offset):
+            if 0 <= pos < len(lines) and KIMI_CACHE_IDLE_RE.search(lines[pos]):
+                return re.sub(r"\s+", " ", lines[pos]).strip()
+    return None
+
+
+def _kimi_cache_hint_near(lines: List[str], index: int) -> bool:
+    """True when the modal's `↑↓ navigate · Enter select · Esc cancel` hint is near the header."""
+    start = max(0, index - 8)
+    end = min(len(lines), index + 8)
+    return any(KIMI_CACHE_HINT_RE.search(re.sub(r"\s+", " ", lines[pos]))
+               for pos in range(start, end))
+
+
+def _kimi_cache_trailing_valid(lines: List[str], last_option_line: int) -> bool:
+    """True only when what follows `last_option_line` is Kimi's bottom chrome, not prose or code.
+
+    A live Kimi "Cache expired" modal sits at the bottom of the terminal: below the last option
+    row there may only be blank lines, closing horizontal rule dividers, and/or Kimi's bottom
+    status bar (at most 4 non-blank lines total). Ordinary prose, source code, quotes, or a
+    composer prompt below the options means the modal was quoted in scrollback rather than live.
+    """
+    non_blank = [line.strip() for line in lines[last_option_line + 1:] if line.strip()]
+    if not non_blank:
+        return True
+    if len(non_blank) > 4:
+        return False
+    rule_count = 0
+    footer_count = 0
+    for row in non_blank:
+        if '"""' in row or "'''" in row:
+            return False
+        if KIMI_CACHE_RULE_RE.match(row):
+            rule_count += 1
+            if rule_count > 2:
+                return False
+            continue
+        if KIMI_CACHE_CURSOR_RE.match(row):
+            return False
+        # Check Kimi footer/status-bar chrome before rejecting prose: Kimi's own footer tips
+        # (e.g. "shift-tab to Plan mode ... before Kimi edits files.") end with ".".
+        if KIMI_CACHE_FOOTER_RE.search(row):
+            footer_count += 1
+            if footer_count > 3:
+                return False
+            continue
+        return False
+    return True
+
+
+def _kimi_cache_signature(header: str, options: List[str]) -> str:
+    """Stable modal identity over the header and option labels, never the cursor position."""
+    payload = json.dumps(["cache_expired", header, *options], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+class _KimiCacheModalGone(Exception):
+    """Raised before writing keys when Kimi's live "Cache expired" modal vanished or changed."""
+
+    def __init__(self, session: Any, request_id: Optional[str], tui_signature: str):
+        super().__init__("kimi cache expired modal gone")
+        self.session = session
+        self.request_id = request_id
+        self.tui_signature = tui_signature
+
+
+def parse_kimi_cache_expired_prompt(screen: str) -> Optional[Dict[str, Any]]:
+    """Kimi CLI's "Cache expired" picker on screen, or None.
+
+    Returns {"idle_line", "header", "options", "option_descriptions", "selected_index",
+    "signature"}. The anti-false-positive guard requires BOTH the cache-expired header (the
+    `Cache expired` sentence carrying its re-send / entire-history wording, or the `idle for ...
+    tokens` line beside it) AND interactive option evidence: the navigation hint, a cursor-marked
+    option row, or >=2 known option rows drawn contiguously beneath the header. Ordinary assistant
+    or review prose that merely mentions `Cache expired` matches none of that and returns None.
+    Cursor movement (`❯`/`>`/`›`) changes only `selected_index`; the signature ignores it.
+    """
+    raw = str(screen or "")
+    if not raw.strip():
+        return None
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    # Strip ANSI escapes a raw capture might carry; the terminal grid itself is plain text.
+    raw = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
+    lines = [line.rstrip() for line in raw.splitlines()]
+    for index in range(len(lines) - 1, -1, -1):
+        if not KIMI_CACHE_HEADER_RE.search(lines[index]):
+            continue
+        header = _kimi_cache_header_line(lines, index)
+        idle_line = _kimi_cache_idle_line(lines, index)
+        if not KIMI_CACHE_DETAIL_RE.search(header) and idle_line is None:
+            continue
+        options: List[str] = []
+        descriptions: List[str] = []
+        selected_index: Optional[int] = None
+        started = False
+        gap_before_options = False
+        last_option_line = -1
+        for row_index in range(index + 1, min(len(lines), index + 1 + KIMI_CACHE_SCAN_LINES)):
+            row_raw = lines[row_index]
+            row = row_raw.strip()
+            if KIMI_CACHE_RULE_RE.match(row):
+                break
+            if not row:
+                if started:
+                    break
+                gap_before_options = True
+                continue
+            if KIMI_CACHE_HINT_RE.search(row):
+                if started:
+                    break
+                continue
+            parsed_row = _kimi_cache_option_row(row_raw)
+            if parsed_row is not None:
+                on_cursor, label, description = parsed_row
+                options.append(label.strip())
+                descriptions.append(description)
+                if on_cursor and selected_index is None:
+                    selected_index = len(options) - 1
+                started = True
+                last_option_line = row_index
+                continue
+            if (started and row_index == last_option_line + 1
+                    and row_raw[:1] in (" ", "\t")
+                    and len(row_raw) - len(row_raw.lstrip()) >= 3):
+                # A description wrapped onto the next row inside the same option block.
+                descriptions[-1] = (f"{descriptions[-1]} {row}" if descriptions[-1] else row).strip()
+                last_option_line = row_index
+                continue
+            if started:
+                break
+        if len(options) < 2:
+            continue
+        if not _kimi_cache_trailing_valid(lines, last_option_line):
+            continue
+        cursor_seen = selected_index is not None
+        contiguous_beneath = not gap_before_options
+        if not (_kimi_cache_hint_near(lines, index) or cursor_seen or contiguous_beneath):
+            continue
+        selected = selected_index if selected_index is not None else 0
+        return {
+            "idle_line": idle_line,
+            "header": header,
+            "options": list(options),
+            "option_descriptions": list(descriptions),
+            "selected_index": selected,
+            "signature": _kimi_cache_signature(header, options),
+        }
+    return None
+
+
+def _kimi_cache_expired_prompt_text(parsed: Dict[str, Any]) -> str:
+    """The parent-facing question text for one parsed Kimi "Cache expired" picker."""
+    lines: List[str] = []
+    if parsed.get("idle_line"):
+        lines.append(str(parsed["idle_line"]))
+    lines.append(str(parsed.get("header") or "Cache expired"))
+    descriptions = list(parsed.get("option_descriptions") or [])
+    for index, label in enumerate(parsed.get("options") or [], 1):
+        description = descriptions[index - 1] if index - 1 < len(descriptions) else ""
+        lines.append(f"[{index}] {label}" + (f" — {description}" if description else ""))
+    lines.append(
+        "Kimi CLI is waiting for an arrow-key selection (↑/↓ + Enter). Choosing 'Start a new session' "
+        "clears the session context and may require re-sending the pending message."
+    )
+    return "\n".join(lines)
+
+
+_KIMI_CACHE_SHORTHANDS = {
+    "compact": "Compact and continue",
+    "compact and continue": "Compact and continue",
+    "compact continue": "Compact and continue",
+    "new": "Start a new session",
+    "new session": "Start a new session",
+    "start new": "Start a new session",
+    "start a new session": "Start a new session",
+    "fresh": "Start a new session",
+    "continue": "Continue as-is",
+    "continue as-is": "Continue as-is",
+    "continue as is": "Continue as-is",
+    "as is": "Continue as-is",
+    "as-is": "Continue as-is",
+    "keep": "Continue as-is",
+    "dont ask": "Don't ask me again",
+    "dont ask me again": "Don't ask me again",
+    "dont ask again": "Don't ask me again",
+    "don't ask": "Don't ask me again",
+    "don't ask me again": "Don't ask me again",
+    "don't ask again": "Don't ask me again",
+    "never ask": "Don't ask me again",
+    "never ask again": "Don't ask me again",
+}
+
+
+def _kimi_cache_choice_norm(text: Any) -> str:
+    value = str(text or "").replace("’", "'").replace("‘", "'").lower()
+    return re.sub(r"[\s_]+", " ", value).strip()
+
+
+def resolve_kimi_cache_expired_option(
+    options: List[str],
+    decision: Optional[str] = None,
+    option_index: Optional[int] = None,
+    custom_input: Optional[str] = None,
+) -> int:
+    """0-based option index for an answer to Kimi's "Cache expired" picker.
+
+    Accepts option_index (1-based), a numeric decision, an exact or normalized option label,
+    a common shorthand (compact / new / continue / dont_ask) or an unambiguous substring of one
+    label, case-insensitively. Raises ValueError for anything missing, out of range or ambiguous:
+    this picker must never fall back to option 1 on garbage input, and no key is sent then.
+    """
+    labels = [str(option or "").strip() for option in (options or [])]
+    if len(labels) < 2:
+        raise ValueError("Cache expired 选择框选项缺失；未发送按键")
+    total = len(labels)
+    if option_index is not None:
+        if isinstance(option_index, bool):
+            raise ValueError(f"option_index 无效：有效值 1-{total}；未发送按键")
+        try:
+            idx = int(option_index)
+        except (TypeError, ValueError):
+            raise ValueError(f"option_index 无效：有效值 1-{total}；未发送按键") from None
+        if not 1 <= idx <= total:
+            raise ValueError(f"option_index 超出范围：有效值 1-{total}；未发送按键")
+        return idx - 1
+
+    norm_labels = [_kimi_cache_choice_norm(label) for label in labels]
+
+    def match_text(raw: Any) -> Optional[int]:
+        token = _kimi_cache_choice_norm(raw)
+        if not token:
+            return None
+        for i, label in enumerate(norm_labels):
+            if token == label:
+                return i
+        short = _KIMI_CACHE_SHORTHANDS.get(token)
+        if short:
+            short_norm = _kimi_cache_choice_norm(short)
+            for i, label in enumerate(norm_labels):
+                if label == short_norm:
+                    return i
+        hits = [i for i, label in enumerate(norm_labels) if token in label]
+        return hits[0] if len(hits) == 1 else None
+
+    decision_raw = str(decision or "").strip()
+    decision_target: Optional[int] = None
+    if decision_raw.isdigit():
+        idx = int(decision_raw)
+        if not 1 <= idx <= total:
+            raise ValueError(f"decision 超出范围：有效值 1-{total}；未发送按键")
+        decision_target = idx - 1
+    else:
+        decision_target = match_text(decision_raw)
+    custom_target = match_text(custom_input)
+    if decision_target is not None and custom_target is not None and decision_target != custom_target:
+        raise ValueError("decision 与 custom_input 指向不同选项；未发送按键")
+    target = decision_target if decision_target is not None else custom_target
+    if target is None:
+        raise ValueError(
+            "Cache expired 需要明确的选项：请用 option_index 1-%d 或选项名（%s）；未发送按键"
+            % (total, " / ".join(labels))
+        )
+    return target
+
+
 _CLAUDE_APPROVAL_HEADERS = (
     "Do you want to proceed?",
     "Do you want to make this edit",
@@ -4706,6 +5071,9 @@ class AgentSession:
         self._scrollback_rev_written: int = -1
         self._seen_tui_tool_lines: Set[str] = set()
         self._seen_tui_prompt_signatures: Set[str] = set()
+        # Kimi's pure-TUI "Cache expired" modal: monotonic time it was first seen absent from the
+        # live screen after being registered (0.0 while it is drawn or nothing is registered).
+        self._kimi_cache_absent_since: float = 0.0
         # Codex folder-trust page: the startup watcher owns auto-answering it only while it is
         # alive (`_startup_watch_active` before `_startup_watch_until`); once it gives up, the flag
         # lets the screen poll register the page as an approval for the parent instead.
@@ -6471,8 +6839,15 @@ class HubSessionManager:
         try:
             # A rearm may have won while the provider or timeout was awaited. Never
             # decorate that ambiguous receipt with a previous turn's pending verdict.
-            if turns and self.wait_inbox.turn_ids_for(handle) != turns:
-                return receipt
+            if turns:
+                turn_fn = getattr(self.wait_inbox, "turn_ids_for_async", None)
+                current_turns = (
+                    await turn_fn(handle)
+                    if inspect.iscoroutinefunction(turn_fn)
+                    else self.wait_inbox.turn_ids_for(handle)
+                )
+                if current_turns != turns:
+                    return receipt
             results = receipt.get("results") or []
             for item in results:
                 sid = item.get("session_id")
@@ -13877,9 +14252,33 @@ class HubSessionManager:
             },
         )
 
-    @logical_write
     async def record_worker_event(self, session_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Persist an observed native/lifecycle event and wake parent listeners."""
+        """Persist an observed native/lifecycle event and wake parent listeners.
+
+        The logical write (worker event row, session state, persistence unit) runs first on the
+        loop, exactly as before; only then is the parent inbox written.  WaitInbox runs all SQLite
+        work on one single-threaded FIFO worker, so nested publishes submit synchronously inside
+        `db.on_accept` (strictly ahead of any later `begin_new_turn -> rearm_session_turn`) without
+        holding the logical write unit open or blocking the event loop.
+        """
+        record, wake_parents = await self._record_worker_event(session_id, payload)
+        if wake_parents:
+            if getattr(self.db, "in_unit", False):
+                loop = asyncio.get_running_loop()
+                # Nested inside an enclosing logical write (record_telemetry,
+                # register_pending_interaction): submit synchronously to WaitInbox's single FIFO DB
+                # worker at accept time so any subsequent synchronous `rearm_session_turn` is
+                # strictly ordered behind this publish.
+                self.db.on_accept(
+                    lambda record=record, loop=loop: self.wait_inbox.enqueue_publish_event(record, loop=loop)
+                )
+            else:
+                await self.wait_inbox.publish_event(record)
+        return record
+
+    @logical_write
+    async def _record_worker_event(self, session_id: str, payload: Dict[str, Any]):
+        """The logical write behind `record_worker_event`; returns (record, wake_parents)."""
         sess = self.sessions.get(session_id)
         ev_type = payload.get("type", "message")
         content = (payload.get("content") or "").strip()
@@ -13900,7 +14299,7 @@ class HubSessionManager:
                 if content:
                     sess.set_final_response(content, "turn_completed")
                 await self.persist_session(sess)
-                return {"session_id": session_id, "type": ev_type, "duplicate": True}
+                return {"session_id": session_id, "type": ev_type, "duplicate": True}, False
             if ev_type in ("question", "approval_request"):
                 sess.status = "waiting_parent"
                 prefix = "Waiting for parent approval" if ev_type == "approval_request" else "Waiting for parent answer"
@@ -13944,7 +14343,6 @@ class HubSessionManager:
                         sess.last_turn_error_at = None
                     elif sess.last_turn_error_at is None:
                         sess.last_turn_error_at = time.time()
-
         record = {
             "session_id": session_id,
             "launch_source": sess.launch_source if sess else None,
@@ -13979,10 +14377,6 @@ class HubSessionManager:
                 record["undelivered_messages"] = undelivered
         elif ev_type == UNDELIVERED_EVENT_TYPE:
             record["result_id"] = f"undelivered:{session_id}:{data.get('message_id') or seq}"
-        # The parent inbox has its own durable cursor and only receives wake-worthy events.  Tool,
-        # progress and ordinary delivery telemetry remains in worker_events for the console/audit.
-        if ev_type in WAKE_EVENT_TYPES:
-            await self.wait_inbox.publish_event(record)
         if sess:
             await self.persist_session(sess)
         def publish():
@@ -13996,7 +14390,7 @@ class HubSessionManager:
         self.db.on_accept(publish)
         if ev_type == "turn_completed" and sess is not None and self._is_doubao_tui(sess):
             self._doubao_recycle_poke("turn_completed")
-        return record
+        return record, ev_type in WAKE_EVENT_TYPES
 
     async def summarize_transcript(self, session_id: str, *, console: bool = False) -> Dict[str, Any]:
         """
@@ -15384,11 +15778,12 @@ class HubSessionManager:
             note += f"\n- Standing principles for this session: {principles['count']} ({texts})"
         if view.get("principle_required"):
             note += (
-                "\n- **principle_required**: this escalation refuses to decide without your reasoning. "
-                "Answer with `approval_principle`: one sentence saying WHAT you vouch for (the scope, "
-                "the risk you accept, and why), e.g. 「只放行本仓库内的 git 与 pytest，删除与推送仍需问我」. "
-                "A bare `approve` / 「可以」 / 「你看着办」 is refused and no key is pressed. To refuse "
-                "the request itself, answer `deny`."
+                "\n- **principle_required**: this escalation requires `approval_principle` for BOTH "
+                "`approve` AND `deny`/`decline`. Provide one sentence guiding the auto-approver on what "
+                "to allow or forbid in future similar requests (scope, reason, and boundary) — e.g., when "
+                "approving: 「只放行本仓库内的 git 与 pytest，删除与推送仍需问我」; when denying: "
+                "「禁止放行截断命令或越界写盘，此类请求一律拒绝」. Bare `approve` / `deny` / fillers "
+                "(「可以」「拒绝」「你看着办」) are refused (`error=principle_required`) and no key is pressed."
             )
         return note
 
@@ -15434,6 +15829,10 @@ class HubSessionManager:
         """
         cand = getattr(session, "_unadopted_screen_interaction", None)
         if not cand or cand.get("kind") != kind:
+            return None
+        if (cand.get("metadata") or {}).get("kimi_prompt") == "cache_expired":
+            # Kimi's pure-TUI Cache expired picker is never written to wire.jsonl: any machine
+            # record is a different prompt (a wire question must not adopt this registration).
             return None
         record_cmd = metadata.get("command")
         screen_cmd = (cand.get("metadata") or {}).get("command")
@@ -16627,15 +17026,12 @@ class HubSessionManager:
         """The refusal for an escalated answer that carries no usable `approval_principle`.
 
         Only an escalation is gated, and only when the caller says its audience must explain
-        itself (an Agent entry point) *and* the reviewer's config asks for the principle. A denial
-        is exempt: stopping a request is the safe answer and must never be blocked for lack of
-        prose - a deny with a principle still records it as a forbid. A human clicking a card is
-        never blocked; a human who fills a principle in still gets it recorded.
+        itself (an Agent entry point) *and* the reviewer's config asks for the principle. Both
+        approvals and denials require a usable principle so later reviews learn what to allow or
+        forbid. A human clicking a card is never blocked; a human who fills a principle in still
+        gets it recorded.
         """
         if not require_principle:
-            return None
-        words = str(decision or "").strip().casefold().replace(" ", "_")
-        if words in APPROVAL_DENY_DECISIONS:
             return None
         view = approval_escalation_view(
             inter, require_parent_principle=self._require_parent_principle()
@@ -16649,10 +17045,11 @@ class HubSessionManager:
         subject = str(view.get("subject_summary") or "").strip()
         message = (
             "principle_required: 审批代理把这条请求升级给了你"
-            f"（stage={view.get('gate_stage') or '?'}，reason={reason}），配置要求回答必须附带 "
-            "approval_principle——用一句话说明你为「什么」背书（范围、你接受的风险、为什么），"
-            "例如「只放行本仓库内的 git 与 pytest，删除与推送仍需问我」；「可以」「你看着办」这类"
-            "空话不算原则。要拒绝这条请求本身，请用 decision='deny'。"
+            f"（stage={view.get('gate_stage') or '?'}，reason={reason}），配置要求无论批准还是拒绝"
+            "（approve / deny）都必须附带 approval_principle——用一句话说明指导自动审批的原则"
+            "（放行或禁止的范围、原因与边界），例如放行时「只放行本仓库内的 git 与 pytest，删除与推送仍需问我」，"
+            "或拒绝时「禁止放行截断命令或越界写盘，此类请求一律拒绝」；"
+            "「可以」「拒绝」「deny」「你看着办」等空话不算原则。"
         )
         if subject:
             message += f" 本次主体：{subject}"
@@ -16700,7 +17097,25 @@ class HubSessionManager:
             group_name=self._session_group_name(session) if group_scope else None,
         )
 
-    @logical_write
+    @staticmethod
+    def _live_kimi_cache_expired_prompt(
+        sess: AgentSession, meta: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Parse Kimi's live "Cache expired" modal if still drawn with the expected signature."""
+        try:
+            live_screen = sess.read_screen(
+                max_lines=max(40, int(getattr(sess, "rows", 38) or 38))
+            ).text
+        except Exception:
+            return None
+        live = parse_kimi_cache_expired_prompt(live_screen)
+        if live is None:
+            return None
+        expected_sig = meta.get("prompt_signature")
+        if expected_sig and live.get("signature") != expected_sig:
+            return None
+        return live
+
     async def respond_to_interaction(
         self,
         session_id: str,
@@ -16724,10 +17139,51 @@ class HubSessionManager:
         `approval_principle` is the parent's reasoning for a request the reviewer escalated: it is
         stored as standing guidance for this session after the answer lands (a permit for an
         approval, a forbid for a denial). `require_principle` makes that reasoning mandatory for
-        an escalated request when the reviewer's config asks for it (`principle_required`): without
-        it the call is refused before any engine key is written, so an escalation can never be
-        waved through with a bare "approve".
+        BOTH approvals and denials on an escalated request when the reviewer's config asks for it
+        (`principle_required`): without it the call is refused before any engine key is written, so
+        an escalation can never be answered with a bare "approve" or bare "deny".
         """
+        try:
+            return await self._respond_to_interaction(
+                session_id=session_id,
+                decision=decision,
+                option_index=option_index,
+                custom_input=custom_input,
+                request_id=request_id,
+                actor=actor,
+                approval_principle=approval_principle,
+                principle_one_off=principle_one_off,
+                principle_group_scope=principle_group_scope,
+                require_principle=require_principle,
+                conditional_binding=conditional_binding,
+            )
+        except _KimiCacheModalGone as stale:
+            stale.session._kimi_cache_absent_since = 0.0
+            if stale.tui_signature:
+                stale.session._seen_tui_prompt_signatures.discard(stale.tui_signature)
+            await self.clear_pending_interaction(
+                stale.session, stale.request_id, closure="cancelled"
+            )
+            if getattr(self.db, "in_unit", False):
+                self._schedule(self.persist_session(stale.session))
+            raise ValueError("Kimi Cache Expired 弹窗已消失或已变化，未发送按键") from None
+
+    @logical_write
+    async def _respond_to_interaction(
+        self,
+        session_id: str,
+        decision: Optional[str] = None,
+        option_index: Optional[int] = None,
+        custom_input: Optional[str] = None,
+        request_id: Optional[str] = None,
+        *,
+        actor: str = "parent",
+        approval_principle: Optional[str] = None,
+        principle_one_off: bool = False,
+        principle_group_scope: bool = False,
+        require_principle: bool = False,
+        conditional_binding=None,
+    ) -> Dict[str, Any]:
         if self._session_input_frozen():
             raise ValueError("Hub 正在关闭或重启")
         sess = self.sessions.get(session_id)
@@ -16771,6 +17227,18 @@ class HubSessionManager:
         # when `decision` is empty — and the key press below uses this same resolution.
         approval_action: Optional[str] = None
         requested_approval_action: Optional[str] = None
+        # Kimi's pure-TUI "Cache expired" picker is answered by arrow keys + Enter, never digits.
+        # Resolve (and reject invalid input) AND confirm the live modal is still drawn with the
+        # same signature here, before the answer is claimed or any key exists.
+        kimi_cache_target: Optional[int] = None
+        if eng == "kimi" and kind == "question" and meta.get("kimi_prompt") == "cache_expired":
+            kimi_cache_target = resolve_kimi_cache_expired_option(
+                options, decision=decision, option_index=option_index, custom_input=custom_input
+            )
+            chosen_idx_1based = kimi_cache_target + 1
+            chosen_label = options[kimi_cache_target]
+            if self._live_kimi_cache_expired_prompt(sess, meta) is None:
+                raise _KimiCacheModalGone(sess, target_qid, str(meta.get("tui_signature") or ""))
         if kind == "approval_request" and eng in ("kimi", "omp", "codex", "claude", "agy", "doubao"):
             # A permitted hub_v2 custom answer is feedback, even if its text
             # happens to match an allow label or shortcut.
@@ -16799,15 +17267,12 @@ class HubSessionManager:
 
         # An escalation the reviewer refused to decide must carry the parent's reasoning when the
         # config asks for it. Checked here, before the interaction is claimed and before any engine
-        # key exists: a refused answer changes nothing and presses nothing. A denial — by decision
-        # word, by an option_index on a Reject row, or as free-text feedback — is always exempt.
-        if approval_action is not None:
-            denial = approval_action in ("deny", "deny_feedback")
-        else:
-            denial = dec_norm in APPROVAL_DENY_DECISIONS
-        if not denial:
+        # key exists: a refused answer changes nothing and presses nothing. Both approve and deny
+        # (including option_index, custom_input, and free-text answers) must carry a usable
+        # approval_principle when require_principle=True.
+        if kind == "approval_request":
             principle_refusal = self._principle_refusal(
-                inter, decision, approval_principle, require_principle
+                inter, approval_action or decision, approval_principle, require_principle
             )
             if principle_refusal is not None:
                 raise principle_refusal
@@ -16900,6 +17365,48 @@ class HubSessionManager:
                         notes.append(
                             "kimi 的「本会话允许」对危险命令不生效，Bash 也只记住完全相同的命令文本：同类操作下次仍会询问"
                         )
+                delivered = True
+            elif meta.get("kimi_prompt") == "cache_expired":
+                # The "Cache expired" picker is arrow-key driven (↑/↓ move the highlight, Enter
+                # selects). Digits are not bound, and an extra key would pick the wrong row.
+                target_idx = kimi_cache_target
+                if target_idx is None:
+                    target_idx = max(0, min((chosen_idx_1based or 1) - 1, len(options) - 1))
+                # Re-verify the live modal & cursor right before sending: if the modal vanished or
+                # changed while claiming, abort without falling back to stale metadata or typing.
+                live = self._live_kimi_cache_expired_prompt(sess, meta)
+                if live is None:
+                    if not conditional_binding:
+                        await self.db.v2_command("release_answer", key)
+                    raise _KimiCacheModalGone(sess, target_qid, str(meta.get("tui_signature") or ""))
+                cur_idx = int(live.get("selected_index") or 0)
+                cur_idx = max(0, min(cur_idx, len(options) - 1))
+                delta = target_idx - cur_idx
+                steps: List[Tuple[float, str]] = []
+                at = 0.0
+                if delta:
+                    arrow = "\x1b[B" if delta > 0 else "\x1b[A"
+                    for _ in range(abs(delta)):
+                        at += KIMI_CACHE_ARROW_STEP_SEC
+                        steps.append((round(at, 3), arrow))
+                steps.append((round(at + KIMI_CACHE_ENTER_DELAY_SEC, 3), "\r"))
+                self._write_keys_scheduled(sess, loop, steps)
+                tui_sig = str(meta.get("tui_signature") or "")
+                if tui_sig:
+                    sess._seen_tui_prompt_signatures.discard(tui_sig)
+                if delta:
+                    trace_dir = "Down" if delta > 0 else "Up"
+                    action_trace = (
+                        f"Kimi CacheExpired {abs(delta)}x{trace_dir} ({cur_idx}->{target_idx}) "
+                        f"+ Enter ({chosen_label})"
+                    )
+                else:
+                    action_trace = f"Kimi CacheExpired Enter on highlighted option ({chosen_label})"
+                if _kimi_cache_choice_norm(chosen_label).startswith("start a new session"):
+                    notes.append(
+                        "已选择 Start a new session：Kimi 切换到了新会话（上下文已清空），"
+                        "此前的跟进消息如未启动新回合，可能需要重新发送"
+                    )
                 delivered = True
             else:
                 # In Kimi QuestionDialogComponent:
@@ -18438,7 +18945,6 @@ class HubSessionManager:
             await asyncio.sleep(self._transcript_scan_interval(time.time() - scan_start))
             if not self._transcript_watch_alive(session):
                 break
-            candidates = []
             if ref_path and (session.resume_attach or session.codex_thread_id):
                 known = Path(ref_path)
                 if known.is_file() and await self._claim_transcript(session, known):
@@ -18448,20 +18954,9 @@ class HubSessionManager:
                     break
             if session.resume_attach and not session.codex_thread_id:
                 continue
-            date_dirs = [
-                d for d in self._codex_date_dirs(
-                    codex_root, self._session_spawn_anchor(session), time.time()
-                ) if d.is_dir()
-            ]
-            rollout_iter = (
-                (p for d in date_dirs for p in d.glob("rollout-*.jsonl"))
-                if date_dirs else codex_root.rglob("rollout-*.jsonl")
-            )
-            for candidate in rollout_iter:
-                if str(candidate) == ref_path:
-                    continue
-                if self._conversation_created_after(candidate, session):
-                    candidates.append(candidate)
+            # Off the event loop: the candidate scan stats every rollout in the date folders (or a
+            # bounded fallback), which is file-system work that does not belong on the loop.
+            candidates = await asyncio.to_thread(self._codex_new_rollouts, session, codex_root, ref_path)
             target_file = await self._claim_conversation(session, candidates)
 
         if not target_file:
@@ -18815,6 +19310,129 @@ class HubSessionManager:
             day = day + datetime.timedelta(days=1)
         return days
 
+    @staticmethod
+    def _codex_rollouts_in(folder: Path) -> List[Path]:
+        """rollout-*.jsonl files directly inside one folder (no recursion)."""
+        try:
+            with os.scandir(folder) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError:
+            return []
+        found: List[Path] = []
+        for entry in entries:
+            try:
+                if entry.is_file() and entry.name.startswith("rollout-") and entry.name.endswith(".jsonl"):
+                    found.append(Path(entry.path))
+            except OSError:
+                continue
+        return found
+
+    @classmethod
+    def _codex_dated_rollouts(cls, root: Path, anchor: float, now: float) -> List[Path]:
+        """Rollouts in the bounded `YYYY/MM/DD` folders a spawn/resume can write into."""
+        found: List[Path] = []
+        for folder in cls._codex_date_dirs(Path(root), anchor, now):
+            try:
+                if folder.is_dir():
+                    found.extend(cls._codex_rollouts_in(folder))
+            except OSError:
+                continue
+        return found
+
+    @classmethod
+    def _codex_bounded_rollouts(cls, root: Path, max_depth: int = 3) -> List[Path]:
+        """Bounded fallback for `rollout-*.jsonl`: the root or at most `max_depth` folder levels.
+
+        Codex's store is sessions/YYYY/MM/DD/rollout-*.jsonl (three folder levels), and synthetic
+        layouts may put rollouts straight in the root.  Nothing deeper is visited, so a deep
+        unrelated subtree under ~/.codex can no longer hang the watcher.
+        """
+        found: List[Path] = []
+        frontier: List[Tuple[Path, int]] = [(Path(root), 0)]
+        while frontier:
+            folder, depth = frontier.pop(0)
+            try:
+                with os.scandir(folder) as iterator:
+                    entries = sorted(iterator, key=lambda entry: entry.name)
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_file():
+                        if entry.name.startswith("rollout-") and entry.name.endswith(".jsonl"):
+                            found.append(Path(entry.path))
+                    elif entry.is_dir() and depth < max_depth:
+                        frontier.append((Path(entry.path), depth + 1))
+                except OSError:
+                    continue
+        return found
+
+    @classmethod
+    def _codex_new_rollouts(cls, session: AgentSession, codex_root: Path, ref_path: str = "") -> List[Path]:
+        """Rollout files created after this session's process started (bounded-depth scan).
+
+        Runs in a worker thread.  The `YYYY/MM/DD` folders the spawn can write into are checked
+        first; only when none of them exists yet does a bounded fallback cover the root plus at
+        most three folder levels — never an unbounded recursive walk of the store.
+        """
+        root = Path(codex_root)
+        anchor = cls._session_spawn_anchor(session)
+        now = time.time()
+        date_dirs = [folder for folder in cls._codex_date_dirs(root, anchor, now) if folder.is_dir()]
+        paths: List[Path] = []
+        if date_dirs:
+            for folder in date_dirs:
+                paths.extend(cls._codex_rollouts_in(folder))
+        else:
+            paths = cls._codex_bounded_rollouts(root)
+        candidates: List[Path] = []
+        for candidate in paths:
+            if ref_path and str(candidate) == ref_path:
+                continue
+            try:
+                if cls._conversation_created_after(candidate, session):
+                    candidates.append(candidate)
+            except OSError:
+                continue
+        return candidates
+
+    @classmethod
+    def _codex_dated_new_rollouts(
+        cls, session: AgentSession, root: Path, current: Path, now: float
+    ) -> List[Tuple[Path, float]]:
+        """Dated rollouts created after `session` started (excluding `current`), with mtime.
+
+        Runs in a worker thread so neither directory listing nor per-file `stat()` touches the
+        event loop.
+        """
+        current_path = Path(current)
+        found: List[Tuple[Path, float]] = []
+        for candidate in cls._codex_dated_rollouts(Path(root), cls._session_spawn_anchor(session), now):
+            if candidate == current_path:
+                continue
+            try:
+                if not cls._conversation_created_after(candidate, session):
+                    continue
+                mtime = candidate.stat().st_mtime
+            except OSError:
+                continue
+            found.append((candidate, mtime))
+        return found
+
+    @classmethod
+    def _codex_dated_marked_rollouts(
+        cls, session: AgentSession, root: Path, current: Path, now: float
+    ) -> List[Path]:
+        """Dated rollouts created after `session` that explicitly carry its session_id marker."""
+        sid = session.session_id
+        return [
+            candidate
+            for candidate, _ in cls._codex_dated_new_rollouts(session, root, current, now)
+            if cls._codex_user_marker_ids(candidate) == {sid}
+        ]
+
     async def _codex_resume_new_rollout(
         self, session: AgentSession, root: Path, current: Path, scan_start: float
     ) -> Optional[Path]:
@@ -18822,27 +19440,23 @@ class HubSessionManager:
         sid = str(ref.get("session_id") or "")
         if not sid or (time.time() - scan_start) > 60.0:
             return None
-        candidates: List[Path] = []
-        for folder in self._codex_date_dirs(
-            Path(root), self._session_spawn_anchor(session), time.time()
-        ):
-            if not folder.is_dir():
-                continue
-            for candidate in folder.glob("rollout-*.jsonl"):
-                try:
-                    if candidate == Path(current) or not self._conversation_created_after(candidate, session):
-                        continue
-                    if self._codex_rollout_ownership_problem(session, candidate, check_cwd=False):
-                        continue
-                    if not session.codex_thread_id and self._codex_session_id_from_rollout(candidate) != sid:
-                        continue
-                    candidates.append(candidate)
-                except OSError:
+        dated = await asyncio.to_thread(
+            self._codex_dated_new_rollouts, session, Path(root), Path(current), time.time()
+        )
+        candidates: List[Tuple[float, Path]] = []
+        for candidate, mtime in dated:
+            try:
+                if self._codex_rollout_ownership_problem(session, candidate, check_cwd=False):
                     continue
+                if not session.codex_thread_id and self._codex_session_id_from_rollout(candidate) != sid:
+                    continue
+                candidates.append((mtime, candidate))
+            except OSError:
+                continue
         if not candidates:
             return None
-        candidates.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0)
-        chosen = candidates[-1]
+        candidates.sort(key=lambda item: item[0])
+        chosen = candidates[-1][1]
         if not await self._claim_transcript(session, chosen):
             return None
         return chosen
@@ -18854,29 +19468,23 @@ class HubSessionManager:
         upgrade to the rollout that explicitly carries our session_id marker once it appears."""
         if (time.time() - scan_start) > 120.0:
             return None
-        for folder in self._codex_date_dirs(
-            Path(root), self._session_spawn_anchor(session), time.time()
-        ):
-            if not folder.is_dir():
-                continue
-            for candidate in folder.glob("rollout-*.jsonl"):
-                try:
-                    if candidate == Path(current) or not self._conversation_created_after(candidate, session):
-                        continue
-                    if self._codex_user_marker_ids(candidate) != {session.session_id}:
-                        continue
-                    if self._codex_rollout_ownership_problem(session, candidate, check_cwd=False):
-                        continue
-                    if self._transcript_claimed_by_other(candidate, session):
-                        continue
-                    with self._transcript_lock:
-                        old_key = self._transcript_key(current)
-                        if self._claimed_transcripts.get(old_key) == session.session_id:
-                            self._claimed_transcripts.pop(old_key, None)
-                    if await self._claim_transcript(session, candidate):
-                        return candidate
-                except OSError:
+        marked = await asyncio.to_thread(
+            self._codex_dated_marked_rollouts, session, Path(root), Path(current), time.time()
+        )
+        for candidate in marked:
+            try:
+                if self._codex_rollout_ownership_problem(session, candidate, check_cwd=False):
                     continue
+                if self._transcript_claimed_by_other(candidate, session):
+                    continue
+                with self._transcript_lock:
+                    old_key = self._transcript_key(current)
+                    if self._claimed_transcripts.get(old_key) == session.session_id:
+                        self._claimed_transcripts.pop(old_key, None)
+                if await self._claim_transcript(session, candidate):
+                    return candidate
+            except OSError:
+                continue
         return None
 
     async def _mark_codex_archived(self, session: AgentSession) -> None:
@@ -18936,7 +19544,8 @@ class HubSessionManager:
                     break
                 # This directory is created by the hub for this one session (`--session-dir`), so a
                 # cross-session attach is already impossible; claim it anyway so the rule is uniform.
-                for candidate in self._omp_new_transcripts(session, omp_session_dir):
+                candidates = await asyncio.to_thread(self._omp_new_transcripts, session, omp_session_dir)
+                for candidate in candidates:
                     if await self._claim_transcript(session, candidate):
                         target_file = candidate
                         break
@@ -19523,11 +20132,102 @@ class HubSessionManager:
             pass
         return session.pending_interaction
 
+    @staticmethod
+    def _kimi_session_wire(session_dir: Path) -> Optional[Path]:
+        """The one transcript path a Kimi conversation dir can hold, or None."""
+        wire = Path(session_dir) / "agents" / "main" / "wire.jsonl"
+        return wire if wire.is_file() else None
+
+    @classmethod
+    def _kimi_exact_transcript(cls, kimi_root: Path, kimi_sid: str) -> Optional[Path]:
+        """The wire.jsonl named by the TUI banner's session id, checked at bounded paths only.
+
+        Real layout: `<root>/<wd_dir>/<session_id>/agents/main/wire.jsonl`; older and synthetic
+        layouts put `<root>/<session_id>/agents/main/wire.jsonl` straight under the root.  Both
+        shapes are probed by direct path construction: one top-level scandir plus a few is_file()
+        checks, never a recursive walk.  Runs in a worker thread.
+        """
+        sid = str(kimi_sid or "").strip()
+        if not sid or sid in (".", "..") or "/" in sid or "\\" in sid:
+            return None
+        root = Path(kimi_root)
+        direct = cls._kimi_session_wire(root / sid)
+        if direct is not None:
+            return direct
+        try:
+            with os.scandir(root) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                candidate = cls._kimi_session_wire(Path(entry.path) / sid)
+                if candidate is not None:
+                    return candidate
+            except OSError:
+                continue
+        return None
+
+    @classmethod
+    def _kimi_new_transcripts(cls, session: AgentSession, kimi_root: Path) -> List[Path]:
+        """wire.jsonl files of Kimi conversations created after this session's process started.
+
+        Real layout: `<root>/<wd_dir>/<session_id>/agents/main/wire.jsonl`; flat layout (older
+        and synthetic): `<root>/<session_id>/agents/main/wire.jsonl`.  Only those two bounded
+        shapes are checked: one top-level scandir and one level of session dirs.  The session
+        directory's creation time is tested before its wire.jsonl is probed, and the nested
+        blobs/, tool-results/, file-history/, logs/, notify/, media/ and presence/ trees are
+        never descended into.  Runs in a worker thread.
+        """
+        root = Path(kimi_root)
+        try:
+            with os.scandir(root) as iterator:
+                top = sorted(iterator, key=lambda entry: entry.name)
+        except OSError:
+            return []
+        found: List[Path] = []
+        for entry in top:
+            try:
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                top_dir = Path(entry.path)
+                # Flat layout: <root>/<session_id>/agents/main/wire.jsonl
+                if cls._conversation_created_after(top_dir, session):
+                    wire = cls._kimi_session_wire(top_dir)
+                    if wire is not None:
+                        found.append(wire)
+                # Real layout: <root>/<wd_dir>/<session_id>/agents/main/wire.jsonl
+                try:
+                    with os.scandir(top_dir) as children:
+                        session_dirs = sorted(children, key=lambda child: child.name)
+                except OSError:
+                    continue
+                for child in session_dirs:
+                    try:
+                        if child.name.startswith(".") or not child.is_dir():
+                            continue
+                        session_dir = Path(child.path)
+                        # V2/Q2: a wire.jsonl that already existed is not this session's; only a
+                        # session directory created after the launch.  The cheap birth-time check
+                        # runs before wire.jsonl is probed; _claim_conversation checks the marker.
+                        if not cls._conversation_created_after(session_dir, session):
+                            continue
+                        wire = cls._kimi_session_wire(session_dir)
+                        if wire is not None:
+                            found.append(wire)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return found
+
     async def _watch_kimi_session(self, session: AgentSession, root: Optional[Path] = None):
         """Live tails Kimi Code CLI's wire.jsonl for toolCalls, assistant thoughts/messages, and turn ends.
 
         `root` points the watcher at a synthetic copy of the layout for tests; production uses
-        ~/.kimi-code/sessions/<session>/agents/main/wire.jsonl.
+        ~/.kimi-code/sessions/<wd_dir>/<session>/agents/main/wire.jsonl.
         """
         kimi_root = (
             Path(root) if root is not None else kimi_store_root() / "sessions"
@@ -19559,22 +20259,14 @@ class HubSessionManager:
             if m:
                 # The TUI banner names the exact conversation, so this path needs no time heuristic;
                 # it still must not be a transcript another hub session is already tailing (V2).
-                kimi_sid = m.group(1)
-                exact = list(kimi_root.rglob(f"{kimi_sid}/agents/main/wire.jsonl"))
-                if exact and exact[0].exists() and await self._claim_transcript(session, exact[0]):
-                    target_file = exact[0]
+                # Both scans run in a worker thread: ~/.kimi-code/sessions holds thousands of
+                # nested transcript dirs, and walking them on the event loop stalled the whole hub.
+                exact = await asyncio.to_thread(self._kimi_exact_transcript, kimi_root, m.group(1))
+                if exact is not None and await self._claim_transcript(session, exact):
+                    target_file = exact
                     break
 
-            candidates = []
-            for p in kimi_root.rglob("wire.jsonl"):
-                try:
-                    # V2/Q2: a wire.jsonl that already existed is not this session's; only a session
-                    # directory created after the launch. The marker check lives in _claim_conversation.
-                    if not self._conversation_created_after(p, session, levels_up=2):
-                        continue
-                    candidates.append(p)
-                except OSError:
-                    pass
+            candidates = await asyncio.to_thread(self._kimi_new_transcripts, session, kimi_root)
             target_file = await self._claim_conversation(session, candidates, levels_up=2)
             if target_file:
                 break
@@ -20417,6 +21109,88 @@ class HubSessionManager:
                 return claude_projects_root(str(cfg).strip())
         return claude_projects_root()
 
+    @staticmethod
+    def _claude_session_transcript(project_dir: Path, session_uuid: str) -> Optional[Path]:
+        candidate = Path(project_dir) / f"{session_uuid}.jsonl"
+        return candidate if candidate.is_file() else None
+
+    @classmethod
+    def _claude_exact_transcript(cls, claude_root: Path, session_uuid: str) -> Optional[Path]:
+        """`<uuid>.jsonl` directly under the projects root or one project folder below it.
+
+        Real layout: `<root>/<project_slug>/<session-uuid>.jsonl`; synthetic layouts may put it
+        straight in the root.  Never descends into subagents/, tool-results/ or deeper trees.
+        Runs in a worker thread.
+        """
+        uid = str(session_uuid or "").strip()
+        if not uid or uid in (".", "..") or "/" in uid or "\\" in uid:
+            return None
+        root = Path(claude_root)
+        direct = cls._claude_session_transcript(root, uid)
+        if direct is not None:
+            return direct
+        try:
+            with os.scandir(root) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                exact = cls._claude_session_transcript(Path(entry.path), uid)
+                if exact is not None:
+                    return exact
+            except OSError:
+                continue
+        return None
+
+    @classmethod
+    def _claude_new_transcripts(cls, session: AgentSession, claude_root: Path) -> List[Path]:
+        """Claude session JSONL files created after this session's process started.
+
+        Only two bounded shapes are read: `<root>/*.jsonl` (synthetic layouts) and
+        `<root>/<project_slug>/*.jsonl` (real layout).  Claude keeps subagent transcripts and
+        tool results in nested trees (subagents/, tool-results/, ...), which are never visited.
+        Runs in a worker thread.
+        """
+        root = Path(claude_root)
+        try:
+            with os.scandir(root) as iterator:
+                top = sorted(iterator, key=lambda entry: entry.name)
+        except OSError:
+            return []
+        found: List[Path] = []
+        for entry in top:
+            try:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_file():
+                    if entry.name.endswith(".jsonl"):
+                        path = Path(entry.path)
+                        if cls._conversation_created_after(path, session):
+                            found.append(path)
+                    continue
+                if not entry.is_dir():
+                    continue
+                try:
+                    with os.scandir(entry.path) as children:
+                        project_files = sorted(children, key=lambda child: child.name)
+                except OSError:
+                    continue
+                for child in project_files:
+                    try:
+                        if child.name.startswith(".") or not child.is_file() or not child.name.endswith(".jsonl"):
+                            continue
+                        path = Path(child.path)
+                        if cls._conversation_created_after(path, session):
+                            found.append(path)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return found
+
     async def _watch_claude_session(self, session: AgentSession, root: Optional[Path] = None):
         """Live tails Claude Code CLI's session JSONL (`~/.claude/projects/<slug>/<session-uuid>.jsonl`).
 
@@ -20446,25 +21220,14 @@ class HubSessionManager:
 
             expected_uuid = str((session.conversation_ref or {}).get("session_id") or "").strip()
             if expected_uuid:
-                try:
-                    exact = list(claude_root.rglob(f"{expected_uuid}.jsonl"))
-                except OSError:
-                    exact = []
-                if exact and exact[0].is_file() and await self._claim_transcript(session, exact[0]):
-                    target_file = exact[0]
+                exact = await asyncio.to_thread(self._claude_exact_transcript, claude_root, expected_uuid)
+                if exact is not None and await self._claim_transcript(session, exact):
+                    target_file = exact
                     break
 
-            candidates: List[Path] = []
-            try:
-                for p in claude_root.rglob("*.jsonl"):
-                    try:
-                        if not self._conversation_created_after(p, session, levels_up=0):
-                            continue
-                        candidates.append(p)
-                    except OSError:
-                        continue
-            except OSError:
-                pass
+            # Off the event loop: ~/.claude/projects holds nested subagent transcripts and tool
+            # results, and walking all of them synchronously on the loop blocked the whole hub.
+            candidates = await asyncio.to_thread(self._claude_new_transcripts, session, claude_root)
             target_file = await self._claim_conversation(session, candidates, levels_up=0)
             if target_file:
                 break
@@ -22474,6 +23237,9 @@ class HubSessionManager:
         engine = getattr(session, "engine", "")
         if engine == "agy" and parse_agy_approval_prompt(text):
             return "agy_approval_modal"
+        if engine == "kimi" and parse_kimi_cache_expired_prompt(text) is not None:
+            # The pure-TUI "Cache expired" picker: an extra Enter would choose its highlighted row.
+            return "kimi_cache_expired_modal"
         if engine == "codex":
             lines = text.rstrip().splitlines()
             if not lines or not _NUMBERED_SELECTOR_FOOTER_RE.fullmatch(lines[-1].strip()):
@@ -23253,6 +24019,14 @@ class HubSessionManager:
             return self._tui_submit_superseded_result()
         if guard := self._steer_guard_result(session, steer):
             return guard
+        if engine == "kimi":
+            pre_screen = session.read_screen(max_lines=40).text
+            if parse_kimi_cache_expired_prompt(pre_screen) is not None:
+                # The pure-TUI "Cache expired" picker owns the keyboard: typing here would land
+                # behind the modal and the Enter would pick its highlighted row.
+                return {"ok": False, "reason": "blocked_by_dialog",
+                        "dialog": "kimi_cache_expired_modal", "attempts": 0,
+                        "recovery_required": False, "label": "失败"}
         if engine == "agy":
             if session.pending_interaction:
                 return {"ok": False, "reason": "waiting_for_interaction", "recovery_required": False,
@@ -25872,6 +26646,51 @@ class HubSessionManager:
         )
         await self.persist_session(session)
 
+    async def _refresh_kimi_cache_expired_state(self, session: AgentSession) -> None:
+        """Reconcile a registered Kimi "Cache expired" modal with the screen the CLI draws now.
+
+        The modal is pure TUI state: a user can answer it directly in the terminal (or press Esc),
+        and no wire.jsonl record says so. While the same modal is still drawn its live cursor is
+        mirrored into `metadata.selected_index`; once the screen stops drawing it for a short grace
+        the stale question is cleared and its seen signature dropped, so a later cache-expired popup
+        in the same long-lived session is detected again.
+        """
+        inter = session.pending_interaction
+        if not inter:
+            session._kimi_cache_absent_since = 0.0
+            return
+        meta = inter.get("metadata") or {}
+        if meta.get("kimi_prompt") != "cache_expired":
+            return
+        if str(meta.get("response_state") or "") in APPROVAL_ANSWERED_STATES:
+            # An answer is in flight: only its own confirmation may resolve it.
+            return
+        try:
+            screen = session.read_screen(
+                max_lines=max(40, int(getattr(session, "rows", 38) or 38))
+            ).text
+        except Exception:
+            return
+        if not str(screen or "").strip():
+            return
+        parsed = parse_kimi_cache_expired_prompt(screen)
+        if parsed is not None and parsed.get("signature") == meta.get("prompt_signature"):
+            session._kimi_cache_absent_since = 0.0
+            meta["selected_index"] = parsed.get("selected_index")
+            return
+        now = time.monotonic()
+        since = float(getattr(session, "_kimi_cache_absent_since", 0.0) or 0.0)
+        if not since:
+            session._kimi_cache_absent_since = now
+            return
+        if now - since < KIMI_CACHE_EXPIRED_ABSENT_GRACE_SEC:
+            return
+        session._kimi_cache_absent_since = 0.0
+        sig = str(meta.get("tui_signature") or "")
+        if sig:
+            session._seen_tui_prompt_signatures.discard(sig)
+        await self.clear_pending_interaction(session, inter["request_id"], closure="cancelled")
+
     async def poll_tui_screen_interactions_once(self, session: AgentSession) -> Optional[Dict[str, Any]]:
         """Synchronously checks a live TUI session's hooks/transcript/screen once for approval or multi-choice prompts."""
         if bool(getattr(session, "terminated_by_user", False)):
@@ -25884,6 +26703,8 @@ class HubSessionManager:
             await self._refresh_codex_mcp_response(session)
         if eng == "doubao":
             await self._refresh_doubao_prompt_state(session)
+        if eng == "kimi":
+            await self._refresh_kimi_cache_expired_state(session)
         if eng == "claude":
             await self._drain_claude_hook_events(session)
         elif eng == "kimi":
@@ -25982,6 +26803,35 @@ class HubSessionManager:
                     metadata={"raw_options_count": max(1, len(opts) - 1)},
                 )
             return None
+
+        # 2c) Kimi TUI "Cache expired" picker (pure TUI modal, never written to wire.jsonl).
+        # Runs even when wire.jsonl is already bound: the CLI draws this modal only after Enter is
+        # pressed on an idle session, so no transcript record can ever carry it. It is registered
+        # as kind="question" so it goes straight to the parent via the wait_url `ask` state and is
+        # not intercepted by the approval reviewer.
+        if eng == "kimi":
+            cache_expired = parse_kimi_cache_expired_prompt(scr)
+            if cache_expired is not None:
+                sig = f"kimi_cache_expired:{cache_expired['signature']}"
+                if sig not in session._seen_tui_prompt_signatures:
+                    session._seen_tui_prompt_signatures.add(sig)
+                    return await self.register_pending_interaction(
+                        session=session,
+                        kind="question",
+                        title="Kimi Cache Expired",
+                        prompt=_kimi_cache_expired_prompt_text(cache_expired),
+                        options=list(cache_expired["options"]),
+                        source="kimi_tui_screen_detector",
+                        metadata={
+                            "kimi_prompt": "cache_expired",
+                            "selected_index": cache_expired["selected_index"],
+                            "raw_options_count": len(cache_expired["options"]),
+                            "prompt_signature": cache_expired["signature"],
+                            "tui_signature": sig,
+                            "custom_allowed": False,
+                        },
+                    )
+                return None
 
         # 3) Kimi TUI ApprovalPanel fallback ("Approve once" + "Approve for this session").
         # Only used if wire.jsonl has not been claimed yet; once session.transcript_path is bound,

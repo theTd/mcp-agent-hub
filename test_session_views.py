@@ -42,7 +42,7 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
         old = self.server.hub.sessions
         self.server.hub.sessions = {"a": rows[0], "b": rows[1]}
         self.addAsyncCleanup(self._restore, old)
-        with patch.object(self.server.hub.wait_inbox, "session_ids_for", return_value=["b"]):
+        with patch.object(self.server.hub.wait_inbox, "session_ids_for_async", new=AsyncMock(return_value=["b"])):
             result = await self.server.list_active_sessions(wait_handle="/api/wait/wh_x")
         self.assertEqual([x["session_id"] for x in result["active_sessions"]], ["b"])
         self.assertEqual((await self.server.list_active_sessions(session_ids=["a"], status_filter=["running"]))["active_sessions"][0]["session_id"], "a")
@@ -56,7 +56,7 @@ class SessionViewTests(unittest.IsolatedAsyncioTestCase):
         old = self.server.hub.sessions
         self.server.hub.sessions = {"done": fake("done", "completed", "answer"), "failed": fake("failed", "failed", "bad"), "run": fake("run", "running")}
         self.addAsyncCleanup(self._restore, old)
-        with patch.object(self.server.hub.wait_inbox, "session_ids_for", return_value=["done", "failed", "run"]), patch.object(self.server.hub, "get_subagent_final_response", new=AsyncMock(side_effect=lambda session_id: {"final_response": self.server.hub.sessions[session_id].to_dict().get("final_response", "")})), patch.object(self.server.hub, "close_session", new=AsyncMock()):
+        with patch.object(self.server.hub.wait_inbox, "session_ids_for_async", new=AsyncMock(return_value=["done", "failed", "run"])), patch.object(self.server.hub, "get_subagent_final_response", new=AsyncMock(side_effect=lambda session_id: {"final_response": self.server.hub.sessions[session_id].to_dict().get("final_response", "")})), patch.object(self.server.hub, "close_session", new=AsyncMock()):
             result = await self.server.collect_and_terminate(wait_handle="wh_group")
             self.assertEqual(len(result["collected"]), 2)
             self.assertEqual(result["skipped"][0]["session_id"], "run")

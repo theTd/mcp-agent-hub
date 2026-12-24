@@ -93,7 +93,7 @@ def logical_write(function):
         metadata = ()
         if session is not None:
             metadata = (session.profile_snapshot, session.conversation_ref, session.last_screen)
-            if function.__name__ in {"_archive_session", "deliver_parent_message", "respond_to_interaction"} or kwargs.get("final"):
+            if function.__name__ in {"_archive_session", "deliver_parent_message", "respond_to_interaction", "_respond_to_interaction"} or kwargs.get("final"):
                 metadata += (self.parent_messages.get(session.session_id, []),
                              self._worker_message_logs.get(session.session_id, []))
         estimate = 1024 * 1024 + 8 * len(pickle.dumps((values, named_values, snapshot, metadata)))

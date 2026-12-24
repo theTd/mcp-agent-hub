@@ -397,8 +397,39 @@ def finish_answer(db, key, result):
     )
 
 
-def requires_principle(action):
+def is_approving_action(action):
     return action not in ("deny", "deny_feedback", "custom")
+
+
+def requires_principle(action):
+    return True
+
+
+def _principle_usable(text):
+    from session_manager import principle_text_is_usable
+
+    return principle_text_is_usable(text)
+
+
+def _refusal_payload(refusal):
+    return dict(
+        error=getattr(refusal, "code", None) or "principle_required",
+        reason_code=getattr(refusal, "reason_code", "") or "",
+        detail=getattr(refusal, "detail", "") or "",
+        message=getattr(refusal, "message", None) or str(refusal) or "principle_required",
+    )
+
+
+def _metadata_principle_refusal():
+    return dict(
+        error="principle_required",
+        reason_code="escalate",
+        detail="",
+        message=(
+            "principle_required: 该审批请求要求附带有效的 approval_principle"
+            "（说明放行或禁止的范围、原因与边界；「可以」「拒绝」「deny」等空话不算原则）。"
+        ),
+    )
 
 
 def select_answer(p, inter):
@@ -406,10 +437,6 @@ def select_answer(p, inter):
     meta = inter.get("metadata") or {}
     if digest(opts) != p["option_digest"]:
         return 409, mismatch("option_digest", p["option_digest"], digest(opts))
-    if "approval_principle" in p and p["approval_principle"] not in meta.get(
-        "principles", []
-    ):
-        return error(403, "forbidden")
     i = p.get("option_index")
     if "custom_input" in p:
         if meta.get("custom_allowed") is not True:
@@ -424,12 +451,6 @@ def select_answer(p, inter):
         if i >= len(opts) or not opts[i]["action"]:
             return error(400, "invalid")
         label, action = opts[i]["label"], opts[i]["action"]
-    if (
-        requires_principle(action)
-        and meta.get("principle_required")
-        and not p.get("approval_principle")
-    ):
-        return error(403, "forbidden")
     if action in ("persist", "always") or (
         action == "approve_session" and meta.get("codex_session_key") == "p"
     ):
@@ -658,15 +679,24 @@ def begin(db, c, g, live):
         # B6: an approval of an incomplete / clipped / opaque command is refused BEFORE the durable
         # claim exists: the same rule respond_to_interaction enforces for agent entries (which checks
         # it BEFORE the principle guard so the typed `incomplete_command_cannot_approve` refusal wins
-        # over a generic `forbidden`), decided from the admission snapshot so no claim is left
+        # over `principle_required`), decided from the admission snapshot so no claim is left
         # behind and no key can be pressed.
         refusal = live.get("incomplete_refusal")
         if refusal:
             return 403, dict(schema_version=API_VERSION, **refusal)
-        if requires_principle(choice["approval_action"]) and live.get(
-            "principle_refused"
+        if (
+            inter.get("kind", "approval_request") == "approval_request"
+            and requires_principle(choice["approval_action"])
         ):
-            return error(403, "forbidden")
+            principle_refusal = live.get("principle_refusal")
+            if (
+                not principle_refusal
+                and (inter.get("metadata") or {}).get("principle_required")
+                and not _principle_usable(p.get("approval_principle"))
+            ):
+                principle_refusal = _metadata_principle_refusal()
+            if principle_refusal:
+                return 403, dict(schema_version=API_VERSION, **principle_refusal)
         if live["answered"]:
             return stale("state", "open", "answered")
         claim_answer(db, key, inter["request_id"], c["actor"], choice)
@@ -1047,34 +1077,46 @@ async def admit_session(hub, c, g, *, recovering=False):
     live["recovering"] = recovering
     if action == "respond_approval" and inter:
         status, selected = select_answer(p, inter)
-        if status == 200 and requires_principle(selected["approval_action"]):
-            live["principle_refused"] = bool(
-                hub._principle_refusal(
+        if status == 200:
+            kind = str(inter.get("kind") or "approval_request")
+            if kind == "approval_request" and requires_principle(
+                selected["approval_action"]
+            ):
+                principle_refusal = hub._principle_refusal(
                     inter,
                     selected["approval_action"],
                     p.get("approval_principle"),
                     True,
                 )
-            )
+                if principle_refusal is not None:
+                    live["principle_refusal"] = _refusal_payload(principle_refusal)
+                elif (
+                    isinstance(inter.get("metadata"), dict)
+                    and inter["metadata"].get("principle_required")
+                    and not _principle_usable(p.get("approval_principle"))
+                ):
+                    live["principle_refusal"] = _metadata_principle_refusal()
             # B6: the admission snapshot also carries the incomplete-command refusal, decided here
             # with the hub's own helpers so `begin` can reject before claiming the answer. The
             # effect path's respond_to_interaction(require_principle=True) guard stays as the last
             # line of defence (see typed_approval_refusal below).
-            meta = inter.get("metadata") if isinstance(inter.get("metadata"), dict) else {}
-            kind = str(inter.get("kind") or "approval_request")
-            fields = (
-                list(hub._incomplete_approval_fields(inter, meta))
-                if kind == "approval_request"
-                else []
-            )
-            if fields:
-                refusal = hub._incomplete_command_refusal(fields)
-                live["incomplete_refusal"] = dict(
-                    error=refusal.code,
-                    reason_code=refusal.reason_code,
-                    detail=refusal.detail,
-                    message=refusal.message,
+            if kind == "approval_request" and is_approving_action(
+                selected["approval_action"]
+            ):
+                meta = (
+                    inter.get("metadata")
+                    if isinstance(inter.get("metadata"), dict)
+                    else {}
                 )
+                fields = list(hub._incomplete_approval_fields(inter, meta))
+                if fields:
+                    refusal = hub._incomplete_command_refusal(fields)
+                    live["incomplete_refusal"] = dict(
+                        error=refusal.code,
+                        reason_code=refusal.reason_code,
+                        detail=refusal.detail,
+                        message=refusal.message,
+                    )
     result = await hub.db.v2_command("begin", c, g, live)
     return result, session, inter, binding, live
 
