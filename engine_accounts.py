@@ -60,23 +60,127 @@ _ONBOARDING_KEY = re.compile(r"[A-Za-z0-9_]*onboarding[A-Za-z0-9_]*", re.IGNOREC
 # Windows briefly refuses to replace a file another handle (scanner, indexer, a reader) still holds.
 _REPLACE_DELAYS = (0.005, 0.01, 0.02, 0.03, 0.04, 0.06, 0.08)  # 8 attempts, 0.245 s of waiting at most
 _REPLACE_BUSY = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_RMTREE_BUSY = (5, 32, 145)  # + ERROR_DIR_NOT_EMPTY
+# Version-independent capability probe settings for agy executable isolation checks.
+_AGY_BINARY_MARKER = AGY_FILE_MODE.encode("ascii")
+_AGY_SCAN_CHUNK_BYTES = 4 * 1024 * 1024
+_AGY_PROBE_TIMEOUT_SEC = 15
+_AGY_PROBE_SENTINEL = b"hub-isolation-probe\n"
+_AGY_STATUS_PROBE_ARGS = ("--no-server", "login", "--status")
+_AGY_HELP_NO_SERVER_RE = re.compile(r"(?<!\S)--no-server(?=\s|=|$)")
+_AGY_HELP_LOGIN_RE = re.compile(r"(?m)^\s*login(?:\s|:|$)")
+_AGY_CLI_USAGE_RE = re.compile(r"(?m)^\s*usage(?:\s+of\b|:.*\[flags?\])")
+_AGY_CLI_SYNTAX_MARKERS = (
+    "flag provided but not defined",
+    "flags provided but not defined",
+    "unknown flag",
+    "unknown shorthand flag",
+    "flag needs an argument",
+)
+_AGY_SERVER_ARTIFACTS = frozenset({"cli-server.lock", "cli-server.json"})
+_AGY_ISO_TS_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?\b"
+)
+_AGY_TIME_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?\b")
+_AGY_PID_RE = re.compile(r"\bpid\s*[=:]\s*\d+\b")
+_AGY_UUID_RE = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
+_AGY_HEX_RE = re.compile(r"\b[0-9a-f]{8,}\b")
+_AGY_BLOCKED_FLAGS = frozenset({
+    "server", "remote-agent", "remote-control", "hub", "hub-port",
+    # Hidden root flags that relocate data/auth or trigger background update, plus hyphen/underscore aliases.
+    "gemini_dir", "gemini-dir",
+    "app_data_dir", "app-data-dir",
+    "use_host_auth", "use-host-auth",
+    "host_bridge_url", "host-bridge-url",
+    "csrf_token", "csrf-token",
+    "release_base_url", "release-base-url",
+    "bg-updater", "bg_updater",
+    "cli_dir_name", "cli-dir-name",
+})
+_AGY_VALUE_FLAGS = frozenset({
+    "add-dir", "agent", "conversation", "r", "resume", "effort", "hub-port",
+    "input-format", "json-schema", "log-file", "mode", "model", "output-format",
+    "p", "print", "prompt", "print-timeout", "project", "i", "prompt-interactive",
+    "settings",
+})
+_AGY_BLOCKED_SUBCOMMANDS = frozenset({
+    "server", "remote-control", "install", "update", "mic-serve", "login", "logout",
+})
+# Cache only verified-PASS executable fingerprints (normcase path, size, mtime_ns).
+_AGY_CAPABILITY_LOCK = threading.Lock()
+_AGY_VERIFIED_EXECUTABLES: set[tuple[str, int, int]] = set()
 # The native file login wins even if the Hub itself was started from an authenticated shell.
 AUTH_ENV = {
     "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_TOKEN"}),
-    "agy": frozenset({"AGY_ADC_AUTH", "AGY_CLI_TOKEN_SEEDED", "AGY_LLM_GATEWAY_API_KEY",
-                      "ANTIGRAVITY_CREDENTIAL_SCOPE", "GOOGLE_APPLICATION_CREDENTIALS"}),
+    "agy": frozenset({
+        # Native auth, API key, account, shared-server, remote-agent, and CDE overrides.
+        "AGY_ADC_AUTH",
+        "AGY_CLI_TOKEN_SEEDED",
+        "AGY_ACCOUNT",
+        "AGY_UNIFIED_LOGINS",
+        "AGY_ENABLE_SHARED_SERVER",
+        "AGY_REMOTE_AGENT_BACKEND",
+        "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP",
+        "AGY_CDE_SEAMLESS_AUTH",
+        "AGY_CDE_ENTERPRISE_AUTH",
+        "AGY_CLI_CDE_AUTH_ACTION",
+        "AGY_ACP_ENABLE_GATEWAY_AUTH",
+        "AGY_DEV_UI_URL",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "ANTIGRAVITY_CREDENTIAL_SCOPE",
+        # LLM gateway overrides.
+        "AGY_LLM_GATEWAY_API_KEY",
+        "AGY_LLM_GATEWAY_URL",
+        "AGY_LLM_GATEWAY_HEADERS",
+        "AGY_LLM_GATEWAY_CLIENT_CERT",
+        "AGY_LLM_GATEWAY_CLIENT_KEY",
+        "AGY_LLM_GATEWAY_CA_CERT",
+        "AGY_LLM_GATEWAY_PROXY_URL",
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+        "AGY_LLM_GATEWAY_MODELS",
+        "AGY_LLM_GATEWAY_EXTRA_MODELS",
+        "AGY_LLM_GATEWAY_TIER_PRO",
+        "AGY_LLM_GATEWAY_TIER_FLASH",
+        "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+        "AGY_LLM_GATEWAY_BUSINESS_PAYGO_TIER",
+        # Plugin, sidecar, and CSRF auth overrides.
+        "ANTIGRAVITY_PLUGIN_CLI_TOKEN",
+        "ANTIGRAVITY_PLUGIN_CLI_CONFIG_DIR",
+        "ANTIGRAVITY_SIDECAR_UI_TOKEN",
+        "ANTIGRAVITY_USE_REMOTE_PLUGIN_OAUTH",
+        "ANTIGRAVITY_DISABLE_LEGACY_PLUGIN_OAUTH_FALLBACK",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+        # Cloud project overrides.
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "GEMINI_DEFAULT_PROJECT",
+        "ANTIGRAVITY_PROJECT_ID",
+        # App-data and config directory overrides that would escape USERPROFILE isolation.
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_GEMINI_DIR",
+        "ANTIGRAVITY_CONFIG_REL_DIR",
+        "ANTIGRAVITY_SIDECAR_APP_DATA_DIR",
+        "ANTIGRAVITY_EXECUTABLE_DATA_DIR",
+        "ANTIGRAVITY_MEDIA_CAS_DIR",
+    }),
 }
 _FILES = {
-    "agy": (".gemini/config/mcp_config.json", ".gemini/GEMINI.md",
+    "agy": (".gemini/config/mcp_config.json", ".gemini/config/AGENTS.md", ".gemini/GEMINI.md",
             ".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/mcp_config.json",
+            ".gemini/antigravity-cli/hooks.json",
             ".gemini/antigravity/GEMINI.md", ".gemini/antigravity/mcp_config.json"),
     "codex": ("config.toml", "AGENTS.md", "AGENTS.override.md", "instructions.md", "hooks.json"),
 }
 # Link only named configuration trees, never the whole parent, token store or history.
 _DIRS = {
-    "agy": (".agents/skills", ".gemini/skills", ".gemini/antigravity/skills",
-            ".gemini/antigravity-cli/skills", ".gemini/antigravity/workflows",
-            ".gemini/antigravity-cli/workflows", ".gemini/antigravity-cli/agents"),
+    "agy": (".agents/skills", ".gemini/skills", ".gemini/config/skills", ".gemini/config/rules",
+            ".gemini/antigravity/skills", ".gemini/antigravity-cli/skills",
+            ".gemini/antigravity/workflows", ".gemini/antigravity-cli/workflows",
+            ".gemini/antigravity-cli/agents"),
     "codex": ("skills", "agents", "rules", "prompts", "themes"),
 }
 # agy keeps first-run wizard state here and `agy login` resets it to false, which leaves every
@@ -112,6 +216,19 @@ def _unlink_quiet(path: Path) -> None:
             return
         except OSError as error:
             if delay is None or os.name != "nt" or getattr(error, "winerror", None) not in _REPLACE_BUSY:
+                return
+        time.sleep(delay)
+
+
+def _rmtree_quiet(path: Path) -> None:
+    """Best-effort temp directory cleanup with Windows busy-handle retries."""
+    for delay in (*_REPLACE_DELAYS[:4], None):
+        try:
+            if path.exists():
+                shutil.rmtree(path)
+            return
+        except OSError as error:
+            if delay is None or os.name != "nt" or getattr(error, "winerror", None) not in _RMTREE_BUSY:
                 return
         time.sleep(delay)
 
@@ -302,7 +419,7 @@ def path_inside(source, root: Path) -> bool:
 
 
 def _auth_paths(engine: str, home: Path) -> tuple[Path, ...]:
-    """Native token files, primary first. agy 1.6.1 writes the unified file; the plain name is legacy."""
+    """Native token files, primary first. Modern agy writes the unified file; the plain name is legacy."""
     if engine == "agy":
         return tuple(home / AGY_HOME / name for name in AGY_TOKENS)
     return (home / "auth.json",)
@@ -361,18 +478,262 @@ def _env(engine: str, home: Path) -> dict:
     return env
 
 
-def _check_agy(exe: str, home: Path) -> None:
-    # agy has no documented per-account switch. Refuse unknown CLI versions before
-    # invoking their login or TUI with an unconfirmed file-storage implementation.
-    env = child_env(_env("agy", home), additional=AUTH_ENV["agy"])
-    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+def clear_agy_capability_cache() -> None:
+    """Drop verified agy executable fingerprints so the next check re-verifies."""
+    with _AGY_CAPABILITY_LOCK:
+        _AGY_VERIFIED_EXECUTABLES.clear()
+
+
+def _agy_exe_fingerprint(exe: str) -> tuple[Path, tuple[str, int, int]]:
+    if not isinstance(exe, str) or not exe.strip():
+        raise ValueError("无法读取 agy 可执行文件，未启动独立账号（系统默认不受影响）。")
     try:
-        result = subprocess.run([exe, "--version"], env=env, cwd=home, stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=15, **hidden_window_kwargs())
-    except (OSError, subprocess.TimeoutExpired):
-        raise ValueError("无法确认 agy 版本，未启动独立账号。") from None
-    if result.returncode or result.stdout.strip() != b"1.6.1":
-        raise ValueError("此版本的 agy 尚未验证独立凭据存储。额外账号当前支持 1.6.1，系统默认不受影响。")
+        exe_path = Path(exe).resolve(strict=True)
+        info = exe_path.stat()
+    except OSError:
+        raise ValueError("无法读取 agy 可执行文件，未启动独立账号（系统默认不受影响）。") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("无法读取 agy 可执行文件，未启动独立账号（系统默认不受影响）。")
+    return exe_path, (os.path.normcase(str(exe_path)), info.st_size, info.st_mtime_ns)
+
+
+def _binary_contains_marker(path: Path, marker: bytes = _AGY_BINARY_MARKER,
+                            chunk_size: int = _AGY_SCAN_CHUNK_BYTES) -> bool:
+    """Stream-scan an executable in bounded chunks without loading the whole file into RAM."""
+    overlap = len(marker) - 1
+    tail = b""
+    with path.open("rb") as stream:
+        while chunk := stream.read(chunk_size):
+            window = tail + chunk
+            if marker in window:
+                return True
+            tail = window[-overlap:] if overlap else b""
+    return False
+
+
+def _probe_output(result: subprocess.CompletedProcess) -> bytes:
+    parts: list[bytes] = []
+    for stream in (result.stdout, result.stderr):
+        if isinstance(stream, bytes):
+            if stream:
+                parts.append(stream)
+        elif isinstance(stream, str) and stream:
+            parts.append(stream.encode("utf-8", errors="replace"))
+    return b"\n".join(parts)
+
+
+def _has_cli_syntax_error(output: bytes) -> bool:
+    lowered = output.decode("utf-8", errors="replace").lower()
+    if any(marker in lowered for marker in _AGY_CLI_SYNTAX_MARKERS):
+        return True
+    return _AGY_CLI_USAGE_RE.search(lowered) is not None
+
+
+def _has_cli_server_artifacts(root: Path) -> bool:
+    for candidate in root.rglob("*"):
+        if candidate.name.lower() in _AGY_SERVER_ARTIFACTS:
+            return True
+    return False
+
+
+def _normalize_probe_output(raw: bytes, probe_home: Path, exe_path: Path) -> str:
+    text = raw.decode("utf-8", errors="replace").lower()
+    resolved_home = probe_home.resolve()
+    for needle in sorted({
+        str(probe_home).lower(),
+        str(probe_home).replace("\\", "\\\\").lower(),
+        str(resolved_home).lower(),
+        str(resolved_home).replace("\\", "\\\\").lower(),
+        probe_home.as_posix().lower(),
+        resolved_home.as_posix().lower(),
+        str(exe_path).lower(),
+        exe_path.name.lower(),
+    }, key=len, reverse=True):
+        if needle:
+            text = text.replace(needle, "<path>")
+    text = _AGY_ISO_TS_RE.sub("<ts>", text)
+    text = _AGY_TIME_RE.sub("<time>", text)
+    text = _AGY_PID_RE.sub("pid=<num>", text)
+    text = _AGY_UUID_RE.sub("<uuid>", text)
+    text = _AGY_HEX_RE.sub("<hex>", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _session_path(env: dict[str, str]) -> str:
+    """Resolve the session search PATH identically to conpty_session::command_line::session_path."""
+    merged = os.environ.copy()
+    merged.update(env)
+    if "PATH" in merged:
+        return merged["PATH"]
+    variants = sorted(k for k in merged if isinstance(k, str) and k.isascii() and k.lower() == "path")
+    if variants:
+        return merged[variants[0]]
+    return os.defpath
+
+
+def _run_agy_probe(exe_path: Path, argv: tuple[str, ...], *, env: dict[str, str],
+                   cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(exe_path), *argv],
+        env=env,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=_AGY_PROBE_TIMEOUT_SEC,
+        **hidden_window_kwargs(),
+    )
+
+
+def _validate_agy_args(args: list[str]) -> None:
+    """Validate agy argv for an isolated account, rejecting shared-state/relocation flags and subcommands."""
+    after_double_dash = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if after_double_dash:
+            if arg.lower() in _AGY_BLOCKED_SUBCOMMANDS:
+                raise ValueError("独立账号不能运行共享服务或账号管理子命令。")
+            i += 1
+            continue
+        if arg == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            raw_name, has_eq, _ = arg.partition("=")
+            name = raw_name[2:] if raw_name.startswith("--") else raw_name[1:]
+            if name in _AGY_BLOCKED_FLAGS or (name == "no-server" and has_eq):
+                raise ValueError("独立账号不能连接共享或远程 agy 服务。")
+            if name in _AGY_VALUE_FLAGS and not has_eq:
+                i += 2
+                continue
+            i += 1
+            continue
+        if arg.lower() in _AGY_BLOCKED_SUBCOMMANDS:
+            raise ValueError("独立账号不能运行共享服务或账号管理子命令。")
+        i += 1
+
+
+def _check_agy(exe: str, home: Path) -> None:
+    """Verify the installed agy binary enforces USERPROFILE file-token isolation (version-independent)."""
+    del home  # Probing always uses a fresh ephemeral temp profile, never an account or user home.
+    exe_path, fingerprint = _agy_exe_fingerprint(exe)
+    with _AGY_CAPABILITY_LOCK:
+        if fingerprint in _AGY_VERIFIED_EXECUTABLES:
+            return
+
+    # Gate 1: Binary contract marker (streaming chunk read; never loads the binary into RAM).
+    try:
+        has_marker = _binary_contains_marker(exe_path)
+    except OSError:
+        raise ValueError("无法读取 agy 可执行文件，未启动独立账号（系统默认不受影响）。") from None
+    if not has_marker:
+        raise ValueError(
+            "此版本的 agy 未包含独立文件凭据存储支持（缺少 AGY_CLI_FORCE_FILE_TOKEN_STORAGE），"
+            "已拒绝启动独立账号（系统默认不受影响）。"
+        )
+
+    try:
+        probe_root = Path(tempfile.mkdtemp(prefix="agy-iso-probe-"))
+    except OSError:
+        raise ValueError("无法创建 agy 隔离探针临时目录，未启动独立账号（系统默认不受影响）。") from None
+    try:
+        probe_home = probe_root / "profile"
+        other_home = probe_root / "home"
+        probe_home.mkdir()
+        other_home.mkdir()
+        # Keep HOME separate from USERPROFILE (and never pointing at the real user profile) so
+        # a runtime that stops isolating by USERPROFILE fails Probe B without touching real files.
+        probe_env = child_env(
+            {
+                "USERPROFILE": str(probe_home),
+                "HOME": str(other_home),
+                AGY_FILE_MODE: "true",
+                "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
+            },
+            additional=AUTH_ENV["agy"],
+        )
+
+        # Gate 2: CLI surface check (--help exposes --no-server and login subcommand).
+        try:
+            help_result = _run_agy_probe(exe_path, ("--help",), env=probe_env, cwd=probe_home)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError("无法执行 agy 隔离能力检查，未启动独立账号（系统默认不受影响）。") from None
+        if _has_cli_server_artifacts(probe_root):
+            raise ValueError("此版本的 agy 在隔离检查期间创建了共享服务文件，已拒绝启动独立账号（系统默认不受影响）。")
+        help_text = _probe_output(help_result).decode("utf-8", errors="replace")
+        if (help_result.returncode != 0
+                or _AGY_HELP_NO_SERVER_RE.search(help_text) is None
+                or _AGY_HELP_LOGIN_RE.search(help_text) is None):
+            raise ValueError("此版本的 agy 缺少 --no-server 或 login 命令，无法保证独立账号隔离（系统默认不受影响）。")
+
+        # Gate 3: Probe A1 — empty isolated USERPROFILE must report unauthenticated without CLI errors.
+        def run_empty_baseline() -> str:
+            try:
+                empty_result = _run_agy_probe(exe_path, _AGY_STATUS_PROBE_ARGS, env=probe_env, cwd=probe_home)
+            except (OSError, subprocess.TimeoutExpired):
+                raise ValueError("执行 agy 独立凭据隔离探针失败，未启动独立账号（系统默认不受影响）。") from None
+            if _has_cli_server_artifacts(probe_root):
+                raise ValueError("此版本的 agy 在 --no-server 模式下仍创建了共享服务文件，已拒绝启动独立账号（系统默认不受影响）。")
+            if empty_result.returncode == 0:
+                raise ValueError("此版本的 agy 在空隔离目录中仍读取了外部登录凭据，已拒绝启动独立账号（系统默认不受影响）。")
+            empty_output = _probe_output(empty_result)
+            if _has_cli_syntax_error(empty_output):
+                raise ValueError("此版本的 agy 不支持隔离状态检查命令（--no-server login --status），已拒绝启动独立账号（系统默认不受影响）。")
+            empty_norm = _normalize_probe_output(empty_output, probe_home, exe_path)
+            if not empty_norm:
+                raise ValueError("此版本的 agy 隔离探针未返回有效诊断信息，已拒绝启动独立账号（系统默认不受影响）。")
+            return empty_norm
+
+        empty_norm = run_empty_baseline()
+
+        # Gate 4: Probe B — sentinel token file under isolated USERPROFILE must be actively read.
+        token_dir = probe_home / AGY_HOME
+        token_dir.mkdir(parents=True, exist_ok=True)
+
+        def probe_sentinel(files: tuple[tuple[str, bytes], ...]) -> str | None:
+            for rel_name, payload in files:
+                (token_dir / rel_name).write_bytes(payload)
+            try:
+                sentinel_result = _run_agy_probe(exe_path, _AGY_STATUS_PROBE_ARGS, env=probe_env, cwd=probe_home)
+            except (OSError, subprocess.TimeoutExpired):
+                raise ValueError("执行 agy 独立凭据隔离探针失败，未启动独立账号（系统默认不受影响）。") from None
+            if _has_cli_server_artifacts(probe_root):
+                raise ValueError("此版本的 agy 在 --no-server 模式下仍创建了共享服务文件，已拒绝启动独立账号（系统默认不受影响）。")
+            if sentinel_result.returncode == 0:
+                raise ValueError("此版本的 agy 隔离探针返回异常的已登录状态，已拒绝启动独立账号（系统默认不受影响）。")
+            sentinel_output = _probe_output(sentinel_result)
+            if _has_cli_syntax_error(sentinel_output):
+                raise ValueError("此版本的 agy 不支持隔离状态检查命令（--no-server login --status），已拒绝启动独立账号（系统默认不受影响）。")
+            sentinel_norm = _normalize_probe_output(sentinel_output, probe_home, exe_path)
+            return sentinel_norm if sentinel_norm and sentinel_norm != empty_norm else None
+
+        sentinel_files: tuple[tuple[str, bytes], ...] = (
+            (AGY_TOKENS[0], _AGY_PROBE_SENTINEL),
+            (AGY_TOKEN_SESSION, b""),
+        )
+        sentinel_norm = probe_sentinel(sentinel_files)
+        if sentinel_norm is None:
+            for rel_name, _ in sentinel_files:
+                _unlink_quiet(token_dir / rel_name)
+            sentinel_files = ((AGY_TOKENS[1], _AGY_PROBE_SENTINEL),)
+            sentinel_norm = probe_sentinel(sentinel_files)
+        if sentinel_norm is None:
+            raise ValueError("此版本的 agy 未从独立账号目录读取凭据文件，已拒绝启动独立账号（系统默认不受影响）。")
+
+        # Anti-non-determinism verification baseline (Probe A2): after removing sentinel files, the
+        # empty profile must reproduce A1 (and remain distinct from Probe B), rejecting per-run random
+        # request IDs or non-deterministic errors that never actually read the token file.
+        for rel_name, _ in sentinel_files:
+            _unlink_quiet(token_dir / rel_name)
+        verify_empty_norm = run_empty_baseline()
+        if verify_empty_norm != empty_norm or sentinel_norm == verify_empty_norm:
+            raise ValueError("此版本的 agy 隔离探针输出不稳定，无法确认独立凭据隔离（系统默认不受影响）。")
+    finally:
+        _rmtree_quiet(probe_root)
+
+    with _AGY_CAPABILITY_LOCK:
+        _AGY_VERIFIED_EXECUTABLES.add(fingerprint)
 
 
 def _start_login(engine: str, home: Path):
@@ -986,24 +1347,37 @@ class EngineAccounts:
                 if source and not path_inside(source, root):
                     raise ValueError("原会话记录不属于绑定账号，无法恢复。")
             protected = _env(engine, home)
+            if engine == "agy":
+                protected["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
             for name in list(env):
                 if name.upper() in AUTH_ENV[engine] or (
-                    name.upper() in protected and name.upper() in {"CODEX_HOME", "USERPROFILE", AGY_FILE_MODE}
+                    name.upper() in protected and name.upper() in {
+                        "CODEX_HOME", "USERPROFILE", AGY_FILE_MODE, "AGY_CLI_DISABLE_AUTO_UPDATE",
+                    }
                 ):
                     del env[name]
             for k, value in protected.items():
                 env.setdefault(k, value)
             if engine == "agy":
-                env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+                _validate_agy_args(args)
                 if command is not None:
-                    exe = shutil.which("agy.exe")
-                    if not exe or not Path(exe).is_absolute() or not Path(exe).samefile(shutil.which(command) or command):
+                    search_path = _session_path(env)
+                    canonical = shutil.which("agy.exe", path=search_path)
+                    resolved = (shutil.which(command, path=search_path)
+                                if isinstance(command, str) and command.strip() else None)
+                    try:
+                        same_binary = (
+                            bool(canonical and resolved)
+                            and Path(canonical).is_absolute()
+                            and Path(resolved).is_absolute()
+                            and Path(resolved).samefile(canonical)
+                        )
+                    except OSError:
+                        same_binary = False
+                    if not same_binary:
                         raise ValueError("独立账号需要使用本机安装的 agy.exe。")
-                    _check_agy(exe, home)
-                if any(a.split("=")[0] in ("--server", "--remote-agent", "--remote-control")
-                       or a.startswith("--no-server=") for a in args):
-                    raise ValueError("独立账号不能连接共享或远程 agy 服务。")
-                if "--no-server" not in args:
+                    _check_agy(resolved, home)
+                if args[:1] != ["--no-server"]:
                     args.insert(0, "--no-server")
             elif any(arg.split("=")[0] == "--remote" or "cli_auth_credentials_store" in arg for arg in args):
                 raise ValueError("独立账号不能覆盖 Codex 后端或凭据库。")

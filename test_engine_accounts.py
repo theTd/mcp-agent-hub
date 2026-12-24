@@ -614,15 +614,450 @@ class AccountTests(StoreCase):
         command = json.loads((home / conf).read_text())["mcpServers"]["sample"]["command"]
         self.assertEqual(command, str(self.system / "bin/demo"))
 
-    def test_unverified_agy_version_rejected_before_login(self):
-        from engine_accounts import _check_agy
-        with patch("engine_accounts.subprocess.run") as probe:
-            probe.return_value.returncode = 0
-            probe.return_value.stdout = b"0.0.0"
-            with self.assertRaises(ValueError):
-                _check_agy("agy", self.system)
-            probe.return_value.stdout = b"1.6.1\n"
-            _check_agy("agy", self.system)
+    def _fake_agy_exe(self, name="agy.exe", body=b"prefix AGY_CLI_FORCE_FILE_TOKEN_STORAGE suffix"):
+        exe = self.root / name
+        exe.write_bytes(body)
+        return exe
+
+    def _mock_agy_probes(self, *, help_out=b"Usage of agy:\n  --no-server\nAvailable subcommands:\n  login  Sign in\n",
+                         help_rc=0, empty_out=b"Error: not signed in\n", empty_rc=1,
+                         unified_out=b"Error: failed to load saved credentials\n", unified_rc=1,
+                         legacy_out=b"Error: failed to load saved credentials\n", legacy_rc=1,
+                         create_server_artifact_on=None, calls=None):
+        from types import SimpleNamespace
+
+        def run(cmd, **kwargs):
+            argv = tuple(cmd[1:])
+            if calls is not None:
+                calls.append((argv, dict(kwargs.get("env") or {}), Path(kwargs["cwd"])))
+            probe_home = Path(kwargs["env"]["USERPROFILE"])
+            if argv == ("--help",):
+                if create_server_artifact_on == "help":
+                    (probe_home / "cli-server.lock").write_bytes(b"1")
+                return SimpleNamespace(returncode=help_rc, stdout=b"", stderr=help_out)
+            self.assertEqual(argv, ("--no-server", "login", "--status"))
+            token_dir = probe_home / AGY_HOME
+            has_unified = (token_dir / AGY_TOKENS[0]).is_file()
+            has_legacy = (token_dir / AGY_TOKENS[1]).is_file()
+            if has_unified:
+                if create_server_artifact_on == "unified":
+                    (token_dir / "cli-server.json").write_bytes(b"{}")
+                return SimpleNamespace(returncode=unified_rc, stdout=b"", stderr=unified_out)
+            if has_legacy:
+                if create_server_artifact_on == "legacy":
+                    (token_dir / "cli-server.lock").write_bytes(b"1")
+                return SimpleNamespace(returncode=legacy_rc, stdout=b"", stderr=legacy_out)
+            if create_server_artifact_on == "empty":
+                (probe_home / "cli-server.lock").write_bytes(b"1")
+            return SimpleNamespace(returncode=empty_rc, stdout=b"", stderr=empty_out)
+
+        return run
+
+    def test_agy_capability_check_is_version_independent_and_caches_by_fingerprint(self):
+        from engine_accounts import _check_agy, clear_agy_capability_cache
+
+        clear_agy_capability_cache()
+        self.addCleanup(clear_agy_capability_cache)
+        exe = self._fake_agy_exe()
+        calls = []
+        with patch("engine_accounts.subprocess.run", side_effect=self._mock_agy_probes(calls=calls)), \
+                patch("engine_accounts._binary_contains_marker", wraps=__import__("engine_accounts")._binary_contains_marker) as scan:
+            _check_agy(str(exe), self.system)
+            # Never runs --version and never uses the caller's home as USERPROFILE.
+            # Sequence: --help, Probe A1 (empty), Probe B1 (unified sentinel), Probe A2 (empty verify).
+            self.assertEqual([argv for argv, _, _ in calls], [
+                ("--help",),
+                ("--no-server", "login", "--status"),
+                ("--no-server", "login", "--status"),
+                ("--no-server", "login", "--status"),
+            ])
+            for _argv, env, cwd in calls:
+                self.assertNotEqual(Path(env["USERPROFILE"]).resolve(), self.system.resolve())
+                self.assertNotEqual(Path(env["HOME"]).resolve(), Path(env["USERPROFILE"]).resolve())
+                self.assertEqual(Path(env["USERPROFILE"]).resolve(), cwd.resolve())
+                self.assertEqual(env[AGY_FILE_MODE], "true")
+                self.assertEqual(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
+            self.assertEqual(scan.call_count, 1)
+            # Second call with unchanged binary is a cache hit: zero scans, zero subprocesses.
+            _check_agy(str(exe), self.system)
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(len(calls), 4)
+            # Modifying executable size invalidates the fingerprint and re-verifies.
+            exe.write_bytes(b"v2.9.0 " + AGY_FILE_MODE.encode("ascii") + b" extra-bytes")
+            _check_agy(str(exe), self.system)
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(len(calls), 8)
+            # Modifying mtime alone also invalidates the fingerprint.
+            info = exe.stat()
+            os.utime(exe, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+            _check_agy(str(exe), self.system)
+            self.assertEqual(scan.call_count, 3)
+            self.assertEqual(len(calls), 12)
+
+    def test_agy_binary_marker_scan_handles_chunk_boundaries(self):
+        from engine_accounts import _binary_contains_marker
+
+        exe = self._fake_agy_exe("chunked.exe", b"012345" + AGY_FILE_MODE.encode("ascii") + b"6789")
+        for chunk_size in (1, 7, 16, 32, 64):
+            with self.subTest(chunk_size=chunk_size):
+                self.assertTrue(_binary_contains_marker(exe, chunk_size=chunk_size))
+        absent = self._fake_agy_exe("absent.exe", b"012345AGY_CLI_FORCE_FILE_TOKEN_STORAG6789")
+        self.assertFalse(_binary_contains_marker(absent, chunk_size=7))
+
+    def test_agy_capability_check_accepts_legacy_token_fallback(self):
+        from engine_accounts import _check_agy, clear_agy_capability_cache
+
+        clear_agy_capability_cache()
+        self.addCleanup(clear_agy_capability_cache)
+        exe = self._fake_agy_exe()
+        calls = []
+        run = self._mock_agy_probes(
+            calls=calls,
+            unified_out=b"Error: not signed in\n",
+            legacy_out=b"Error: unrecognized saved credential format\n",
+        )
+        with patch("engine_accounts.subprocess.run", side_effect=run):
+            _check_agy(str(exe), self.system)
+        # --help, Probe A1 (empty), Probe B1 (unified -> same), Probe B2 (legacy -> differs), Probe A2 (empty verify).
+        self.assertEqual(len(calls), 5)
+
+    def test_agy_capability_check_accepts_benign_future_output_variants(self):
+        from engine_accounts import _check_agy, clear_agy_capability_cache
+
+        self.addCleanup(clear_agy_capability_cache)
+        exe = self._fake_agy_exe()
+        benign_cases = {
+            "colon-help-format": dict(
+                help_out=b"Usage of agy:\n  --no-server\nCommands:\n  login: Sign in to your account\n",
+            ),
+            "stderr-warning-phrase": dict(
+                empty_out=b"Note: legacy keyring cannot be used with file token storage\nError: not signed in\n",
+                unified_out=b"Note: legacy keyring cannot be used with file token storage\nError: invalid token\n",
+            ),
+            "numeric-only-difference": dict(
+                empty_out=b"Error: stored credential count is 0\n",
+                unified_out=b"Error: stored credential count is 1\n",
+            ),
+            "usage-hint-on-unauthenticated": dict(
+                empty_out=b"Error: not signed in\nUsage: agy login\n",
+                unified_out=b"Error: failed to parse saved credentials\nUsage: agy login\n",
+            ),
+        }
+        for name, kwargs in benign_cases.items():
+            with self.subTest(case=name):
+                clear_agy_capability_cache()
+                with patch("engine_accounts.subprocess.run", side_effect=self._mock_agy_probes(**kwargs)):
+                    _check_agy(str(exe), self.system)
+
+    def test_agy_capability_check_rejects_random_per_run_non_deterministic_ids(self):
+        from types import SimpleNamespace
+        from engine_accounts import _AGY_VERIFIED_EXECUTABLES, _check_agy, clear_agy_capability_cache
+
+        clear_agy_capability_cache()
+        self.addCleanup(clear_agy_capability_cache)
+        exe = self._fake_agy_exe()
+        request_ids = iter(["Xk9mQ2p", "Zp4rT8w", "Lm7vN3y", "Qr2sW9z"])
+
+        def nondeterministic_run(cmd, **kwargs):
+            argv = tuple(cmd[1:])
+            if argv == ("--help",):
+                return SimpleNamespace(
+                    returncode=0, stdout=b"",
+                    stderr=b"Usage of agy:\n  --no-server\nCommands:\n  login  Sign in\n",
+                )
+            # Ignores token files completely, but emits a fresh base62 request ID on every run.
+            rid = next(request_ids)
+            return SimpleNamespace(
+                returncode=1, stdout=b"",
+                stderr=f"Error: not signed in (req={rid})\n".encode("ascii"),
+            )
+
+        with patch("engine_accounts.subprocess.run", side_effect=nondeterministic_run):
+            with self.assertRaisesRegex(ValueError, "不稳定"):
+                _check_agy(str(exe), self.system)
+        self.assertEqual(_AGY_VERIFIED_EXECUTABLES, set())
+
+    def test_agy_capability_check_fails_closed_on_every_broken_invariant_without_caching(self):
+        import subprocess
+        from engine_accounts import _AGY_VERIFIED_EXECUTABLES, _check_agy, clear_agy_capability_cache
+
+        clear_agy_capability_cache()
+        self.addCleanup(clear_agy_capability_cache)
+        # Missing or non-regular executable.
+        for bad_exe in ("", str(self.root / "missing.exe"), str(self.root)):
+            with self.subTest(bad_exe=bad_exe), self.assertRaises(ValueError):
+                _check_agy(bad_exe, self.system)
+        self.assertEqual(_AGY_VERIFIED_EXECUTABLES, set())
+
+        # Gate 1: missing binary marker.
+        no_marker = self._fake_agy_exe("nomarker.exe", b"just a binary without the env var")
+        with patch("engine_accounts.subprocess.run") as run, self.assertRaisesRegex(ValueError, AGY_FILE_MODE):
+            _check_agy(str(no_marker), self.system)
+        run.assert_not_called()
+        self.assertEqual(_AGY_VERIFIED_EXECUTABLES, set())
+
+        exe = self._fake_agy_exe()
+        failure_cases = {
+            "help-nonzero": dict(help_rc=1),
+            "help-missing-no-server": dict(help_out=b"Usage:\n  --model\nCommands:\n  login  Sign in\n"),
+            "help-missing-login": dict(help_out=b"Usage:\n  --no-server\nCommands:\n  logout  Sign out\n"),
+            "help-server-artifact": dict(create_server_artifact_on="help"),
+            "empty-authenticated-leak": dict(empty_rc=0, empty_out=b"Signed in as user@example.invalid\n"),
+            "empty-syntax-error": dict(empty_rc=2, empty_out=b"flags provided but not defined: -no-server\n"),
+            "empty-usage-error": dict(empty_rc=2, empty_out=b"Usage: agy.exe login [flags]\n"),
+            "empty-server-artifact": dict(create_server_artifact_on="empty"),
+            "empty-silent-exit": dict(empty_rc=1, empty_out=b""),
+            "sentinel-unrecognized-identical": dict(unified_out=b"Error: not signed in\n", legacy_out=b"Error: not signed in\n"),
+            "sentinel-only-timestamp-diff": dict(
+                empty_out=b"2026-12-24T10:00:01Z pid=1111 id=550e8400-e29b-41d4-a716-446655440000 Error: not signed in\n",
+                unified_out=b"2026-12-24T10:00:02Z pid=2222 id=660e8400-e29b-41d4-a716-446655449999 Error: not signed in\n",
+                legacy_out=b"2026-12-24T10:00:03Z pid=3333 id=770e8400-e29b-41d4-a716-44665544abcd Error: not signed in\n",
+            ),
+            "sentinel-rc0-anomaly": dict(unified_rc=0, unified_out=b"Signed in\n"),
+            "sentinel-server-artifact": dict(create_server_artifact_on="unified"),
+        }
+        for name, kwargs in failure_cases.items():
+            with self.subTest(case=name):
+                clear_agy_capability_cache()
+                with patch("engine_accounts.subprocess.run", side_effect=self._mock_agy_probes(**kwargs)):
+                    with self.assertRaises(ValueError):
+                        _check_agy(str(exe), self.system)
+                self.assertEqual(_AGY_VERIFIED_EXECUTABLES, set())
+
+        # Timeout and OSError fail closed and are never cached; subsequent good run still passes.
+        for error in (subprocess.TimeoutExpired(["agy"], 15), OSError("cannot exec")):
+            with self.subTest(error=type(error).__name__):
+                clear_agy_capability_cache()
+                with patch("engine_accounts.subprocess.run", side_effect=error):
+                    with self.assertRaises(ValueError):
+                        _check_agy(str(exe), self.system)
+                self.assertEqual(_AGY_VERIFIED_EXECUTABLES, set())
+        with patch("engine_accounts.subprocess.run", side_effect=self._mock_agy_probes()):
+            _check_agy(str(exe), self.system)
+        self.assertEqual(len(_AGY_VERIFIED_EXECUTABLES), 1)
+
+    def test_agy_auth_env_scrubs_override_and_path_vars_while_preserving_isolation(self):
+        from engine_accounts import AUTH_ENV
+        from routing_critic_env import child_env
+
+        # Isolation controls must never be scrubbed.
+        for required in (AGY_FILE_MODE, "AGY_CLI_DISABLE_AUTO_UPDATE", "USERPROFILE"):
+            self.assertNotIn(required, AUTH_ENV["agy"])
+        key, home = ready(self.store, "agy")
+        leaked_vars = {
+            "GEMINI_API_KEY": "k1",
+            "GOOGLE_API_KEY": "k2",
+            "GOOGLE_GEMINI_BASE_URL": "https://gemini.invalid",
+            "AGY_DEV_UI_URL": "http://127.0.0.1:9999",
+            "AGY_ACCOUNT": "work",
+            "AGY_UNIFIED_LOGINS": "1",
+            "AGY_ENABLE_SHARED_SERVER": "1",
+            "AGY_REMOTE_AGENT_BACKEND": "https://remote.invalid",
+            "AGY_LLM_GATEWAY_URL": "https://gw.invalid",
+            "AGY_LLM_GATEWAY_HEADERS": "X-Auth: secret",
+            "ANTIGRAVITY_PLUGIN_CLI_TOKEN": "tok",
+            "ANTIGRAVITY_SIDECAR_UI_TOKEN": "tok2",
+            "ANTIGRAVITY_APP_DATA_DIR": str(self.system / "appdata"),
+            "ANTIGRAVITY_GEMINI_DIR": str(self.system / ".gemini"),
+            "ANTIGRAVITY_CONFIG_REL_DIR": ".gemini/other",
+            "ANTIGRAVITY_SIDECAR_APP_DATA_DIR": str(self.system / "sidecar"),
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR": str(self.system / "exec"),
+            "ANTIGRAVITY_MEDIA_CAS_DIR": str(self.system / "cas"),
+            "GOOGLE_CLOUD_PROJECT": "proj-1",
+            "ANTIGRAVITY_PROJECT_ID": "proj-2",
+        }
+        with patch.dict(os.environ, leaked_vars):
+            env = {k.lower(): v for k, v in leaked_vars.items()}
+            env["agy_cli_disable_auto_update"] = "0"
+            env["KEEP_ME"] = "ok"
+            self.store.prepare("agy", key, [], env)
+            effective = child_env(env, additional=AUTH_ENV["agy"])
+            for name in leaked_vars:
+                self.assertNotIn(name, effective)
+                self.assertNotIn(name.lower(), env)
+            self.assertNotIn("agy_cli_disable_auto_update", env)
+            self.assertEqual(effective["USERPROFILE"], str(home))
+            self.assertEqual(effective[AGY_FILE_MODE], "true")
+            self.assertEqual(effective["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
+            self.assertEqual(effective["KEEP_ME"], "ok")
+
+    def test_agy_prepare_blocks_hub_flags_and_subcommands_but_allows_option_values(self):
+        key, _ = ready(self.store, "agy")
+        rejected_argvs = (
+            ["--server"],
+            ["-server"],
+            ["--remote-agent"],
+            ["--remote-control"],
+            ["--no-server=false"],
+            ["-no-server=false"],
+            ["--hub"],
+            ["--hub=true"],
+            ["-hub"],
+            ["--hub-port", "4400"],
+            ["--hub-port=4400"],
+            ["-hub-port=4400"],
+            ["server"],
+            ["server", "start"],
+            ["remote-control"],
+            ["install"],
+            ["update"],
+            ["mic-serve"],
+            ["login"],
+            ["logout"],
+            ["--model", "gemini-4-neon", "server"],
+            ["--model=gemini-4-neon", "login"],
+            ["--sandbox", "update"],
+            ["--", "server"],
+            ["--add-dir", r"C:\foo\server", "logout"],
+        )
+        for bad in rejected_argvs:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.store.prepare("agy", key, list(bad), {})
+
+        allowed_argvs = (
+            ["--model", "gemini-4-neon", "-p", "server status"],
+            ["--add-dir", r"C:\foo\server"],
+            ["--add-dir", "server"],
+            ["--add-dir=C:\\foo\\server"],
+            ["-p", "server"],
+            ["-i", "login"],
+            ["--prompt", "logout"],
+            ["--prompt-interactive", "update"],
+            ["--project", "install"],
+            ["--agent", "mic-serve"],
+            ["--conversation", "remote-control"],
+            ["-r", "server"],
+            ["--resume", "login"],
+            ["--settings", r"C:\tmp\server.json"],
+            ["--log-file", r"C:\tmp\update.log"],
+        )
+        for good in allowed_argvs:
+            with self.subTest(good=good):
+                args = list(good)
+                self.store.prepare("agy", key, args, {})
+                self.assertEqual(args[0], "--no-server")
+                self.assertEqual(args[1:], list(good))
+
+        # A prompt value matching "--no-server" must not suppress injecting the real flag.
+        prompt_args = ["-i", "--no-server"]
+        self.store.prepare("agy", key, prompt_args, {})
+        self.assertEqual(prompt_args, ["--no-server", "-i", "--no-server"])
+
+        # Defense-in-depth: an unknown future value-taking flag cannot swallow a trailing "--no-server".
+        trailing_args = ["--unknown-future-flag", "--no-server"]
+        self.store.prepare("agy", key, trailing_args, {})
+        self.assertEqual(trailing_args, ["--no-server", "--unknown-future-flag", "--no-server"])
+
+        # An existing leading "--no-server" at index 0 is not duplicated.
+        leading_args = ["--no-server", "--model", "x"]
+        self.store.prepare("agy", key, leading_args, {})
+        self.assertEqual(leading_args, ["--no-server", "--model", "x"])
+
+    def test_agy_prepare_blocks_hidden_relocation_and_auth_flags(self):
+        key, _ = ready(self.store, "agy")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        exe = bin_dir / "agy.exe"
+        exe.write_bytes(b"fake " + AGY_FILE_MODE.encode("ascii"))
+        hidden_flags = (
+            "gemini_dir", "app_data_dir", "use_host_auth", "host_bridge_url",
+            "csrf_token", "release_base_url", "bg-updater", "bg_updater",
+            "gemini-dir", "app-data-dir", "use-host-auth", "host-bridge-url",
+            "csrf-token", "release-base-url", "cli_dir_name", "cli-dir-name",
+        )
+        with patch("engine_accounts._check_agy") as check:
+            for flag in hidden_flags:
+                for argv in ([f"--{flag}=val"], [f"--{flag}", "val"], [f"-{flag}=val"]):
+                    with self.subTest(flag=flag, argv=argv), self.assertRaises(ValueError):
+                        self.store.prepare("agy", key, list(argv), {"PATH": str(bin_dir)}, command="agy.exe")
+            check.assert_not_called()
+
+    def test_agy_prepare_verifies_session_path_binary_matching_conpty(self):
+        key, _ = ready(self.store, "agy")
+        real_dir = self.root / "real_bin"
+        decoy_dir = self.root / "decoy_bin"
+        other_dir = self.root / "other_bin"
+        for folder in (real_dir, decoy_dir, other_dir):
+            folder.mkdir()
+        real_exe = real_dir / "agy.exe"
+        decoy_exe = decoy_dir / "agy.exe"
+        other_exe = other_dir / "other.exe"
+        real_exe.write_bytes(b"real " + AGY_FILE_MODE.encode("ascii"))
+        decoy_exe.write_bytes(b"decoy-without-marker")
+        other_exe.write_bytes(b"other " + AGY_FILE_MODE.encode("ascii"))
+
+        with patch.dict(os.environ, {"PATH": str(real_dir), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}):
+            # Session PATH override: prepare() must verify decoy_exe (what ConPTY will run), NOT Hub's real_exe.
+            decoy_first = f"{decoy_dir}{os.pathsep}{real_dir}"
+            with patch("engine_accounts._check_agy") as check:
+                self.store.prepare("agy", key, [], {"PATH": decoy_first}, command="agy")
+            self.assertTrue(Path(check.call_args.args[0]).samefile(decoy_exe))
+            # Unmocked _check_agy fails closed on decoy_exe (missing marker) instead of passing Hub's real_exe.
+            with self.assertRaisesRegex(ValueError, AGY_FILE_MODE):
+                self.store.prepare("agy", key, [], {"PATH": decoy_first}, command="agy")
+
+            # Case-variant "Path" while host os.environ already has exact "PATH": exact "PATH" wins,
+            # matching terminal-core/conpty_session/src/command_line.rs::session_path.
+            with patch("engine_accounts._check_agy") as check:
+                self.store.prepare("agy", key, [], {"Path": str(decoy_dir)}, command="agy")
+            self.assertTrue(Path(check.call_args.args[0]).samefile(real_exe))
+
+            # Bare "agy" and absolute path matching canonical both pass.
+            for cmd in ("agy", str(real_exe)):
+                with self.subTest(cmd=cmd), patch("engine_accounts._check_agy") as check:
+                    self.store.prepare("agy", key, [], {}, command=cmd)
+                    self.assertTrue(Path(check.call_args.args[0]).samefile(real_exe))
+
+            # Non-matching binary, shim shadowing agy.exe, mismatched absolute path, or empty session PATH is refused.
+            shim_dir = self.root / "shim_bin"
+            shim_dir.mkdir()
+            (shim_dir / "agy.cmd").write_text("@echo off\r\n", encoding="utf-8")
+            for cmd, env in (
+                (str(other_exe), {}),
+                (str(decoy_exe), {}),
+                ("agy", {"PATH": f"{shim_dir}{os.pathsep}{real_dir}"}),
+                ("agy", {"PATH": ""}),
+            ):
+                with self.subTest(rejected=(cmd, env)), patch("engine_accounts._check_agy") as check:
+                    with self.assertRaises(ValueError):
+                        self.store.prepare("agy", key, [], dict(env), command=cmd)
+                    check.assert_not_called()
+
+        # When os.environ has no exact "PATH", conpty_session selects the lexicographically smallest
+        # ASCII case-variant ("Path" < "pAtH").
+        stripped_env = {k: v for k, v in os.environ.items() if k.lower() != "path"}
+        stripped_env["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
+        with patch.dict(os.environ, stripped_env, clear=True):
+            with patch("engine_accounts._check_agy") as check:
+                self.store.prepare("agy", key, [], {"Path": str(decoy_dir)}, command="agy")
+            self.assertTrue(Path(check.call_args.args[0]).samefile(decoy_exe))
+            with patch("engine_accounts._check_agy") as check:
+                self.store.prepare("agy", key, [], {"pAtH": str(real_dir), "Path": str(decoy_dir)}, command="agy")
+            self.assertTrue(Path(check.call_args.args[0]).samefile(decoy_exe))
+
+    def test_agy_syncs_164_config_files_and_dirs(self):
+        key, home = ready(self.store, "agy")
+        agents_md = Path(".gemini/config/AGENTS.md")
+        hooks_json = Path(".gemini/antigravity-cli/hooks.json")
+        for rel, content in ((agents_md, b"# global agents\n"), (hooks_json, b'{"hooks":[]}\n')):
+            src = self.system / rel
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_bytes(content)
+        skills_dir = Path(".gemini/config/skills")
+        rules_dir = Path(".gemini/config/rules")
+        for rel, sample in ((skills_dir, "demo.md"), (rules_dir, "rule.md")):
+            folder = self.system / rel
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / sample).write_text("from-system", encoding="utf-8")
+
+        self.store.prepare("agy", key, [], {})
+        self.assertEqual((home / agents_md).read_bytes(), b"# global agents\n")
+        self.assertEqual((home / hooks_json).read_bytes(), b'{"hooks":[]}\n')
+        self.assertEqual((home / skills_dir / "demo.md").read_text(encoding="utf-8"), "from-system")
+        self.assertEqual((home / rules_dir / "rule.md").read_text(encoding="utf-8"), "from-system")
+        # Linked dirs reflect live edits from system.
+        (self.system / rules_dir / "rule.md").write_text("updated", encoding="utf-8")
+        self.assertEqual((home / rules_dir / "rule.md").read_text(encoding="utf-8"), "updated")
 
     def test_nonlocal_argv_and_cross_account_resume_rejected(self):
         for engine, arg, field in [("agy", "--server", "brain_dir"), ("codex", "--remote=x", "rollout_path")]:

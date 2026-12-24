@@ -192,8 +192,9 @@ selection. Existing sessions using the system default continue to follow that de
 * Codex requires file-based CLI login and uses a separate `CODEX_HOME` and daemon per
   account. Before a new login, Hub checks for running and queued sessions and stops
   only that account's idle daemon to prevent reusing an old login. Antigravity uses an independent `USERPROFILE`, `--no-server` and
-  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. Additional agy accounts are gated to the
-  verified 1.6.1 runtime. Other versions can use the system account. Child tools that
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. Additional agy accounts automatically verify
+  the installed runtime's isolated credential capability whenever the binary changes, and
+  refuse incompatible runtimes without affecting the system account. Child tools that
   use Windows profile paths may require explicit settings. The Hub preserves common
   Cargo, rustup, npm and Go locations and expands home-relative MCP program paths.
 * To pause an account, unbind its models first, then choose **停用**. The local files remain

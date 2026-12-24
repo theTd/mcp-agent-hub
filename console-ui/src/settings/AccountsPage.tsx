@@ -355,7 +355,7 @@ function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: A
         </div>
       </header>
       {engine === 'agy' && <div class="swb-card-sub swb-agy-info">
-        额外账号使用独立的 Windows 用户目录。常用工具沿用系统配置，依赖用户目录的其他工具可能需要另行设置。已验证 agy 1.6.1。
+        额外账号使用独立的 Windows 用户目录。常用工具沿用系统配置，依赖用户目录的其他工具可能需要另行设置。agy 更新后会自动验证独立凭据隔离能力。
       </div>}
       <div class="swb-account-line">
         <span class="swb-account-name">系统默认</span>
