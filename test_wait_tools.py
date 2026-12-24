@@ -45,6 +45,9 @@ class WaitToolContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("respond_error", SERVER_INSTRUCTIONS)
         # The rule that keeps a waiter honest about repeated asks survives the rewrite.
         self.assertIn("never make a waiter skip, filter or dedupe asks by request_id", SERVER_INSTRUCTIONS)
+        # Both approve and deny on principle_required escalations require approval_principle.
+        self.assertIn("BOTH approve and deny/decline", SERVER_INSTRUCTIONS)
+        self.assertNotIn("deny needs none", SERVER_INSTRUCTIONS)
 
     async def test_batch_response_keeps_good_entries_when_one_fails(self):
         data_dir = tempfile.TemporaryDirectory(prefix="wait-tools-batch-")

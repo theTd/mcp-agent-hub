@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -1673,9 +1674,9 @@ async def _respond_to_subagent_impl(
             approval_principle=approval_principle,
             principle_one_off=bool(principle_one_off),
             principle_group_scope=bool(principle_group_scope),
-            # An Agent's answer to a reviewer escalation must carry the reasoning behind it: this
-            # is the entry point where "approve" without a principle would teach the next review
-            # nothing. The human console entry point stays ungated (see `api_parent_respond`).
+            # An Agent's answer (approve or deny) to a reviewer escalation must carry the reasoning
+            # behind it so later reviews learn what to allow or forbid. The human console entry
+            # point stays ungated (see `api_parent_respond`).
             require_principle=bool(agent_entry),
         )
     # A Doubao auto-recovery replaces the session object under the same id while this answer was in
@@ -1720,11 +1721,12 @@ async def respond_to_subagent(
 ) -> Dict[str, Any]:
     """Answer a question/approval once, or deliver ordinary feedback, by request_id.
 
-    ``approval_principle`` is required when the request was escalated by the approval reviewer
-    (`escalated_by_reviewer` / `principle_required` in the `ask` entry): one sentence saying what
-    you vouch for. Without it the answer is refused with `principle_required` and no key is sent
-    (a `deny` is always allowed). ``principle_one_off`` stores it as audit history only;
-    ``principle_group_scope`` shares it with the session's group.
+    ``approval_principle`` is required for BOTH ``approve`` and ``deny``/``decline`` when the
+    request was escalated by the approval reviewer (`escalated_by_reviewer` / `principle_required`
+    in the `ask` entry): one sentence guiding the auto-approver on what to allow or forbid in
+    future similar requests (scope, reason, and boundary). Without a usable principle the answer
+    is refused with `principle_required` and no key is sent. ``principle_one_off`` stores it as
+    audit history only; ``principle_group_scope`` shares it with the session's group.
 
     ``wait_seconds`` is deprecated and ignored for waiting; use ``wait_url``.
     """
@@ -1931,7 +1933,7 @@ async def list_active_sessions(
     wanted = set(str(x) for x in session_ids or [])
     if wait_handle:
         handle = str(wait_handle).rstrip("/").rsplit("/", 1)[-1]
-        group_ids = set(hub.wait_inbox.session_ids_for(handle))
+        group_ids = set(await _wait_inbox_session_ids(handle))
         wanted = (wanted & group_ids) if wanted else group_ids
     if wanted:
         active = [s for s in active if s.get("session_id") in wanted]
@@ -1982,6 +1984,14 @@ async def list_active_sessions(
         result["persisted_sessions"] = persisted
     await _decorate_sessions(active + result.get("persisted_sessions", []))
     return result
+
+
+async def _wait_inbox_session_ids(handle: str) -> List[str]:
+    fn = getattr(hub.wait_inbox, "session_ids_for_async", None)
+    if fn is not None:
+        result = fn(handle)
+        return await result if inspect.isawaitable(result) else result
+    return hub.wait_inbox.session_ids_for(handle)
 
 
 COLLECTED_FINALS_DIRNAME = "collected_finals"
@@ -2091,13 +2101,17 @@ async def collect_and_terminate(
         raise ValueError("max_chars must be non-negative")
     if wait_handle:
         handle = str(wait_handle).rstrip("/").rsplit("/", 1)[-1]
-        ids = hub.wait_inbox.session_ids_for(handle)
+        ids = await _wait_inbox_session_ids(handle)
     else:
         ids = list(dict.fromkeys(str(x) for x in session_ids or []))
     turns = {}
     if wait_handle:
         try:
-            turns = hub.wait_inbox.turn_ids_for(handle)
+            turn_fn = getattr(hub.wait_inbox, "turn_ids_for_async", None)
+            if inspect.iscoroutinefunction(turn_fn):
+                turns = await turn_fn(handle)
+            else:
+                turns = hub.wait_inbox.turn_ids_for(handle)
         except Exception:
             pass
     for sid in ids:
@@ -2768,9 +2782,10 @@ async def api_parent_respond(session_id: str, req: Request):
     echo exactly as `respond_to_subagent` does. ``text`` stays an alias of ``answer`` for old callers.
 
     Two audiences share this endpoint and only one is gated. An Agent (``tools/hub_wait.py``) marks
-    its request ``agent_entry``: a reviewer escalation it approves must carry ``approval_principle``
-    or the call is refused with ``principle_required``. A human clicking a card in the console sends
-    no such mark and is never blocked - but a principle typed into its form is still recorded.
+    its request ``agent_entry``: any reviewer escalation it answers (approve OR deny) must carry
+    ``approval_principle`` or the call is refused with ``principle_required``. A human clicking a
+    card in the console sends no such mark and is never blocked - but a principle typed into its
+    form is still recorded.
     """
     try:
         body = await req.json()

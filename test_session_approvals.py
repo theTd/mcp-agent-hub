@@ -1269,8 +1269,8 @@ class EscalationViewTests(unittest.TestCase):
         return approval_escalation_view(inter, require_parent_principle=True)
 
     def test_the_reviewers_own_verdict_wins_over_the_config_default(self):
-        # An L0 red line returns principle_required False: no prose could make that answer safer,
-        # and the config-wide "always require one" must not turn a refusal into a dialogue.
+        # An explicit boolean on `review["principle_required"]` (e.g. recorded when
+        # require_parent_principle was False) wins over the fallback parameter.
         view = self.escalate(principle_required=False)
         self.assertTrue(view["escalated_by_reviewer"])
         self.assertFalse(view["principle_required"])
@@ -1281,6 +1281,11 @@ class EscalationViewTests(unittest.TestCase):
         self.assertTrue(self.escalate()["principle_required"])
         self.assertTrue(self.escalate(principle_required=None)["principle_required"])
         self.assertTrue(self.escalate(principle_required=True)["principle_required"])
+        inter = {"kind": "approval_request", "request_id": "r-cancel",
+                 "review": {"decision": "escalate", "reason_code": "config_changed"},
+                 "metadata": {"review_view": {"principle_required": True}}}
+        self.assertTrue(approval_escalation_view(inter)["principle_required"])
+        self.assertFalse(approval_escalation_view(inter, require_parent_principle=False)["principle_required"])
 
     def test_a_normal_approval_has_no_escalation_view(self):
         self.assertEqual(approval_escalation_view({"kind": "approval_request"}), {})

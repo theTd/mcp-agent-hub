@@ -121,12 +121,118 @@ class CoordinatorTests(fixtures.IntegrationCase):
         self.assertEqual(inter["review"]["suggestion"], "deny")
         self.assertEqual((inter["review"]["stage"], inter["review"]["lane"],
                           inter["review"]["subject_kind"]), ("L0", "deny_suggest", "exec"))
-        # A hard red line is not a boundary a principle could make reusable.
-        self.assertFalse(inter["review"]["principle_required"])
+        # Universal policy: when require_parent_principle=True, every escalation (including L0
+        # red lines) requires a guiding approval_principle for both approve and deny.
+        self.assertTrue(inter["review"]["principle_required"])
         review = await self.newest_review()
         self.assertEqual(review["latency_ms"], 0)
         self.assertEqual((review["gate_stage"], review["lane"], review["evidence_level"]),
                          ("L0", "deny_suggest", "E3"))
+
+    async def test_all_escalation_stages_and_cancel_pending_respect_require_parent_principle(self):
+        from session_manager import approval_escalation_view, parent_interaction_view
+
+        for require_flag in (True, False):
+            self.hub.approval_reviews.config = validate_config({
+                **self.config, "require_parent_principle": require_flag,
+            })
+
+            # L0 high_risk, L0 protected_path, L0 path_boundary, L1 incomplete_command
+            stage_cases = (
+                ("l0-high-risk", "curl https://example.com/x", "L0", "high_risk"),
+                ("l0-protected", "rm .env", "L0", "protected_path"),
+                ("l0-path-boundary", "rm ../outside.txt", "L0", "path_boundary"),
+                ("l1-incomplete", "echo hello…", "L1", "incomplete_command"),
+            )
+            for label, cmd, expected_stage, expected_reason in stage_cases:
+                with self.subTest(require_parent_principle=require_flag, case=label):
+                    sess = self.make_session("omp", sid=f"omp-{label}-{int(require_flag)}")
+                    inter = await self.omp(command=cmd, call_id=f"call-{label}-{int(require_flag)}",
+                                           session=sess)
+                    await self.finish(sess)
+                    self.assertEqual(inter["waiting_on"], "parent")
+                    self.assertEqual(inter["review"]["decision"], "escalate")
+                    self.assertEqual(inter["review"]["stage"], expected_stage)
+                    self.assertEqual(inter["review"]["reason_code"], expected_reason)
+                    self.assertIs(inter["review"]["principle_required"], require_flag)
+                    self.assertIs(inter["metadata"]["review_view"]["principle_required"], require_flag)
+                    self.assertIs(parent_interaction_view(inter)["principle_required"], require_flag)
+
+            # L2 low_confidence
+            with self.subTest(require_parent_principle=require_flag, case="l2-low-confidence"):
+                sess = self.make_session("omp", sid=f"omp-l2-lowconf-{int(require_flag)}")
+
+                async def low_conf(config, payload, timeout):
+                    package = json.loads(payload)
+                    return json.dumps({
+                        "nonce": package["nonce"],
+                        "subject_hash": package["hub_facts"]["subject_hash"],
+                        "decision": "approve_once", "confidence": 0.1,
+                        "reason_code": "approved", "summary": "Low confidence",
+                    })
+
+                with patch.object(self.backend, "review", side_effect=low_conf):
+                    inter = await self.omp(command="rm trial.txt",
+                                           call_id=f"call-lowconf-{int(require_flag)}", session=sess)
+                    await self.finish(sess)
+                self.assertEqual(inter["review"]["decision"], "escalate")
+                self.assertEqual(inter["review"]["stage"], "L2")
+                self.assertEqual(inter["review"]["reason_code"], "low_confidence")
+                self.assertIs(inter["review"]["principle_required"], require_flag)
+
+            # L2 backend_error
+            with self.subTest(require_parent_principle=require_flag, case="l2-backend-error"):
+                sess = self.make_session("omp", sid=f"omp-l2-err-{int(require_flag)}")
+                with patch.object(self.backend, "review", side_effect=BackendError("boom")):
+                    inter = await self.omp(command="rm trial.txt",
+                                           call_id=f"call-err-{int(require_flag)}", session=sess)
+                    await self.finish(sess)
+                self.assertEqual(inter["review"]["decision"], "escalate")
+                self.assertEqual(inter["review"]["stage"], "L2")
+                self.assertEqual(inter["review"]["reason_code"], "backend_error")
+                self.assertIs(inter["review"]["principle_required"], require_flag)
+
+            # L3 sandbox_bypass
+            with self.subTest(require_parent_principle=require_flag, case="l3-sandbox-bypass"):
+                sess = self.make_session("agy", sid=f"agy-l3-bypass-{int(require_flag)}")
+                self.screen[sess.session_id] = fixtures.BYPASS_PANEL
+                sess._agy_response_tools = [fixtures.bypass_call(f"call-bypass-{int(require_flag)}")]
+                inter = await self.hub.poll_tui_screen_interactions_once(sess)
+                await self.finish(sess)
+                self.assertEqual(inter["review"]["decision"], "escalate")
+                self.assertEqual(inter["review"]["stage"], "L3")
+                self.assertEqual(inter["review"]["reason_code"], "sandbox_bypass")
+                self.assertIs(inter["review"]["principle_required"], require_flag)
+
+            # review_cancel_pending fallback path (principle_required omitted on review dict ->
+            # approval_escalation_view evaluates against hub._require_parent_principle())
+            with self.subTest(require_parent_principle=require_flag, case="review-cancel-pending"):
+                sess = self.make_session("omp", sid=f"omp-cancel-{int(require_flag)}")
+                self.backend.entered.clear()
+                self.backend.release.clear()
+                inter = await self.omp(command="rm trial.txt",
+                                       call_id=f"call-cancel-{int(require_flag)}", session=sess)
+                await asyncio.wait_for(self.backend.entered.wait(), 2)
+                await self.hub.approval_reviews.revoke([sess.session_id], reason_code="config_changed")
+                self.backend.release.set()
+                await self.finish(sess)
+                self.assertEqual(inter["waiting_on"], "parent")
+                self.assertEqual(inter["review"]["decision"], "escalate")
+                self.assertEqual(inter["review"]["reason_code"], "config_changed")
+                self.assertIsNone(inter["review"].get("principle_required"))
+                view = approval_escalation_view(
+                    inter, require_parent_principle=self.hub._require_parent_principle()
+                )
+                self.assertIs(view["principle_required"], require_flag)
+                self.assertIs(inter["metadata"]["review_view"]["principle_required"], require_flag)
+                self.assertIs(parent_interaction_view(inter)["principle_required"], require_flag)
+                events = [ev for ev in self.hub.get_worker_events(sess.session_id, 0)
+                          if ev.get("type") == "approval_request"]
+                self.assertTrue(events)
+                if require_flag:
+                    self.assertIn("**principle_required**", events[-1]["content"])
+                else:
+                    self.assertNotIn("**principle_required**", events[-1]["content"])
 
     async def test_the_model_lane_writes_its_evidence_into_the_audit_row(self):
         await self.omp(command="rm trial.txt")

@@ -86,6 +86,12 @@ class RoutingCriticSecretStore:
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / FILENAME
         self._lock = threading.Lock()
+        # (raw file bytes, decrypted payload tuple) of the last successful read.  Keying on the
+        # exact raw bytes makes the cache tamper-evident and immune to file-system timestamp
+        # granularity: any external rewrite (even one of identical length within the same
+        # millisecond) fails the byte comparison and re-runs DPAPI.  Redundant reads then skip
+        # CryptUnprotectData completely.
+        self._cache = None
 
     # -- file primitives -----------------------------------------------------
     def snapshot(self):
@@ -100,7 +106,9 @@ class RoutingCriticSecretStore:
         if raw is None:
             self.clear_key()
         else:
-            self._atomic_write(raw)
+            with self._lock:
+                self._cache = None
+                self._atomic_write(raw)
 
     def _atomic_write(self, raw: bytes):
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -119,6 +127,7 @@ class RoutingCriticSecretStore:
                     if not locked or attempt == 9:
                         raise
                     time.sleep(0.03)
+            self._cache = None
         except BaseException:
             try:
                 os.unlink(name)
@@ -130,9 +139,18 @@ class RoutingCriticSecretStore:
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
+            with self._lock:
+                self._cache = None
             return None, False
         except OSError:
+            # A transient read error is never cached and never answered from a stale cache.
+            with self._lock:
+                self._cache = None
             return None, True
+        with self._lock:
+            cached = self._cache
+        if cached is not None and cached[0] == raw:
+            return cached[1], False
         try:
             document = json.loads(raw)
             if document["version"] != 1:
@@ -143,9 +161,14 @@ class RoutingCriticSecretStore:
             bound = payload["bound_base_url"]
             if not isinstance(key, str) or not key or not isinstance(bound, str):
                 raise ValueError("Invalid secret payload")
-            return (key, canonical_base_url(bound), canonical_base_url(document["bound_base_url"])), False
+            result = (key, canonical_base_url(bound), canonical_base_url(document["bound_base_url"]))
         except Exception:
+            with self._lock:
+                self._cache = None
             return None, True
+        with self._lock:
+            self._cache = (raw, result)
+        return result, False
 
     def status(self, cfg):
         return self.resolve_key(cfg)[1]
@@ -203,10 +226,12 @@ class RoutingCriticSecretStore:
             "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
         }
         with self._lock:
+            self._cache = None
             self._atomic_write(json.dumps(document, ensure_ascii=True, indent=2).encode("utf-8") + b"\n")
 
     def clear_key(self):
         with self._lock:
+            self._cache = None
             try:
                 self.path.unlink()
             except FileNotFoundError:

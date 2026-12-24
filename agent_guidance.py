@@ -86,9 +86,10 @@ ROUTING_RULES = (
     "Escalations: escalated_by_reviewer=true, gate_stage, escalation_reason, subject_summary, principle_required; "
     "other engines send high-risk actions. ask only if you/user want to approve every high-risk action; bypass "
     "(no checks) only if user asked or task needs none; bypass_approvals (legacy true/false=bypass/default) never "
-    "with approval_mode. Prefer Allow once to session. principle_required=true: approval_principle=one sentence "
-    "scope/risk/why (--approval-principle/MCP/HTTP); bare approve=error=principle_required, no key; deny needs "
-    "none. Per-session guidance: deny=forbid, revokes conflicting permits; later same-family asks obey it. "
+    "with approval_mode. Prefer Allow once to session. principle_required=true: BOTH approve and deny/decline "
+    "require approval_principle=one sentence guiding auto-approval (allow/forbid scope, reason, boundary; "
+    "--approval-principle/MCP/HTTP); bare approve/deny or filler=error=principle_required, no key. "
+    "Per-session guidance: deny=forbid, revokes conflicting permits; later same-family asks obey it. "
     "GET/DELETE /api/sessions/{id}/approval-principles (+principle_id withdraws), approval_principle_recorded per "
     "answer; no principle: reviewer keeps asking (safe default).",
     WAIT_HANDLE_HINT,
