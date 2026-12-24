@@ -84,7 +84,7 @@ PROFILES_PATH = default_profiles_path(BASE_DIR)
 STATIC_DIR = BASE_DIR / "static"
 STATIC_INDEX = STATIC_DIR / "index.html"
 
-HUB_VERSION = "1.3.1"
+HUB_VERSION = "1.3.2"
 # Consume the owning desktop shell's handoff before starting discovery or any child process.
 _HUB_SHUTDOWN_TOKEN = os.environ.pop("HUB_SHUTDOWN_TOKEN", "")
 _HUB_API_V2_TOKENS = os.environ.pop("HUB_API_V2_TOKENS", "{}")
