@@ -661,6 +661,37 @@ class CodexTranscriptSummarizer(BaseTranscriptSummarizer):
         }
 
 
+_AGY_QUOTA_MODAL_TAIL_HEADER_RE = re.compile(
+    r"^\s*(?:antigravity\s+cli\s+quota\s+limit\s+reached\b|quota\s+limit\s+reached(?:\s*\([^)]+\))?\s*$)",
+    re.IGNORECASE,
+)
+_AGY_QUOTA_MODAL_TAIL_HINT_RE = re.compile(
+    r"(?:keyboard\s*:\s*)?(?:↑\s*/?\s*↓|↑↓)?\s*navigate\b.*\benter\b.{0,10}\bselect\b.*\besc\b.{0,10}\b(?:close|cancel)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_agy_quota_modal_tail(raw_text: str) -> bool:
+    """True when the bottom of an AGY screen is showing its interactive quota-limit modal."""
+    text = str(raw_text or "")
+    if "quota limit" not in text.lower():
+        return False
+    tail = [line.strip() for line in text.replace("\r\n", "\n").splitlines() if line.strip()][-18:]
+    if not tail:
+        return False
+    has_header = any(_AGY_QUOTA_MODAL_TAIL_HEADER_RE.match(line) for line in tail)
+    if not has_header:
+        return False
+    joined_tail = "\n".join(tail)
+    return bool(
+        _AGY_QUOTA_MODAL_TAIL_HINT_RE.search(joined_tail)
+        or (
+            any("add ai credits" in line.lower() or "upgrade" in line.lower() for line in tail)
+            and any("not now" in line.lower() or "switch model" in line.lower() for line in tail)
+        )
+    )
+
+
 class AGYTranscriptSummarizer(BaseTranscriptSummarizer):
     """
     Summarizer for Antigravity CLI (`agy`, `agy-flash`).
@@ -712,7 +743,14 @@ class AGYTranscriptSummarizer(BaseTranscriptSummarizer):
 
         thoughts = _dedup_preserve_order(thoughts)
         sanitized_fallback = None
-        fallback_src = raw_screen_fallback or str(session_meta.get("final_response") or "")
+        screen_src = (
+            raw_screen_fallback
+            if raw_screen_fallback and not _is_agy_quota_modal_tail(raw_screen_fallback)
+            else ""
+        )
+        fallback_src = screen_src or str(session_meta.get("final_response") or "")
+        if fallback_src and _is_agy_quota_modal_tail(fallback_src):
+            fallback_src = ""
         if fallback_src:
             clean_lines = sanitize_tui_screen_text(
                 fallback_src, max_lines=12, engine=session_meta.get("engine") or "agy"

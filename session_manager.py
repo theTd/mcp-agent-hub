@@ -912,6 +912,10 @@ AGY_RESUME_VERIFY_WINDOW_SEC = 30.0
 # network issue" on screen) it writes nothing more and sits idle at its prompt. An error row followed by
 # this long a silence ends the turn, so the parent's wait does not stay "running" for good.
 AGY_ERROR_TURN_END_SEC = 60.0
+# AGY CLI 1.6.4 writes no ERROR_MESSAGE row when hitting a quota limit: it draws a warning block
+# plus an interactive bottom modal (handled immediately). If only the warning banner sits directly
+# above an idle composer (e.g. modal already closed), wait this long before ending the turn.
+AGY_QUOTA_BANNER_STABLE_SEC = 5.0
 # agy hands a long `run_command` to its own background task and ends the turn with "I have
 # launched ... and will wait for it": that planner response is not the end of the turn, the
 # task's callback is. The start row names the task; the callback is a SYSTEM_MESSAGE whose
@@ -3688,6 +3692,728 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     }
 
 
+# AGY CLI's quota-limit modal (captured live from agy-53db93ce / agy-6149f1c1 / agy-82414522):
+# AGY CLI 1.6.4 writes no ERROR_MESSAGE row to transcript.jsonl when hitting a quota limit; it
+# prints a `⚠ You've reached your <Plan> quota limit. Resets <time>.` warning block above the
+# composer and opens an interactive bottom modal (`Add AI credits` / `Switch model` / `Not now`
+# + `Keyboard: ↑/↓ Navigate  enter Select  esc Close`).
+AGY_QUOTA_RULE_RE = re.compile(r"^[─━═\-—_]{8,}$")
+AGY_QUOTA_MODAL_TITLE_RE = re.compile(
+    r"^\s{0,4}antigravity\s+cli\s+quota\s+limit\s+reached\b", re.IGNORECASE
+)
+AGY_QUOTA_MODAL_HEADER_RE = re.compile(
+    r"^\s{0,4}quota\s+limit\s+reached(?:\s*\(([^)]{1,60})\))?\s*$", re.IGNORECASE
+)
+AGY_QUOTA_PLAN_PAREN_RE = re.compile(r"^\s{0,4}\(([^)]{1,60})\)\s*$")
+AGY_QUOTA_CURSOR_RE = re.compile(r"^\s{0,4}([>❯›▶])\s+(.+?)\s*$")
+AGY_QUOTA_OPTION_LABEL_RE = re.compile(
+    r"^(?:"
+    r"(?:add|buy|purchase|get)\s+(?:ai\s+)?credits?"
+    r"|upgrade(?:\s+(?:plan|now|to\b.{0,40}))?"
+    r"|enable\s+(?:payg|pay[- ]as[- ]you[- ]go|ai\s+credits?)"
+    r"|(?:switch|change)\s+model"
+    r"|not\s+now"
+    r"|dismiss|close|cancel"
+    r"|manage\s+(?:plan|billing|subscription|credits?)"
+    r"|view\s+(?:plans?|usage|quotas?)"
+    r")$",
+    re.IGNORECASE,
+)
+AGY_QUOTA_KEYBOARD_HINT_RE = re.compile(
+    r"(?:keyboard\s*:\s*)?(?:↑\s*/?\s*↓|↑↓)?\s*navigate\b.*\benter\b.{0,10}\bselect\b"
+    r".*\besc\b.{0,10}\b(?:close|cancel)\b",
+    re.IGNORECASE,
+)
+AGY_QUOTA_STATUS_BAR_RE = re.compile(
+    r"^(?:"
+    r"(?:auto|default|plan|ask|fast|agent|review|safe|edit|yolo|manual)\s*·\s*\S+"
+    r"|.*·\s*(?:minimal|low|medium|high|xhigh|max|off)\s*$"
+    r"|\?\s*for\s+shortcuts\b.*"
+    r"|(?:shift|ctrl|alt)[+-][a-z]+\b.*"
+    r")$",
+    re.IGNORECASE,
+)
+AGY_QUOTA_WARNING_PLAN_RE = re.compile(
+    r"\breached\s+your\s+(?:([A-Za-z0-9][A-Za-z0-9 ._-]{0,58}?)\s+)?quota\s+limit\b",
+    re.IGNORECASE,
+)
+AGY_QUOTA_RESET_RE = re.compile(
+    r"\b(?:quota\s+)?resets\s+(?:at\s+)?([^\n.!?]{1,60})",
+    re.IGNORECASE,
+)
+AGY_QUOTA_ERROR_ID_RE = re.compile(r"^\s*Error\s+ID\s*:\s*([A-Za-z0-9._:-]+)\s*$", re.IGNORECASE)
+AGY_QUOTA_SCAN_LINES = 36
+AGY_QUOTA_DISMISS_WAIT_SEC = 2.0
+AGY_QUOTA_DISMISS_MAX_ATTEMPTS = 3
+AGY_QUOTA_DISMISS_RETRY_GAP_SEC = 0.5
+_AGY_STATUS_MODES = frozenset({
+    "auto", "default", "plan", "ask", "fast", "agent", "review", "safe", "edit", "yolo", "manual",
+})
+_AGY_EFFORT_WORDS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "off"})
+AGY_COMPOSER_PLACEHOLDER_RE = re.compile(
+    r"^(?:"
+    r"(?:auto|ask|plan|review|manual|default|safe|edit|yolo)\s+mode\s*:"
+    r"|ask\s+before\s+edits\b"
+    r"|(?:type|send|enter)\s+a\s+message\b"
+    r"|.*\(shift\+tab\s+to\s+cycle\)\s*$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_agy_composer_placeholder(text: Any) -> bool:
+    """True for an empty AGY composer or one of AGY's built-in mode placeholder prompts."""
+    stripped = str(text or "").strip()
+    return not stripped or bool(AGY_COMPOSER_PLACEHOLDER_RE.match(stripped))
+
+
+def _agy_model_from_status_bar(lines: List[str]) -> Optional[str]:
+    """Extract normalized AGY base model id from the bottom status bar (`auto · Claude Opus 5.5 · high`)."""
+    tail = [ln.strip() for ln in lines[-4:] if ln.strip() and not AGY_QUOTA_RULE_RE.match(ln.strip())]
+    if not tail:
+        return None
+    candidates = list(reversed(tail))
+    if len(tail) >= 2:
+        candidates.append(f"{tail[-2]} {tail[-1]}")
+    for row in candidates:
+        if "·" not in row:
+            continue
+        parts = [p.strip() for p in row.split("·") if p.strip()]
+        if len(parts) < 2 or parts[0].lower() not in _AGY_STATUS_MODES:
+            continue
+        raw_model = parts[1]
+        if not raw_model or raw_model.lower() in _AGY_EFFORT_WORDS or not re.search(r"[a-zA-Z]", raw_model):
+            continue
+        norm = re.sub(r"[^a-z0-9]+", "-", raw_model.lower()).strip("-")
+        if norm:
+            return split_agy_model_id(norm)[0].strip() or None
+    return None
+_AGY_QUOTA_RELATIVE_RE = re.compile(
+    r"^in\s+(?:(\d+)\s*(?:h|hr|hrs|hour|hours))?\s*(?:(\d+)\s*(?:m|min|mins|minute|minutes))?$",
+    re.IGNORECASE,
+)
+_AGY_QUOTA_CLOCK_RE = re.compile(
+    r"^(?:(tomorrow)(?:\s+at|\s*,)?\s+)?(\d{1,2}):(\d{2})(?:\s*(am|pm))?$",
+    re.IGNORECASE,
+)
+_AGY_QUOTA_MONTH_DAY_RE = re.compile(
+    r"^([A-Za-z]{3,9})\s+(\d{1,2})(?:\s*,|\s+at)?\s+(\d{1,2}):(\d{2})(?:\s*(am|pm))?$",
+    re.IGNORECASE,
+)
+_AGY_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def _parse_agy_quota_reset_ts(reset_text: Optional[str], *, now: Optional[float] = None) -> Optional[float]:
+    """Best-effort local epoch timestamp for AGY's `Resets ...` text, or None if unparseable."""
+    text = re.sub(r"\s+", " ", str(reset_text or "")).strip().rstrip(".,;:")
+    if not text:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    # 1) Relative duration: "in 2h 15m", "in 45m", "in 1 hour 30 minutes"
+    m_rel = _AGY_QUOTA_RELATIVE_RE.fullmatch(text)
+    if m_rel and (m_rel.group(1) or m_rel.group(2)):
+        delta = int(m_rel.group(1) or 0) * 3600 + int(m_rel.group(2) or 0) * 60
+        if 0 < delta <= 7 * 24 * 3600:
+            return now_ts + delta
+        return None
+
+    def to_24h(hour: int, minute: int, ampm: Optional[str]) -> Optional[Tuple[int, int]]:
+        if not (0 <= minute <= 59):
+            return None
+        if ampm:
+            if not (1 <= hour <= 12):
+                return None
+            low = ampm.lower()
+            if low == "am":
+                hour = 0 if hour == 12 else hour
+            else:
+                hour = 12 if hour == 12 else hour + 12
+        elif not (0 <= hour <= 23):
+            return None
+        return hour, minute
+
+    local_now = datetime.datetime.fromtimestamp(now_ts)
+    # 2) Clock time: "7:33 PM", "19:33", "tomorrow at 9:00 AM"
+    m_clk = _AGY_QUOTA_CLOCK_RE.fullmatch(text)
+    if m_clk:
+        hm = to_24h(int(m_clk.group(2)), int(m_clk.group(3)), m_clk.group(4))
+        if hm is None:
+            return None
+        target = local_now.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+        if m_clk.group(1):
+            target += datetime.timedelta(days=1)
+        elif target.timestamp() <= now_ts:
+            # If the shown clock time just passed (<= 5 min), do not jump a whole day; let the
+            # caller fall back to DEFAULT_COOLDOWN_SEC instead.
+            if now_ts - target.timestamp() <= 5 * 60:
+                return None
+            target += datetime.timedelta(days=1)
+        ts = target.timestamp()
+        return ts if now_ts < ts <= now_ts + 7 * 24 * 3600 else None
+
+    # 3) Month/day + clock time: "Dec 26, 7:33 PM"
+    m_md = _AGY_QUOTA_MONTH_DAY_RE.fullmatch(text)
+    if m_md:
+        month = _AGY_MONTHS.get(m_md.group(1).lower())
+        day = int(m_md.group(2))
+        hm = to_24h(int(m_md.group(3)), int(m_md.group(4)), m_md.group(5))
+        if month is None or hm is None:
+            return None
+        for year in (local_now.year, local_now.year + 1):
+            try:
+                target = datetime.datetime(year, month, day, hm[0], hm[1], 0)
+            except ValueError:
+                continue
+            ts = target.timestamp()
+            if now_ts < ts <= now_ts + 7 * 24 * 3600:
+                return ts
+    return None
+
+
+def _agy_quota_clean_lines(screen: str) -> List[str]:
+    raw = str(screen or "")
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    raw = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
+    return [line.rstrip() for line in raw.splitlines()]
+
+
+def _agy_quota_option_row(row_raw: str) -> Optional[Tuple[bool, str, str, bool]]:
+    """(cursor_on_row, label, inline_desc, is_known_label) for one AGY quota modal option row."""
+    stripped = row_raw.strip()
+    if not stripped:
+        return None
+    indent = len(row_raw) - len(row_raw.lstrip())
+    if indent > 4:
+        return None
+    cursor = False
+    text = stripped
+    m_cur = AGY_QUOTA_CURSOR_RE.match(row_raw)
+    if m_cur:
+        cursor = True
+        text = m_cur.group(2).strip()
+        if not text:
+            return None
+    parts = re.split(r"\s{2,}", text, maxsplit=1)
+    label = parts[0].strip()
+    inline_desc = parts[1].strip() if len(parts) > 1 else ""
+    known = bool(AGY_QUOTA_OPTION_LABEL_RE.fullmatch(label))
+    if not known and not inline_desc:
+        known = bool(AGY_QUOTA_OPTION_LABEL_RE.fullmatch(text))
+    if known:
+        return cursor, label, inline_desc, True
+    if cursor and len(label) <= 60 and not label.startswith(("Auto mode:", "[agent-hub]")):
+        return True, label, inline_desc, False
+    return None
+
+
+def _agy_quota_trailing_valid(lines: List[str], modal_end: int) -> bool:
+    """True only when lines below `modal_end` are AGY's bottom chrome, never prose, code or a composer."""
+    non_blank = [line.strip() for line in lines[modal_end + 1:] if line.strip()]
+    if not non_blank:
+        return True
+    if len(non_blank) > 3:
+        return False
+    status_rows: List[str] = []
+    rule_count = 0
+    for row in non_blank:
+        if '"""' in row or "'''" in row:
+            return False
+        if AGY_QUOTA_RULE_RE.match(row):
+            rule_count += 1
+            if rule_count > 1:
+                return False
+            continue
+        if AGY_QUOTA_CURSOR_RE.match(row):
+            return False
+        if any(tok in row for tok in ("=", ";", "{", "}", "AssertionError", "FAILED", "PASSED")):
+            return False
+        status_rows.append(row)
+    if not status_rows:
+        return True
+    if all(AGY_QUOTA_STATUS_BAR_RE.match(row) for row in status_rows):
+        return True
+    # Narrow terminal wrapping of one status bar line (e.g. `auto · Claude Opus 5.5 ·` / `high`).
+    if (
+        len(status_rows) == 2
+        and not any(row.endswith((".", "!", "?", ":", ")")) for row in status_rows)
+        and AGY_QUOTA_STATUS_BAR_RE.match(" ".join(status_rows))
+    ):
+        return True
+    return False
+
+
+def _agy_quota_extract_warning_block(block: List[str]) -> Dict[str, Optional[str]]:
+    """Extract warning_line, plan, reset_text and error_id from an AGY `⚠ ... quota limit` block."""
+    warn_idx: Optional[int] = None
+    for i, line in enumerate(block):
+        if line.lstrip().startswith("⚠"):
+            warn_idx = i
+            break
+    if warn_idx is None:
+        return {}
+    warn_parts = [block[warn_idx].strip().lstrip("⚠").strip()]
+    for line in block[warn_idx + 1:]:
+        s = line.strip()
+        if not s or AGY_QUOTA_ERROR_ID_RE.match(s):
+            break
+        low = s.lower()
+        if low.startswith(("you are subscribed", "add ai credits", "upgrade", "https://", "http://", "argon_")):
+            break
+        if warn_parts[-1].endswith((".", "!", "?")) and "quota limit" in " ".join(warn_parts).lower():
+            break
+        warn_parts.append(s)
+    warning_line = re.sub(r"\s+", " ", " ".join(warn_parts)).strip()
+    if "quota limit" not in warning_line.lower():
+        return {}
+    plan = None
+    m_plan = AGY_QUOTA_WARNING_PLAN_RE.search(warning_line)
+    if m_plan and m_plan.group(1):
+        cand = m_plan.group(1).strip()
+        if cand and cand.lower() not in ("your", "the", "a", "an"):
+            plan = cand
+    reset_text = None
+    m_reset = AGY_QUOTA_RESET_RE.search(warning_line)
+    if m_reset:
+        reset_text = re.sub(r"\s+", " ", m_reset.group(1)).strip().rstrip(".,;:")
+    error_id = None
+    for line in block[warn_idx:]:
+        m_eid = AGY_QUOTA_ERROR_ID_RE.match(line)
+        if m_eid:
+            error_id = m_eid.group(1).strip()
+            break
+    return {
+        "warning_line": warning_line,
+        "plan": plan,
+        "reset_text": reset_text,
+        "error_id": error_id,
+    }
+
+
+def _agy_quota_warning_above(lines: List[str], modal_start: int) -> Dict[str, Optional[str]]:
+    """Locate AGY's `⚠ You've reached ... quota limit` block directly above the composer/modal."""
+    idx = modal_start - 1
+    skipped_composer = 0
+    # Step over blank lines and the composer box (`─── / > Auto mode... / ───`) above the modal.
+    while idx >= 0 and skipped_composer < 8:
+        raw = lines[idx]
+        s = raw.strip()
+        if not s:
+            idx -= 1
+            continue
+        if AGY_QUOTA_RULE_RE.match(s):
+            idx -= 1
+            skipped_composer += 1
+            continue
+        if s.startswith(">") and _is_agy_composer_placeholder(s[1:]):
+            idx -= 1
+            skipped_composer += 1
+            continue
+        # Wrapped continuation of an AGY composer placeholder line between rules.
+        if (
+            skipped_composer > 0
+            and idx > 0
+            and raw[:1] in (" ", "\t")
+            and any(tok in s.lower() for tok in ("auto-approved", "shift+tab", "before edits", "read-only"))
+        ):
+            idx -= 1
+            skipped_composer += 1
+            continue
+        break
+    while idx >= 0 and not lines[idx].strip():
+        idx -= 1
+    block_rev: List[str] = []
+    while idx >= 0 and len(block_rev) < 16:
+        s = lines[idx].strip()
+        if not s or AGY_QUOTA_RULE_RE.match(s):
+            break
+        if s.startswith((">", "❯", "›", "●", "✗", "⏺")):
+            break
+        block_rev.append(lines[idx])
+        idx -= 1
+    if not block_rev:
+        return {}
+    block = list(reversed(block_rev))
+    return _agy_quota_extract_warning_block(block)
+
+
+def _agy_quota_warning_signature(warning_line: Optional[str], error_id: Optional[str]) -> Optional[str]:
+    if error_id:
+        return f"error_id:{str(error_id).strip().lower()}"
+    if warning_line:
+        norm = re.sub(r"\s+", " ", str(warning_line)).strip().lower()
+        return "warn:" + hashlib.sha1(norm.encode("utf-8")).hexdigest()
+    return None
+
+
+def _agy_quota_message(
+    warning_line: Optional[str],
+    plan: Optional[str],
+    reset_text: Optional[str],
+    error_id: Optional[str],
+) -> str:
+    if warning_line:
+        msg = warning_line.strip()
+        if reset_text and reset_text.lower() not in msg.lower():
+            if not msg.endswith((".", "!", "?")):
+                msg += "."
+            msg += f" Resets {reset_text}."
+    else:
+        msg = f"Antigravity CLI quota limit reached ({plan})" if plan else "Antigravity CLI quota limit reached"
+        if reset_text:
+            msg += f". Resets {reset_text}"
+        msg += "."
+    if error_id and error_id not in msg:
+        msg = f"{msg} (Error ID: {error_id})"
+    return re.sub(r"\s+", " ", msg).strip()
+
+
+def _agy_quota_header_at(lines: List[str], idx: int) -> Optional[Tuple[int, int, Optional[str], str]]:
+    """If `lines[idx]` starts an AGY quota-limit modal header, return (start, end, plan, header)."""
+    row = lines[idx]
+    indent = len(row) - len(row.lstrip())
+    if indent > 4:
+        return None
+    s = row.strip()
+    if not s:
+        return None
+    # Single-line title: `Antigravity CLI  quota limit reached`
+    if AGY_QUOTA_MODAL_TITLE_RE.match(row):
+        end = idx
+        plan = None
+        if idx + 1 < len(lines):
+            m_sub = AGY_QUOTA_MODAL_HEADER_RE.match(lines[idx + 1])
+            if m_sub:
+                end = idx + 1
+                plan = m_sub.group(1).strip() if m_sub.group(1) else None
+                if plan is None and idx + 2 < len(lines):
+                    m_paren = AGY_QUOTA_PLAN_PAREN_RE.match(lines[idx + 2])
+                    if m_paren:
+                        end = idx + 2
+                        plan = m_paren.group(1).strip()
+        return idx, end, plan, re.sub(r"\s+", " ", s).strip()
+    # Narrow-wrapped title: `Antigravity CLI` / `quota limit reached`
+    if s.lower() == "antigravity cli" and idx + 1 < len(lines):
+        nxt = lines[idx + 1]
+        if (len(nxt) - len(nxt.lstrip())) <= 4 and nxt.strip().lower().startswith("quota limit reached"):
+            end = idx + 1
+            plan = None
+            m_tail = AGY_QUOTA_MODAL_HEADER_RE.match(nxt)
+            if m_tail and m_tail.group(1):
+                plan = m_tail.group(1).strip()
+            if end + 1 < len(lines):
+                m_sub = AGY_QUOTA_MODAL_HEADER_RE.match(lines[end + 1])
+                if m_sub:
+                    end += 1
+                    if m_sub.group(1):
+                        plan = m_sub.group(1).strip()
+            if plan is None and end + 1 < len(lines):
+                m_paren = AGY_QUOTA_PLAN_PAREN_RE.match(lines[end + 1])
+                if m_paren:
+                    end += 1
+                    plan = m_paren.group(1).strip()
+            return idx, end, plan, "Antigravity CLI quota limit reached"
+    # Standalone `Quota limit reached (Google AI Ultra)` without `Antigravity CLI` above it
+    m_hdr = AGY_QUOTA_MODAL_HEADER_RE.match(row)
+    if m_hdr:
+        # If `Antigravity CLI ...` sits directly above, let the outer scan parse from that row instead.
+        if idx > 0 and (
+            AGY_QUOTA_MODAL_TITLE_RE.match(lines[idx - 1])
+            or lines[idx - 1].strip().lower() == "antigravity cli"
+            or (
+                idx > 1
+                and lines[idx - 2].strip().lower() == "antigravity cli"
+                and lines[idx - 1].strip().lower().startswith("quota limit reached")
+            )
+        ):
+            return None
+        end = idx
+        plan = m_hdr.group(1).strip() if m_hdr.group(1) else None
+        if plan is None and idx + 1 < len(lines):
+            m_paren = AGY_QUOTA_PLAN_PAREN_RE.match(lines[idx + 1])
+            if m_paren:
+                end = idx + 1
+                plan = m_paren.group(1).strip()
+        return idx, end, plan, re.sub(r"\s+", " ", s).strip()
+    return None
+
+
+def parse_agy_quota_limit_prompt(screen: str) -> Optional[Dict[str, Any]]:
+    """AGY CLI's live bottom quota-limit modal on screen, or None.
+
+    Returns {mode, header, plan, reset_text, error_id, warning_line, warning_signature, message,
+    options, option_descriptions, selected_index, has_esc_close, signature}.
+
+    Anti-false-positive anchors:
+    - Requires AGY's quota-limit modal header (`Antigravity CLI quota limit reached` and/or
+      `Quota limit reached`), >=2 interactive options (with known quota-action labels), and
+      interactive modal proof (the `Keyboard: ↑/↓ Navigate  enter Select  esc Close` footer, OR
+      a cursor-marked known option with >=2 known options beneath a horizontal rule).
+    - Strictly bottom-anchored: only blank lines, at most one rule, and AGY's bottom status bar
+      (`auto · Claude Opus 5.5 · high`) may appear below the modal; any prose, source code,
+      pytest output, triple-quotes, or live composer row below it rejects the match.
+    """
+    raw = str(screen or "")
+    if "quota limit" not in raw.lower():
+        return None
+    lines = _agy_quota_clean_lines(raw)
+    if not lines:
+        return None
+
+    for idx in range(len(lines) - 1, -1, -1):
+        hdr = _agy_quota_header_at(lines, idx)
+        if hdr is None:
+            continue
+        modal_start, header_end, plan, header_text = hdr
+        options: List[str] = []
+        descriptions: List[str] = []
+        known_count = 0
+        selected_index: Optional[int] = None
+        started = False
+        subtitle_lines = 0
+        last_option_line = -1
+        footer_line = -1
+        has_esc_close = False
+
+        row_index = header_end + 1
+        scan_limit = min(len(lines), modal_start + AGY_QUOTA_SCAN_LINES)
+        while row_index < scan_limit:
+            row_raw = lines[row_index]
+            row = row_raw.strip()
+            if not row:
+                row_index += 1
+                continue
+            if AGY_QUOTA_RULE_RE.match(row):
+                break
+            # Keyboard hint (single-line or wrapped onto the next line on narrow terminals).
+            if AGY_QUOTA_KEYBOARD_HINT_RE.search(row):
+                footer_line = row_index
+                has_esc_close = True
+                break
+            if (
+                row_index + 1 < scan_limit
+                and lines[row_index + 1].strip()
+                and ("keyboard" in row.lower() or "navigate" in row.lower())
+                and AGY_QUOTA_KEYBOARD_HINT_RE.search(f"{row} {lines[row_index + 1].strip()}")
+            ):
+                footer_line = row_index + 1
+                has_esc_close = True
+                break
+
+            opt = _agy_quota_option_row(row_raw)
+            if opt is not None:
+                on_cursor, label, inline_desc, is_known = opt
+                options.append(label)
+                descriptions.append(inline_desc)
+                if is_known:
+                    known_count += 1
+                if on_cursor and selected_index is None:
+                    selected_index = len(options) - 1
+                started = True
+                last_option_line = row_index
+                row_index += 1
+                continue
+
+            if not started:
+                # Allow up to 4 short subtitle/plan lines between header and first option.
+                if subtitle_lines < 4 and not row.startswith(("●", "✗", "⏺", "def ", "class ", "import ")):
+                    subtitle_lines += 1
+                    row_index += 1
+                    continue
+                break
+
+            # Description line(s) indented under an option row (AGY uses 2-space indent for both
+            # option descriptions and unselected option labels; known option labels matched above).
+            if (
+                row_index == last_option_line + 1
+                and row_raw[:1] in (" ", "\t")
+                and (len(row_raw) - len(row_raw.lstrip())) >= 2
+            ):
+                descriptions[-1] = (f"{descriptions[-1]} {row}" if descriptions[-1] else row).strip()
+                last_option_line = row_index
+                row_index += 1
+                continue
+            break
+
+        if len(options) < 2:
+            continue
+        if footer_line >= 0:
+            if known_count < 1:
+                continue
+            modal_end = footer_line
+        else:
+            # Without the keyboard hint footer, require stronger proof: cursor-marked row, >=2 known
+            # options, and a horizontal rule directly above the modal header.
+            has_rule_above = any(
+                AGY_QUOTA_RULE_RE.match(lines[k].strip())
+                for k in range(max(0, modal_start - 4), modal_start)
+            )
+            if selected_index is None or known_count < 2 or not has_rule_above:
+                continue
+            modal_end = last_option_line
+
+        if not _agy_quota_trailing_valid(lines, modal_end):
+            continue
+
+        warn = _agy_quota_warning_above(lines, modal_start)
+        warning_line = warn.get("warning_line")
+        error_id = warn.get("error_id")
+        if not plan:
+            plan = warn.get("plan")
+        reset_text = warn.get("reset_text")
+        if not reset_text:
+            for desc in descriptions:
+                m_reset = AGY_QUOTA_RESET_RE.search(desc)
+                if m_reset:
+                    reset_text = re.sub(r"\s+", " ", m_reset.group(1)).strip().rstrip(".,;:")
+                    break
+
+        message = _agy_quota_message(warning_line, plan, reset_text, error_id)
+        warn_sig = _agy_quota_warning_signature(warning_line, error_id)
+        model_hint = _agy_model_from_status_bar(lines[modal_end + 1:])
+        sig_payload = json.dumps(
+            ["agy_quota_limit", header_text, plan or "", reset_text or "", error_id or "", *options],
+            ensure_ascii=False,
+        )
+        return {
+            "mode": "modal",
+            "header": header_text,
+            "plan": plan,
+            "reset_text": reset_text,
+            "error_id": error_id,
+            "warning_line": warning_line,
+            "warning_signature": warn_sig,
+            "model_hint": model_hint,
+            "message": message,
+            "options": list(options),
+            "option_descriptions": list(descriptions),
+            "selected_index": selected_index if selected_index is not None else 0,
+            "has_esc_close": has_esc_close,
+            "signature": hashlib.sha1(sig_payload.encode("utf-8")).hexdigest(),
+        }
+    return None
+
+
+_AGY_QUOTA_BANNER_CORROBORATE_RE = re.compile(
+    r"^(?:Error\s+ID\s*:\s*[A-Za-z0-9._:-]+|https?://antigravity\.google/\S*|Add\s+AI\s+credits\s*:|"
+    r"You\s+are\s+subscribed\s+to\b.*Google\s+AI\s+plan)",
+    re.IGNORECASE,
+)
+_AGY_QUOTA_BANNER_ALLOWED_RE = re.compile(
+    r"^(?:⚠|You\s+are\s+subscribed\b|Upgrade\b|Add\s+AI\s+credits\s*:|https?://|Error\s+ID\s*:|"
+    r"[A-Za-z0-9_%&=?./:+@~#-]{12,}$)",
+    re.IGNORECASE,
+)
+
+
+def parse_agy_quota_limit_banner(screen: str) -> Optional[Dict[str, Any]]:
+    """AGY CLI's column-0 `⚠ ... quota limit` banner directly above an idle composer (no modal).
+
+    Used only as a stability-held fallback when the bottom interactive modal is absent (e.g. a user
+    closed the modal before the poll ran). Strictly requires:
+    - No live quota modal open (the modal path handles that immediately).
+    - AGY's live composer is visible at the bottom, framed by a top rule, empty/placeholder, and idle.
+    - Directly above the composer's top rule sits a column-0 `⚠ ... quota limit` block with
+      corroborating AGY banner lines (`Error ID:`, `https://antigravity.google/`, `Add AI credits:`)
+      and zero prose/code/tool output between the banner and the composer.
+    """
+    raw = str(screen or "")
+    if "quota limit" not in raw.lower() or "⚠" not in raw:
+        return None
+    if parse_agy_quota_limit_prompt(raw) is not None:
+        return None
+    lines = _agy_quota_clean_lines(raw)
+    if not lines:
+        return None
+    span = HubSessionManager._tui_composer_span(lines, "agy")
+    if span is None:
+        return None
+    comp = str(span[0] or "").strip()
+    if not _is_agy_composer_placeholder(comp):
+        return None
+    if HubSessionManager._tui_busy_indicator(raw, "agy"):
+        return None
+    top_rule = span[1] - 1
+    if top_rule <= 0 or not TUI_RULE_ROW_RE.match(lines[top_rule]):
+        return None
+
+    idx = top_rule - 1
+    while idx >= 0 and not lines[idx].strip():
+        idx -= 1
+    block_rev: List[str] = []
+    while idx >= 0 and len(block_rev) < 14:
+        s = lines[idx].strip()
+        if not s or AGY_QUOTA_RULE_RE.match(s):
+            break
+        if s.startswith((">", "❯", "›", "●", "✗", "⏺")):
+            break
+        block_rev.append(lines[idx])
+        idx -= 1
+    if not block_rev:
+        return None
+    block = list(reversed(block_rev))
+    # Strict column-0 warning anchor: indented code/quotes/tool outputs are never accepted.
+    if not block[0].startswith("⚠"):
+        return None
+    if any(line[:1].isspace() or '"""' in line or "'''" in line for line in block):
+        return None
+    if not any(_AGY_QUOTA_BANNER_CORROBORATE_RE.match(line.strip()) for line in block[1:]):
+        return None
+    warn = _agy_quota_extract_warning_block(block)
+    warning_line = warn.get("warning_line")
+    if not warning_line:
+        return None
+    # Every line after the warning sentence must belong to the AGY banner block (no prose/code).
+    in_plan_sentence = False
+    for line in block[1:]:
+        s = line.strip()
+        if not s:
+            continue
+        if s in warning_line:
+            continue
+        if _AGY_QUOTA_BANNER_ALLOWED_RE.match(s):
+            in_plan_sentence = s.lower().startswith(("you are subscribed", "upgrade")) and not s.endswith((".", "!", "?"))
+            continue
+        if (
+            in_plan_sentence
+            and len(s) <= 60
+            and not any(tok in s for tok in ("=", ";", "{", "}", "def ", "class ", "assert "))
+        ):
+            in_plan_sentence = not s.endswith((".", "!", "?"))
+            continue
+        return None
+    plan = warn.get("plan")
+    reset_text = warn.get("reset_text")
+    error_id = warn.get("error_id")
+    message = _agy_quota_message(warning_line, plan, reset_text, error_id)
+    warn_sig = _agy_quota_warning_signature(warning_line, error_id)
+    model_hint = _agy_model_from_status_bar(lines[span[2] + 1:])
+    sig_payload = json.dumps(
+        ["agy_quota_banner", warning_line, plan or "", reset_text or "", error_id or ""],
+        ensure_ascii=False,
+    )
+    return {
+        "mode": "banner",
+        "header": warning_line,
+        "plan": plan,
+        "reset_text": reset_text,
+        "error_id": error_id,
+        "warning_line": warning_line,
+        "warning_signature": warn_sig,
+        "model_hint": model_hint,
+        "message": message,
+        "options": [],
+        "option_descriptions": [],
+        "selected_index": 0,
+        "has_esc_close": False,
+        "signature": hashlib.sha1(sig_payload.encode("utf-8")).hexdigest(),
+    }
+
+
 # A line that ends the `$ <command>` block of an approval prompt (besides a blank line or the first
 # numbered option): the prompt's own field labels and key hints.
 _PROMPT_FIELD_PREFIXES = (
@@ -4852,6 +5578,12 @@ class TuiWriterQueue:
         """A writer (of this mode) holds or waits for the TUI."""
         return any(mode is None or c.mode == mode for c in self._open)
 
+    def has_waiters_after(self, claim: Optional[TuiWriterClaim] = None) -> bool:
+        """True when another writer claim is queued behind `claim` (or >1 claims are open)."""
+        if claim is not None:
+            return claim.behind is not None
+        return len(self._open) > 1
+
 
 # P2: "no floor was captured for this steer" -- distinct from a captured floor of None (the native
 # transcript was simply not known yet), so arming never silently re-stats after the Enter.
@@ -5130,6 +5862,22 @@ class AgentSession:
         self._scrollback_rev_written: int = -1
         self._seen_tui_tool_lines: Set[str] = set()
         self._seen_tui_prompt_signatures: Set[str] = set()
+        # agy: pure-TUI quota-limit modal / banner tracking. `_agy_handled_quota_warnings` stays
+        # across turns on this session so Turn 1's leftover warning in scrollback never triggers
+        # Turn 2; `_agy_quota_handled_turn_id` prevents handling one turn twice;
+        # `_agy_quota_banner_seen` holds (warning_signature, monotonic_ts) for banner-only stability.
+        # `_agy_turn_user_input_seen` tracks whether `_watch_agy_transcript` already observed the
+        # current Hub turn's USER_INPUT (or progressed past it via tool/planner rows), so a late
+        # step-0 / Turn-N USER_INPUT read after screen-poll already ended the turn never reopens it.
+        # `_agy_quota_dismiss_*` tracks resilient, bounded Esc dismissal across polls.
+        self._agy_handled_quota_warnings: Set[str] = set()
+        self._agy_quota_handled_turn_id: Optional[str] = None
+        self._agy_quota_banner_seen: Optional[Tuple[str, float]] = None
+        self._agy_turn_user_input_seen: bool = False
+        self._agy_quota_dismiss_pending_turn_id: Optional[str] = None
+        self._agy_quota_dismiss_attempts: int = 0
+        self._agy_quota_dismiss_last_attempt_at: float = 0.0
+        self._agy_quota_dismiss_inflight: bool = False
         # Kimi's pure-TUI "Cache expired" modal: monotonic time it was first seen absent from the
         # live screen after being registered (0.0 while it is drawn or nothing is registered).
         self._kimi_cache_absent_since: float = 0.0
@@ -12603,6 +13351,7 @@ class HubSessionManager:
             # back. The first text it really gets opens the turn under admission, in
             # `deliver_parent_message`, exactly like an idle console pane.
             sess.turn_open = False
+            sess._agy_turn_user_input_seen = True
             sess.current_activity = "已恢复（空闲，未开启轮次）"
         # From `begin_new_turn` on the session counts itself, so the held reservation lets go; the
         # slot a recovery held for this id belongs to the revived session now (P1-3).
@@ -13976,6 +14725,22 @@ class HubSessionManager:
         """The pool member a session runs on: its pinned account id, or "default" for the system login."""
         return str((getattr(session, "profile_snapshot", None) or {}).get("account_id") or "") or "default"
 
+    @staticmethod
+    def _account_cooldown_model(session: Any) -> str:
+        """Base model for model-scoped cooldowns (AGY only; empty for Codex or unset model)."""
+        if str(getattr(session, "engine", "") or "").strip().lower() != "agy":
+            return ""
+        snap = getattr(session, "profile_snapshot", None)
+        snap = snap if isinstance(snap, dict) else {}
+        raw = (
+            getattr(session, "effective_model", None)
+            or snap.get("model")
+            or snap.get("cli_model")
+            or ""
+        )
+        text = str(raw or "").strip()
+        return split_agy_model_id(text)[0].strip() if text else ""
+
     def _observe_account_usage(self, session: AgentSession, rec: Dict[str, Any]) -> None:
         """Hand a codex token_count or agy PLANNER_RESPONSE record to the account usage store.
 
@@ -14206,6 +14971,7 @@ class HubSessionManager:
             if sess:
                 if sess.status == "completed":
                     self.begin_new_turn(sess, status="running")
+                    sess._agy_turn_user_input_seen = True
                 elif sess.status == "starting":
                     sess.status = "running"
                 sess.step_count += 1
@@ -14503,6 +15269,14 @@ class HubSessionManager:
 
         tools = await self.db.get_recent_tool_calls(session_id, limit=20)
         inter_msgs = await self.db.get_recent_intermediate_messages(session_id, limit=15)
+
+        if (
+            str(meta.get("engine") or "").strip().lower() == "agy"
+            and raw_fallback
+            and parse_agy_quota_limit_prompt(raw_fallback) is not None
+        ):
+            # Never pass AGY's quota-limit modal chrome as a fallback assistant conclusion.
+            raw_fallback = ""
 
         summary = await asyncio.to_thread(self.summarizer_registry.summarize_session,
             profile_id=meta.get("profile_id", "generic"),
@@ -18346,6 +19120,15 @@ class HubSessionManager:
         session._pending_engine_error = None
         session._omp_error_busy_at = None
         session._codex_reconnect = None
+        session._agy_quota_banner_seen = None
+        session._agy_turn_user_input_seen = False
+        session._agy_quota_dismiss_pending_turn_id = None
+        session._agy_quota_dismiss_attempts = 0
+        session._agy_quota_dismiss_last_attempt_at = 0.0
+        if str(getattr(session, "engine", "") or "").strip().lower() == "agy" and session.last_screen:
+            prior_banner = parse_agy_quota_limit_banner(session.last_screen)
+            if prior_banner and prior_banner.get("warning_signature"):
+                session._agy_handled_quota_warnings.add(prior_banner["warning_signature"])
         session._seen_tui_prompt_signatures.clear()
         # A turn also begins with no server call at all: a telemetry/transcript watcher sees a
         # completed session working again (omp's own retry after a false engine error). The parent's
@@ -18393,6 +19176,10 @@ class HubSessionManager:
         session._pending_engine_error = None
         session._omp_error_busy_at = None
         session._codex_reconnect = None
+        session._agy_quota_banner_seen = None
+        session._agy_quota_dismiss_pending_turn_id = None
+        session._agy_quota_dismiss_attempts = 0
+        session._agy_quota_dismiss_last_attempt_at = 0.0
         session._seen_tui_prompt_signatures.clear()
         session.current_activity = attempt_activity(attempt, max_attempts)
 
@@ -18801,6 +19588,8 @@ class HubSessionManager:
         sess.last_turn_error_at = turn_before.get("last_turn_error_at")
         sess._turn_completion_emitted = bool(turn_before["turn_completion_emitted"])
         sess.final_response_from_previous_turn = bool(turn_before["from_previous_turn"])
+        if "agy_turn_user_input_seen" in turn_before:
+            sess._agy_turn_user_input_seen = bool(turn_before["agy_turn_user_input_seen"])
         # Concurrency: the turn this message opened never started, so the slot goes back to the
         # engine/group it was taken from (the queue is kicked by the next completion, not here).
         sess.turn_open = bool(turn_before.get("turn_open", False))
@@ -18884,6 +19673,7 @@ class HubSessionManager:
                 "turn_completion_emitted": getattr(sess, "_turn_completion_emitted", False),
                 "from_previous_turn": sess.final_response_from_previous_turn,
                 "turn_open": bool(getattr(sess, "turn_open", False)),
+                "agy_turn_user_input_seen": bool(getattr(sess, "_agy_turn_user_input_seen", False)),
             }
             if starts_new_turn else None
         )
@@ -19104,6 +19894,7 @@ class HubSessionManager:
                 elif not getattr(sess, "turn_open", False):
                     # An idle console pane whose first text is this message opens its turn here.
                     sess.turn_open = True
+                    sess._agy_turn_user_input_seen = False
                 turn_opened = True
         finally:
             # The reservation covered the delivery only: from `turn_open` on, the session itself is
@@ -21146,6 +21937,7 @@ class HubSessionManager:
                         continue
                     self._observe_context_record(session, obj)
                     if obj.get("type") == "ERROR_MESSAGE":
+                        session._agy_turn_user_input_seen = True
                         err_txt = str(obj.get("error") or obj.get("content") or "").strip() or "agy engine error"
                         error_tail = (err_txt, time.monotonic())
                         await self.record_worker_event(
@@ -21173,6 +21965,20 @@ class HubSessionManager:
                             await self.note_native_user_prompt(
                                 session, user_txt, native_position=(target_file, record_start),
                             )
+                        if not getattr(session, "_agy_turn_user_input_seen", False):
+                            # This USER_INPUT belongs to the turn Hub already opened (step-0 initial
+                            # spawn or a Hub-submitted Turn N whose prompt reached transcript.jsonl
+                            # after screen poll already ended the turn on a pure-TUI quota modal).
+                            # Consume it without reopening the ended turn or re-arming wait_inbox.
+                            session._agy_turn_user_input_seen = True
+                            if session.status == "completed":
+                                continue
+                        elif session.status == "completed":
+                            # The previous turn's own USER_INPUT was already observed (or progressed
+                            # past via tool/planner rows): a fresh USER_INPUT after completion is a
+                            # genuine new turn (e.g. human-typed console message).
+                            self.begin_new_turn(session, status="running")
+                            session._agy_turn_user_input_seen = True
                         session._inflight_transcript_tool = None
                         session._agy_response_tools = []
                         session._agy_open_results = None
@@ -21183,10 +21989,9 @@ class HubSessionManager:
                         if session.pending_interaction is not None:
                             await self.clear_pending_interaction(session)
                         turn_has_step = False
-                        if session.status == "completed":
-                            self.begin_new_turn(session, status="running")
                         continue
                     if obj.get("type") == "GENERIC":
+                        session._agy_turn_user_input_seen = True
                         # One row finishes one tool call. A planner response that issued several
                         # calls (in parallel) must keep the ones still open: clearing them here
                         # dropped every later approval of the same batch. A row that names no
@@ -21218,6 +22023,7 @@ class HubSessionManager:
                         )
                         continue
                     if obj.get("type") == "PLANNER_RESPONSE":
+                        session._agy_turn_user_input_seen = True
                         thinking = (obj.get("thinking") or "").strip()
                         content = (obj.get("content") or "").strip()
                         tcalls = obj.get("tool_calls") or []
@@ -21388,6 +22194,9 @@ class HubSessionManager:
         engine_label: str,
         info: Dict[str, Any],
         extra_data: Optional[Dict[str, Any]] = None,
+        *,
+        cooldown_until_ts: Optional[float] = None,
+        cooldown_model: str = "",
     ) -> bool:
         """An engine's own failure ended the turn: mark it as an error, never as an answer.
 
@@ -21438,14 +22247,37 @@ class HubSessionManager:
         engine = str(getattr(session, "engine", "") or "").strip().lower()
         if kind == "quota" and engine in ("agy", "codex"):
             # The turn still ends as an error and the session keeps its account: the cooldown only
-            # keeps later pool picks away from this login until its quota is back.
+            # keeps later pool picks away from this login until its quota is back. For AGY, quota
+            # limits are model-scoped (e.g. Claude Opus can hit quota while Gemini Neon runs fine on
+            # the same account), so record a model-scoped cooldown and skip rather than cooling the
+            # whole AGY login when the model is unknown.
             try:
-                await asyncio.to_thread(self.account_usage.record_cooldown, engine,
-                                        self._account_member(session), reason="quota_exhausted",
-                                        source="engine_error")
+                resolved_model = (
+                    (self._account_cooldown_model(session) or str(cooldown_model or "").strip())
+                    if engine == "agy" else ""
+                )
+                if engine == "agy" and not resolved_model:
+                    logger.warning(
+                        "[%s] skipping AGY account quota cooldown: model is unknown "
+                        "(avoiding account-wide cooldown)",
+                        session.session_id,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        self.account_usage.record_cooldown,
+                        engine,
+                        self._account_member(session),
+                        until_ts=cooldown_until_ts,
+                        reason="quota_exhausted",
+                        source="engine_error",
+                        model=resolved_model,
+                    )
             except Exception:
                 logger.exception("Failed to record an account quota cooldown")
         if kind == "quota":
+            # Routing preset failover is intentionally preset-wide and opt-in (only fires when the
+            # user configured `policy.fallbacks` for this preset), whereas `account_model_cooldowns`
+            # above is model-scoped for AGY account pools.
             route = snapshot_route(getattr(session, "profile_snapshot", None))
             if route:
                 try:
@@ -23265,6 +24097,10 @@ class HubSessionManager:
             return None
         frame = TUI_GLYPH_COMPOSER_FRAMES.get(eng)
         if frame is not None:
+            if eng == "agy" and parse_agy_quota_limit_prompt("\n".join(lines)) is not None:
+                # AGY's quota-limit modal renders `> Add AI credits` at the bottom of the screen;
+                # that cursor row belongs to the modal, never the composer prompt.
+                return None
             return cls._tui_wrapped_glyph_composer(lines, window, frame, eng)
         for i in range(len(lines) - 1, window - 1, -1):
             match = TUI_INPUT_GLYPH_RE.match(lines[i])
@@ -23758,6 +24594,9 @@ class HubSessionManager:
         engine = getattr(session, "engine", "")
         if engine == "agy" and parse_agy_approval_prompt(text):
             return "agy_approval_modal"
+        if engine == "agy" and parse_agy_quota_limit_prompt(text) is not None:
+            # The pure-TUI quota-limit modal: an extra Enter would select `Add AI credits`.
+            return "agy_quota_limit_modal"
         if engine == "kimi" and parse_kimi_cache_expired_prompt(text) is not None:
             # The pure-TUI "Cache expired" picker: an extra Enter would choose its highlighted row.
             return "kimi_cache_expired_modal"
@@ -24344,6 +25183,22 @@ class HubSessionManager:
                 proof = self._tui_transcript_proof(session, rules, size_before, marks, probe, tail)
                 if proof:
                     return "confirmed", proof
+                if engine == "agy":
+                    turn_id = getattr(session, "turn_id", None)
+                    # If the screen poll already detected AGY's quota-limit modal (or ended this
+                    # turn on an engine error), stop holding the writer queue for 15s so Esc
+                    # dismissal can run immediately — without reading the screen here.
+                    if (
+                        (session.status == "completed" and session.last_turn_outcome == "error")
+                        or (
+                            turn_id is not None
+                            and (
+                                getattr(session, "_agy_quota_handled_turn_id", None) == turn_id
+                                or getattr(session, "_agy_quota_dismiss_pending_turn_id", None) == turn_id
+                            )
+                        )
+                    ):
+                        return "aborted", "agy_quota_limit_modal"
                 await asyncio.sleep(TUI_SUBMIT_CONFIRM_POLL_SEC)
             return "unknown", "unconfirmed"
         last_line: Optional[str] = None
@@ -24652,6 +25507,11 @@ class HubSessionManager:
                 deadline=evidence_deadline, marks=marks, typed_len=len(clean),
             )
             if state == "aborted":
+                if reason == "agy_quota_limit_modal":
+                    # AGY already received the submission and opened its quota-limit modal; release
+                    # the writer queue immediately so Esc dismissal can run, never sending another Enter.
+                    return {"ok": None, "reason": "agy_quota_limit_modal", "attempts": attempts,
+                            "echoed": echoed, "extra_press": extra_press, "label": "未确认", **extra}
                 # A close/terminate took the session while the evidence window ran: nothing more is
                 # typed (never another Enter), so the caller's writer claim is free again at once.
                 return {"ok": None if steer else False, "reason": "session_terminated", "attempts": attempts,
@@ -24772,7 +25632,7 @@ class HubSessionManager:
             session.emit_virtual_ansi(
                 f"\r\n\x1b[1;31m✖ {what}失败（{result.get('reason')}，尝试 {result.get('attempts')} 次）\x1b[0m\r\n"
             )
-        elif result.get("ok") is None and result.get("reason") != "live_write_unchecked":
+        elif result.get("ok") is None and result.get("reason") not in ("live_write_unchecked", "agy_quota_limit_modal"):
             session.emit_virtual_ansi(
                 f"\r\n\x1b[90m… {what}未确认（unconfirmed）\x1b[0m\r\n"
             )
@@ -24887,7 +25747,9 @@ class HubSessionManager:
         """
         if result.get("ok") is False:
             return True
-        return result.get("ok") is None and result.get("reason") not in ("live_write_unchecked", "submitting")
+        return result.get("ok") is None and result.get("reason") not in (
+            "live_write_unchecked", "submitting", "agy_quota_limit_modal",
+        )
 
     @staticmethod
     def _undelivered_recovery_hint(session: AgentSession, result: Dict[str, Any]) -> str:
@@ -27298,6 +28160,180 @@ class HubSessionManager:
             session._seen_tui_prompt_signatures.discard(sig)
         await self.clear_pending_interaction(session, inter["request_id"], closure="cancelled")
 
+    def _schedule_agy_quota_dismiss(
+        self, session: AgentSession, turn_id: str, *, claim: Optional[TuiWriterClaim] = None
+    ) -> bool:
+        """Schedule at most one in-flight Esc dismissal task for `turn_id`."""
+        if getattr(session, "_agy_quota_dismiss_inflight", False):
+            if claim is not None:
+                claim.release()
+            return False
+        dismiss_claim = claim if claim is not None else self._tui_writer_queue(session).claim("agy_quota_dismiss")
+        session._agy_quota_dismiss_inflight = True
+        self._schedule(self._dismiss_agy_quota_modal(session, dismiss_claim, turn_id))
+        return True
+
+    def _maybe_retry_agy_quota_dismiss(self, session: AgentSession) -> bool:
+        """Retry bounded Esc dismissal on subsequent polls while the quota modal stays open."""
+        pending_turn = getattr(session, "_agy_quota_dismiss_pending_turn_id", None)
+        if not pending_turn or pending_turn != session.turn_id:
+            return False
+        if getattr(session, "_agy_quota_dismiss_inflight", False):
+            return False
+        if int(getattr(session, "_agy_quota_dismiss_attempts", 0) or 0) >= AGY_QUOTA_DISMISS_MAX_ATTEMPTS:
+            return False
+        if self._tui_writer_queue(session).busy():
+            # Another writer (e.g. startup/steer) still owns the PTY; wait for the next poll once
+            # it releases instead of queuing another timed-out claim.
+            return False
+        attempts = int(getattr(session, "_agy_quota_dismiss_attempts", 0) or 0)
+        last_at = float(getattr(session, "_agy_quota_dismiss_last_attempt_at", 0.0) or 0.0)
+        if attempts > 0 and (time.monotonic() - last_at) < AGY_QUOTA_DISMISS_RETRY_GAP_SEC:
+            return False
+        return self._schedule_agy_quota_dismiss(session, pending_turn)
+
+    async def _dismiss_agy_quota_modal(
+        self, session: AgentSession, claim: TuiWriterClaim, turn_id: str
+    ) -> None:
+        """Best-effort, non-blocking Esc press to close AGY's quota-limit modal after turn end.
+
+        Runs strictly after `_end_engine_error_turn` has already woken the parent, so a slow or
+        closed PTY never delays notification. Sends ONLY Esc (`\\x1b`), never Enter or arrows, so it
+        can never activate `Add AI credits` or `Switch model`. A timeout waiting behind another writer
+        does not consume the Esc attempt budget; subsequent screen polls retry once the queue clears.
+        """
+        try:
+            await asyncio.wait_for(claim.wait_turn(), timeout=AGY_QUOTA_DISMISS_WAIT_SEC)
+            if (
+                self.sessions.get(session.session_id) is not session
+                or getattr(session, "terminated_by_user", False)
+                or not session.is_process_alive()
+                or session.turn_id != turn_id
+                or getattr(session, "_agy_quota_dismiss_pending_turn_id", None) != turn_id
+            ):
+                return
+            max_rows = max(38, int(getattr(session, "rows", 38) or 38))
+            screen = session.read_screen(max_lines=max_rows).text
+            if parse_agy_quota_limit_prompt(screen) is None:
+                session._agy_quota_dismiss_pending_turn_id = None
+                return
+            session._agy_quota_dismiss_attempts = int(getattr(session, "_agy_quota_dismiss_attempts", 0) or 0) + 1
+            session._agy_quota_dismiss_last_attempt_at = time.monotonic()
+            await asyncio.wait_for(asyncio.to_thread(session.write_input, "\x1b"), timeout=1.5)
+            # If a follow-up message is already queued behind this dismissal, give the TUI a brief
+            # window to clear the modal before releasing the writer queue.
+            queue = self._tui_writer_queue(session)
+            if queue.has_waiters_after(claim):
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and session.is_process_alive():
+                    await asyncio.sleep(0.05)
+                    if parse_agy_quota_limit_prompt(session.read_screen(max_lines=max_rows).text) is None:
+                        session._agy_quota_dismiss_pending_turn_id = None
+                        break
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            logger.warning("[%s] timed out dismissing AGY quota-limit modal", session.session_id)
+        except Exception:
+            logger.warning("[%s] failed dismissing AGY quota-limit modal", session.session_id, exc_info=True)
+        finally:
+            session._agy_quota_dismiss_inflight = False
+            claim.release()
+
+    async def _finish_agy_quota_limit_turn(self, session: AgentSession, parsed: Dict[str, Any]) -> bool:
+        """End an AGY turn stalled on a pure-TUI quota limit and schedule Esc dismissal if modal."""
+        info = classify_engine_error(parsed["message"])
+        if info.get("kind") != "quota":
+            info["kind"] = "quota"
+            info["retryable"] = False
+        extra_data: Dict[str, Any] = {
+            "source": "agy_tui_quota_modal" if parsed.get("mode") == "modal" else "agy_tui_quota_banner",
+        }
+        if parsed.get("plan"):
+            extra_data["plan"] = parsed["plan"]
+        if parsed.get("reset_text"):
+            extra_data["reset_text"] = parsed["reset_text"]
+        if parsed.get("error_id"):
+            extra_data["error_id"] = parsed["error_id"]
+        reset_ts = _parse_agy_quota_reset_ts(parsed.get("reset_text"))
+        if reset_ts is not None:
+            extra_data["resets_at"] = reset_ts
+
+        # Claim the writer queue synchronously before waking the parent so an immediate follow-up
+        # message waits behind the Esc dismissal instead of racing the still-open modal.
+        dismiss_claim = (
+            self._tui_writer_queue(session).claim("agy_quota_dismiss")
+            if parsed.get("mode") == "modal" and not getattr(session, "_agy_quota_dismiss_inflight", False)
+            else None
+        )
+        try:
+            ended = await self._end_engine_error_turn(
+                session,
+                "agy",
+                info,
+                extra_data=extra_data,
+                cooldown_until_ts=reset_ts,
+                cooldown_model=str(parsed.get("model_hint") or ""),
+            )
+            if not ended:
+                return False
+            session._agy_quota_handled_turn_id = session.turn_id
+            warn_sig = parsed.get("warning_signature")
+            if warn_sig:
+                session._agy_handled_quota_warnings.add(warn_sig)
+            if parsed.get("error_id"):
+                session._agy_handled_quota_warnings.add(f"error_id:{str(parsed['error_id']).lower()}")
+            if parsed.get("mode") == "modal":
+                session._agy_quota_dismiss_pending_turn_id = session.turn_id
+                session._agy_quota_dismiss_attempts = 0
+                session._agy_quota_dismiss_last_attempt_at = 0.0
+                if dismiss_claim is not None:
+                    claim_to_hand_off = dismiss_claim
+                    dismiss_claim = None
+                    self._schedule_agy_quota_dismiss(session, session.turn_id, claim=claim_to_hand_off)
+            return True
+        finally:
+            if dismiss_claim is not None:
+                dismiss_claim.release()
+
+    async def _handle_agy_quota_limit(
+        self,
+        session: AgentSession,
+        screen_text: str,
+        *,
+        modal: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Detect AGY CLI's pure-TUI quota-limit modal (immediate) or stable banner (fallback)."""
+        if session.status not in ("starting", "running") or session.pending_interaction is not None:
+            session._agy_quota_banner_seen = None
+            return False
+        if session._agy_quota_handled_turn_id == session.turn_id:
+            return False
+        if modal is not None:
+            session._agy_quota_banner_seen = None
+            return await self._finish_agy_quota_limit_turn(session, modal)
+
+        banner = parse_agy_quota_limit_banner(screen_text)
+        if banner is None:
+            session._agy_quota_banner_seen = None
+            return False
+        warn_sig = banner.get("warning_signature") or ""
+        if warn_sig and warn_sig in session._agy_handled_quota_warnings:
+            session._agy_quota_banner_seen = None
+            return False
+        if self._tui_screen_shows_work(session):
+            session._agy_quota_banner_seen = None
+            return False
+        now = time.monotonic()
+        seen = session._agy_quota_banner_seen
+        if seen is None or seen[0] != warn_sig:
+            session._agy_quota_banner_seen = (warn_sig, now)
+            return False
+        if now - seen[1] < AGY_QUOTA_BANNER_STABLE_SEC:
+            return False
+        session._agy_quota_banner_seen = None
+        return await self._finish_agy_quota_limit_turn(session, banner)
+
     async def poll_tui_screen_interactions_once(self, session: AgentSession) -> Optional[Dict[str, Any]]:
         """Synchronously checks a live TUI session's hooks/transcript/screen once for approval or multi-choice prompts."""
         if bool(getattr(session, "terminated_by_user", False)):
@@ -27370,6 +28406,20 @@ class HubSessionManager:
                 session._seen_tui_prompt_signatures.add(sig)
                 return await self._register_agy_screen_approval(session, agy_prompt, scr)
             return None
+
+        # 2a) AGY TUI quota-limit modal (pure TUI, never written to transcript.jsonl).
+        # Runs regardless of transcript_path or step_count, before ask_question so the quota modal's
+        # keyboard footer can never be misclassified as an ask_question picker.
+        if eng == "agy":
+            agy_quota = parse_agy_quota_limit_prompt(scr)
+            if agy_quota is not None:
+                if not await self._handle_agy_quota_limit(session, scr, modal=agy_quota):
+                    self._maybe_retry_agy_quota_dismiss(session)
+                return None
+            if getattr(session, "_agy_quota_dismiss_pending_turn_id", None) is not None:
+                session._agy_quota_dismiss_pending_turn_id = None
+                session._agy_quota_dismiss_attempts = 0
+                session._agy_quota_dismiss_last_attempt_at = 0.0
 
         # 2b) AGY TUI `ask_question` multi-choice selector ("Question 1/" or "Navigate · enter Select").
         # Only used if transcript.jsonl has not been claimed yet; once session.transcript_path is bound,
@@ -27635,6 +28685,9 @@ class HubSessionManager:
         # the only evidence that it is stuck, so the poll that already read the screen uses it.
         if eng == "codex":
             await self._watch_codex_network_stall(session, scr)
+        # AGY banner-only quota warning fallback (when the bottom modal is already absent).
+        if eng == "agy":
+            await self._handle_agy_quota_limit(session, scr, modal=None)
         return None
 
     async def _watch_tui_interactive_prompts(self, session: AgentSession):
@@ -28606,6 +29659,7 @@ class HubSessionManager:
             # The session takes its slot over from the reservation in the same step it becomes
             # countable, so the pair is never charged twice and never charged zero times.
             sess.turn_open = has_work
+            sess._agy_turn_user_input_seen = not has_work
             self._release_reservation(reservation_id)
             reservation_id = None
         except BaseException:

@@ -48,6 +48,7 @@ _EXHAUSTED_PCT = 100.0
 ENGINES = ("agy", "codex")
 DEFAULT_MEMBER = "default"
 _MEMBER = re.compile(r"[0-9a-f]{20}")
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|minimal|max)$", re.IGNORECASE)
 _SESSION_MAX = 200
 _MODEL_MAX = 250
 _STEP_KEY_MAX = 80
@@ -81,12 +82,30 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS account_cooldowns (
         engine TEXT NOT NULL, member TEXT NOT NULL, until_ts REAL NOT NULL, reason TEXT, source TEXT,
         created_at REAL NOT NULL, PRIMARY KEY (engine, member))""",
+    # Per-model quota cooldowns for engines whose quota buckets are model-scoped (AGY: e.g. Claude
+    # Opus hitting quota while Gemini Neon runs normally on the same login). Account-wide cooldowns
+    # still live in `account_cooldowns` and apply to every model.
+    """CREATE TABLE IF NOT EXISTS account_model_cooldowns (
+        engine TEXT NOT NULL, member TEXT NOT NULL, model TEXT NOT NULL,
+        until_ts REAL NOT NULL, reason TEXT, source TEXT,
+        created_at REAL NOT NULL, PRIMARY KEY (engine, member, model))""",
 )
 
 
 def _valid_member(engine, member) -> bool:
     return engine in ENGINES and isinstance(member, str) and (
         member == DEFAULT_MEMBER or _MEMBER.fullmatch(member) is not None)
+
+
+def normalize_cooldown_model(engine: str, model) -> str:
+    """Model scope key for per-model cooldowns (AGY base model; empty for Codex or account-wide)."""
+    if engine != "agy" or not isinstance(model, str):
+        return ""
+    text = model.strip()
+    if not text or len(text) > _MODEL_MAX or not text.isprintable():
+        return ""
+    base = _AGY_EFFORT_SUFFIX_RE.sub("", text).strip().lower()
+    return base if base else text.lower()
 
 
 def _int0(value) -> int:
@@ -260,6 +279,7 @@ class AccountUsageStore:
         conn.execute("DELETE FROM session_usage_watermarks WHERE updated_at < ?",
                      (now - WATERMARK_RETENTION_SEC,))
         conn.execute("DELETE FROM account_cooldowns WHERE until_ts <= ?", (now,))
+        conn.execute("DELETE FROM account_model_cooldowns WHERE until_ts <= ?", (now,))
 
     # ---- passive observation ---------------------------------------------------------------------
 
@@ -439,18 +459,23 @@ class AccountUsageStore:
     # ---- cooldowns -------------------------------------------------------------------------------
 
     def record_cooldown(self, engine: str, member: str, *, until_ts=None, reason: str = "quota_exhausted",
-                        source: str = "engine_error", replace: bool = False) -> Optional[float]:
+                        source: str = "engine_error", replace: bool = False, model="") -> Optional[float]:
         """Hold a member out of pool picks until its quota is back; returns the expiry, None if refused.
 
         An explicit future ``until_ts`` is used (capped at MAX_COOLDOWN_SEC). Without one, a Codex member
         waits for the earliest future reset of a nearly spent window in a fresh rate-limit snapshot, else
         its primary reset; anything else waits DEFAULT_COOLDOWN_SEC. An active cooldown that already
         lasts longer is kept unless ``replace`` is set.
+
+        For AGY, passing ``model`` scopes the cooldown to that base model (effort suffix stripped) so
+        exhausting one model family (e.g. Claude Opus) never blocks unrelated models (e.g. Gemini Neon)
+        on the same account. Passing no model records an account-wide cooldown as before.
         """
         if not _valid_member(engine, member):
             return None
         reason, source = _clip(reason, 40) or "quota_exhausted", _clip(source, 40) or "engine_error"
         explicit = _finite(until_ts)
+        scope = normalize_cooldown_model(engine, model)
 
         def work(conn):
             now = self._clock()
@@ -460,6 +485,9 @@ class AccountUsageStore:
                 until = self._codex_reset(conn, member, now) or now + DEFAULT_COOLDOWN_SEC
             else:
                 until = now + DEFAULT_COOLDOWN_SEC
+            if scope:
+                return self._model_cooldown(conn, engine, member, scope, until, reason, source, now,
+                                            replace=replace)
             return self._cooldown(conn, engine, member, until, reason, source, now, replace=replace)
 
         return self._run(work, write=True, default=None)
@@ -490,30 +518,64 @@ class AccountUsageStore:
             (engine, member, until, reason, source, now))
         return until
 
-    def clear_cooldown(self, engine: str, member: str) -> bool:
+    def _model_cooldown(self, conn, engine, member, model, until, reason, source, now,
+                        *, replace=False) -> float:
+        until = min(until, now + MAX_COOLDOWN_SEC)
+        row = conn.execute(
+            "SELECT until_ts FROM account_model_cooldowns WHERE engine = ? AND member = ? AND model = ?",
+            (engine, member, model)).fetchone()
+        if row is not None and row[0] > now and row[0] >= until and not replace:
+            return row[0]
+        conn.execute(
+            "INSERT INTO account_model_cooldowns (engine, member, model, until_ts, reason, source, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(engine, member, model) DO UPDATE SET"
+            " until_ts = excluded.until_ts, reason = excluded.reason, source = excluded.source,"
+            " created_at = excluded.created_at",
+            (engine, member, model, until, reason, source, now))
+        return until
+
+    def clear_cooldown(self, engine: str, member: str, *, model="") -> bool:
         if not _valid_member(engine, member):
             return False
+        scope = normalize_cooldown_model(engine, model)
 
         def work(conn):
-            return conn.execute("DELETE FROM account_cooldowns WHERE engine = ? AND member = ?",
-                                (engine, member)).rowcount > 0
+            if scope:
+                return conn.execute(
+                    "DELETE FROM account_model_cooldowns WHERE engine = ? AND member = ? AND model = ?",
+                    (engine, member, scope)).rowcount > 0
+            r1 = conn.execute("DELETE FROM account_cooldowns WHERE engine = ? AND member = ?",
+                              (engine, member)).rowcount
+            r2 = conn.execute("DELETE FROM account_model_cooldowns WHERE engine = ? AND member = ?",
+                              (engine, member)).rowcount
+            return (r1 + r2) > 0
 
         return bool(self._run(work, write=True, default=False))
 
-    def active_cooldown(self, engine: str, member: str) -> Optional[dict]:
-        return self.active_cooldowns(engine, [member]).get(member)
+    def active_cooldown(self, engine: str, member: str, *, model="") -> Optional[dict]:
+        return self.active_cooldowns(engine, [member], model=model).get(member)
 
-    def active_cooldowns(self, engine: str, members: Iterable[str]) -> dict:
+    def active_cooldowns(self, engine: str, members: Iterable[str], *, model="") -> dict:
         """{member: {"until_ts", "reason", "source"}} for every listed member cooling down right now."""
         wanted = [m for m in dict.fromkeys(members) if _valid_member(engine, m)]
         if not wanted:
             return {}
+        scope = normalize_cooldown_model(engine, model)
 
         def work(conn):
             now = self._clock()
             rows = conn.execute("SELECT member, until_ts, reason, source FROM account_cooldowns"
                                 " WHERE engine = ? AND until_ts > ?", (engine, now)).fetchall()
-            return {m: {"until_ts": u, "reason": r, "source": s} for m, u, r, s in rows if m in wanted}
+            active = {m: {"until_ts": u, "reason": r, "source": s} for m, u, r, s in rows if m in wanted}
+            if scope:
+                mrows = conn.execute(
+                    "SELECT member, until_ts, reason, source FROM account_model_cooldowns"
+                    " WHERE engine = ? AND model = ? AND until_ts > ?",
+                    (engine, scope, now)).fetchall()
+                for m, u, r, s in mrows:
+                    if m in wanted and (m not in active or u > active[m]["until_ts"]):
+                        active[m] = {"until_ts": u, "reason": r, "source": s}
+            return active
 
         return self._run(work, write=False, default={}) or {}
 
@@ -551,9 +613,17 @@ class AccountUsageStore:
             cooling = {m: (u, r) for m, u, r in conn.execute(
                 "SELECT member, until_ts, reason FROM account_cooldowns WHERE engine = ? AND until_ts > ?",
                 (engine, now))}
-            return tokens, observed, limits, cooling
+            model_cooling: dict = {}
+            for m, mod, u, r in conn.execute(
+                "SELECT member, model, until_ts, reason FROM account_model_cooldowns"
+                " WHERE engine = ? AND until_ts > ?",
+                (engine, now)):
+                model_cooling.setdefault(m, {})[mod] = {"until_ts": u, "reason": r}
+            return tokens, observed, limits, cooling, model_cooling
 
-        tokens, observed, limits, cooling = self._run(work, write=False, default=None) or ({}, {}, {}, {})
+        tokens, observed, limits, cooling, model_cooling = (
+            self._run(work, write=False, default=None) or ({}, {}, {}, {}, {})
+        )
         result = {}
         for member in wanted:
             window_tokens, window_sessions = tokens.get(member, (0, 0))
@@ -568,7 +638,7 @@ class AccountUsageStore:
                 reason = None if fresh else ("no_data" if seen_at is None and limit_at is None else "expired")
             n = counts.get(member, 0)
             until, why = cooling.get(member, (None, None))
-            result[member] = {
+            entry = {
                 "window_tokens": int(window_tokens),
                 "window_sessions": int(window_sessions),
                 "avg_session_tokens": int(window_tokens / window_sessions) if window_sessions else 0,
@@ -586,6 +656,9 @@ class AccountUsageStore:
                 "cooldown_until": until,
                 "cooldown_reason": why,
             }
+            if member in model_cooling:
+                entry["model_cooldowns"] = model_cooling[member]
+            result[member] = entry
         return result
 
     def _rate_fresh(self, member, now, p_pct, p_reset, s_pct, s_reset, observed_at):
