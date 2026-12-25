@@ -20,7 +20,8 @@ WAIT_HANDLE_HINT = (
     "--max-seconds N/--no-auto-rewait = legacy single window, exit 2 still waiting. Never call wait_for_hub "
     'instead. Ask with tasks unfinished: prefer ONE-command respond-and-wait python "'
     f'{HUB_WAIT_CLI}" --respond-session <session_id> --request-id <request_id> --decision '
-    "<approve|approve_session|deny> (or --option-index N, --answer TEXT, --custom-input TEXT); free "
+    "<approve|approve_session|deny> (or --option-index N, --answer TEXT, --custom-input TEXT, "
+    "--deny-reason TEXT); free "
     'text/multiple: --respond-file <json_file> ("-" stdin) or --respond-json <json> '
     '(object/list/{"responses":[...]}, max 50): sends in order, checks receipts, waits on confirmed wait_url. '
     "respond_error (exit 3)=call failed, no waiter: read responses; never resend ambiguous/unconfirmed. "
@@ -86,12 +87,16 @@ ROUTING_RULES = (
     "Escalations: escalated_by_reviewer=true, gate_stage, escalation_reason, subject_summary, principle_required; "
     "other engines send high-risk actions. ask only if you/user want to approve every high-risk action; bypass "
     "(no checks) only if user asked or task needs none; bypass_approvals (legacy true/false=bypass/default) never "
-    "with approval_mode. Prefer Allow once to session. principle_required=true: BOTH approve and deny/decline "
-    "require approval_principle=one sentence guiding auto-approval (allow/forbid scope, reason, boundary; "
+    "with approval_mode. Prefer Allow once to session. Every approval deny MUST include a concrete "
+    "deny_reason (or custom_input; --deny-reason in hub_wait.py, deny_reason in MCP/HTTP/V2), auto-sent "
+    "to the worker after denying so it continues instead of stopping; missing/filler=error="
+    "deny_reason_required, no key. principle_required=true: BOTH approve and deny/decline also require "
+    "approval_principle=one sentence guiding auto-approval (allow/forbid scope, reason, boundary; "
     "--approval-principle/MCP/HTTP); bare approve/deny or filler=error=principle_required, no key. "
     "Per-session guidance: deny=forbid, revokes conflicting permits; later same-family asks obey it. "
-    "GET/DELETE /api/sessions/{id}/approval-principles (+principle_id withdraws), approval_principle_recorded per "
-    "answer; no principle: reviewer keeps asking (safe default).",
+    "GET /api/sessions/{id}/approval-principles & DELETE /api/sessions/{id}/approval-principles/"
+    "{principle_id} (withdraws), principle_recorded per answer; no principle: reviewer keeps asking "
+    "(safe default).",
     WAIT_HANDLE_HINT,
     INSPECTION_HINT,
     SESSION_LIST_HINT,

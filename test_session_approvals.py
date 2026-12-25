@@ -442,16 +442,17 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([e for e in self.hub.get_worker_events(self.sess.session_id, 0)
                               if e["type"] == "approval_request"]), 1)
 
-    async def answer(self, decision="approve"):
+    async def answer(self, decision="approve", deny_reason=None):
         pending = await self.pending()
         def write(text):
             self.pty_inputs.append(text)
             self.screen = "Working..."
         with patch.object(self.sess, "write_input", write):
             return await self.hub.respond_to_interaction(self.sess.session_id, decision=decision,
+                                                        deny_reason=deny_reason,
                                                         request_id=pending["request_id"])
 
-    async def answer_screen(self, screen, decision):
+    async def answer_screen(self, screen, decision, deny_reason=None):
         """Register `screen` as the live modal and answer it like the parent would."""
         self.screen = screen
         pending = await self.pending()
@@ -460,6 +461,7 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
             self.screen = "Working..."
         with patch.object(self.sess, "write_input", write):
             return await self.hub.respond_to_interaction(self.sess.session_id, decision=decision,
+                                                        deny_reason=deny_reason,
                                                         request_id=pending["request_id"])
 
     async def test_172_permission_modal_approves_once_with_y(self):
@@ -474,9 +476,10 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_172_permission_modal_deny_sends_escape(self):
         # The permission prompt binds deny to d and never to n; Esc cancels it on every overlay.
-        result = await self.answer_screen(PERMISSIONS_MODAL, "deny")
+        result = await self.answer_screen(PERMISSIONS_MODAL, "deny", deny_reason="暂不授予写入权限，改用只读排查")
         self.assertEqual(self.pty_inputs, ["\x1b"])
-        self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["approval_action"], "deny_feedback")
+        self.assertEqual(result["deny_reason_delivery"], "scheduled")
 
     async def test_172_terminal_input_modal_approves_with_y(self):
         result = await self.answer_screen(WRITE_STDIN_MODAL, "approve")
@@ -484,9 +487,10 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["approval_action"], "approve_once")
 
     async def test_172_elicitation_modal_denies_with_escape(self):
-        result = await self.answer_screen(ELICITATION_MODAL, "deny")
+        result = await self.answer_screen(ELICITATION_MODAL, "deny", deny_reason="不要访问日历，改用本地信息")
         self.assertEqual(self.pty_inputs, ["\x1b"])
-        self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["approval_action"], "deny_feedback")
+        self.assertEqual(result["deny_reason_delivery"], "scheduled")
 
     async def test_172_real_labels_session_grant_uses_a(self):
         result = await self.answer_screen(REAL_PERMISSIONS_MODAL, "approve_session")
@@ -499,9 +503,10 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["approval_action"], "approve_once")
 
     async def test_172_network_modal_denies_with_escape(self):
-        result = await self.answer_screen(NETWORK_MODAL, "deny")
+        result = await self.answer_screen(NETWORK_MODAL, "deny", deny_reason="不要访问外网，仅使用本地文档")
         self.assertEqual(self.pty_inputs, ["\x1b"])
-        self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["approval_action"], "deny_feedback")
+        self.assertEqual(result["deny_reason_delivery"], "scheduled")
 
     async def test_overlay_registration_never_offers_a_persisting_row(self):
         self.screen = PERSISTING_PERMISSIONS_MODAL
@@ -548,8 +553,9 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(result["resolved_request_id"], again["request_id"])
 
     async def test_cancel_and_session_downgrade(self):
-        result = await self.answer("deny")
+        result = await self.answer("deny", deny_reason="暂不调用该 MCP 工具，改为只读检查")
         self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["deny_reason_delivery"], "pending_confirmation")
         self.assertEqual(self.pty_inputs[-1], "\x1b[A\x1b[A\x1b[B\r")
         await asyncio.sleep(.12)
         self.assertEqual(await self.hub.get_pending_interactions(self.sess.session_id), [])
@@ -566,8 +572,9 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("仅批准一次" in note for note in result["notes"]))
 
     async def test_app_cancel_skips_persistent_row(self):
-        result = await self.answer_screen(APP_MODAL, "deny")
+        result = await self.answer_screen(APP_MODAL, "deny", deny_reason="不要调用 java，改用本地静态检查")
         self.assertEqual(result["chosen_option_index"], 4)
+        self.assertEqual(result["deny_reason_delivery"], "pending_confirmation")
         self.assertEqual(self.pty_inputs, ["\x1b[A" * 4 + "\x1b[B" * 3 + "\r"])
 
     async def test_app_persistence_row_is_never_selected(self):
@@ -593,7 +600,10 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
     async def test_app_redraw_preserves_pending_until_the_selector_disappears(self):
         self.screen = APP_MODAL
         pending = await self.pending()
-        await self.hub.respond_to_interaction(self.sess.session_id, decision="deny", request_id=pending["request_id"])
+        await self.hub.respond_to_interaction(
+            self.sess.session_id, decision="deny", deny_reason="暂不调用 java，请先检查本地文件",
+            request_id=pending["request_id"],
+        )
         self.screen = APP_MODAL.split("›")[0]
         await self.hub.get_pending_interactions(self.sess.session_id)
         self.assertIs(self.sess.pending_interaction, pending)
@@ -633,7 +643,8 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
                             pending["metadata"]["option_actions"])
         with self.assertRaises(ValueError):
             await self.hub.respond_to_interaction(
-                self.sess.session_id, decision="deny", request_id=pending["request_id"])
+                self.sess.session_id, decision="deny", deny_reason="弹窗选项已变化，取消执行",
+                request_id=pending["request_id"])
         self.assertEqual(self.pty_inputs, [])
 
     async def test_echoed_selector_title_does_not_wedge_response(self):
@@ -642,7 +653,8 @@ class SessionApprovalTests(unittest.IsolatedAsyncioTestCase):
                 self.screen = APP_MODAL
                 pending = await self.pending()
                 await self.hub.respond_to_interaction(
-                    self.sess.session_id, decision="deny", request_id=pending["request_id"])
+                    self.sess.session_id, decision="deny", deny_reason="不要调用 java，请用只读方案",
+                    request_id=pending["request_id"])
                 self.screen = "  Allow Codex to use java?" + suffix
                 with patch("session_manager.time", wraps=time) as clock:
                     clock.monotonic.return_value = 100.0

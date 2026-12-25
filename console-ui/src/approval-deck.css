@@ -60,7 +60,67 @@
 /* §6: 拒绝 is an outlined danger control, never another grey button beside the primary approve. */
 .ad-actions .ad-deny { background: transparent; border-color: var(--danger-line); color: var(--danger-text); }
 .ad-actions .ad-deny:hover { background: var(--danger-soft); border-color: var(--danger); color: var(--danger-text); }
+.ad-actions .ad-deny-with-reason[aria-expanded="true"] {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+}
 .ad-feedback { display: flex; align-items: flex-end; gap: var(--sp-2); width: 100%; margin-top: var(--sp-1); }
+.ad-feedback.ad-deny-panel {
+  display: grid;
+  gap: var(--sp-2);
+  width: 100%;
+  margin-top: var(--sp-1);
+  padding: var(--sp-2);
+  border: 1px solid var(--danger-line);
+  border-radius: var(--r-2);
+  background: var(--danger-soft);
+}
+.ad-deny-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-1) var(--sp-2);
+  flex-wrap: wrap;
+}
+.ad-deny-head label { font-weight: var(--fw-strong); color: var(--danger-text); }
+.ad-deny-hint { color: var(--text-2); font-size: var(--fs-dense); }
+.ad-deny-input {
+  width: 100%;
+  min-height: 60px;
+  max-height: 160px;
+  resize: vertical;
+  padding: 6px var(--sp-2);
+  border: 1px solid var(--danger-line);
+  border-radius: var(--r-1);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font: inherit;
+  line-height: var(--lh-body);
+  box-sizing: border-box;
+}
+.ad-deny-input:focus {
+  outline: none;
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-halo);
+}
+.ad-deny-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-1);
+  flex-wrap: wrap;
+}
+.ad-deny-submit {
+  background: var(--danger-strong);
+  border-color: transparent;
+  color: var(--text-on-accent);
+}
+.ad-deny-submit:hover {
+  background: var(--danger-hover);
+  border-color: transparent;
+  color: var(--text-on-accent);
+}
 .ad-error { color: var(--danger-text); overflow-wrap: anywhere; }
 .ad-foot { display: grid; gap: var(--sp-1); }
 .ad-stepper { color: var(--text-2); font-variant-numeric: tabular-nums; }

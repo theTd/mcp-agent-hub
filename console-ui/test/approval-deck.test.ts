@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { createApprovalState, deriveApprovalDeck, normalizeDraftScope, principleFields } from '../src/approval-deck';
+import {
+  createApprovalState, deriveApprovalDeck, normalizeDraftScope, principleFields,
+} from '../src/approval-deck';
 import { deriveAttentionItems, deriveAttentionQueue } from '../src/fleet-derivations';
 import { normalizeSession } from '../src/hub-types';
 

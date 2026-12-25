@@ -57,6 +57,10 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
     const input = focusNext.current === 'principle' ? principleInput : feedbackInput;
     if (!input.current) return;
     input.current.focus();
+    if (focusNext.current === 'feedback') {
+      const target = input.current.closest('form') ?? input.current;
+      if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' });
+    }
     focusNext.current = undefined;
   });
 
@@ -76,9 +80,18 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
 
   function showFeedback() {
     draft.feedbackOpen = true;
+    draft.error = '';
     focusNext.current = 'feedback';
     setCollapsed(false);
     repaint();
+  }
+
+  function submitDeny(trigger: Element) {
+    const value = draft.feedback.trim();
+    void submit(
+      value ? { decision: 'deny', deny_reason: value, ...fields() } : { decision: 'deny', ...fields() },
+      trigger,
+    );
   }
 
   /** Render-time permission and click-time permission are not the same thing; re-ask on click. */
@@ -110,7 +123,12 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
         || model.options.some((option) => option.index === fields.option_index && option.action === 'approve_session');
       const approved = fields.decision === 'approve' || action.startsWith('approve')
         || model.options.some((option) => option.index === fields.option_index && option.action === 'approve_once');
-      const label = denied ? '✗ 已拒绝' : receipt.response?.principle_recorded ? '✓ 已批准并记原则'
+      const hasDenyReason = Boolean(fields.deny_reason?.trim() || fields.custom_input?.trim());
+      const label = denied
+        ? (receipt.response?.response_state === 'unconfirmed'
+          ? '✗ 已拒绝 · 等待终端确认'
+          : hasDenyReason ? '✗ 已拒绝并发送原因' : '✗ 已拒绝')
+        : receipt.response?.principle_recorded ? '✓ 已批准并记原则'
         : persisted ? '✓ 已批准本会话' : approved ? '✓ 已批准一次' : '✓ 已回复';
       const time = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
       accept({ key, id, text: label + ' · ' + time, queueIndex: model.queueIndex,
@@ -254,8 +272,15 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
                     }}>批准并记录原则</button>
                 </>
               )}
-              {approval && model.canDeny && <button type="button" class="btn ad-deny" data-ad-shortcut="r"
-                onClick={(ev) => void submit({ decision: 'deny' }, ev.currentTarget)}><span>拒绝</span></button>}
+              {approval && model.canDeny && (
+                <>
+                  <button type="button" class="btn ad-deny" data-ad-shortcut="r"
+                    onClick={(ev) => submitDeny(ev.currentTarget)}><span>拒绝</span></button>
+                  <button type="button" class="btn btn-ghost ad-deny-with-reason" data-ad-shortcut="c"
+                    aria-expanded={draft.feedbackOpen}
+                    onClick={showFeedback}><span>拒绝并填原因</span></button>
+                </>
+              )}
               {model.options.filter((option) => option.action !== 'approve_once' && option.action !== 'deny'
                 && option.action !== 'deny_feedback').map((option) => (
                 <button type="button" class="btn ad-option" key={option.index} data-ad-choice={option.index}
@@ -264,23 +289,56 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
                     ev.currentTarget,
                   )}><span>{option.label}</span></button>
               ))}
-              {(!approval || model.canDeny) && <button type="button" class="btn btn-ghost" data-ad-shortcut="c"
-                onClick={showFeedback}>{approval ? '拒绝并反馈' : '自定义回复'}</button>}
+              {!approval && <button type="button" class="btn btn-ghost" data-ad-shortcut="c"
+                onClick={showFeedback}>自定义回复</button>}
               {approval && <button type="button" hidden data-ad-shortcut="p" onClick={focusPrinciple}>填写原则</button>}
-              {draft.feedbackOpen && (
+              {draft.feedbackOpen && (approval ? (
+                <form class="ad-feedback ad-deny-panel" noValidate onSubmit={(ev) => {
+                  ev.preventDefault();
+                  const button = ev.currentTarget.querySelector<HTMLButtonElement>('button[type="submit"]');
+                  if (button) submitDeny(button);
+                }}>
+                  <div class="ad-deny-head">
+                    <label for="adDenyReason">拒绝原因（选填）</label>
+                    <span class="ad-deny-hint">填写后会在拒绝时自动发给代理继续处理，避免停工</span>
+                  </div>
+                  <textarea id="adDenyReason" class="ad-deny-input" ref={feedbackInput}
+                    placeholder="可选：说明为什么拒绝以及希望代理改做什么…（留空则直接拒绝，Ctrl+Enter 发送）"
+                    value={draft.feedback}
+                    onInput={(ev) => {
+                      draft.feedback = ev.currentTarget.value;
+                      if (draft.error) draft.error = '';
+                      repaint();
+                    }}
+                    onKeyDown={(ev) => {
+                      if (!ev.defaultPrevented && (ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'Enter') {
+                        ev.preventDefault();
+                        ev.currentTarget.form?.requestSubmit();
+                      }
+                    }} />
+                  <div class="ad-deny-actions">
+                    <button type="button" class="btn btn-ghost ad-deny-cancel" onClick={() => {
+                      draft.feedbackOpen = false;
+                      draft.error = '';
+                      repaint();
+                    }}>取消</button>
+                    <button type="submit" class="btn btn-danger ad-deny-submit">
+                      <span>{draft.feedback.trim() ? '确认拒绝并发送' : '直接拒绝'}</span>
+                    </button>
+                  </div>
+                </form>
+              ) : (
                 <form class="ad-feedback" onSubmit={(ev) => {
                   ev.preventDefault();
                   const value = draft.feedback.trim();
                   const button = ev.currentTarget.querySelector('button');
-                  if (value && button) void submit(
-                    { ...(approval ? { decision: 'deny' } as const : {}), custom_input: value }, button,
-                  );
+                  if (value && button) void submit({ custom_input: value }, button);
                 }}>
-                  <textarea ref={feedbackInput} aria-label={approval ? '拒绝反馈' : '自定义回复'} value={draft.feedback}
+                  <textarea ref={feedbackInput} aria-label="自定义回复" value={draft.feedback}
                     onInput={(ev) => { draft.feedback = ev.currentTarget.value; repaint(); }} />
-                  <button type="submit" class="btn"><span>{approval ? '发送拒绝反馈' : '发送回复'}</span></button>
+                  <button type="submit" class="btn"><span>发送回复</span></button>
                 </form>
-              )}
+              ))}
             </div>
           )}
           {draft.error && <div class="ad-error" role="alert">{draft.error}</div>}

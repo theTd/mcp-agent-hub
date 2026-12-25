@@ -5,6 +5,8 @@ Two modes, one command:
   wait only:         python hub_wait.py <wait_url|wh_handle> [...] [--hub URL]
   respond then wait: python hub_wait.py --respond-session <sid> --request-id <rid> --decision approve
                      [--approval-principle "只放行本仓库内的 git 与 pytest"]
+                     (denying an approval requires --deny-reason "..." or --custom-input "...",
+                     auto-sent to the worker after denying; missing/filler -> deny_reason_required)
 
 An escalated request (`principle_required: true` in the ask entry) requires `--approval-principle`
 for BOTH approve and deny/decline: without a usable principle, the hub answers
@@ -85,11 +87,11 @@ SUPERSEDED_BACKOFF_SEC = 0.75
 HTTP_BACKOFF_SEC = 1.0
 # respond_to_subagents accepts at most this many entries in one call; the CLI mirrors the cap.
 MAX_RESPONSES = 50
-RESPOND_KEYS = ("decision", "option_index", "answer", "custom_input")
-# A parent answering a reviewer escalation (approve or deny) has to state the guiding principle.
-# The keys travel only when given, so an ordinary approval's payload is byte-for-byte what it was
-# before; the request itself carries `agent_entry`, which is what makes the hub enforce the
-# principle.
+RESPOND_KEYS = ("decision", "option_index", "answer", "custom_input", "deny_reason")
+# A parent answering a reviewer escalation (approve or deny) has to state the guiding principle,
+# and every Agent approval denial requires a concrete deny_reason / custom_input. The principle
+# keys travel only when given, so an ordinary approval's payload is byte-for-byte what it was
+# before; the request itself carries `agent_entry`, which is what makes the hub enforce both.
 PRINCIPLE_KEYS = ("approval_principle", "principle_one_off", "principle_group_scope")
 BOOLEAN_KEYS = frozenset({"principle_one_off", "principle_group_scope"})
 
@@ -1023,7 +1025,7 @@ def normalize_item(raw: Any) -> Dict[str, Any]:
             raise ValueError("decision must be a non-empty string")
         item[key] = text
     if not any(key in item for key in RESPOND_KEYS):
-        raise ValueError("each response needs at least one of decision, option_index, answer or custom_input")
+        raise ValueError("each response needs at least one of decision, option_index, answer, custom_input or deny_reason")
     return item
 
 
@@ -1089,7 +1091,7 @@ def build_respond_items(args: argparse.Namespace) -> List[Dict[str, Any]]:
     """Turn the flags into validated answers; [] means wait-only mode."""
     single_flags = {"--request-id": args.request_id, "--decision": args.decision,
                     "--option-index": args.option_index, "--answer": args.answer,
-                    "--custom-input": args.custom_input,
+                    "--custom-input": args.custom_input, "--deny-reason": args.deny_reason,
                     "--approval-principle": args.approval_principle}
     file_mode = args.respond_file is not None
     json_mode = args.respond_json is not None
@@ -1102,6 +1104,7 @@ def build_respond_items(args: argparse.Namespace) -> List[Dict[str, Any]]:
             "session_id": args.respond_session, "request_id": args.request_id,
             "decision": args.decision, "option_index": args.option_index,
             "answer": args.answer, "custom_input": args.custom_input,
+            "deny_reason": args.deny_reason,
             "approval_principle": args.approval_principle,
             "principle_one_off": args.principle_one_off if args.principle_one_off else None,
             "principle_group_scope": args.principle_group_scope if args.principle_group_scope else None,
@@ -1173,6 +1176,9 @@ def main_parser() -> argparse.ArgumentParser:
     parser.add_argument("--option-index", type=int, default=None, help="1-based option to choose")
     parser.add_argument("--answer", default=None, help="free-text answer")
     parser.add_argument("--custom-input", default=None, help="free text beside a decision")
+    parser.add_argument("--deny-reason", default=None,
+                        help="mandatory concrete rejection reason when denying an approval "
+                             "(auto-sent to the worker after denying so it continues working)")
     parser.add_argument("--approval-principle", default=None,
                         help="one-sentence allow/forbid principle guiding auto-approval on a "
                              "reviewer escalation (required for both approve and deny)")

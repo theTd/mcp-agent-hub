@@ -292,8 +292,10 @@ class ParentInteractionViewTests(SpawnWiringCase):
             one = await client.get(f"/api/sessions/{sess.session_id}")
             trace = await client.get(f"/api/sessions/{sess.session_id}/trace")
             history = await client.get("/api/history/sessions")
-            responded = await client.post(f"/api/sessions/{sess.session_id}/respond",
-                                          json={"decision": "deny", "request_id": "int-omp-box"})
+            responded = await client.post(
+                f"/api/sessions/{sess.session_id}/respond",
+                json={"decision": "deny", "deny_reason": "不需要运行 adb，改为本地静态分析", "request_id": "int-omp-box"},
+            )
         listed = next(s for s in listing.json()["sessions"] if s["session_id"] == sess.session_id)
         # Wave 1: the console's list and single-session views carry the structured card only, so
         # the raw engine metadata — and the cursor inside it — is absent, not merely stripped.
@@ -313,12 +315,14 @@ class ParentInteractionViewTests(SpawnWiringCase):
         sess, _ = await self.register_omp_box()
         async with Client(self.server.mcp) as client:
             data = _data(await client.call_tool("respond_to_subagent", {
-                "session_id": sess.session_id, "request_id": "int-omp-box", "decision": "deny",
+                "session_id": sess.session_id, "request_id": "int-omp-box",
+                "decision": "deny", "deny_reason": "不需要运行 adb，改查本地日志",
             }))
         self.assertNotIn("selected_index", json.dumps(data))
         self.assertEqual(data["response"]["resolved_request_id"], "int-omp-box")
         # The reply names what was really selected (1-based index, label, action).
-        self.assertEqual(data["response"]["approval_action"], "deny")
+        self.assertEqual(data["response"]["approval_action"], "deny_feedback")
+        self.assertEqual(data["response"]["deny_reason_delivery"], "inline")
         self.assertTrue(data["response"]["chosen_label"])
         self.assertIn("chosen_option_index", data["response"])
 

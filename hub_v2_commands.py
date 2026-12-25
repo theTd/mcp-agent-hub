@@ -64,7 +64,7 @@ FIELDS = {
     "terminate_session": ("", "reason"),
     "respond_approval": (
         "request_id option_digest scope",
-        "option_index decision custom_input approval_principle",
+        "option_index decision custom_input deny_reason approval_principle",
     ),
     "handoff": ("owner_ref", "reason takeover"),
 }
@@ -149,6 +149,8 @@ def validate(raw):
             require(type(value) is int and value >= 0)
         elif key in ("reason", "text", "approval_principle", "custom_input"):
             require(isinstance(value, str) and value.strip())
+        elif key == "deny_reason":
+            require(isinstance(value, str))
         else:
             require(token(value))
     for key, absent in (
@@ -169,7 +171,17 @@ def validate(raw):
         require(
             re.fullmatch(r"request-[A-Za-z0-9][A-Za-z0-9._-]{0,95}", p["request_id"])
         )
-        require(len(p.keys() & {"custom_input", "option_index", "decision"}) == 1)
+        choice_keys = p.keys() & {"custom_input", "option_index", "decision"}
+        if "deny_reason" in p:
+            require(len(choice_keys) <= 1)
+            if (
+                "custom_input" in p
+                and p["deny_reason"].strip()
+                and p["deny_reason"].strip() != p["custom_input"].strip()
+            ):
+                raise ValueError
+        else:
+            require(len(choice_keys) == 1)
         require(
             p["scope"] in ("once", "session")
             and re.fullmatch("[a-f0-9]{64}", p["option_digest"])
@@ -411,18 +423,33 @@ def _principle_usable(text):
     return principle_text_is_usable(text)
 
 
+def _deny_reason_usable(text):
+    from session_manager import deny_reason_is_usable
+
+    return deny_reason_is_usable(text)
+
+
 def _refusal_payload(refusal):
+    code = getattr(refusal, "code", None) or "principle_required"
     return dict(
-        error=getattr(refusal, "code", None) or "principle_required",
+        error=code,
+        code=code,
         reason_code=getattr(refusal, "reason_code", "") or "",
         detail=getattr(refusal, "detail", "") or "",
-        message=getattr(refusal, "message", None) or str(refusal) or "principle_required",
+        message=getattr(refusal, "message", None) or str(refusal) or code,
     )
+
+
+def _deny_reason_refusal_payload():
+    from session_manager import deny_reason_refusal
+
+    return _refusal_payload(deny_reason_refusal())
 
 
 def _metadata_principle_refusal():
     return dict(
         error="principle_required",
+        code="principle_required",
         reason_code="escalate",
         detail="",
         message=(
@@ -437,20 +464,37 @@ def select_answer(p, inter):
     meta = inter.get("metadata") or {}
     if digest(opts) != p["option_digest"]:
         return 409, mismatch("option_digest", p["option_digest"], digest(opts))
+    if "deny_reason" in p and str(inter.get("kind") or "approval_request") != "approval_request":
+        return error(400, "invalid")
     i = p.get("option_index")
+    deny_reason = str(p.get("deny_reason") or "").strip()
     if "custom_input" in p:
         if meta.get("custom_allowed") is not True:
             return error(403, "forbidden")
         label, action = p["custom_input"], "custom"
+    elif "deny_reason" in p and "decision" not in p and "option_index" not in p:
+        # Standalone deny_reason implies deny and does NOT require meta.custom_allowed == True,
+        # because the Hub auto-delivers deny_reason after denying even without inline custom text.
+        deny_matches = [idx for idx, o in enumerate(opts) if o["action"] == "deny_feedback"]
+        if not deny_matches:
+            deny_matches = [idx for idx, o in enumerate(opts) if o["action"] == "deny"]
+        if deny_matches:
+            i = deny_matches[0]
+            label, action = opts[i]["label"], opts[i]["action"]
+        else:
+            i = None
+            label, action = deny_reason or "deny", "deny_feedback"
     else:
         if "decision" in p:
-            matches = [i for i, o in enumerate(opts) if o["action"] == p["decision"]]
+            matches = [idx for idx, o in enumerate(opts) if o["action"] == p["decision"]]
             if len(matches) != 1:
                 return error(400, "invalid")
             i = matches[0]
         if i >= len(opts) or not opts[i]["action"]:
             return error(400, "invalid")
         label, action = opts[i]["label"], opts[i]["action"]
+        if deny_reason and is_approving_action(action):
+            return error(400, "invalid")
     if action in ("persist", "always") or (
         action == "approve_session" and meta.get("codex_session_key") == "p"
     ):
@@ -697,6 +741,19 @@ def begin(db, c, g, live):
                 principle_refusal = _metadata_principle_refusal()
             if principle_refusal:
                 return 403, dict(schema_version=API_VERSION, **principle_refusal)
+        if (
+            inter.get("kind", "approval_request") == "approval_request"
+            and not is_approving_action(choice["approval_action"])
+        ):
+            deny_refusal = live.get("deny_reason_refusal")
+            effective_reason = (
+                (p.get("deny_reason") or "").strip()
+                or (p.get("custom_input") or "").strip()
+            )
+            if not deny_refusal and not _deny_reason_usable(effective_reason):
+                deny_refusal = _deny_reason_refusal_payload()
+            if deny_refusal:
+                return 403, dict(schema_version=API_VERSION, **deny_refusal)
         if live["answered"]:
             return stale("state", "open", "answered")
         claim_answer(db, key, inter["request_id"], c["actor"], choice)
@@ -1113,10 +1170,20 @@ async def admit_session(hub, c, g, *, recovering=False):
                     refusal = hub._incomplete_command_refusal(fields)
                     live["incomplete_refusal"] = dict(
                         error=refusal.code,
+                        code=refusal.code,
                         reason_code=refusal.reason_code,
                         detail=refusal.detail,
                         message=refusal.message,
                     )
+            if kind == "approval_request" and not is_approving_action(
+                selected["approval_action"]
+            ):
+                effective_reason = (
+                    (p.get("deny_reason") or "").strip()
+                    or (p.get("custom_input") or "").strip()
+                )
+                if not _deny_reason_usable(effective_reason):
+                    live["deny_reason_refusal"] = _deny_reason_refusal_payload()
     result = await hub.db.v2_command("begin", c, g, live)
     return result, session, inter, binding, live
 
@@ -1190,6 +1257,7 @@ async def effect(hub, c, s, inter, binding, choice, state):
             request_id=inter["request_id"],
             option_index=idx + 1 if idx is not None else None,
             custom_input=p.get("custom_input"),
+            deny_reason=p.get("deny_reason"),
             approval_principle=p.get("approval_principle"),
             require_principle=requires_principle(choice["approval_action"]),
             conditional_binding=(
@@ -1214,6 +1282,8 @@ async def effect(hub, c, s, inter, binding, choice, state):
         )
     if actual and actual != answer.get("requested_approval_action", actual):
         choice["approval_action"] = actual
+    if answer.get("deny_reason_delivery"):
+        choice["deny_reason_delivery"] = answer["deny_reason_delivery"]
     delivered = answer.get("delivered") is True and answer.get(
         "response_state"
     ) not in ("unconfirmed", "unknown", "sending")

@@ -48,6 +48,8 @@ from desktop_update_bridge import (
 from routing_critic import RoutingAuditRejected, project_review
 from routing_critic_context import normalize_optional_text
 from session_manager import (
+    APPROVAL_DENY_DECISIONS,
+    ApprovalDenyReasonRequired,
     ApprovalPrincipleRequired,
     HubSessionManager,
     LiveSessionCountChanged,
@@ -1645,6 +1647,7 @@ async def _respond_to_subagent_impl(
     decision: Optional[str] = None,
     option_index: Optional[int] = None,
     custom_input: Optional[str] = None,
+    deny_reason: Optional[str] = None,
     request_id: Optional[str] = None,
     approval_principle: Optional[str] = None,
     principle_one_off: bool = False,
@@ -1654,29 +1657,51 @@ async def _respond_to_subagent_impl(
     session = hub.sessions.get(session_id)
     if not session:
         raise ValueError(f"Session '{session_id}' not found in active sessions.")
-    if answer is not None and decision is None and option_index is None and custom_input is None:
+    if (
+        answer is not None
+        and decision is None
+        and option_index is None
+        and custom_input is None
+        and deny_reason is None
+    ):
         # Free text does not get a private lane. When it lands on a pending approval it is routed
         # through `respond_to_interaction`, so it has to carry exactly what `--decision` carries:
         # the principle fields and the audience that makes a principle mandatory. Otherwise
         # `answer="approve"` would be a second, ungated door into the same key press.
         action_result = await hub.deliver_parent_message(
             session_id=session_id, text=answer, request_id=request_id, also_write_pty=True,
+            deny_reason=deny_reason,
             approval_principle=approval_principle,
             principle_one_off=bool(principle_one_off),
             principle_group_scope=bool(principle_group_scope),
             require_principle=bool(agent_entry),
         )
     else:
+        effective_decision = decision
+        effective_custom_input = custom_input if custom_input is not None else answer
+        if (
+            decision is None
+            and custom_input is None
+            and answer is not None
+            and deny_reason is not None
+        ):
+            ans_norm = str(answer).strip().lower().replace(" ", "_")
+            if ans_norm in APPROVAL_DENY_DECISIONS or ans_norm == "拒绝":
+                effective_decision = "deny"
+                effective_custom_input = None
         action_result = await hub.respond_to_interaction(
-            session_id=session_id, decision=decision, option_index=option_index,
-            custom_input=custom_input if custom_input is not None else answer,
+            session_id=session_id, decision=effective_decision, option_index=option_index,
+            custom_input=effective_custom_input,
+            deny_reason=deny_reason,
             request_id=request_id,
             approval_principle=approval_principle,
             principle_one_off=bool(principle_one_off),
             principle_group_scope=bool(principle_group_scope),
-            # An Agent's answer (approve or deny) to a reviewer escalation must carry the reasoning
-            # behind it so later reviews learn what to allow or forbid. The human console entry
-            # point stays ungated (see `api_parent_respond`).
+            # Agent entry points (`agent_entry=True` -> `require_principle=True`) require a usable
+            # `deny_reason` / `custom_input` on every approval denial (escalated or not) and a
+            # usable `approval_principle` on reviewer escalations. Human console entries
+            # (`agent_entry=False`) stay optional for both, while still recording any filled
+            # principle and auto-sending any provided `deny_reason` / `custom_input`.
             require_principle=bool(agent_entry),
         )
     # A Doubao auto-recovery replaces the session object under the same id while this answer was in
@@ -1699,6 +1724,9 @@ async def _respond_to_subagent_impl(
 RESPOND_REPLY_KEYS = (
     "delivered", "response_state", "resolved_request_id", "idempotent",
     "chosen_option_index", "chosen_label", "approval_action", "requested_approval_action",
+    # How a denied approval's rejection reason is delivered (`inline`, `scheduled`,
+    # `pending_confirmation`, `not_applicable`).
+    "deny_reason_delivery",
     # The principle this answer stored as standing guidance, when the parent gave one (or the
     # `principle_recorded`/`principle_id` proof that it became a permit or a forbid).
     "principle_recorded", "notes",
@@ -1712,6 +1740,7 @@ async def respond_to_subagent(
     decision: Optional[str] = None,
     option_index: Optional[int] = None,
     custom_input: Optional[str] = None,
+    deny_reason: Optional[str] = None,
     request_id: Optional[str] = None,
     approval_principle: Optional[str] = None,
     principle_one_off: bool = False,
@@ -1720,6 +1749,11 @@ async def respond_to_subagent(
     ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
     """Answer a question/approval once, or deliver ordinary feedback, by request_id.
+
+    Every approval denial MUST provide a concrete ``deny_reason`` (or ``custom_input``), which the
+    Hub automatically sends to the subagent after denying so it continues working instead of
+    stopping; empty text or bare fillers are refused with ``deny_reason_required`` and no key is
+    pressed.
 
     ``approval_principle`` is required for BOTH ``approve`` and ``deny``/``decline`` when the
     request was escalated by the approval reviewer (`escalated_by_reviewer` / `principle_required`
@@ -1732,8 +1766,8 @@ async def respond_to_subagent(
     """
     return await _respond_to_subagent_impl(
         session_id=session_id, answer=answer, decision=decision,
-        option_index=option_index, custom_input=custom_input, request_id=request_id,
-        approval_principle=approval_principle,
+        option_index=option_index, custom_input=custom_input, deny_reason=deny_reason,
+        request_id=request_id, approval_principle=approval_principle,
         principle_one_off=principle_one_off, principle_group_scope=principle_group_scope,
     )
 
@@ -1745,9 +1779,10 @@ async def respond_to_subagents(
     """Answer up to 50 pending requests independently and report each outcome.
 
     Each item has session_id, request_id and the same answer fields as respond_to_subagent:
-    decision, option_index, answer or custom_input, plus approval_principle /
-    principle_one_off / principle_group_scope for a request the reviewer escalated.
-    One invalid item does not stop the others.
+    decision, option_index, answer, custom_input or deny_reason (required on every approval deny
+    and auto-sent to the worker), plus approval_principle / principle_one_off /
+    principle_group_scope for a request the reviewer escalated. One invalid item does not stop
+    the others.
     """
     if len(responses) > 50:
         raise ValueError("responses may contain at most 50 entries")
@@ -1765,6 +1800,7 @@ async def respond_to_subagents(
                 session_id=str(session_id), request_id=str(request_id),
                 answer=item.get("answer"), decision=item.get("decision"),
                 option_index=item.get("option_index"), custom_input=item.get("custom_input"),
+                deny_reason=item.get("deny_reason"),
                 approval_principle=item.get("approval_principle"),
                 principle_one_off=bool(item.get("principle_one_off")),
                 principle_group_scope=bool(item.get("principle_group_scope")),
@@ -2781,11 +2817,15 @@ async def api_parent_respond(session_id: str, req: Request):
     HTTP caller gets accepted / session / turn identity, the opaque wait handle and the response
     echo exactly as `respond_to_subagent` does. ``text`` stays an alias of ``answer`` for old callers.
 
-    Two audiences share this endpoint and only one is gated. An Agent (``tools/hub_wait.py``) marks
-    its request ``agent_entry``: any reviewer escalation it answers (approve OR deny) must carry
-    ``approval_principle`` or the call is refused with ``principle_required``. A human clicking a
-    card in the console sends no such mark and is never blocked - but a principle typed into its
-    form is still recorded.
+    Two audiences share this endpoint: an Agent (``tools/hub_wait.py``) marks its request
+    ``agent_entry`` (or ``X-Hub-Agent-Entry: 1``), requiring a concrete ``deny_reason`` (or
+    ``custom_input``) on every approval denial — escalated or not — auto-sent to the worker after
+    denying (empty or filler reasons are refused with ``deny_reason_required`` before any key is
+    pressed), as well as ``approval_principle`` on escalated requests (refused with
+    ``principle_required``). A human clicking a card sends no ``agent_entry`` mark and is optional
+    for both: bare denials are allowed, any filled ``approval_principle`` is still recorded, and
+    any provided ``deny_reason`` (or ``custom_input``) is still automatically sent to the worker
+    after denying.
     """
     try:
         body = await req.json()
@@ -2808,6 +2848,7 @@ async def api_parent_respond(session_id: str, req: Request):
             decision=body.get("decision"),
             option_index=body.get("option_index"),
             custom_input=body.get("custom_input"),
+            deny_reason=body.get("deny_reason"),
             request_id=body.get("request_id"),
             approval_principle=body.get("approval_principle"),
             principle_one_off=bool(body.get("principle_one_off")),
@@ -2815,10 +2856,10 @@ async def api_parent_respond(session_id: str, req: Request):
             agent_entry=agent_entry,
         )
     except ApprovalPrincipleRequired as e:
-        # The parent must be able to tell "you forgot the reasoning" from any other bad request:
-        # the code travels as a field, the sentence as the message.
+        # The parent must be able to tell "you forgot the reasoning" or "missing deny_reason"
+        # from any other bad request: the code travels as a field, the sentence as the message.
         return JSONResponse(
-            {"error": e.code, "message": e.message,
+            {"error": e.code, "code": e.code, "message": e.message,
              "reason_code": e.reason_code, "detail": e.detail},
             status_code=400,
         )

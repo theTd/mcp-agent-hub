@@ -858,13 +858,27 @@ class NativeRecordTests(unittest.IsolatedAsyncioTestCase):
                     {"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
 
     async def test_codex_abort_ends_the_turn_and_wakes_the_parent(self):
-        # 2026-11-13: an abort (here the parent's deny) only set "waiting_parent" with nothing
+        # 2026-11-13: an unheld abort (e.g. Esc in console) only set "waiting_parent" with nothing
         # pending, so the parent's wait URL stayed "waiting" until the parent gave up.
+        from session_manager import ApprovalDenyReasonRequired
+
         sess, path, task = self.watched_codex("abort")
         try:
             handle = await self.wait_handle(sess)
-            await self.deny_codex_approval(sess, path)
-            self.assertEqual(self.fake.inputs_of(sess.session_id), ["n"])
+            # Agent bare deny without a reason is refused before writing any key.
+            self.append(path, {"type": "event_msg", "payload": {"type": "exec_approval_request", "call_id": "c1",
+                                                                "command": ["rm", "-r", "out"]}})
+            await self.until(lambda: sess.pending_interaction is not None)
+            with self.assertRaises(ApprovalDenyReasonRequired):
+                await self.hub.respond_to_interaction(
+                    sess.session_id, decision="deny", require_principle=True
+                )
+            self.assertEqual(self.fake.inputs_of(sess.session_id), [])
+            # A direct terminal abort (Esc in console without a deny-feedback hold) still ends the
+            # turn cleanly and wakes the parent.
+            self.append(path, self.codex_message("developer", "<turn_aborted>\nThe previous turn was interrupted on purpose.</turn_aborted>"),
+                        {"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+            await self.until(lambda: sess.pending_interaction is None)
             done = await self.hub.wait_inbox.wait(handle, 3)
             self.assertEqual(done["state"], "done")
             self.assertTrue(done["final_response"].startswith("Codex turn aborted (interrupted): the turn ended"))

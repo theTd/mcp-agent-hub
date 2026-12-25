@@ -17,8 +17,11 @@ async function request(method, url, body, { timeoutMs, signal } = {}) {
     try { data = JSON.parse(text); } catch { data = { raw: text }; }
   }
   if (!res.ok) {
-    // FastAPI puts the actionable text in `detail`; surface it as the Error message.
-    const detail = data?.detail ?? data?.error ?? `${res.status} ${res.statusText}`;
+    // FastAPI puts actionable text in `detail`, while typed refusals (400/403) put the
+    // human-readable sentence in `message` and may leave `detail` empty or a machine code.
+    const firstText = [data?.message, data?.detail, data?.error]
+      .find((value) => typeof value === 'string' && value.trim() !== '');
+    const detail = firstText ?? data?.detail ?? data?.error ?? `${res.status} ${res.statusText}`;
     const err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
     err.status = res.status;
     err.code = data?.code ?? data?.error;
@@ -159,10 +162,10 @@ export const hubApi = {
   sendMessage: (id, text, { intent } = {}) => request('POST', `/api/sessions/${enc(id)}/message`, { text, intent }),
   clearSessionDraft: (id) => request('POST', `/api/sessions/${enc(id)}/input`, { text: '', clear_input: true }),
   respondInteraction: (id, {
-    request_id, decision, option_index, custom_input, approval_principle,
+    request_id, decision, option_index, custom_input, deny_reason, approval_principle,
     principle_one_off, principle_group_scope,
   }) => request('POST', `/api/sessions/${enc(id)}/respond`, {
-    request_id, decision, option_index, custom_input, approval_principle,
+    request_id, decision, option_index, custom_input, deny_reason, approval_principle,
     principle_one_off, principle_group_scope,
   }),
   listApprovalPrinciples: (id, signal) =>

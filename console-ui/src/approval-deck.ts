@@ -9,6 +9,7 @@ export interface HumanResponse {
   decision?: 'approve' | 'deny';
   option_index?: number;
   custom_input?: string;
+  deny_reason?: string;
   approval_principle?: string;
   principle_one_off?: boolean;
   principle_group_scope?: boolean;
@@ -16,7 +17,12 @@ export interface HumanResponse {
 
 export interface ResponseReceipt {
   accepted?: boolean;
-  response?: { principle_recorded?: boolean; approval_action?: string };
+  response?: {
+    principle_recorded?: boolean;
+    approval_action?: string;
+    response_state?: string;
+    deny_reason_delivery?: string;
+  };
 }
 
 export interface ApprovalApi {

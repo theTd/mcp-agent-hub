@@ -505,6 +505,60 @@ class ApprovalPrincipleRequired(ValueError):
             self.code = code
 
 
+class ApprovalDenyReasonRequired(ApprovalPrincipleRequired):
+    """An Agent approval denial submitted without a usable rejection reason (`deny_reason` / `custom_input`).
+
+    Subclasses `ApprovalPrincipleRequired` so HTTP 400 JSON, MCP batch `ok: false` + `error`/`code`,
+    Hub V2 403 typed refusal, and `tools/hub_wait.py` exit 3 all serialize `deny_reason_required`
+    uniformly before any answer is claimed or any terminal key is written.
+    """
+
+    code = "deny_reason_required"
+
+
+# Bare-deny filler words that give the subagent no actionable reason to continue working.
+DENY_REASON_FILLERS = frozenset({
+    "no", "n", "nope", "deny", "denied", "reject", "rejected",
+    "decline", "declined", "cancel", "stop",
+    "拒绝", "不行", "不允许", "不同意", "不可以", "不要",
+    "不批准", "不通过", "不放行", "禁止", "取消", "算了",
+})
+
+
+def deny_reason_is_usable(text: Any) -> bool:
+    """Whether a rejection reason explains why an approval was denied instead of a bare filler.
+
+    Normalized (lowercased alnum + CJK `\\u4e00-\\u9fff`) text must be at least 2 characters long
+    (allowing concise actionable reasons like `"不要删"`, `"先别推"`, `"改用只读"`, `"use rg"` while
+    rejecting empty strings and single-char placeholders) and not in `DENY_REASON_FILLERS`.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    key = "".join(ch for ch in raw.casefold() if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    if len(key) < 2:
+        return False
+    return key not in DENY_REASON_FILLERS
+
+
+def deny_reason_refusal() -> ApprovalDenyReasonRequired:
+    """Standard typed refusal when an Agent approval denial lacks a usable rejection reason.
+
+    Agent entry points (`require_principle=True`) require a concrete `deny_reason` (or
+    `custom_input`) on every approval denial so it is automatically sent to the subagent after
+    denying; human console entries (`require_principle=False`) are optional and still auto-send
+    any rejection reason the human provides.
+    """
+    return ApprovalDenyReasonRequired(
+        "deny_reason_required: Agent 拒绝审批请求必须填写具体的拒绝原因"
+        "（通过 deny_reason 或 custom_input 提供，例如说明为什么拒绝以及希望代理改做什么）。"
+        "拒绝原因会在拒绝后自动发给子代理继续处理，避免其拒绝后直接停工；"
+        "空文本、单字符或「拒绝」「no」「不行」等空话不会被接受，本次未发送任何按键。",
+        reason_code="deny_reason_required",
+        detail="missing_or_filler_deny_reason",
+    )
+
+
 # The approval principles that only look like a principle: a bare restatement of "go ahead",
 # "deny", "trust me", "ask me later" and the like asks for nothing durable and teaches the next
 # review nothing. A real principle says WHAT the parent allows or forbids ("这个仓库内跑 pytest
@@ -2522,6 +2576,11 @@ AGY_DENY_FEEDBACK_DELAY_SEC = 1.2
 # codex: the abort of a deny with feedback is held this long for that message (its checked submit
 # included); if none arrives, the abort ends the turn as a plain deny does.
 CODEX_DENY_FEEDBACK_HOLD_SEC = 30.0
+# Unified hold window across all post-deny follow-up engines so a transient `turn_completed` from
+# aborting the denied tool never settles `wait_url` before `_deliver_deny_feedback` lands.
+DENY_FEEDBACK_HOLD_SEC = CODEX_DENY_FEEDBACK_HOLD_SEC
+DENY_FEEDBACK_RETRY_DELAY_SEC = 0.8
+DENY_FEEDBACK_MAX_RETRIES = 3
 # codex's "Reconnecting..." status line is shown as progress; the hub never interrupts that turn
 # (owner decision 2026-11-16, item codex_network_stall).
 # A machine record (kimi wire) of a prompt the screen detector already registered and the parent
@@ -5099,6 +5158,16 @@ class AgentSession:
         self._doubao_absent_since: Dict[str, float] = {}
         self._doubao_replaced_count: Dict[str, int] = {}
         self._doubao_unconfirmed_since: Dict[str, float] = {}
+        # Post-deny follow-up hold state: prevents transient turn_completed / turn_aborted events
+        # from prematurely ending the turn before the rejection reason reaches the worker.
+        self._codex_abort_hold_until: float = 0.0
+        self._deny_feedback_hold_until: float = 0.0
+        self._held_deny_turn_completed: Optional[Dict[str, Any]] = None
+        self._pending_deny_feedback_after_confirm: Dict[str, str] = {}
+        self._deny_feedback_hold_timer: Optional[Any] = None
+        self._deny_feedback_inflight: Optional[Dict[str, Any]] = None
+        self._deny_feedback_scheduled_count: int = 0
+        self._codex_deny_feedback_failed: bool = False
         self.trust_auto_dismiss_exhausted: bool = False
         # D7: the last screen-detected interaction no machine record has adopted yet, and the
         # moment until which the screen detector leaves a just-answered prompt alone.
@@ -13159,6 +13228,12 @@ class HubSessionManager:
         await self._archive_session(sess, snapshot=archive_snapshot)
         if self.sessions.get(session_id) is sess:
             del self.sessions[session_id]
+        self._clear_deny_feedback_hold(sess, clear_held_completion=True, clear_codex=True)
+        pending_fb_map = getattr(sess, "_pending_deny_feedback_after_confirm", None)
+        if isinstance(pending_fb_map, dict):
+            pending_fb_map.clear()
+        sess._deny_feedback_inflight = None
+        sess._deny_feedback_scheduled_count = 0
         # r2-kimi 5: the row is written, but the core may still learn the code the death record
         # lacked, and it refuses the retire until that record is drained. The object stays as the
         # id's tombstone so that code reaches the row it belongs to; a resume drops it.
@@ -14291,6 +14366,20 @@ class HubSessionManager:
                     answer["delivered"] = review.get("executed_state") == "sent"
                     inter["v2_answer"] = answer
                     await self._v2_request(sess, inter, answer=answer)
+            if (
+                ev_type == "turn_completed"
+                and not payload.get("_flush_held_deny_completion")
+                and time.monotonic() < float(getattr(sess, "_deny_feedback_hold_until", 0.0) or 0.0)
+            ):
+                # A deny's rejection reason is in flight to continue the turn; hold this transient
+                # turn_completed (from aborting the denied tool) instead of marking the session
+                # completed, releasing turn_open, or waking wait_inbox prematurely.
+                sess._held_deny_turn_completed = {
+                    k: v for k, v in payload.items() if k != "_flush_held_deny_completion"
+                }
+                sess.current_activity = "Deny processed; sending rejection reason to continue turn"
+                await self.persist_session(sess)
+                return {"session_id": session_id, "type": ev_type, "held_for_deny_feedback": True}, False
             if ev_type == "turn_completed":
                 # Any turn end closes a held one-shot error: it may never end a later turn, and a
                 # turn that already ended must not be ended a second time.
@@ -15916,6 +16005,7 @@ class HubSessionManager:
         if (answer and answer.get("response_state") == "unconfirmed"
                 and metadata.get("response_state") == "confirmed" and closure != "expired"):
             answer = dict(answer, response_state="confirmed")
+        raw_closure = closure
         closure = closure or ("resolved" if answer or native_confirmed else "cancelled")
         if native_confirmed and metadata.get("response_state") == "confirmed":
             await self.db.v2_command("confirm_answer", controls.answer_key(session, inter))
@@ -15926,6 +16016,7 @@ class HubSessionManager:
         while len(resolved) > 128:
             resolved.pop(next(iter(resolved)))
         session._resolved_interactions = resolved
+        pending_fb = self._pop_pending_deny_feedback(session, inter)
         session.pending_interaction = None
         session._console_approval_subject = (None, None)
         if session.pending_question_id in ids:
@@ -15940,6 +16031,27 @@ class HubSessionManager:
         if session.status == "waiting_parent":
             session.status = "running"
         await self.persist_session(session)
+        if pending_fb:
+            if native_confirmed and closure not in ("expired", "cancelled"):
+                self._arm_deny_feedback_hold(session)
+                self._schedule_deny_feedback(session.session_id, pending_fb)
+            else:
+                reason_tag = raw_closure or (
+                    closure if closure in ("expired", "cancelled") else "cleared"
+                )
+                logger.warning(
+                    "[%s] pending deny feedback discarded (interaction_%s)",
+                    session.session_id, reason_tag,
+                )
+                await self._add_transcript_message(
+                    session.session_id,
+                    session.step_count,
+                    f"[Parent deny feedback NOT delivered: interaction_{reason_tag}] {pending_fb}",
+                    source="parent_approval_proxy",
+                )
+                if str(getattr(session, "engine", "") or "").lower() == "codex":
+                    session._codex_deny_feedback_failed = True
+                self._clear_deny_feedback_hold(session, clear_held_completion=True, clear_codex=True)
 
     @staticmethod
     def _resolve_approval_choice(
@@ -16082,8 +16194,8 @@ class HubSessionManager:
             keys = {"approve_once": [(0.0, "\r")], "approve_session": [(0.0, "\x1b[B"), (0.15, "\r")],
                     "deny": [(0.0, "\x1b")], "deny_feedback": [(0.0, "\x1b")]}[action]
             self._write_keys_scheduled(sess, loop, [(guard + off, k) for off, k in keys])
-            if action == "deny_feedback" and feedback:
-                note = "omp 设置变更确认不接受反馈文本：已拒绝，反馈请另用 send_to_subagent 发送"
+            if action in ("deny", "deny_feedback") and feedback:
+                note = "omp 设置变更确认不支持内联拒绝反馈：已拒绝，拒绝原因将在确认框关闭后自动作为下一条消息发送给代理"
             return f"OMP settings confirm {action} ({keys!r})", note
         if action == "approve_once":
             steps = [(0.0, "\x11")]
@@ -16656,15 +16768,16 @@ class HubSessionManager:
                         notes.append("豆包的「允许类似操作」覆盖同类操作，并不等于允许所有操作")
                 elif approval_action == "deny_feedback":
                     target = index_of("deny_feedback") or index_of("deny")
-                    notes.append(
-                        "豆包确认卡不接受内联拒绝反馈；已选择拒绝，反馈请另用 send_to_subagent 发送"
-                    )
                 elif approval_action == "deny":
                     target = index_of("deny") or index_of("deny_feedback")
                 elif approval_action == "approve_once":
                     target = index_of("approve_once")
                     if target is None:
                         raise ValueError("当前豆包确认卡没有可用的允许选项；未发送按键")
+            if text and approval_action in ("deny", "deny_feedback"):
+                notes.append(
+                    "豆包确认卡不支持内联拒绝反馈；已选择拒绝，拒绝原因将在卡片关闭后自动作为下一条消息发送给代理"
+                )
             if target is None:
                 # No Reject row (or a deny the card cannot express): the footer's own Esc stops it.
                 meta["response_state"] = "sent"
@@ -16908,18 +17021,185 @@ class HubSessionManager:
             notes.append("输入已送达，豆包卡片关闭确认将由后台轮询完成；不会自动重发")
         return trace, notes, "unconfirmed", chosen_index, chosen_label, approval_action
 
-    async def _deliver_deny_feedback(self, session_id: str, text: str) -> None:
-        """D7 (agy, claude, codex): the feedback of a deny, typed as the next message once the prompt
-        has closed.
+    def _arm_deny_feedback_hold(
+        self, sess: AgentSession, *, hold_sec: Optional[float] = None
+    ) -> None:
+        """Hold transient post-deny turn completions while the rejection reason is in flight."""
+        is_codex = str(getattr(sess, "engine", "") or "").lower() == "codex"
+        default_hold = CODEX_DENY_FEEDBACK_HOLD_SEC if is_codex else DENY_FEEDBACK_HOLD_SEC
+        window = max(0.0, float(default_hold if hold_sec is None else hold_sec))
+        deadline = time.monotonic() + window
+        sess._deny_feedback_hold_until = max(
+            float(getattr(sess, "_deny_feedback_hold_until", 0.0) or 0.0), deadline
+        )
+        sess._codex_deny_feedback_failed = False
+        if is_codex:
+            sess._codex_abort_hold_until = max(
+                float(getattr(sess, "_codex_abort_hold_until", 0.0) or 0.0), deadline
+            )
+        old_timer = getattr(sess, "_deny_feedback_hold_timer", None)
+        if old_timer is not None:
+            try:
+                old_timer.cancel()
+            except Exception:
+                pass
+            sess._deny_feedback_hold_timer = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            sid = sess.session_id
 
-        A new interaction pending by then would take the text as its own answer (a deny), so the
-        feedback is dropped instead, and the drop is recorded. A dropped codex feedback also ends the
-        hold on its abort, so the turn ends now instead of after CODEX_DENY_FEEDBACK_HOLD_SEC."""
+            def _on_timeout(expected_deadline=deadline, session_obj=sess):
+                if float(getattr(session_obj, "_deny_feedback_hold_until", 0.0) or 0.0) <= expected_deadline:
+                    self._schedule(self._on_deny_feedback_hold_expired(sid, session_obj))
+
+            sess._deny_feedback_hold_timer = loop.call_later(window, _on_timeout)
+
+    def _clear_deny_feedback_hold(
+        self,
+        sess: AgentSession,
+        *,
+        clear_held_completion: bool = True,
+        clear_codex: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Release the unified deny-feedback hold and cancel its safety timeout timer."""
+        sess._deny_feedback_hold_until = 0.0
+        if clear_codex and str(getattr(sess, "engine", "") or "").lower() == "codex":
+            sess._codex_abort_hold_until = 0.0
+        timer = getattr(sess, "_deny_feedback_hold_timer", None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+            sess._deny_feedback_hold_timer = None
+        held = getattr(sess, "_held_deny_turn_completed", None)
+        if clear_held_completion:
+            sess._held_deny_turn_completed = None
+        return held
+
+    async def _flush_held_deny_completion(
+        self, sess: AgentSession, *, feedback_missing: bool = True
+    ) -> bool:
+        """Emit a held transient `turn_completed` (with `feedback_missing=True`) so wait_url wakes."""
+        held = self._clear_deny_feedback_hold(sess, clear_held_completion=True, clear_codex=True)
+        if not isinstance(held, dict):
+            return False
+        if self.sessions.get(sess.session_id) is not sess:
+            return False
+        if sess.status == "waiting_parent" and sess.pending_interaction is None:
+            sess.status = "running"
+        flushed = dict(held)
+        data = dict(flushed.get("data")) if isinstance(flushed.get("data"), dict) else {}
+        if feedback_missing:
+            data["feedback_missing"] = True
+        flushed["data"] = data
+        flushed["_flush_held_deny_completion"] = True
+        await self.record_worker_event(sess.session_id, flushed)
+        return True
+
+    async def _on_deny_feedback_hold_expired(self, session_id: str, sess: AgentSession) -> None:
+        """Safety timeout: never let a held turn_completed deadlock wait_url forever."""
+        if self.sessions.get(session_id) is not sess:
+            return
+        if time.monotonic() < float(getattr(sess, "_deny_feedback_hold_until", 0.0) or 0.0):
+            return
+        sess._deny_feedback_inflight = None
+        sess._deny_feedback_scheduled_count = 0
+        if getattr(sess, "_held_deny_turn_completed", None) is not None:
+            logger.warning(
+                "[%s] deny feedback hold expired; flushing held turn_completed with feedback_missing=True",
+                session_id,
+            )
+            await self._flush_held_deny_completion(sess, feedback_missing=True)
+        else:
+            self._clear_deny_feedback_hold(sess, clear_held_completion=True, clear_codex=True)
+
+    def _schedule_deny_feedback(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        delay: Optional[float] = None,
+        _attempt: int = 0,
+    ) -> None:
+        """Schedule `_deliver_deny_feedback` after the prompt has finished closing."""
+        wait_sec = max(0.0, float(AGY_DENY_FEEDBACK_DELAY_SEC if delay is None else delay))
+        scheduled_sess = self.sessions.get(session_id)
+        if scheduled_sess is not None:
+            scheduled_sess._deny_feedback_scheduled_count = (
+                max(0, int(getattr(scheduled_sess, "_deny_feedback_scheduled_count", 0) or 0)) + 1
+            )
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.call_later(
+                wait_sec,
+                lambda sid=session_id, msg=text, att=_attempt, target=scheduled_sess: self._schedule(
+                    self._deliver_deny_feedback(sid, msg, _attempt=att, _scheduled_sess=target)
+                ),
+            )
+        else:
+            self._schedule(
+                self._deliver_deny_feedback(
+                    session_id, text, _attempt=_attempt, _scheduled_sess=scheduled_sess
+                )
+            )
+
+    def _pop_pending_deny_feedback(
+        self, sess: AgentSession, inter: Optional[Dict[str, Any]]
+    ) -> Optional[str]:
+        """Pop any deferred deny feedback registered for this interaction (or any of its aliases)."""
+        pending_map = getattr(sess, "_pending_deny_feedback_after_confirm", None)
+        if not isinstance(pending_map, dict) or not pending_map:
+            return None
+        if isinstance(inter, dict):
+            candidates = list(self._interaction_ids(inter))
+            rid = inter.get("request_id")
+            if rid and rid not in candidates:
+                candidates.insert(0, rid)
+            for key in candidates:
+                found = pending_map.pop(str(key), None)
+                if found:
+                    return found
+        return None
+
+    async def _deliver_deny_feedback(
+        self,
+        session_id: str,
+        text: str,
+        _attempt: int = 0,
+        _scheduled_sess: Optional[AgentSession] = None,
+    ) -> None:
+        """Auto-send a denied approval's rejection reason as the next message once the prompt closes.
+
+        A new interaction pending by then would take the text as its own answer, so the feedback is
+        dropped instead (clearing the hold without flushing completion) and the drop is recorded.
+        Transient `composer_unavailable` responses are retried briefly while the hold stays valid;
+        definite failures log/record the miss and flush any held `turn_completed` with
+        `feedback_missing=True` so `wait_url` never hangs.
+        """
+        if _scheduled_sess is not None:
+            _scheduled_sess._deny_feedback_scheduled_count = max(
+                0, int(getattr(_scheduled_sess, "_deny_feedback_scheduled_count", 0) or 0) - 1
+            )
         sess = self.sessions.get(session_id)
         if sess is None or not sess.is_process_alive():
+            if sess is not None:
+                sess._deny_feedback_inflight = None
+                self._clear_deny_feedback_hold(sess, clear_held_completion=True, clear_codex=True)
+            return
+        if _attempt > 0 and time.monotonic() >= float(getattr(sess, "_deny_feedback_hold_until", 0.0) or 0.0):
+            # The hold window expired while waiting to retry; do not type into an already-ended turn.
+            sess._deny_feedback_inflight = None
             return
         if sess.pending_interaction is not None:
-            sess._codex_abort_hold_until = 0.0
+            sess._deny_feedback_inflight = None
+            self._clear_deny_feedback_hold(sess, clear_held_completion=True, clear_codex=True)
             logger.warning("[%s] deny feedback not typed: a new interaction is pending", session_id)
             await self._add_transcript_message(
                 session_id, sess.step_count,
@@ -16927,7 +17207,61 @@ class HubSessionManager:
                 source="parent_approval_proxy",
             )
             return
-        await self.deliver_parent_message(session_id, text, also_write_pty=True)
+        # Register in-flight state BEFORE awaiting `deliver_parent_message`, because a queued
+        # `_submit_queued_live_text` task can finish and call `_record_tui_injection` while
+        # `deliver_parent_message` awaits `persist_session`.
+        inflight_rec: Dict[str, Any] = {"submit_id": "", "text": text, "attempt": _attempt}
+        sess._deny_feedback_inflight = inflight_rec
+        try:
+            res = await self.deliver_parent_message(
+                session_id, text, also_write_pty=True, bypass_capacity=True
+            )
+        except Exception as exc:
+            logger.warning("[%s] deny feedback delivery raised %s", session_id, exc)
+            res = {"delivered": False, "reason": f"exception:{type(exc).__name__}"}
+        delivered = res.get("delivered") if isinstance(res, dict) else False
+        reason = str((res or {}).get("reason") or "") if isinstance(res, dict) else ""
+        if delivered is True:
+            if getattr(sess, "_deny_feedback_inflight", None) is inflight_rec:
+                sess._deny_feedback_inflight = None
+            self._clear_deny_feedback_hold(sess, clear_held_completion=True, clear_codex=False)
+            if sess.is_process_alive() and sess.pending_interaction is None:
+                if sess.status in ("completed", "waiting_parent", "idle"):
+                    sess.status = "running"
+                sess.turn_open = True
+            return
+        if delivered is None:
+            # Background checked submit is in flight; keep hold active until `_record_tui_injection`
+            # reports the outcome of this `parent_message` submit.
+            if getattr(sess, "_deny_feedback_inflight", None) is inflight_rec:
+                inflight_rec["submit_id"] = str((res or {}).get("submit_id") or "")
+            return
+        if getattr(sess, "_deny_feedback_inflight", None) is inflight_rec:
+            sess._deny_feedback_inflight = None
+        if (
+            reason == "composer_unavailable"
+            and _attempt < DENY_FEEDBACK_MAX_RETRIES
+            and time.monotonic() < float(getattr(sess, "_deny_feedback_hold_until", 0.0) or 0.0)
+            and sess.is_process_alive()
+            and sess.pending_interaction is None
+        ):
+            logger.info(
+                "[%s] deny feedback composer_unavailable (attempt %d/%d); retrying in %.1fs",
+                session_id, _attempt + 1, DENY_FEEDBACK_MAX_RETRIES, DENY_FEEDBACK_RETRY_DELAY_SEC,
+            )
+            self._schedule_deny_feedback(
+                session_id, text, delay=DENY_FEEDBACK_RETRY_DELAY_SEC, _attempt=_attempt + 1
+            )
+            return
+        if str(getattr(sess, "engine", "") or "").lower() == "codex":
+            sess._codex_deny_feedback_failed = True
+        logger.warning("[%s] deny feedback delivery failed (reason=%s)", session_id, reason or "unknown")
+        await self._add_transcript_message(
+            session_id, sess.step_count,
+            f"[Parent deny feedback NOT delivered: {reason or 'delivery_failed'}] {text}",
+            source="parent_approval_proxy",
+        )
+        await self._flush_held_deny_completion(sess, feedback_missing=True)
 
     @staticmethod
     def _incomplete_approval_fields(inter: Dict[str, Any], meta: Dict[str, Any]) -> List[str]:
@@ -17048,7 +17382,7 @@ class HubSessionManager:
             f"（stage={view.get('gate_stage') or '?'}，reason={reason}），配置要求无论批准还是拒绝"
             "（approve / deny）都必须附带 approval_principle——用一句话说明指导自动审批的原则"
             "（放行或禁止的范围、原因与边界），例如放行时「只放行本仓库内的 git 与 pytest，删除与推送仍需问我」，"
-            "或拒绝时「禁止放行截断命令或越界写盘，此类请求一律拒绝」；"
+            "或拒绝时「禁止放行截断命令或越界写盘，此类请求一律拒绝」（拒绝时还须同时填写 deny_reason / custom_input 说明给子代理的拒绝原因）；"
             "「可以」「拒绝」「deny」「你看着办」等空话不算原则。"
         )
         if subject:
@@ -17124,6 +17458,7 @@ class HubSessionManager:
         custom_input: Optional[str] = None,
         request_id: Optional[str] = None,
         *,
+        deny_reason: Optional[str] = None,
         actor: str = "parent",
         approval_principle: Optional[str] = None,
         principle_one_off: bool = False,
@@ -17135,6 +17470,15 @@ class HubSessionManager:
         Executes the Parent Agent's approval decision (`approve`, `approve_session`, `deny`) or
         multi-choice selection (`option_index` 1-based, or `custom_input`) using the exact protocol
         verified for each CLI engine (`kimi`, `omp`, `codex`, `agy`, `claude`, `doubao`).
+
+        Agent entries (`require_principle=True`) MUST carry a concrete `deny_reason` (or
+        `custom_input`) on every approval denial (both escalated and non-escalated), which is
+        automatically delivered to the subagent after denying so it continues working instead of
+        stopping; empty text or bare fillers raise `ApprovalDenyReasonRequired` before any answer
+        is claimed or any engine key is written. Human console entries (`require_principle=False`)
+        are optional — a bare denial is allowed without scheduling follow-up or arming a hold —
+        while any non-empty `deny_reason` or `custom_input` the human provides is still
+        automatically sent to the subagent.
 
         `approval_principle` is the parent's reasoning for a request the reviewer escalated: it is
         stored as standing guidance for this session after the answer lands (a permit for an
@@ -17150,6 +17494,7 @@ class HubSessionManager:
                 option_index=option_index,
                 custom_input=custom_input,
                 request_id=request_id,
+                deny_reason=deny_reason,
                 actor=actor,
                 approval_principle=approval_principle,
                 principle_one_off=principle_one_off,
@@ -17177,6 +17522,7 @@ class HubSessionManager:
         custom_input: Optional[str] = None,
         request_id: Optional[str] = None,
         *,
+        deny_reason: Optional[str] = None,
         actor: str = "parent",
         approval_principle: Optional[str] = None,
         principle_one_off: bool = False,
@@ -17184,6 +17530,14 @@ class HubSessionManager:
         require_principle: bool = False,
         conditional_binding=None,
     ) -> Dict[str, Any]:
+        """Answer one pending approval/question interaction inside the logical-write unit.
+
+        Agent entries (`require_principle=True`) enforce incomplete-command refusal (Guard 1),
+        escalation `approval_principle` (Guard 2), and concrete `deny_reason` / `custom_input`
+        on every approval denial (Guard 3, auto-sent to the subagent). Human console entries
+        (`require_principle=False`) keep both `approval_principle` and `deny_reason` optional,
+        still recording any filled principle and auto-sending any provided rejection reason.
+        """
         if self._session_input_frozen():
             raise ValueError("Hub 正在关闭或重启")
         sess = self.sessions.get(session_id)
@@ -17217,6 +17571,44 @@ class HubSessionManager:
         meta: Dict[str, Any] = dict(inter.get("metadata") or (q_entry or {}))
         dec_norm = (decision or "").strip().lower().replace(" ", "_")
 
+        # Resolve `deny_reason` / `custom_input` and enforce conflict rules for approval requests.
+        deny_reason_clean = str(deny_reason or "").strip()
+        custom_input_clean = str(custom_input or "").strip()
+        if kind == "approval_request":
+            if deny_reason_clean and custom_input_clean and deny_reason_clean != custom_input_clean:
+                raise ValueError("冲突的审批参数：deny_reason 与 custom_input / answer 内容不一致，请只填写一个")
+            if deny_reason_clean:
+                if dec_norm in APPROVAL_APPROVE_DECISIONS or dec_norm in APPROVAL_SESSION_DECISIONS:
+                    raise ValueError("冲突的审批参数：允许类决定不能携带 deny_reason")
+                check_idx = option_index
+                if check_idx is None and dec_norm.isdigit():
+                    check_idx = int(dec_norm)
+                if check_idx is not None and 1 <= int(check_idx) <= len(options):
+                    actions_meta = meta.get("option_actions")
+                    raw_act = (
+                        str(actions_meta[int(check_idx) - 1])
+                        if isinstance(actions_meta, list) and len(actions_meta) == len(options)
+                        else classify_approval_label(options[int(check_idx) - 1])
+                    )
+                    if _normalized_approval_action(raw_act, options[int(check_idx) - 1]) in (
+                        "approve_once",
+                        "approve_session",
+                    ):
+                        raise ValueError("冲突的审批参数：允许类决定不能携带 deny_reason")
+                if not dec_norm and option_index is None:
+                    # Treat standalone deny_reason directly as a denial so its text can never approve.
+                    dec_norm = "deny"
+            elif deny_reason is not None and not dec_norm and option_index is None and not custom_input_clean:
+                # Explicit empty/whitespace deny_reason with no other decision -> route into deny gate.
+                dec_norm = "deny"
+            effective_custom_input: Optional[str] = deny_reason_clean or custom_input_clean or None
+        else:
+            if deny_reason is not None:
+                raise ValueError(
+                    "deny_reason 仅用于审批拒绝；当前是提问交互，请使用 decision / option_index / custom_input"
+                )
+            effective_custom_input = custom_input
+
         chosen_idx_1based: Optional[int] = option_index
         chosen_label: str = ""
         notes: List[str] = []
@@ -17233,7 +17625,7 @@ class HubSessionManager:
         kimi_cache_target: Optional[int] = None
         if eng == "kimi" and kind == "question" and meta.get("kimi_prompt") == "cache_expired":
             kimi_cache_target = resolve_kimi_cache_expired_option(
-                options, decision=decision, option_index=option_index, custom_input=custom_input
+                options, decision=decision, option_index=option_index, custom_input=effective_custom_input
             )
             chosen_idx_1based = kimi_cache_target + 1
             chosen_label = options[kimi_cache_target]
@@ -17243,13 +17635,13 @@ class HubSessionManager:
             # A permitted hub_v2 custom answer is feedback, even if its text
             # happens to match an allow label or shortcut.
             approval_action, chosen_label, chosen_idx_1based = self._resolve_approval_choice(
-                "deny" if conditional_binding and custom_input else dec_norm,
-                option_index, custom_input, options, meta.get("option_actions")
+                "deny" if conditional_binding and effective_custom_input else dec_norm,
+                option_index, effective_custom_input, options, meta.get("option_actions")
             )
             requested_approval_action = approval_action
 
-        # Agent entries may never approve a request whose command text is truncated, clipped or
-        # opaque: the full command cannot be reviewed, so stop it before claiming or pressing a key.
+        # Guard 1: Agent entries may never approve a request whose command text is truncated, clipped
+        # or opaque: the full command cannot be reviewed, so stop it before claiming or pressing a key.
         # A human console call (`require_principle=False`) and a denial remain untouched.
         if require_principle and kind == "approval_request":
             incomplete_fields = self._incomplete_approval_fields(inter, meta)
@@ -17259,14 +17651,14 @@ class HubSessionManager:
                 else:
                     # Engines outside the resolved TUI set keep the label/index classifier.
                     approving = self._approval_attempt_is_approving(
-                        eng, kind, dec_norm, option_index, custom_input, options, meta,
+                        eng, kind, dec_norm, option_index, effective_custom_input, options, meta,
                         conditional_binding,
                     )
                 if approving:
                     raise self._incomplete_command_refusal(incomplete_fields)
 
-        # An escalation the reviewer refused to decide must carry the parent's reasoning when the
-        # config asks for it. Checked here, before the interaction is claimed and before any engine
+        # Guard 2: An escalation the reviewer refused to decide must carry the parent's reasoning when
+        # the config asks for it. Checked here, before the interaction is claimed and before any engine
         # key exists: a refused answer changes nothing and presses nothing. Both approve and deny
         # (including option_index, custom_input, and free-text answers) must carry a usable
         # approval_principle when require_principle=True.
@@ -17283,8 +17675,8 @@ class HubSessionManager:
         elif chosen_idx_1based is None:
             if dec_norm in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
                 chosen_idx_1based = int(dec_norm)
-            elif custom_input and options and not conditional_binding:
-                ci_clean = custom_input.strip().lower()
+            elif effective_custom_input and options and not conditional_binding:
+                ci_clean = effective_custom_input.strip().lower()
                 for idx, opt_txt in enumerate(options):
                     if ci_clean == opt_txt.strip().lower() or ci_clean in opt_txt.strip().lower():
                         chosen_idx_1based = idx + 1
@@ -17308,13 +17700,50 @@ class HubSessionManager:
             pass
         elif chosen_idx_1based is not None and 1 <= chosen_idx_1based <= len(options):
             chosen_label = options[chosen_idx_1based - 1]
-        elif custom_input:
-            chosen_label = custom_input.strip()
+        elif effective_custom_input:
+            chosen_label = effective_custom_input.strip()
         elif dec_norm:
             chosen_label = dec_norm
         else:
             chosen_idx_1based = 1
             chosen_label = options[0] if options else "Approve once"
+
+        # Guard 3: Deny-Reason Gate (BEFORE claiming answer or pressing any key).
+        # Applies ONLY to `kind == "approval_request"` (never blocks questions/non-approvals).
+        # - Agent entries (`require_principle=True`): MUST carry a usable `deny_reason` or
+        #   `custom_input` on every approval denial (both escalated and non-escalated); empty
+        #   or filler text raises `ApprovalDenyReasonRequired` (`deny_reason_required`).
+        # - Human entries (`require_principle=False`): optional — bare deny proceeds without
+        #   follow-up or hold, while any non-empty reason is still auto-delivered to the agent.
+        deny_reason_text: Optional[str] = None
+        if kind == "approval_request":
+            if approval_action is not None:
+                is_denial = approval_action in ("deny", "deny_feedback")
+            else:
+                is_denial = dec_norm in APPROVAL_DENY_DECISIONS
+                if not is_denial and chosen_idx_1based is not None and 1 <= chosen_idx_1based <= len(options):
+                    actions_meta = meta.get("option_actions")
+                    raw_act = (
+                        str(actions_meta[chosen_idx_1based - 1])
+                        if isinstance(actions_meta, list) and len(actions_meta) == len(options)
+                        else classify_approval_label(options[chosen_idx_1based - 1])
+                    )
+                    is_denial = _normalized_approval_action(
+                        raw_act, options[chosen_idx_1based - 1]
+                    ) in ("deny", "deny_feedback")
+                if not is_denial and effective_custom_input and not dec_norm and chosen_idx_1based is None:
+                    as_dec = effective_custom_input.strip().lower().replace(" ", "_")
+                    is_denial = (
+                        as_dec not in APPROVAL_APPROVE_DECISIONS
+                        and as_dec not in APPROVAL_SESSION_DECISIONS
+                    )
+            if is_denial:
+                if require_principle:
+                    if not deny_reason_is_usable(effective_custom_input):
+                        raise deny_reason_refusal()
+                    deny_reason_text = str(effective_custom_input).strip()
+                elif effective_custom_input and str(effective_custom_input).strip():
+                    deny_reason_text = str(effective_custom_input).strip()
 
         key = controls.answer_key(sess, inter)
         if conditional_binding:
@@ -17336,6 +17765,8 @@ class HubSessionManager:
         action_trace = ""
         delivered = False
         response_state = "sent"
+        deny_reason_delivery: Optional[str] = None
+        deny_feedback_schedule_delay: Optional[float] = None
 
         try:
             loop = asyncio.get_running_loop()
@@ -17353,10 +17784,11 @@ class HubSessionManager:
             if kind == "approval_request":
                 # In Kimi ApprovalPanelComponent:
                 # 1 = Approve once, 2 = Approve for this session, 3 = Reject, 4 = Reject with feedback
-                feedback = _one_line(custom_input)
-                if approval_action == "deny_feedback":
+                feedback = _one_line(deny_reason_text or effective_custom_input)
+                if approval_action == "deny_feedback" or deny_reason_text:
                     self._write_keys_scheduled(sess, loop, [(0.0, "4"), (0.25, feedback + "\r")])
                     action_trace = f"Kimi ApprovalPanel key '4' + feedback {feedback!r}"
+                    deny_reason_delivery = "inline"
                 else:
                     key_num = {"approve_once": "1", "approve_session": "2", "deny": "3"}[approval_action]
                     sess.write_input(key_num)
@@ -17414,18 +17846,18 @@ class HubSessionManager:
                 # Then sending "\r" after 250ms triggers executeSubmitAction(0) ("Submit").
                 raw_opts_count = int(meta.get("raw_options_count") or len(options) or 2)
                 is_multi = bool(meta.get("multi_select", False))
-                if custom_input and (chosen_idx_1based is None or chosen_idx_1based > raw_opts_count):
+                if effective_custom_input and (chosen_idx_1based is None or chosen_idx_1based > raw_opts_count):
                     other_key = str(raw_opts_count + 1)
                     sess.write_input(other_key)
                     if loop:
-                        loop.call_later(0.25, sess.write_input, custom_input.strip() + "\r")
+                        loop.call_later(0.25, sess.write_input, effective_custom_input.strip() + "\r")
                         loop.call_later(0.55, sess.write_input, "\r")
                     else:
                         time.sleep(0.25)
-                        sess.write_input(custom_input.strip() + "\r")
+                        sess.write_input(effective_custom_input.strip() + "\r")
                         time.sleep(0.25)
                         sess.write_input("\r")
-                    action_trace = f"Kimi QuestionDialog Other key {other_key!r} + text {custom_input.strip()!r} + Submit('\\r')"
+                    action_trace = f"Kimi QuestionDialog Other key {other_key!r} + text {effective_custom_input.strip()!r} + Submit('\\r')"
                 else:
                     key_num = str(chosen_idx_1based or 1)
                     sess.write_input(key_num)
@@ -17450,29 +17882,41 @@ class HubSessionManager:
 
         # ── Engine 2: OMP (`ask` tool selector `class qR` & `showHookConfirm`) ────────────────
         elif eng == "omp" and kind == "approval_request":
-            action_trace, note = self._answer_omp_approval(sess, loop, inter, meta, approval_action, custom_input)
+            is_omp_settings = meta.get("omp_prompt") == "settings"
+            omp_created = float(inter.get("created_at") or 0.0)
+            omp_guard = max(0.0, OMP_PROMPT_KEY_GUARD_SEC - (time.time() - omp_created)) if omp_created else 0.0
+            action_trace, note = self._answer_omp_approval(
+                sess, loop, inter, meta, approval_action, deny_reason_text or effective_custom_input
+            )
             if note:
                 notes.append(note)
                 if approval_action == "approve_session":
                     approval_action = "approve_once"
+            if deny_reason_text:
+                if is_omp_settings:
+                    self._arm_deny_feedback_hold(sess)
+                    deny_reason_delivery = "scheduled"
+                    deny_feedback_schedule_delay = omp_guard + AGY_DENY_FEEDBACK_DELAY_SEC
+                else:
+                    deny_reason_delivery = "inline"
             delivered = True
 
         elif eng == "omp":
             raw_opts_count = int(meta.get("raw_options_count") or max(1, len(options) - 1))
             clamp_ups = "\x1b[A" * (len(options) + 4)
-            if custom_input and (chosen_idx_1based is None or "other" in chosen_label.lower()):
+            if effective_custom_input and (chosen_idx_1based is None or "other" in chosen_label.lower()):
                 # "Other (type your own)" is at 0-based index `raw_opts_count`
                 downs = "\x1b[B" * raw_opts_count
                 sess.write_input(clamp_ups)
                 if loop:
                     loop.call_later(0.15, sess.write_input, downs + "\r")
-                    loop.call_later(0.45, sess.write_input, custom_input.strip() + "\r")
+                    loop.call_later(0.45, sess.write_input, effective_custom_input.strip() + "\r")
                 else:
                     time.sleep(0.15)
                     sess.write_input(downs + "\r")
                     time.sleep(0.25)
-                    sess.write_input(custom_input.strip() + "\r")
-                action_trace = f"OMP selector clamp_top + {raw_opts_count}xDown (Other) + text {custom_input.strip()!r}"
+                    sess.write_input(effective_custom_input.strip() + "\r")
+                action_trace = f"OMP selector clamp_top + {raw_opts_count}xDown (Other) + text {effective_custom_input.strip()!r}"
             else:
                 target_0_idx = max(0, (chosen_idx_1based or 1) - 1)
                 downs = "\x1b[B" * target_0_idx
@@ -17488,7 +17932,7 @@ class HubSessionManager:
         # ── Engine 3: Codex CLI (Approval modal & `request_user_input_async`) ─────────────────
         elif eng == "codex":
             if kind == "approval_request":
-                feedback = _one_line(custom_input)
+                feedback = _one_line(deny_reason_text or effective_custom_input)
                 if meta.get("codex_prompt") == "trust":
                     parsed = parse_codex_trust_prompt(
                         sess.read_screen(max_lines=max(38, sess.rows)).text
@@ -17506,11 +17950,15 @@ class HubSessionManager:
                         label = str(rows[picked - 1].get("label") or "")
                         sess.write_input("\x1b[B" * (picked - 1) + "\r")
                         action_trace = f"Codex trust page {picked - 1}xDown + Enter ({label})"
+                        if deny_reason_text:
+                            deny_reason_delivery = "not_applicable"
+                            notes.append("信任页返回主界面后没有会话输入框；未自动追加拒绝原因")
                     elif approval_action in ("deny", "deny_feedback"):
                         sess.write_input("\x1b")
                         action_trace = "Codex trust page Esc (Back to Agent Command Center)"
-                        if feedback:
-                            notes.append("信任页没有拒绝反馈输入；只发送了 Esc")
+                        if deny_reason_text or feedback:
+                            deny_reason_delivery = "not_applicable"
+                            notes.append("信任页没有拒绝反馈输入且返回主界面后无会话输入框；只发送了 Esc，未自动追加拒绝原因")
                     else:
                         sess.write_input("\r")
                         action_trace = f"Codex trust page Enter ({chosen_label or 'Trust and continue'})"
@@ -17537,6 +17985,8 @@ class HubSessionManager:
                     meta["response_state"] = "sent"
                     inter["metadata"] = meta
                     sess.write_input("\x1b[A" * len(options) + "\x1b[B" * idx + "\r")
+                    if deny_reason_text:
+                        self._arm_deny_feedback_hold(sess)
                     action_trace = f"Codex MCP selector option {idx + 1} + Enter"
                     # Make one immediate, non-waiting reconciliation pass.  Any later native
                     # confirmation is observed by the watcher and surfaced by HTTP poll.
@@ -17545,8 +17995,19 @@ class HubSessionManager:
                     meta["response_state"] = response_state
                     if response_state == "unconfirmed":
                         notes.append("输入已送达，原生审批确认将由 HTTP poll 返回；不会自动重发")
-                    if feedback:
-                        notes.append("MCP Cancel 不支持拒绝反馈输入；未向终端追加反馈")
+                    if deny_reason_text:
+                        if response_state == "confirmed":
+                            deny_reason_delivery = "scheduled"
+                            deny_feedback_schedule_delay = AGY_DENY_FEEDBACK_DELAY_SEC
+                            notes.append("MCP Cancel 不支持内联拒绝反馈；已拒绝，拒绝原因将在弹窗关闭后自动作为下一条消息发送给代理")
+                        else:
+                            pending_map = getattr(sess, "_pending_deny_feedback_after_confirm", None)
+                            if not isinstance(pending_map, dict):
+                                pending_map = {}
+                                sess._pending_deny_feedback_after_confirm = pending_map
+                            pending_map[str(inter.get("request_id") or target_qid)] = deny_reason_text
+                            deny_reason_delivery = "pending_confirmation"
+                            notes.append("MCP Cancel 不支持内联拒绝反馈；已拒绝，拒绝原因将在弹窗确认关闭后自动作为下一条消息发送给代理")
                 elif meta.get("codex_prompt") in _CODEX_OVERLAY_KINDS:
                     # 0.172.0's terminal-input / permission / network / elicitation modals: Esc
                     # cancels every one of them (the permission prompt binds deny to d, not n), `y`
@@ -17557,8 +18018,11 @@ class HubSessionManager:
                         action_trace = (
                             f"Codex {meta['codex_prompt']} modal Esc ({chosen_label or 'cancel'})"
                         )
-                        if feedback:
-                            notes.append("该审批弹窗没有拒绝反馈输入；只发送了 Esc")
+                        if deny_reason_text:
+                            self._arm_deny_feedback_hold(sess)
+                            deny_reason_delivery = "scheduled"
+                            deny_feedback_schedule_delay = AGY_DENY_FEEDBACK_DELAY_SEC
+                            notes.append("该审批弹窗不支持内联拒绝反馈；已发送 Esc，拒绝原因将在弹窗关闭后自动作为下一条消息发送给代理")
                     elif approval_action == "approve_session" and meta.get("codex_session_key") in ("a", "p"):
                         sess.write_input(str(meta["codex_session_key"]))
                         action_trace = (
@@ -17579,12 +18043,15 @@ class HubSessionManager:
                     # `n` aborts the codex turn. The feedback goes in afterwards as the next message
                     # through the checked submit (below): typed raw with Enter 0.25 s after `n`, it
                     # stayed in the composer unsent (2026-11-12, codex-5eaf74c6 / codex-aeb2403d).
-                    if approval_action == "deny_feedback":
-                        # The rollout watcher holds the abort for that message instead of ending the turn.
-                        sess._codex_abort_hold_until = time.monotonic() + CODEX_DENY_FEEDBACK_HOLD_SEC
                     self._write_keys_scheduled(sess, loop, [(0.0, "n")])
+                    if deny_reason_text:
+                        # The rollout watcher and record_worker_event hold the abort/completion for
+                        # that message instead of ending the turn prematurely.
+                        self._arm_deny_feedback_hold(sess)
+                        deny_reason_delivery = "scheduled"
+                        deny_feedback_schedule_delay = AGY_DENY_FEEDBACK_DELAY_SEC
                     action_trace = "Codex approval key 'n' (Reject)" + (
-                        f" + feedback as next message {feedback!r}" if approval_action == "deny_feedback" else ""
+                        f" + feedback as next message {feedback!r}" if deny_reason_text else ""
                     )
                 elif approval_action == "approve_session" and meta.get("codex_session_key") == "p":
                     # Round 2 (owner): a command prompt's "don't ask again" is p, read from the
@@ -17614,7 +18081,7 @@ class HubSessionManager:
                 delivered = True
             else:
                 # For Codex `request_user_input_async` / question prompt:
-                reply_txt = custom_input.strip() if custom_input else chosen_label
+                reply_txt = effective_custom_input.strip() if effective_custom_input else chosen_label
                 sess.write_input(reply_txt)
                 if loop:
                     loop.call_later(0.25, sess.write_input, "\r")
@@ -17628,28 +18095,32 @@ class HubSessionManager:
         elif eng == "agy":
             if kind == "approval_request":
                 action_trace, note = self._answer_agy_approval(
-                    sess, loop, meta, approval_action, chosen_label, custom_input
+                    sess, loop, meta, approval_action, chosen_label, deny_reason_text or effective_custom_input
                 )
                 if note:
                     notes.append(note)
                     if approval_action == "approve_session":
                         approval_action = "approve_once"
+                if deny_reason_text:
+                    self._arm_deny_feedback_hold(sess)
+                    deny_reason_delivery = "scheduled"
+                    deny_feedback_schedule_delay = AGY_DENY_FEEDBACK_DELAY_SEC
                 delivered = True
             else:
                 clamp_ups = "\x1b[A" * (len(options) + 3)
-                if custom_input and not option_index:
+                if effective_custom_input and not option_index:
                     # Select 'Other' at bottom of options list
                     downs = "\x1b[B" * len(options)
                     sess.write_input(clamp_ups)
                     if loop:
                         loop.call_later(0.15, sess.write_input, downs + "\r")
-                        loop.call_later(0.4, sess.write_input, custom_input.strip() + "\r")
+                        loop.call_later(0.4, sess.write_input, effective_custom_input.strip() + "\r")
                     else:
                         time.sleep(0.15)
                         sess.write_input(downs + "\r")
                         time.sleep(0.25)
-                        sess.write_input(custom_input.strip() + "\r")
-                    action_trace = f"AGY ask_question Other + {custom_input.strip()!r}"
+                        sess.write_input(effective_custom_input.strip() + "\r")
+                    action_trace = f"AGY ask_question Other + {effective_custom_input.strip()!r}"
                 else:
                     target_0_idx = max(0, (chosen_idx_1based or 1) - 1)
                     downs = "\x1b[B" * target_0_idx
@@ -17666,20 +18137,24 @@ class HubSessionManager:
         elif eng == "claude":
             if kind == "approval_request":
                 action_trace, note, downgraded = self._answer_claude_approval(
-                    sess, loop, meta, approval_action, chosen_label, custom_input
+                    sess, loop, meta, approval_action, chosen_label, deny_reason_text or effective_custom_input
                 )
                 if note:
                     notes.append(note)
                 if downgraded and approval_action == "approve_session":
                     approval_action = "approve_once"
+                if deny_reason_text:
+                    self._arm_deny_feedback_hold(sess)
+                    deny_reason_delivery = "scheduled"
+                    deny_feedback_schedule_delay = AGY_DENY_FEEDBACK_DELAY_SEC
                 delivered = True
             else:
                 raw_opts_count = int(meta.get("raw_options_count") or max(1, len(options) - 1))
-                if custom_input and (chosen_idx_1based is None or chosen_idx_1based > raw_opts_count):
+                if effective_custom_input and (chosen_idx_1based is None or chosen_idx_1based > raw_opts_count):
                     other_key = str(raw_opts_count + 1)
-                    steps = [(0.0, other_key), (0.2, custom_input.strip() + "\r")]
+                    steps = [(0.0, other_key), (0.2, effective_custom_input.strip() + "\r")]
                     self._write_keys_scheduled(sess, loop, steps)
-                    action_trace = f"Claude AskUserQuestion Other key {other_key!r} + {custom_input.strip()!r}"
+                    action_trace = f"Claude AskUserQuestion Other key {other_key!r} + {effective_custom_input.strip()!r}"
                 else:
                     key_num = str(chosen_idx_1based or 1)
                     self._write_keys_scheduled(sess, loop, [(0.0, key_num), (0.2, "\r")])
@@ -17694,14 +18169,33 @@ class HubSessionManager:
             # The claim is the check-and-write of one uninterrupted step of the event loop, so two
             # concurrent calls can never both send keys.
             meta = self._claim_doubao_send(inter)
-            action_trace, doubao_notes, response_state, chosen_idx_1based, chosen_label, approval_action = (
-                await self._answer_doubao_interaction(
-                    sess, inter, meta, decision=dec_norm, approval_action=approval_action,
-                    chosen_index=chosen_idx_1based, chosen_label=chosen_label, custom_input=custom_input,
-                    explicit_option_index=option_index,
+            if deny_reason_text:
+                self._arm_deny_feedback_hold(sess)
+            try:
+                action_trace, doubao_notes, response_state, chosen_idx_1based, chosen_label, approval_action = (
+                    await self._answer_doubao_interaction(
+                        sess, inter, meta, decision=dec_norm, approval_action=approval_action,
+                        chosen_index=chosen_idx_1based, chosen_label=chosen_label,
+                        custom_input=deny_reason_text or effective_custom_input,
+                        explicit_option_index=option_index,
+                    )
                 )
-            )
+            except BaseException:
+                if deny_reason_text:
+                    self._clear_deny_feedback_hold(sess, clear_held_completion=True, clear_codex=True)
+                raise
             notes.extend(doubao_notes)
+            if deny_reason_text:
+                if response_state == "confirmed":
+                    deny_reason_delivery = "scheduled"
+                    deny_feedback_schedule_delay = AGY_DENY_FEEDBACK_DELAY_SEC
+                else:
+                    pending_map = getattr(sess, "_pending_deny_feedback_after_confirm", None)
+                    if not isinstance(pending_map, dict):
+                        pending_map = {}
+                        sess._pending_deny_feedback_after_confirm = pending_map
+                    pending_map[str(inter.get("request_id") or target_qid)] = deny_reason_text
+                    deny_reason_delivery = "pending_confirmation"
             delivered = True
 
         # ── Generic / Fallback TUI ─────────────────────────────────
@@ -17716,6 +18210,10 @@ class HubSessionManager:
             else:
                 sess.write_input("\r")
             action_trace = f"Generic PTY write {chosen_label!r} + '\\r'"
+            if deny_reason_text:
+                self._arm_deny_feedback_hold(sess)
+                deny_reason_delivery = "scheduled"
+                deny_feedback_schedule_delay = AGY_DENY_FEEDBACK_DELAY_SEC
             delivered = True
 
         # Mark pending question/interaction as resolved
@@ -17723,7 +18221,7 @@ class HubSessionManager:
             "id": f"pmsg-{uuid.uuid4().hex[:8]}",
             "session_id": session_id,
             "timestamp": round(time.time(), 3),
-            "content": custom_input.strip() if custom_input and custom_input.strip() else chosen_label,
+            "content": effective_custom_input.strip() if effective_custom_input and effective_custom_input.strip() else chosen_label,
             "resolved_question_id": target_qid,
             "read_by_worker": bool(delivered),
         })
@@ -17752,7 +18250,7 @@ class HubSessionManager:
         principle_recorded = await self._record_principle_answer(
             sess, inter, approval_action or dec_norm, approval_principle,
             one_off=principle_one_off, group_scope=principle_group_scope,
-            delivery=response_state, custom_input=custom_input,
+            delivery=response_state, custom_input=effective_custom_input,
         )
         sess.current_activity = ("Awaiting native approval confirmation" if response_state == "unconfirmed"
                                  else f"Parent responded ({chosen_label[:50]})")
@@ -17776,15 +18274,12 @@ class HubSessionManager:
         )
         await self.persist_session(sess, final=True)
 
-        if eng in ("agy", "claude", "codex") and approval_action == "deny_feedback" and (custom_input or "").strip():
-            # D7: agy, claude and codex end the turn on a deny; the feedback goes in as the next message
-            # once the composer is back (after the interaction above is cleared, never into the prompt).
-            feedback_text = (custom_input or "").strip()
-            if loop is not None:
-                loop.call_later(AGY_DENY_FEEDBACK_DELAY_SEC, lambda: self._schedule(self._deliver_deny_feedback(session_id, feedback_text)))
-            else:
-                await asyncio.sleep(AGY_DENY_FEEDBACK_DELAY_SEC)
-                await self._deliver_deny_feedback(session_id, feedback_text)
+        if deny_reason_text and deny_feedback_schedule_delay is not None:
+            # Post-deny follow-up engines: send the rejection reason as the next message once the
+            # prompt has closed and the composer is back (after the interaction above is cleared).
+            self._schedule_deny_feedback(
+                session_id, deny_reason_text, delay=deny_feedback_schedule_delay
+            )
 
         response = {
             "ok": True,
@@ -17800,6 +18295,11 @@ class HubSessionManager:
             **(
                 {"requested_approval_action": requested_approval_action}
                 if requested_approval_action and requested_approval_action != approval_action
+                else {}
+            ),
+            **(
+                {"deny_reason_delivery": deny_reason_delivery}
+                if deny_reason_delivery is not None
                 else {}
             ),
             "action_trace": action_trace,
@@ -18318,11 +18818,13 @@ class HubSessionManager:
         clear_input: bool = False,
         source: str = "parent",
         *,
+        deny_reason: Optional[str] = None,
         approval_principle: Optional[str] = None,
         principle_one_off: bool = False,
         principle_group_scope: bool = False,
         require_principle: bool = False,
         steer: Optional[SteerDelivery] = None,
+        bypass_capacity: bool = False,
     ) -> Dict[str, Any]:
         """`source` names the sender for the transcript: "parent" (an agent over MCP) or "console".
 
@@ -18413,6 +18915,7 @@ class HubSessionManager:
                 decision=dec,
                 option_index=opt_idx,
                 custom_input=None if (opt_idx or dec) else t_clean,
+                deny_reason=deny_reason,
                 request_id=request_id,
                 approval_principle=approval_principle,
                 principle_one_off=bool(principle_one_off),
@@ -18432,6 +18935,8 @@ class HubSessionManager:
             # stored nothing (P0-1).
             if res.get("principle_recorded"):
                 result["principle_recorded"] = res["principle_recorded"]
+            if res.get("deny_reason_delivery"):
+                result["deny_reason_delivery"] = res["deny_reason_delivery"]
             return result
 
         resolved_question_id = None
@@ -18452,6 +18957,7 @@ class HubSessionManager:
         opens_turn = bool(
             sess is not None and also_write_pty and press_enter
             and not resolved_question_id and not getattr(sess, "turn_open", False)
+            and not bypass_capacity
         )
         opens_turn_reservation: Optional[str] = None
         if opens_turn:
@@ -19090,7 +19596,15 @@ class HubSessionManager:
                                     )
                                 )
                             ):
-                                await self.clear_pending_interaction(session)
+                                inter_meta = session.pending_interaction.get("metadata") or {}
+                                mcp_confirmed = bool(
+                                    ptype == "custom_tool_call_output"
+                                    and inter_meta.get("codex_prompt") == "mcp"
+                                    and inter_meta.get("response_state") in ("sent", "unconfirmed")
+                                    and inter_meta.get("native_call_id")
+                                    and payload.get("call_id") == inter_meta.get("native_call_id")
+                                )
+                                await self.clear_pending_interaction(session, native_confirmed=mcp_confirmed)
                         elif ptype == "message" and payload.get("role") == "user":
                             parts = payload.get("content") or []
                             user_txts = [
@@ -19106,12 +19620,15 @@ class HubSessionManager:
                                     native_timestamp=obj.get("timestamp"),
                                 )
                                 if session.pending_interaction:
-                                    await self.clear_pending_interaction(session)
+                                    await self.clear_pending_interaction(session, closure="cancelled")
                                 turn_has_step = False
                                 # The deny's feedback (or any message) arrived: the held abort was not
                                 # the end of this turn.
                                 held_abort = None
-                                session._codex_abort_hold_until = 0.0
+                                self._clear_deny_feedback_hold(session, clear_held_completion=True, clear_codex=True)
+                                session._deny_feedback_inflight = None
+                                session._deny_feedback_scheduled_count = 0
+                                session._codex_deny_feedback_failed = False
                                 if session.status == "completed":
                                     self.begin_new_turn(session, status="running")
                         elif ptype == "message" and payload.get("role") == "assistant":
@@ -19246,11 +19763,13 @@ class HubSessionManager:
                         # pending, and the parent's wait URL stayed "waiting" for good.
                         abort_reason = str(payload.get("reason") or "interrupted")
                         if session.pending_interaction:
-                            await self.clear_pending_interaction(session)
+                            await self.clear_pending_interaction(session, closure="cancelled")
                         await self.db.complete_latest_tool_call(
                             session.session_id, None, f"Turn aborted ({abort_reason})"
                         )
                         held = time.monotonic() < getattr(session, "_codex_abort_hold_until", 0.0)
+                        failed_feedback = bool(getattr(session, "_codex_deny_feedback_failed", False))
+                        session._codex_deny_feedback_failed = False
                         # The console's "turn interrupted" row.
                         await self.record_worker_event(
                             session.session_id,
@@ -19268,7 +19787,9 @@ class HubSessionManager:
                             )
                             await self.persist_session(session)
                         else:
-                            await self._end_aborted_codex_turn(session, abort_reason)
+                            await self._end_aborted_codex_turn(
+                                session, abort_reason, feedback_missing=failed_feedback
+                            )
                 if held_abort is not None and time.monotonic() >= getattr(session, "_codex_abort_hold_until", 0.0):
                     # The deny's feedback never reached Codex (dropped, or its submit failed).
                     await self._end_aborted_codex_turn(session, held_abort, feedback_missing=True)
@@ -24255,9 +24776,87 @@ class HubSessionManager:
             session.emit_virtual_ansi(
                 f"\r\n\x1b[90m… {what}未确认（unconfirmed）\x1b[0m\r\n"
             )
-        # While Codex holds a deny's abort for its feedback, a lost message is reported by the turn
-        # end itself (done with feedback_missing), so it does not wake the wait a second time.
-        feedback_hold = time.monotonic() < getattr(session, "_codex_abort_hold_until", 0.0)
+        # Settle any active post-deny feedback hold when a `parent_message` submit finishes.
+        was_codex_hold = time.monotonic() < float(getattr(session, "_codex_abort_hold_until", 0.0) or 0.0)
+        was_deny_hold = time.monotonic() < float(getattr(session, "_deny_feedback_hold_until", 0.0) or 0.0)
+        retrying_deny_feedback = False
+        flushed_held_completion = False
+        if result.get("mode") == "parent_message" and result.get("reason") != "submitting":
+            inflight = getattr(session, "_deny_feedback_inflight", None)
+            matches_inflight = isinstance(inflight, dict) and (
+                not inflight.get("submit_id") or inflight.get("submit_id") == result.get("submit_id")
+            )
+            scheduled_count = max(0, int(getattr(session, "_deny_feedback_scheduled_count", 0) or 0))
+            pending_after_confirm = getattr(session, "_pending_deny_feedback_after_confirm", None)
+            has_pending_after_confirm = isinstance(pending_after_confirm, dict) and bool(pending_after_confirm)
+            can_settle_hold = matches_inflight or (
+                inflight is None and scheduled_count == 0 and not has_pending_after_confirm
+            )
+            if result.get("ok") is True:
+                if matches_inflight:
+                    session._deny_feedback_inflight = None
+                if can_settle_hold and (was_deny_hold or matches_inflight):
+                    self._clear_deny_feedback_hold(session, clear_held_completion=True, clear_codex=False)
+                    if session.is_process_alive() and session.pending_interaction is None:
+                        if session.status in ("completed", "waiting_parent", "idle"):
+                            session.status = "running"
+                        session.turn_open = True
+            elif result.get("ok") is False:
+                if (
+                    matches_inflight
+                    and result.get("reason") == "composer_unavailable"
+                    and int(inflight.get("attempt", 0)) < DENY_FEEDBACK_MAX_RETRIES
+                    and was_deny_hold
+                    and session.is_process_alive()
+                    and session.pending_interaction is None
+                ):
+                    retrying_deny_feedback = True
+                    next_attempt = int(inflight.get("attempt", 0)) + 1
+                    session._deny_feedback_inflight = None
+                    logger.info(
+                        "[%s] deny feedback async composer_unavailable (attempt %d/%d); retrying in %.1fs",
+                        session.session_id, next_attempt, DENY_FEEDBACK_MAX_RETRIES, DENY_FEEDBACK_RETRY_DELAY_SEC,
+                    )
+                    self._schedule_deny_feedback(
+                        session.session_id,
+                        str(inflight.get("text") or ""),
+                        delay=DENY_FEEDBACK_RETRY_DELAY_SEC,
+                        _attempt=next_attempt,
+                    )
+                elif can_settle_hold and (was_deny_hold or was_codex_hold or matches_inflight):
+                    fb_text = str(inflight.get("text") or "") if matches_inflight else ""
+                    if matches_inflight:
+                        session._deny_feedback_inflight = None
+                    if str(getattr(session, "engine", "") or "").lower() == "codex":
+                        session._codex_deny_feedback_failed = True
+                    if fb_text:
+                        logger.warning(
+                            "[%s] deny feedback async submit failed (reason=%s)",
+                            session.session_id, result.get("reason") or "unknown",
+                        )
+                        await self._add_transcript_message(
+                            session.session_id, session.step_count,
+                            f"[Parent deny feedback NOT delivered: {result.get('reason') or 'submit_failed'}] {fb_text}",
+                            source="parent_approval_proxy",
+                        )
+                    flushed_held_completion = await self._flush_held_deny_completion(
+                        session, feedback_missing=True
+                    )
+            else:
+                # ok is None and finished (e.g. live_write_unchecked or unconfirmed): the message
+                # was written to the PTY, so release the unified hold (do not swallow the real
+                # completion that follows). Codex keeps `_codex_abort_hold_until` for its rollout.
+                if matches_inflight:
+                    session._deny_feedback_inflight = None
+                if can_settle_hold and (was_deny_hold or matches_inflight):
+                    self._clear_deny_feedback_hold(session, clear_held_completion=True, clear_codex=False)
+                    if session.is_process_alive() and session.pending_interaction is None:
+                        if session.status in ("completed", "waiting_parent", "idle"):
+                            session.status = "running"
+                        session.turn_open = True
+        # While Codex holds a deny's abort for its feedback, or while a deny-feedback retry or
+        # flushed held completion already owns the wakeup, do not wake the wait a second time.
+        feedback_hold = was_codex_hold or retrying_deny_feedback or flushed_held_completion
         if (result.get("mode") == "parent_message" and not feedback_hold
                 and (not steer or steer.state != "acknowledged")
                 and self._live_message_undelivered(result)):
@@ -26462,12 +27061,18 @@ class HubSessionManager:
         if (not parsed or parsed["prompt_kind"] != "mcp"
                 or self._codex_mcp_identity(parsed) != tuple(meta.get("prompt_identity") or ())
                 or [o["action"] for o in parsed["options"]] != meta.get("option_actions")):
+            was_confirmed = False
             if meta.get("response_state") in ("sent", "unconfirmed"):
                 absent_since = meta.setdefault("absent_since", now)
                 if now - absent_since < 0.1:
                     return
                 meta["response_state"] = "confirmed"
-            await self.clear_pending_interaction(session, inter["request_id"])
+                was_confirmed = True
+            await self.clear_pending_interaction(
+                session,
+                inter["request_id"],
+                native_confirmed=bool(was_confirmed and not meta.get("review_id")),
+            )
             # The MCP modal has actually left the screen; an identical following call is new.
             session._prompt_quiet_until = 0
         else:
@@ -26601,7 +27206,9 @@ class HubSessionManager:
                 return
         if state in ("sent", "unconfirmed"):
             # The parent UI can release the card. Review history still requires native evidence.
-            await self.clear_pending_interaction(session, rid)
+            await self.clear_pending_interaction(
+                session, rid, native_confirmed=not meta.get("review_id")
+            )
             self._forget_doubao_card_state(session, rid)
             session._prompt_quiet_until = 0.0
             return
@@ -26612,7 +27219,7 @@ class HubSessionManager:
             "[Doubao prompt closed externally before parent response]",
             source="parent_approval_proxy",
         )
-        await self.clear_pending_interaction(session, rid)
+        await self.clear_pending_interaction(session, rid, native_confirmed=False, closure="cancelled")
         self._forget_doubao_card_state(session, rid)
         session._prompt_quiet_until = 0.0
 
