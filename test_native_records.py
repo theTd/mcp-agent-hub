@@ -865,12 +865,14 @@ class NativeRecordTests(unittest.IsolatedAsyncioTestCase):
         sess, path, task = self.watched_codex("abort")
         try:
             handle = await self.wait_handle(sess)
-            # Bare deny without a reason is refused before writing any key.
+            # Agent bare deny without a reason is refused before writing any key.
             self.append(path, {"type": "event_msg", "payload": {"type": "exec_approval_request", "call_id": "c1",
                                                                 "command": ["rm", "-r", "out"]}})
             await self.until(lambda: sess.pending_interaction is not None)
             with self.assertRaises(ApprovalDenyReasonRequired):
-                await self.hub.respond_to_interaction(sess.session_id, decision="deny")
+                await self.hub.respond_to_interaction(
+                    sess.session_id, decision="deny", require_principle=True
+                )
             self.assertEqual(self.fake.inputs_of(sess.session_id), [])
             # A direct terminal abort (Esc in console without a deny-feedback hold) still ends the
             # turn cleanly and wakes the parent.

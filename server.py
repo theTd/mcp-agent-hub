@@ -1697,10 +1697,11 @@ async def _respond_to_subagent_impl(
             approval_principle=approval_principle,
             principle_one_off=bool(principle_one_off),
             principle_group_scope=bool(principle_group_scope),
-            # An Agent's answer (approve or deny) to a reviewer escalation must carry the reasoning
-            # behind it so later reviews learn what to allow or forbid. The human console entry
-            # point stays ungated for principles (see `api_parent_respond`), while deny_reason is
-            # mandatory on every approval denial regardless of audience.
+            # Agent entry points (`agent_entry=True` -> `require_principle=True`) require a usable
+            # `deny_reason` / `custom_input` on every approval denial (escalated or not) and a
+            # usable `approval_principle` on reviewer escalations. Human console entries
+            # (`agent_entry=False`) stay optional for both, while still recording any filled
+            # principle and auto-sending any provided `deny_reason` / `custom_input`.
             require_principle=bool(agent_entry),
         )
     # A Doubao auto-recovery replaces the session object under the same id while this answer was in
@@ -2817,11 +2818,14 @@ async def api_parent_respond(session_id: str, req: Request):
     echo exactly as `respond_to_subagent` does. ``text`` stays an alias of ``answer`` for old callers.
 
     Two audiences share this endpoint: an Agent (``tools/hub_wait.py``) marks its request
-    ``agent_entry``, requiring ``approval_principle`` on escalated requests (refused with
-    ``principle_required``); a human clicking a card sends no such mark and is not principle-gated
-    (though any filled principle is recorded). For BOTH audiences, denying an approval requires a
-    concrete ``deny_reason`` (or ``custom_input``), auto-sent to the worker after denying; empty or
-    filler reasons are refused with ``deny_reason_required`` before any key is pressed.
+    ``agent_entry`` (or ``X-Hub-Agent-Entry: 1``), requiring a concrete ``deny_reason`` (or
+    ``custom_input``) on every approval denial — escalated or not — auto-sent to the worker after
+    denying (empty or filler reasons are refused with ``deny_reason_required`` before any key is
+    pressed), as well as ``approval_principle`` on escalated requests (refused with
+    ``principle_required``). A human clicking a card sends no ``agent_entry`` mark and is optional
+    for both: bare denials are allowed, any filled ``approval_principle`` is still recorded, and
+    any provided ``deny_reason`` (or ``custom_input``) is still automatically sent to the worker
+    after denying.
     """
     try:
         body = await req.json()

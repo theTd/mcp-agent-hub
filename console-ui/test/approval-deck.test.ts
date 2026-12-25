@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  createApprovalState, denyReasonIsUsable, deriveApprovalDeck, normalizeDraftScope, principleFields,
+  createApprovalState, deriveApprovalDeck, normalizeDraftScope, principleFields,
 } from '../src/approval-deck';
 import { deriveAttentionItems, deriveAttentionQueue } from '../src/fleet-derivations';
 import { normalizeSession } from '../src/hub-types';
@@ -94,20 +94,5 @@ describe('approval deck model', () => {
     state.draft('session', 'req').principle = 'keep it';
     expect(state.draft('session', 'req').principle).toBe('keep it');
     expect(state.draft('session', 'new').principle).toBe('');
-  });
-
-  it('validates deny reasons: rejects empty, single-char and bare fillers, accepts concise real reasons', () => {
-    for (const bad of [
-      '', '   ', 'x', '.', '?', '不',
-      'no', 'No!', 'n', 'nope', 'deny', 'DENIED', 'reject', 'rejected',
-      'decline', 'declined', 'cancel', 'stop',
-      '拒绝', '拒绝。', '不行!', '不允许', '不同意', '不可以', '不要',
-      '不批准', '不通过', '不放行', '禁止', '取消', '算了',
-    ]) {
-      expect(denyReasonIsUsable(bad), `expected unusable: ${JSON.stringify(bad)}`).toBe(false);
-    }
-    for (const good of ['不要删', '先别推', '改用只读', 'use rg', '别删', '只读检查即可，不要执行写操作']) {
-      expect(denyReasonIsUsable(good), `expected usable: ${JSON.stringify(good)}`).toBe(true);
-    }
   });
 });

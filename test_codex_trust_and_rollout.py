@@ -214,11 +214,16 @@ class TrustStartupWatcherTests(_HubCase):
         self.sess.trust_auto_dismiss_exhausted = True
         interaction = await self.hub.poll_tui_screen_interactions_once(self.sess)
         self.assertEqual(interaction["metadata"]["codex_prompt"], "trust")
+        # Agent entry refuses bare deny with deny_reason_required.
         with self.assertRaises(ApprovalDenyReasonRequired):
-            await self.hub.respond_to_interaction(self.sess.session_id, decision="deny")
+            await self.hub.respond_to_interaction(
+                self.sess.session_id, decision="deny", require_principle=True
+            )
         self.assertEqual(self.written, [])
+        # Denying with a reason succeeds and marks delivery not_applicable (trust page has no composer).
         result = await self.hub.respond_to_interaction(
-            self.sess.session_id, decision="deny", deny_reason="不信任此目录，返回主界面"
+            self.sess.session_id, decision="deny", deny_reason="不信任此目录，返回主界面",
+            require_principle=True,
         )
         self.assertTrue(result["delivered"])
         self.assertEqual(result["deny_reason_delivery"], "not_applicable")

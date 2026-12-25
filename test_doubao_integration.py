@@ -2359,14 +2359,17 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
         sess = self.session("-deny")
         card = self.attach_card(sess, _FakeDoubaoConfirmCard())
         await self.register(sess)
+        # Agent entry refuses bare deny with deny_reason_required and writes nothing.
         with self.assertRaises(ApprovalDenyReasonRequired):
-            await self.hub.respond_to_interaction(sess.session_id, decision="deny")
+            await self.hub.respond_to_interaction(
+                sess.session_id, decision="deny", require_principle=True
+            )
         self.assertEqual(card.keys, [])
-        result = await self.hub.respond_to_interaction(
-            sess.session_id, option_index=2, deny_reason="不要删除构建目录，先保留现场"
-        )
+        # Human console bare deny (require_principle=False) succeeds with no follow-up or hold.
+        result = await self.hub.respond_to_interaction(sess.session_id, decision="deny")
         self.assertEqual(result["approval_action"], "deny")
-        self.assertEqual(result["deny_reason_delivery"], "scheduled")
+        self.assertNotIn("deny_reason_delivery", result)
+        self.assertEqual(getattr(sess, "_deny_feedback_hold_until", 0.0), 0.0)
         self.assertEqual(card.keys, ["\x1b[B", "\r"])
         self.assertEqual(card.entered_on, 1)
         self.assertFalse(any(key in ("1", "2", "3", "4") for key in card.keys))

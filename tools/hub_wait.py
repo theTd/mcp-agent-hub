@@ -88,10 +88,10 @@ HTTP_BACKOFF_SEC = 1.0
 # respond_to_subagents accepts at most this many entries in one call; the CLI mirrors the cap.
 MAX_RESPONSES = 50
 RESPOND_KEYS = ("decision", "option_index", "answer", "custom_input", "deny_reason")
-# A parent answering a reviewer escalation (approve or deny) has to state the guiding principle.
-# The keys travel only when given, so an ordinary approval's payload is byte-for-byte what it was
-# before; the request itself carries `agent_entry`, which is what makes the hub enforce the
-# principle.
+# A parent answering a reviewer escalation (approve or deny) has to state the guiding principle,
+# and every Agent approval denial requires a concrete deny_reason / custom_input. The principle
+# keys travel only when given, so an ordinary approval's payload is byte-for-byte what it was
+# before; the request itself carries `agent_entry`, which is what makes the hub enforce both.
 PRINCIPLE_KEYS = ("approval_principle", "principle_one_off", "principle_group_scope")
 BOOLEAN_KEYS = frozenset({"principle_one_off", "principle_group_scope"})
 

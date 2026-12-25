@@ -60,6 +60,11 @@
 /* §6: 拒绝 is an outlined danger control, never another grey button beside the primary approve. */
 .ad-actions .ad-deny { background: transparent; border-color: var(--danger-line); color: var(--danger-text); }
 .ad-actions .ad-deny:hover { background: var(--danger-soft); border-color: var(--danger); color: var(--danger-text); }
+.ad-actions .ad-deny-with-reason[aria-expanded="true"] {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+}
 .ad-feedback { display: flex; align-items: flex-end; gap: var(--sp-2); width: 100%; margin-top: var(--sp-1); }
 .ad-feedback.ad-deny-panel {
   display: grid;

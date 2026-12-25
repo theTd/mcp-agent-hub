@@ -1,5 +1,5 @@
-"""Comprehensive tests for mandatory approval deny_reason, auto-send across engines,
-unified turn-completion hold, entry-point wiring, and related correctness fixes."""
+"""Comprehensive tests for approval deny_reason policy (Agent required, human optional),
+auto-send across engines, unified turn-completion hold, entry-point wiring, and related fixes."""
 import asyncio
 import importlib
 import json
@@ -144,19 +144,23 @@ class ApprovalDenyReasonEngineAndHoldTests(unittest.IsolatedAsyncioTestCase):
                 request_id=inter["request_id"],
             )
 
-        # Approving decision or approving option_index with deny_reason -> ValueError
-        for kwargs in (
-            {"decision": "approve", "deny_reason": "不要删文件"},
-            {"decision": "approve_session", "deny_reason": "不要删文件"},
-            {"option_index": 1, "deny_reason": "不要删文件"},
-            {"option_index": 2, "deny_reason": "不要删文件"},
-        ):
-            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "允许类决定不能携带 deny_reason"):
-                await self.hub.respond_to_interaction(
-                    sess.session_id, request_id=inter["request_id"], **kwargs
-                )
+        # Approving decision or approving option_index with deny_reason -> ValueError (both human & Agent)
+        for req_flag in (False, True):
+            for kwargs in (
+                {"decision": "approve", "deny_reason": "不要删文件"},
+                {"decision": "approve_session", "deny_reason": "不要删文件"},
+                {"option_index": 1, "deny_reason": "不要删文件"},
+                {"option_index": 2, "deny_reason": "不要删文件"},
+            ):
+                with self.subTest(require_principle=req_flag, kwargs=kwargs), \
+                        self.assertRaisesRegex(ValueError, "允许类决定不能携带 deny_reason"):
+                    await self.hub.respond_to_interaction(
+                        sess.session_id, request_id=inter["request_id"],
+                        require_principle=req_flag, **kwargs,
+                    )
 
-        # Bare deny and filler deny_reason -> ApprovalDenyReasonRequired, zero keys written
+        # Agent entry (require_principle=True): bare deny and filler deny_reason ->
+        # ApprovalDenyReasonRequired, zero keys written, pending interaction intact.
         for kwargs in (
             {"decision": "deny"},
             {"decision": "deny", "deny_reason": ""},
@@ -168,9 +172,11 @@ class ApprovalDenyReasonEngineAndHoldTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(refused=kwargs), self.assertRaises(ApprovalDenyReasonRequired):
                 await self.hub.respond_to_interaction(
-                    sess.session_id, request_id=inter["request_id"], **kwargs
+                    sess.session_id, request_id=inter["request_id"],
+                    require_principle=True, **kwargs,
                 )
         self.assertEqual(self.fake.inputs_of(sess.session_id), [])
+        self.assertIs(sess.pending_interaction, inter)
 
         # Standalone deny_reason whose text happens to say "Approve once" STILL denies and never approves!
         delivered = []
@@ -506,12 +512,14 @@ class ApprovalDenyReasonEngineAndHoldTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r2["ok"])
         self.assertEqual(r2["result"]["response"]["deny_reason_delivery"], "inline")
 
-        # HTTP POST /api/sessions/{id}/respond returns 400 with error/code/reason_code/message
+        # HTTP POST /api/sessions/{id}/respond with agent_entry=True or X-Hub-Agent-Entry: 1
+        # returns 400 with error/code/reason_code/message; human console (no agent_entry) is optional.
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.server.app), base_url="http://127.0.0.1:4444"
         ) as http:
             bad = await http.post(f"/api/sessions/{s1.session_id}/respond", json={
                 "request_id": i1["request_id"], "decision": "deny", "deny_reason": "拒绝",
+                "agent_entry": True,
             })
             self.assertEqual(bad.status_code, 400)
             body = bad.json()
@@ -519,12 +527,125 @@ class ApprovalDenyReasonEngineAndHoldTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["code"], "deny_reason_required")
             self.assertEqual(body["reason_code"], "deny_reason_required")
             self.assertIn("拒绝原因", body["message"])
+            self.assertEqual(self.fake.inputs_of(s1.session_id), [])
+
+            bad_hdr = await http.post(
+                f"/api/sessions/{s1.session_id}/respond",
+                headers={"X-Hub-Agent-Entry": "1"},
+                json={"request_id": i1["request_id"], "decision": "deny"},
+            )
+            self.assertEqual(bad_hdr.status_code, 400)
+            self.assertEqual(bad_hdr.json()["error"], "deny_reason_required")
+            self.assertEqual(self.fake.inputs_of(s1.session_id), [])
 
             ok = await http.post(f"/api/sessions/{s1.session_id}/respond", json={
                 "request_id": i1["request_id"], "deny_reason": "不要删目录，改为检查文件列表",
+                "agent_entry": True,
             })
             self.assertEqual(ok.status_code, 200, ok.text)
             self.assertEqual(ok.json()["response"]["deny_reason_delivery"], "scheduled")
+
+    async def test_human_optional_vs_agent_required_policy_across_entries(self):
+        # 1. Human console bare denials (no agent_entry / require_principle=False):
+        #    bare decision="deny", empty deny_reason="", and standalone whitespace deny_reason="   "
+        #    all SUCCEED with plain deny key, NO deny_reason_delivery, NO hold, NO follow-up!
+        bare_cases = (
+            ("human-bare-dec", "claude", {"decision": "deny"}, ["3"]),
+            ("human-empty-reason", "codex", {"decision": "deny", "deny_reason": ""}, ["n"]),
+            ("human-ws-standalone", "agy", {"deny_reason": "   "}, ["4"]),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.server.app), base_url="http://127.0.0.1:4444"
+        ) as http:
+            for sid, engine, payload, expected_keys in bare_cases:
+                with self.subTest(case=sid):
+                    sess = self.make_session(engine, sid)
+                    meta = {}
+                    if engine == "agy":
+                        meta["agy_options"] = [
+                            {"key": "1", "label": "Yes, run command", "action": "approve_once"},
+                            {"key": "4", "label": "No, cancel", "action": "deny"},
+                        ]
+                    inter = await self.register_approval(sess, metadata=meta)
+                    delivered = []
+
+                    async def capture(target_sid, text, **kw):
+                        delivered.append((target_sid, text))
+                        return {"delivered": True}
+
+                    with patch.object(self.hub, "deliver_parent_message", capture), \
+                            patch("session_manager.AGY_DENY_FEEDBACK_DELAY_SEC", 0.01):
+                        resp = await http.post(
+                            f"/api/sessions/{sid}/respond",
+                            json={"request_id": inter["request_id"], **payload},
+                        )
+                        await asyncio.sleep(0.05)
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    rbody = resp.json()["response"]
+                    self.assertEqual(rbody["approval_action"], "deny")
+                    self.assertNotIn("deny_reason_delivery", rbody)
+                    self.assertEqual(self.fake.inputs_of(sid), expected_keys)
+                    self.assertEqual(getattr(sess, "_deny_feedback_hold_until", 0.0), 0.0)
+                    self.assertEqual(getattr(sess, "_codex_abort_hold_until", 0.0), 0.0)
+                    self.assertEqual(getattr(sess, "_deny_feedback_scheduled_count", 0), 0)
+                    self.assertEqual(delivered, [])
+
+            # 2. Human console WITH optional deny_reason (including short/informal non-empty text):
+            #    NOT blocked with deny_reason_required; auto-sends reason & arms hold!
+            for sid, reason in (
+                ("human-reason-full", "不要删共享缓存，改用只读排查"),
+                ("human-reason-short", "no"),
+                ("human-reason-onechar", "x"),
+            ):
+                with self.subTest(case=sid):
+                    sess = self.make_session("claude", sid)
+                    inter = await self.register_approval(sess)
+                    delivered = []
+
+                    async def capture_opt(target_sid, text, **kw):
+                        delivered.append((target_sid, text, kw.get("bypass_capacity")))
+                        return {"delivered": True}
+
+                    with patch.object(self.hub, "deliver_parent_message", capture_opt), \
+                            patch("session_manager.AGY_DENY_FEEDBACK_DELAY_SEC", 0.2):
+                        resp = await http.post(
+                            f"/api/sessions/{sid}/respond",
+                            json={"request_id": inter["request_id"], "decision": "deny", "deny_reason": reason},
+                        )
+                        self.assertEqual(resp.status_code, 200, resp.text)
+                        self.assertGreater(getattr(sess, "_deny_feedback_hold_until", 0.0), time.monotonic())
+                        await asyncio.sleep(0.3)
+                    self.assertEqual(resp.json()["response"]["deny_reason_delivery"], "scheduled")
+                    self.assertEqual(self.fake.inputs_of(sid), ["\x1b"])
+                    self.assertEqual(delivered, [(sid, reason, True)])
+                    self.assertEqual(getattr(sess, "_deny_feedback_hold_until", 0.0), 0.0)
+
+        # 3. Agent entries (MCP respond_to_subagent & deliver_parent_message require_principle=True):
+        #    strictly refuse bare / filler denials on non-escalated approvals too!
+        agent_sess = self.make_session("claude", "agent-strict-deny")
+        agent_inter = await self.register_approval(agent_sess)
+        async with Client(self.server.mcp) as client:
+            for bad_args in (
+                {"decision": "deny"},
+                {"decision": "deny", "deny_reason": "   "},
+                {"decision": "deny", "deny_reason": "拒绝"},
+                {"deny_reason": "no"},
+            ):
+                with self.subTest(mcp_bad=bad_args), self.assertRaises(Exception) as err:
+                    await client.call_tool("respond_to_subagent", {
+                        "session_id": agent_sess.session_id,
+                        "request_id": agent_inter["request_id"],
+                        **bad_args,
+                    })
+                self.assertIn("deny_reason_required", str(err.exception))
+        for bad_text in ("deny", "拒绝", "no"):
+            with self.subTest(deliver_bad=bad_text), self.assertRaises(ApprovalDenyReasonRequired):
+                await self.hub.deliver_parent_message(
+                    agent_sess.session_id, bad_text, request_id=agent_inter["request_id"],
+                    require_principle=True,
+                )
+        self.assertEqual(self.fake.inputs_of(agent_sess.session_id), [])
+        self.assertIs(agent_sess.pending_interaction, agent_inter)
 
     async def test_approve_session_records_permit_principle(self):
         sess = self.make_session("agy", "agy-approve-session")
@@ -583,14 +704,16 @@ class ApprovalDenyReasonEngineAndHoldTests(unittest.IsolatedAsyncioTestCase):
             option_actions=["other", "other"],
             metadata={"raw_options_count": 2},
         )
-        for bad_reason in ("因为不安全", "   ", ""):
-            with self.subTest(deny_reason=bad_reason):
-                with self.assertRaisesRegex(ValueError, "deny_reason 仅用于审批拒绝"):
-                    await self.hub.respond_to_interaction(
-                        sess.session_id,
-                        request_id=inter["request_id"],
-                        deny_reason=bad_reason,
-                    )
+        for req_flag in (False, True):
+            for bad_reason in ("因为不安全", "   ", ""):
+                with self.subTest(require_principle=req_flag, deny_reason=bad_reason):
+                    with self.assertRaisesRegex(ValueError, "deny_reason 仅用于审批拒绝"):
+                        await self.hub.respond_to_interaction(
+                            sess.session_id,
+                            request_id=inter["request_id"],
+                            deny_reason=bad_reason,
+                            require_principle=req_flag,
+                        )
         self.assertEqual(self.fake.inputs_of(sess.session_id), [])
         self.assertIs(sess.pending_interaction, inter)
 

@@ -489,24 +489,30 @@ class PrincipleApiTests(fixtures.IntegrationCase):
         self.assertEqual(body["principle_recorded"]["decision"], "forbid")
         self.assertEqual(body["principle_recorded"]["text"], forbid_principle)
 
-        # Human console (no agent_entry mark) is still gated on deny_reason, and when given
-        # deny_reason without approval_principle it records the fallback forbid automatically.
-        sess_human, inter_human = await self.escalated("agy-api-console-deny")
-        human_bare = await self.client.post(self.respond_url(sess_human), json={
-            "decision": "deny", "request_id": inter_human["request_id"],
+        # Human console (no agent_entry mark): optional for BOTH approval_principle and deny_reason.
+        # A bare deny succeeds without deny_reason_delivery and records the fallback forbid;
+        # supplying an optional deny_reason still auto-sends it and records it as the forbid text.
+        sess_human_bare, inter_human_bare = await self.escalated("agy-api-console-deny-bare")
+        human_bare = await self.client.post(self.respond_url(sess_human_bare), json={
+            "decision": "deny", "request_id": inter_human_bare["request_id"],
         })
-        self.assertEqual(human_bare.status_code, 400, human_bare.text)
-        self.assertEqual(human_bare.json()["error"], "deny_reason_required")
-        self.assertEqual(self.inputs(sess_human), [])
+        self.assertEqual(human_bare.status_code, 200, human_bare.text)
+        self.assertEqual(len(self.inputs(sess_human_bare)), 1)
+        bare_body = human_bare.json()["response"]
+        self.assertNotIn("deny_reason_delivery", bare_body)
+        self.assertEqual(bare_body["principle_recorded"]["decision"], "forbid")
 
+        sess_human, inter_human = await self.escalated("agy-api-console-deny")
         human = await self.client.post(self.respond_url(sess_human), json={
             "decision": "deny", "deny_reason": "不要删除工作区外文件，先只读排查",
             "request_id": inter_human["request_id"],
         })
         self.assertEqual(human.status_code, 200, human.text)
         self.assertEqual(len(self.inputs(sess_human)), 1)
-        self.assertEqual(human.json()["response"]["principle_recorded"]["decision"], "forbid")
-        self.assertEqual(human.json()["response"]["principle_recorded"]["text"],
+        human_body = human.json()["response"]
+        self.assertEqual(human_body["deny_reason_delivery"], "scheduled")
+        self.assertEqual(human_body["principle_recorded"]["decision"], "forbid")
+        self.assertEqual(human_body["principle_recorded"]["text"],
                          "不要删除工作区外文件，先只读排查")
 
     async def test_the_free_text_answer_is_gated_exactly_like_a_decision(self):

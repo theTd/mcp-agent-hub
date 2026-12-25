@@ -132,48 +132,26 @@ describe('Approval Deck', () => {
     expect(element('.ad-recorded').textContent).toContain('已记录');
   });
 
-  it('requires a usable deny reason on R and C, preserves drafts on error, and keeps session-wide approval explicit', async () => {
+  it('allows immediate one-click deny on R, opens optional reason panel on C, preserves drafts on error, and keeps session-wide approval explicit', async () => {
     app = harness([escalated()], ({ url }) => url.pathname.endsWith('/respond')
-      ? json({ error: 'deny_reason_required', detail: '', message: '请求已变化' }, 400) : undefined);
+      ? json({ error: 'request_changed', detail: '', message: '请求已变化' }, 400) : undefined);
     await settle();
     app.openTab('a');
-    // No redundant visible "拒绝并反馈" ghost button on approvals.
+    // Shows 拒绝 and 拒绝并填原因; no redundant "拒绝并反馈" button.
+    expect(deckButton('.ad-deny').textContent).toBe('拒绝');
+    expect(deckButton('.ad-deny-with-reason').textContent).toBe('拒绝并填原因');
     expect(Array.from(document.querySelectorAll('.ad-actions button:not([hidden])'))
       .some((btn) => btn.textContent?.includes('拒绝并反馈'))).toBe(false);
+
     type('.ad-principle-input', 'draft principle');
-    // R opens the mandatory deny-reason panel instead of sending a bare deny.
+    // R submits a bare deny immediately (including any filled approval_principle), no panel required.
     key('r');
     await settle();
-    expect(replies()).toHaveLength(0);
-    expect(document.activeElement).toBe(element('#adDenyReason'));
-    // Empty and bare filler reasons are blocked inline without calling the API.
-    element<HTMLFormElement>('.ad-deny-panel').requestSubmit();
-    await settle();
-    expect(replies()).toHaveLength(0);
-    expect(element('.ad-error').textContent).toContain('拒绝原因');
-    expect(document.activeElement).toBe(element('#adDenyReason'));
-    type('#adDenyReason', '拒绝');
-    element<HTMLFormElement>('.ad-deny-panel').requestSubmit();
-    await settle();
-    expect(replies()).toHaveLength(0);
-    expect(element('.ad-error').textContent).toContain('拒绝原因');
-    // Cancel closes the panel and clears the inline error; C re-opens and focuses it.
-    deckButton('.ad-deny-cancel').click();
-    await settle();
     expect(document.querySelector('.ad-deny-panel')).toBeNull();
-    expect(document.querySelector('.ad-error')).toBeNull();
-    key('c');
-    await settle();
-    expect(document.activeElement).toBe(element('#adDenyReason'));
-    // Valid reason submits both deny_reason and any filled approval_principle.
-    type('#adDenyReason', 'use a narrower operation');
-    element<HTMLFormElement>('.ad-deny-panel').requestSubmit();
-    await settle();
     expect(replies()).toHaveLength(1);
     expect(body(replies()[0])).toEqual({
       request_id: 'ra',
       decision: 'deny',
-      deny_reason: 'use a narrower operation',
       approval_principle: 'draft principle',
       principle_one_off: false,
       principle_group_scope: false,
@@ -181,43 +159,112 @@ describe('Approval Deck', () => {
     // hub-api.js surfaces `message` cleanly even when `detail` is "".
     expect(element('.ad-error').textContent).toContain('请求已变化');
     expect(element<HTMLInputElement>('.ad-principle-input').value).toBe('draft principle');
-    expect(element<HTMLTextAreaElement>('#adDenyReason').value).toBe('use a narrower operation');
-    // Clicking 拒绝 while the panel is already open with a valid reason submits it directly.
-    deckButton('.ad-deny').click();
+
+    // C opens and focuses the optional reason panel and clears the previous error.
+    key('c');
+    await settle();
+    expect(document.querySelector('.ad-error')).toBeNull();
+    expect(element('.ad-deny-head label').textContent).toBe('拒绝原因（选填）');
+    const textarea = element<HTMLTextAreaElement>('#adDenyReason');
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.hasAttribute('required')).toBe(false);
+    expect(textarea.getAttribute('aria-required')).toBeNull();
+    // Leaving blank shows "直接拒绝" and submits a bare deny without client-side blocking.
+    expect(deckButton('.ad-deny-submit').textContent).toBe('直接拒绝');
+    element<HTMLFormElement>('.ad-deny-panel').requestSubmit();
     await settle();
     expect(replies()).toHaveLength(2);
-    expect(body(replies()[1])).toMatchObject({
+    expect(body(replies()[1])).toEqual({
+      request_id: 'ra',
+      decision: 'deny',
+      approval_principle: 'draft principle',
+      principle_one_off: false,
+      principle_group_scope: false,
+    });
+
+    // Cancel closes the panel and clears the error; clicking 拒绝并填原因 re-opens it.
+    deckButton('.ad-deny-cancel').click();
+    await settle();
+    expect(document.querySelector('.ad-deny-panel')).toBeNull();
+    expect(document.querySelector('.ad-error')).toBeNull();
+    deckButton('.ad-deny-with-reason').click();
+    await settle();
+    expect(document.activeElement).toBe(element('#adDenyReason'));
+
+    // Typing a reason switches the submit button to "确认拒绝并发送" and includes deny_reason.
+    type('#adDenyReason', 'use a narrower operation');
+    await settle();
+    expect(deckButton('.ad-deny-submit').textContent).toBe('确认拒绝并发送');
+    element<HTMLFormElement>('.ad-deny-panel').requestSubmit();
+    await settle();
+    expect(replies()).toHaveLength(3);
+    expect(body(replies()[2])).toEqual({
+      request_id: 'ra',
+      decision: 'deny',
+      deny_reason: 'use a narrower operation',
+      approval_principle: 'draft principle',
+      principle_one_off: false,
+      principle_group_scope: false,
+    });
+    expect(element<HTMLTextAreaElement>('#adDenyReason').value).toBe('use a narrower operation');
+
+    // Clicking 拒绝 while a reason is already typed includes deny_reason so text is never dropped.
+    deckButton('.ad-deny').click();
+    await settle();
+    expect(replies()).toHaveLength(4);
+    expect(body(replies()[3])).toMatchObject({
       request_id: 'ra', decision: 'deny', deny_reason: 'use a narrower operation',
     });
+
     deckButton('[data-ad-choice="3"]').click();
     await settle();
-    expect(body(replies()[2]).option_index).toBe(3);
-    expect(body(replies()[2]).decision).toBeUndefined();
+    expect(body(replies()[4]).option_index).toBe(3);
+    expect(body(replies()[4]).decision).toBeUndefined();
     expect(app.calls.filter(({ url }) => url.pathname === '/api/sessions').length).toBeGreaterThan(1);
   });
 
-  it('shows settled deny receipt labels for confirmed vs unconfirmed responses and supports Ctrl+Enter', async () => {
-    app = harness([approval(), row('c', { status: 'waiting_parent', pending_interaction: pending('rc') })], ({ url }) => {
+  it('shows settled deny receipt labels for bare deny, deny with reason (Ctrl+Enter), and unconfirmed deny', async () => {
+    app = harness([
+      row('a', { status: 'waiting_parent', pending_interaction: pending('ra') }),
+      approval(),
+      row('c', { status: 'waiting_parent', pending_interaction: pending('rc') }),
+    ], ({ url }) => {
       if (!url.pathname.endsWith('/respond')) return undefined;
+      if (url.pathname.includes('/a/')) {
+        return json({ accepted: true, response: { approval_action: 'deny', response_state: 'sent' } });
+      }
       if (url.pathname.includes('/b/')) {
         return json({ accepted: true, response: { approval_action: 'deny_feedback', response_state: 'sent', deny_reason_delivery: 'scheduled' } });
       }
       return json({ accepted: true, response: { approval_action: 'deny', response_state: 'unconfirmed', deny_reason_delivery: 'pending_confirmation' } });
     });
     await settle();
-    app.openTab('b');
+
+    // 1. One-click bare 拒绝 settles as "✗ 已拒绝" (without "并发送原因").
+    app.openTab('a');
     deckButton('.ad-deny').click();
+    await settle();
+    expect(body(replies()[0])).toEqual({ request_id: 'ra', decision: 'deny' });
+    expect(element('.ad-settled').textContent).toContain('✗ 已拒绝');
+    expect(element('.ad-settled').textContent).not.toContain('并发送原因');
+    await vi.advanceTimersByTimeAsync(900);
+
+    // 2. 拒绝并填原因 + Ctrl+Enter sends deny_reason and settles as "✗ 已拒绝并发送原因".
+    app.openTab('b');
+    deckButton('.ad-deny-with-reason').click();
     await settle();
     const area = type('#adDenyReason', '先不要执行，改用只读命令');
     press('Enter', { ctrlKey: true }, area);
     await settle();
-    expect(body(replies()[0])).toEqual({
+    expect(body(replies()[1])).toEqual({
       request_id: 'rb', decision: 'deny', deny_reason: '先不要执行，改用只读命令',
     });
     expect(element('.ad-settled').textContent).toContain('✗ 已拒绝并发送原因');
     await vi.advanceTimersByTimeAsync(900);
+
+    // 3. Unconfirmed deny settles as "✗ 已拒绝 · 等待终端确认".
     app.openTab('c');
-    deckButton('.ad-deny').click();
+    deckButton('.ad-deny-with-reason').click();
     await settle();
     type('#adDenyReason', '等卡片关闭后改用局部检查');
     deckButton('.ad-deny-submit').click();
@@ -230,6 +277,9 @@ describe('Approval Deck', () => {
       ? json({ detail: 'try again' }, 404) : undefined);
     await settle();
     app.openTab('q');
+    expect(Array.from(document.querySelectorAll('.ad-actions button:not([hidden])'))
+      .some((btn) => btn.textContent?.trim() === '自定义回复')).toBe(true);
+    expect(document.querySelector('.ad-deny-with-reason')).toBeNull();
     key('3');
     await settle();
     expect(body(replies()[0])).toEqual({ request_id: 'rq', option_index: 3 });

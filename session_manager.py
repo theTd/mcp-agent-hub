@@ -506,7 +506,7 @@ class ApprovalPrincipleRequired(ValueError):
 
 
 class ApprovalDenyReasonRequired(ApprovalPrincipleRequired):
-    """An approval denial submitted without a usable rejection reason (`deny_reason` / `custom_input`).
+    """An Agent approval denial submitted without a usable rejection reason (`deny_reason` / `custom_input`).
 
     Subclasses `ApprovalPrincipleRequired` so HTTP 400 JSON, MCP batch `ok: false` + `error`/`code`,
     Hub V2 403 typed refusal, and `tools/hub_wait.py` exit 3 all serialize `deny_reason_required`
@@ -542,9 +542,15 @@ def deny_reason_is_usable(text: Any) -> bool:
 
 
 def deny_reason_refusal() -> ApprovalDenyReasonRequired:
-    """Standard typed refusal when an approval denial lacks a usable rejection reason."""
+    """Standard typed refusal when an Agent approval denial lacks a usable rejection reason.
+
+    Agent entry points (`require_principle=True`) require a concrete `deny_reason` (or
+    `custom_input`) on every approval denial so it is automatically sent to the subagent after
+    denying; human console entries (`require_principle=False`) are optional and still auto-send
+    any rejection reason the human provides.
+    """
     return ApprovalDenyReasonRequired(
-        "deny_reason_required: 拒绝审批请求必须填写具体的拒绝原因"
+        "deny_reason_required: Agent 拒绝审批请求必须填写具体的拒绝原因"
         "（通过 deny_reason 或 custom_input 提供，例如说明为什么拒绝以及希望代理改做什么）。"
         "拒绝原因会在拒绝后自动发给子代理继续处理，避免其拒绝后直接停工；"
         "空文本、单字符或「拒绝」「no」「不行」等空话不会被接受，本次未发送任何按键。",
@@ -17465,10 +17471,14 @@ class HubSessionManager:
         multi-choice selection (`option_index` 1-based, or `custom_input`) using the exact protocol
         verified for each CLI engine (`kimi`, `omp`, `codex`, `agy`, `claude`, `doubao`).
 
-        Every approval denial MUST carry a concrete `deny_reason` (or `custom_input`), which is
+        Agent entries (`require_principle=True`) MUST carry a concrete `deny_reason` (or
+        `custom_input`) on every approval denial (both escalated and non-escalated), which is
         automatically delivered to the subagent after denying so it continues working instead of
         stopping; empty text or bare fillers raise `ApprovalDenyReasonRequired` before any answer
-        is claimed or any engine key is written.
+        is claimed or any engine key is written. Human console entries (`require_principle=False`)
+        are optional — a bare denial is allowed without scheduling follow-up or arming a hold —
+        while any non-empty `deny_reason` or `custom_input` the human provides is still
+        automatically sent to the subagent.
 
         `approval_principle` is the parent's reasoning for a request the reviewer escalated: it is
         stored as standing guidance for this session after the answer lands (a permit for an
@@ -17520,6 +17530,14 @@ class HubSessionManager:
         require_principle: bool = False,
         conditional_binding=None,
     ) -> Dict[str, Any]:
+        """Answer one pending approval/question interaction inside the logical-write unit.
+
+        Agent entries (`require_principle=True`) enforce incomplete-command refusal (Guard 1),
+        escalation `approval_principle` (Guard 2), and concrete `deny_reason` / `custom_input`
+        on every approval denial (Guard 3, auto-sent to the subagent). Human console entries
+        (`require_principle=False`) keep both `approval_principle` and `deny_reason` optional,
+        still recording any filled principle and auto-sending any provided rejection reason.
+        """
         if self._session_input_frozen():
             raise ValueError("Hub 正在关闭或重启")
         sess = self.sessions.get(session_id)
@@ -17690,9 +17708,13 @@ class HubSessionManager:
             chosen_idx_1based = 1
             chosen_label = options[0] if options else "Approve once"
 
-        # Guard 3: Universal Deny-Reason Gate (BEFORE claiming answer or pressing any key).
-        # Applies ONLY to `kind == "approval_request"` (never blocks questions/non-approvals),
-        # for BOTH `require_principle=True` AND `require_principle=False`, escalated and non-escalated.
+        # Guard 3: Deny-Reason Gate (BEFORE claiming answer or pressing any key).
+        # Applies ONLY to `kind == "approval_request"` (never blocks questions/non-approvals).
+        # - Agent entries (`require_principle=True`): MUST carry a usable `deny_reason` or
+        #   `custom_input` on every approval denial (both escalated and non-escalated); empty
+        #   or filler text raises `ApprovalDenyReasonRequired` (`deny_reason_required`).
+        # - Human entries (`require_principle=False`): optional — bare deny proceeds without
+        #   follow-up or hold, while any non-empty reason is still auto-delivered to the agent.
         deny_reason_text: Optional[str] = None
         if kind == "approval_request":
             if approval_action is not None:
@@ -17716,9 +17738,12 @@ class HubSessionManager:
                         and as_dec not in APPROVAL_SESSION_DECISIONS
                     )
             if is_denial:
-                if not deny_reason_is_usable(effective_custom_input):
-                    raise deny_reason_refusal()
-                deny_reason_text = str(effective_custom_input).strip()
+                if require_principle:
+                    if not deny_reason_is_usable(effective_custom_input):
+                        raise deny_reason_refusal()
+                    deny_reason_text = str(effective_custom_input).strip()
+                elif effective_custom_input and str(effective_custom_input).strip():
+                    deny_reason_text = str(effective_custom_input).strip()
 
         key = controls.answer_key(sess, inter)
         if conditional_binding:
