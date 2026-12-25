@@ -920,7 +920,17 @@ AGY_QUOTA_BANNER_STABLE_SEC = 5.0
 # launched ... and will wait for it": that planner response is not the end of the turn, the
 # task's callback is. The start row names the task; the callback is a SYSTEM_MESSAGE whose
 # sender is that task and whose text says it finished.
-AGY_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
+# A notice is only ever the row's own column-0 full line below its `Created At:` header (see
+# extract_agy_bg_task_starts / extract_agy_bg_task_cancels): a `read_file` GENERIC row quoting
+# this source or a task id inside `Showing lines ...` never names a background task. The task id
+# must be a `<conversation>/task-<N>` path, so a regex literal such as `\s*(\S+)")` cannot match.
+# Real transcripts show the start row's `status` is not trustworthy: 20 of 1,162 genuine starts
+# arrive as `status="DONE"` (only a `Created At:` header, no `Completed At:`), and 0 of 1,162
+# carry `Completed At:`. The row shape below the header is the proof, never the status.
+AGY_BG_TASK_START_LINE_RE = re.compile(
+    r"^Tool is running as a background task with task id:\s*"
+    r"([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)\s*$"
+)
 AGY_MESSAGE_SENDER_RE = re.compile(r"sender=(\S+)")
 # agy reports a background task leaving the ledger either as "finished with result" or, when
 # the task was cancelled, "was canceled with result" (US/UK spellings). The still-running
@@ -929,7 +939,12 @@ AGY_MESSAGE_SENDER_RE = re.compile(r"sender=(\S+)")
 AGY_BG_TASK_DONE_RE = re.compile(r"\b(?:finished|was cancell?ed)\s+with result\b")
 # manage_task(kill) prints this on its own GENERIC row, so the ledger clears at once even if
 # the SYSTEM_MESSAGE callback that follows is delayed or never written.
-AGY_BG_TASK_CANCEL_GENERIC_RE = re.compile(r'Task\s+"(\S+)"\s+cancell?ed\.')
+AGY_BG_TASK_CANCEL_LINE_RE = re.compile(
+    r'^Task "([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)" cancell?ed\.\s*$'
+)
+# The header lines agy puts above a GENERIC row's own notice (never the notice itself).
+AGY_GENERIC_CREATED_AT_PREFIX = "Created At:"
+AGY_GENERIC_COMPLETED_AT_PREFIX = "Completed At:"
 # A server restart stops every subagent and background task; its notice clears the whole ledger.
 AGY_BG_TASKS_STOPPED_RE = re.compile(
     r"All your subagents and background tasks have been stopped due to server restart"
@@ -3513,6 +3528,86 @@ def agy_calls_after_generic(
 ) -> List[Dict[str, Any]]:
     """The open agy tool calls a `GENERIC` row leaves unfinished (see the pair above)."""
     return agy_calls_and_pending_after_generic(row, calls, pending)[0]
+
+
+def _agy_generic_notice_lines(content: Any) -> Tuple[List[str], bool]:
+    """`(lines below a GENERIC row's Created At: / Completed At: header, a Completed At: was seen)`.
+
+    agy prefixes its own notice rows with `Created At:` and, once the call finished, `Completed At:`.
+    Only the lines below that header, starting at column 0, can be the notice itself: everything
+    after `Showing lines ...` belongs to a file read or command output, never to agy's own text.
+    """
+    lines = str(content if content is not None else "").splitlines()
+    index = 0
+    completed = False
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+        if line.startswith(AGY_GENERIC_CREATED_AT_PREFIX):
+            index += 1
+            continue
+        if line.startswith(AGY_GENERIC_COMPLETED_AT_PREFIX):
+            completed = True
+            index += 1
+            continue
+        break
+    return lines[index:], completed
+
+
+def extract_agy_bg_task_starts(obj: Any) -> List[str]:
+    """Task ids a background-task start `GENERIC` row names; `[]` for every other row.
+
+    A start row's content opens (below a `Created At:` header and no `Completed At:` header) with
+    column-0 lines of the form
+    `Tool is running as a background task with task id: <conversation>/task-<N>`.
+    `status` is deliberately ignored: in real transcripts 20 of 1,162 genuine starts carry
+    `status="DONE"` (none carries `Completed At:`) and their task callback arrives later as a
+    SYSTEM_MESSAGE, so rejecting non-`RUNNING` rows dropped those tasks from the ledger and let
+    the turn end before they finished. A leading `Completed At:` header, a `read_file` body
+    (`Showing lines ...`), or any other prose, code or diff can never start a task - even when it
+    quotes that sentence (live bug: a `read_file` row of this source matched `\\s*(\\S+)")` as a
+    task id and suppressed `turn_completed` for good). Only the contiguous leading notice lines
+    are read, so the `Task Description:` / `Task logs are available at:` lines that follow a real
+    start line are never searched.
+    """
+    if not isinstance(obj, dict):
+        return []
+    body, completed = _agy_generic_notice_lines(obj.get("content"))
+    if completed:
+        return []
+    starts: List[str] = []
+    for line in body:
+        if not line.strip():
+            continue
+        match = AGY_BG_TASK_START_LINE_RE.match(line)
+        if not match:
+            break
+        starts.append(match.group(1))
+    return starts
+
+
+def extract_agy_bg_task_cancels(obj: Any) -> List[str]:
+    """Task ids a background-task cancellation `GENERIC` row names; `[]` for every other row.
+
+    agy's manage_task(kill) row reads `Task "<conversation>/task-<N>" cancelled.` at column 0,
+    optionally below `Created At:` / `Completed At:` headers, and carries `status="COMPLETED"`.
+    Only contiguous leading column-0 full lines of that exact shape are collected: the same
+    sentence quoted inside `Showing lines ...`, code or a diff never clears a running task.
+    """
+    if not isinstance(obj, dict):
+        return []
+    body, _ = _agy_generic_notice_lines(obj.get("content"))
+    cancels: List[str] = []
+    for line in body:
+        if not line.strip():
+            continue
+        match = AGY_BG_TASK_CANCEL_LINE_RE.match(line)
+        if not match:
+            break
+        cancels.append(match.group(1))
+    return cancels
 
 
 def _agy_prompt_subject(lines: List[str]) -> List[str]:
@@ -22010,8 +22105,12 @@ class HubSessionManager:
                         # A long command agy moved to its own background runner: the row that
                         # starts it names the task its callback will carry. A cancelled task's
                         # GENERIC row names it too: drop it without waiting for the callback.
-                        bg_tasks.update(AGY_BG_TASK_START_RE.findall(gen_content))
-                        for task_id in AGY_BG_TASK_CANCEL_GENERIC_RE.findall(gen_content):
+                        # Both helpers anchor on the row's own column-0 notice line below its
+                        # `Created At:` header (never the status: real starts can be `DONE`), so
+                        # a read_file/run_command row quoting that text (this very source
+                        # included) never touches the ledger.
+                        bg_tasks.update(extract_agy_bg_task_starts(obj))
+                        for task_id in extract_agy_bg_task_cancels(obj):
                             bg_tasks.discard(task_id)
                         await self.record_telemetry(
                             session.session_id,
