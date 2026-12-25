@@ -14,7 +14,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from session_manager import AgentSession, HubSessionManager
+from session_manager import (
+    AgentSession,
+    HubSessionManager,
+    extract_agy_bg_task_cancels,
+    extract_agy_bg_task_starts,
+)
 from fake_terminal_core import FakeTerminal
 
 
@@ -448,6 +453,272 @@ class CompletionStateTests(unittest.IsolatedAsyncioTestCase):
         finally:
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
+
+    # ---- background-task ledger: only a row's own column-0 notice line touches it --------
+
+    def test_extract_agy_bg_task_starts_reads_only_a_leading_column_zero_notice(self):
+        live = {"type": "GENERIC", "status": "RUNNING", "content": (
+            "Created At: 2026-12-25T18:14:36+08:00\n"
+            "Tool is running as a background task with task id: 5a0242fe-738f-4bce-960d-efc8f615fb90/task-47\n"
+            "Task Description: python -m demo\n"
+            "Task logs are available at: file:///tmp/task-47.log")}
+        self.assertEqual(extract_agy_bg_task_starts(live),
+                         ["5a0242fe-738f-4bce-960d-efc8f615fb90/task-47"])
+        two = {"type": "GENERIC", "status": "RUNNING", "content": (
+            "Tool is running as a background task with task id: conversation-1/task-7\n"
+            "Tool is running as a background task with task id: conversation-1/task-8")}
+        self.assertEqual(extract_agy_bg_task_starts(two),
+                         ["conversation-1/task-7", "conversation-1/task-8"])
+        # Real transcripts: 20 of 1,162 genuine starts carry status="DONE" with only a
+        # `Created At:` header (no `Completed At:`); their callback arrives later, so the notice
+        # itself must still be extracted regardless of status.
+        real_done = {"type": "GENERIC", "status": "DONE", "content": (
+            "Created At: 2026-12-25T18:14:36+08:00\n"
+            "Tool is running as a background task with task id: 5a0242fe-738f-4bce-960d-efc8f615fb90/task-47\n"
+            "Task Description: python -m demo\n"
+            "Task logs are available at: file:///tmp/task-47.log")}
+        self.assertEqual(extract_agy_bg_task_starts(real_done),
+                         ["5a0242fe-738f-4bce-960d-efc8f615fb90/task-47"])
+        # The same row with a `Completed At:` header is a finished call's output: not a start.
+        done_with_completed = {"type": "GENERIC", "status": "DONE", "content": (
+            "Created At: 2026-12-25T18:14:36+08:00\n"
+            "Completed At: 2026-12-25T18:14:37+08:00\n"
+            "Tool is running as a background task with task id: 5a0242fe-738f-4bce-960d-efc8f615fb90/task-47\n"
+            "Task Description: python -m demo\n"
+            "Task logs are available at: file:///tmp/task-47.log")}
+        self.assertEqual(extract_agy_bg_task_starts(done_with_completed), [])
+        # Live bug: a DONE read_file row quoting this source picked `\s*(\S+)")` as a task id,
+        # and a quoted task-id sentence could poison the ledger just the same.
+        read_file = {"type": "GENERIC", "status": "DONE", "content": (
+            "Created At: 2026-12-25T20:27:16+08:00\n"
+            "Completed At: 2026-12-25T20:27:19+08:00\n"
+            "Showing lines 905-960 of 28711\n"
+            "...\n"
+            'AGY_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\\s*(\\S+)") "\n'
+            "...\n"
+            '"Tool is running as a background task with task id: conversation-1/task-65"\n'
+            "...")}
+        self.assertEqual(extract_agy_bg_task_starts(read_file), [])
+        # Even without a `Completed At:` header, a read_file row's body starts at `Showing lines`
+        # and neither this source's regex literal nor a quoted notice is a real start line.
+        read_file_unfinished = dict(read_file)
+        read_file_unfinished["content"] = read_file["content"].replace(
+            "Completed At: 2026-12-25T20:27:19+08:00\n", "")
+        self.assertEqual(extract_agy_bg_task_starts(read_file_unfinished), [])
+        notice = "Tool is running as a background task with task id: conversation-1/task-7"
+        for content in (
+            f"Showing lines 1-2 of 10\n{notice}",
+            f"Command exited with code 0\n{notice}",
+            f"Created At: 2026-12-25T18:14:36+08:00\nCompleted At: 2026-12-25T18:14:36+08:00\n{notice}",
+            f"    {notice}",
+            f'"{notice}"',
+            f"`{notice}`",
+            f"{notice} extra",
+            "Tool is running as a background task with task id: task-7",
+            'Tool is running as a background task with task id: \\s*(\\S+)")',
+            f"prose before\n{notice}",
+            "",
+        ):
+            with self.subTest(content=content):
+                # A row only starts a task from its own column-0 notice line, whatever its status.
+                for status in ("RUNNING", "DONE", "COMPLETED", "ERROR", None):
+                    row = {"type": "GENERIC", "content": content}
+                    if status is not None:
+                        row["status"] = status
+                    self.assertEqual(extract_agy_bg_task_starts(row), [])
+        self.assertEqual(extract_agy_bg_task_starts(None), [])
+
+    def test_extract_agy_bg_task_cancels_reads_only_the_rows_own_notice(self):
+        self.assertEqual(extract_agy_bg_task_cancels(
+            {"type": "GENERIC", "status": "COMPLETED",
+             "content": 'Task "conversation-1/task-65" cancelled.'}),
+            ["conversation-1/task-65"])
+        self.assertEqual(extract_agy_bg_task_cancels(
+            {"type": "GENERIC", "status": "COMPLETED", "content": (
+                "Created At: 2026-12-25T20:27:16+08:00\n"
+                "Completed At: 2026-12-25T20:27:19+08:00\n"
+                'Task "conversation-1/task-65" canceled.')}),
+            ["conversation-1/task-65"])
+        self.assertEqual(extract_agy_bg_task_cancels(
+            {"type": "GENERIC", "status": "COMPLETED", "content": (
+                'Task "conversation-1/task-65" cancelled.\n'
+                'Task "conversation-1/task-66" cancelled.')}),
+            ["conversation-1/task-65", "conversation-1/task-66"])
+        for content in (
+            'Created At: x\nCompleted At: y\nShowing lines 1-2 of 10\nTask "conversation-1/task-65" cancelled.',
+            'Showing lines 1-2 of 10\nTask "conversation-1/task-65" cancelled.',
+            '    Task "conversation-1/task-65" cancelled.',
+            '\'Task "conversation-1/task-65" cancelled.\'',
+            'prose Task "conversation-1/task-65" cancelled.',
+            'Task "conversation-1/task-65" cancelled. (quoted)',
+            'Task "task-65" cancelled.',
+            "",
+        ):
+            with self.subTest(content=content):
+                for status in ("DONE", "COMPLETED"):
+                    self.assertEqual(extract_agy_bg_task_cancels(
+                        {"type": "GENERIC", "status": status, "content": content}), [])
+        self.assertEqual(extract_agy_bg_task_cancels(None), [])
+
+    async def test_agy_read_file_row_quoting_bg_task_source_completes_the_turn(self):
+        """Live bug: a DONE read_file row quoting AGY_BG_TASK_START_RE held the turn forever."""
+        sess, path, watch = await self.agy_session("brain-read-file-quote")
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "inspect session_manager.py"})
+            self.append(path, self.agy_planner([{"name": "read_file",
+                                                 "args": {"Path": "session_manager.py"}}]))
+            self.append(path, {"type": "GENERIC", "status": "DONE", "content": (
+                "Created At: 2026-12-25T20:27:16+08:00\n"
+                "Completed At: 2026-12-25T20:27:19+08:00\n"
+                "Showing lines 905-960 of 28711\n"
+                "...\n"
+                'AGY_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\\s*(\\S+)") "\n'
+                "...\n"
+                '"Tool is running as a background task with task id: conversation-1/task-65"\n'
+                "...")})
+            self.append(path, self.agy_planner(content="The watcher anchors on the row's own notice."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.status, "completed")
+        self.assertEqual(sess.final_response, "The watcher anchors on the row's own notice.")
+        self.assertNotIn("Waiting for background task", str(sess.current_activity or ""))
+        done = self.events(sess.session_id, "turn_completed")
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["content"], "The watcher anchors on the row's own notice.")
+
+    async def test_agy_read_file_row_quoting_cancel_does_not_release_a_running_task(self):
+        """While task-65 runs, a DONE read_file row quoting its cancel notice leaves it running."""
+        sess, path, watch = await self.agy_session("brain-read-file-cancel")
+        task_id = "5a0242fe-738f-4bce-960d-efc8f615fb90/task-65"
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run the long demo"})
+            self.append(path, self.agy_planner([{"name": "run_command",
+                                                 "args": {"CommandLine": "python -m demo"}}]))
+            self.append(path, {"type": "GENERIC", "status": "RUNNING", "content": (
+                "Created At: 2026-12-25T18:14:36+08:00\n"
+                f"Tool is running as a background task with task id: {task_id}\n"
+                "Task Description: python -m demo\n"
+                "Task logs are available at: file:///tmp/task-65.log")})
+            self.append(path, self.agy_planner(content="I have launched task-65 and will wait for it."))
+            await asyncio.sleep(0.8)
+            self.assertEqual(sess.status, "running")
+            self.assertEqual(sess.current_activity, f"Waiting for background task {task_id}")
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            # A read_file row quoting test_completion_state.py's cancel notice must NOT clear it.
+            self.append(path, {"type": "GENERIC", "status": "DONE", "content": (
+                "Created At: 2026-12-25T20:27:16+08:00\n"
+                "Completed At: 2026-12-25T20:27:19+08:00\n"
+                "Showing lines 380-400 of 620\n"
+                "...\n"
+                f'\'Task "{task_id}" cancelled.\'\n'
+                "...")})
+            # Nor does a status-less row that only quotes it below its `Showing lines ...` body.
+            self.append(path, {"type": "GENERIC", "content": (
+                "Showing lines 1-2 of 2\n"
+                f'Task "{task_id}" cancelled.')})
+            self.append(path, self.agy_planner(content="Still waiting for task-65."))
+            await asyncio.sleep(0.8)
+            self.assertEqual(sess.status, "running")
+            self.assertFalse(sess.final_response)
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            # The real cancel row (with its Created At:/Completed At: header) does clear it.
+            self.append(path, {"type": "GENERIC", "status": "COMPLETED", "content": (
+                "Created At: 2026-12-25T18:20:00+08:00\n"
+                "Completed At: 2026-12-25T18:20:01+08:00\n"
+                f'Task "{task_id}" cancelled.')})
+            self.append(path, self.agy_planner(content="Stopped as requested."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.final_response, "Stopped as requested.")
+        done = self.events(sess.session_id, "turn_completed")
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["content"], "Stopped as requested.")
+
+    async def test_agy_live_format_background_task_holds_turn_until_callback(self):
+        sess, path, watch = await self.agy_session("brain-live-format")
+        task_id = "5a0242fe-738f-4bce-960d-efc8f615fb90/task-47"
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run the demo"})
+            self.append(path, {"type": "GENERIC", "status": "RUNNING", "content": (
+                "Created At: 2026-12-25T18:14:36+08:00\n"
+                f"Tool is running as a background task with task id: {task_id}\n"
+                "Task Description: python -m demo\n"
+                "Task logs are available at: file:///tmp/task-47.log")})
+            self.append(path, self.agy_planner(content="I have launched task-47 and will wait for it."))
+            await asyncio.sleep(0.8)
+            self.assertEqual(sess.status, "running")
+            self.assertEqual(sess.current_activity, f"Waiting for background task {task_id}")
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            self.append(path, {"type": "SYSTEM_MESSAGE", "content": (
+                f"[Message] timestamp=2026-12-25T18:15:00Z sender={task_id} "
+                f'priority=MESSAGE_PRIORITY_HIGH content=Task id "{task_id}" '
+                "finished with result:\nCommand exited with code 0.")})
+            self.append(path, self.agy_planner(content="The demo passed."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.final_response, "The demo passed.")
+        self.assertEqual(len(self.events(sess.session_id, "turn_completed")), 1)
+
+    async def test_agy_done_status_background_task_start_still_holds_turn_for_callback(self):
+        """Real transcripts: 20 of 1,162 genuine starts carry status="DONE" with no Completed At:."""
+        sess, path, watch = await self.agy_session("brain-done-start")
+        task_id = "5a0242fe-738f-4bce-960d-efc8f615fb90/task-53"
+        try:
+            self.append(path, {"type": "USER_INPUT", "content": "run the demo"})
+            self.append(path, self.agy_planner([{"name": "run_command",
+                                                 "args": {"CommandLine": "python -m demo"}}]))
+            self.append(path, {"type": "GENERIC", "status": "DONE", "content": (
+                "Created At: 2026-12-25T18:14:36+08:00\n"
+                f"Tool is running as a background task with task id: {task_id}\n"
+                "Task Description: python -m demo\n"
+                "Task logs are available at: file:///tmp/task-53.log")})
+            self.append(path, self.agy_planner(content="I have launched task-53 and will wait for it."))
+            await asyncio.sleep(0.8)
+            # The DONE start row is in the ledger, so its planner step is not the turn's end.
+            self.assertEqual(sess.status, "running")
+            self.assertFalse(sess.final_response)
+            self.assertEqual(sess.current_activity, f"Waiting for background task {task_id}")
+            self.assertEqual(self.events(sess.session_id, "turn_completed"), [])
+
+            # The callback starts the next step; the turn is still running.
+            self.append(path, {"type": "SYSTEM_MESSAGE", "content": (
+                f"[Message] timestamp=2026-12-25T18:15:00Z sender={task_id} "
+                f'priority=MESSAGE_PRIORITY_HIGH content=Task id "{task_id}" '
+                "finished with result:\nCommand exited with code 0.")})
+            self.append(path, self.agy_planner([{"name": "read_file",
+                                                 "args": {"Path": "report.json"}}]))
+            self.append(path, {"type": "GENERIC", "status": "DONE", "content": (
+                "Created At: 2026-12-25T18:15:02+08:00\n"
+                "Completed At: 2026-12-25T18:15:02+08:00\n"
+                "Showing lines 1-2 of 2\n"
+                "ok")})
+            await asyncio.sleep(0.8)
+            self.assertEqual(sess.status, "running")
+            self.assertFalse(sess.final_response)
+
+            # The turn after the callback ends: its text is the final response.
+            self.append(path, self.agy_planner(content="The demo passed."))
+            await self.until(lambda: sess.status == "completed")
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+
+        self.assertEqual(sess.final_response, "The demo passed.")
+        done = self.events(sess.session_id, "turn_completed")
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["content"], "The demo passed.")
 
     # ---- collect_and_terminate full dump + head/tail preview ------------------------------
 
