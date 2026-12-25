@@ -2354,11 +2354,19 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sess.pending_interaction)
 
     async def test_deny_moves_the_cursor_to_reject_before_enter_and_never_sends_a_digit(self):
+        from session_manager import ApprovalDenyReasonRequired
+
         sess = self.session("-deny")
         card = self.attach_card(sess, _FakeDoubaoConfirmCard())
         await self.register(sess)
-        result = await self.hub.respond_to_interaction(sess.session_id, decision="deny")
+        with self.assertRaises(ApprovalDenyReasonRequired):
+            await self.hub.respond_to_interaction(sess.session_id, decision="deny")
+        self.assertEqual(card.keys, [])
+        result = await self.hub.respond_to_interaction(
+            sess.session_id, option_index=2, deny_reason="不要删除构建目录，先保留现场"
+        )
         self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["deny_reason_delivery"], "scheduled")
         self.assertEqual(card.keys, ["\x1b[B", "\r"])
         self.assertEqual(card.entered_on, 1)
         self.assertFalse(any(key in ("1", "2", "3", "4") for key in card.keys))
@@ -2422,9 +2430,12 @@ class DoubaoWatcherTests(unittest.IsolatedAsyncioTestCase):
         card = self.attach_card(sess, _FakeDoubaoConfirmCard(ignore_arrows=True))
         await self.register(sess)
         with self.assertRaises(ValueError):
-            await self.hub.respond_to_interaction(sess.session_id, decision="deny")
+            await self.hub.respond_to_interaction(
+                sess.session_id, option_index=2, deny_reason="不要删除构建目录"
+            )
         self.assertNotIn("\r", card.keys)
         self.assertEqual(card.keys, ["\x1b[B", "\x1b[B"])
+        self.assertEqual(getattr(sess, "_deny_feedback_hold_until", 0.0), 0.0)
 
     async def test_stale_card_sends_nothing(self):
         sess = self.session("-stale")

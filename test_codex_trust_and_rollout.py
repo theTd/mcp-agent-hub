@@ -209,11 +209,19 @@ class TrustStartupWatcherTests(_HubCase):
         self.assertFalse(self.sess.trust_auto_dismiss_exhausted)
 
     async def test_deny_sends_escape_back_to_the_command_center(self):
+        from session_manager import ApprovalDenyReasonRequired
+
         self.sess.trust_auto_dismiss_exhausted = True
         interaction = await self.hub.poll_tui_screen_interactions_once(self.sess)
         self.assertEqual(interaction["metadata"]["codex_prompt"], "trust")
-        result = await self.hub.respond_to_interaction(self.sess.session_id, decision="deny")
+        with self.assertRaises(ApprovalDenyReasonRequired):
+            await self.hub.respond_to_interaction(self.sess.session_id, decision="deny")
+        self.assertEqual(self.written, [])
+        result = await self.hub.respond_to_interaction(
+            self.sess.session_id, decision="deny", deny_reason="不信任此目录，返回主界面"
+        )
         self.assertTrue(result["delivered"])
+        self.assertEqual(result["deny_reason_delivery"], "not_applicable")
         self.assertEqual(self.written, ["\x1b"])
         self.assertIsNone(self.sess.pending_interaction)
 
@@ -236,9 +244,11 @@ class TrustStartupWatcherTests(_HubCase):
         self.sess.trust_auto_dismiss_exhausted = True
         interaction = await self.hub.poll_tui_screen_interactions_once(self.sess)
         result = await self.hub.respond_to_interaction(
-            self.sess.session_id, option_index=2, request_id=interaction["request_id"])
+            self.sess.session_id, option_index=2, deny_reason="保持当前目录即可",
+            request_id=interaction["request_id"])
         self.assertEqual(self.written, ["\x1b[B\r"])
-        self.assertEqual(result["approval_action"], "deny")
+        self.assertEqual(result["approval_action"], "deny_feedback")
+        self.assertEqual(result["deny_reason_delivery"], "not_applicable")
 
     async def test_claude_style_dialog_moves_off_no_before_enter(self):
         """The old guard stays: never press Enter while "No, exit" is the focused row."""

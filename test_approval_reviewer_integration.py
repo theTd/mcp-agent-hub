@@ -464,10 +464,17 @@ class IntegrationTests(IntegrationCase):
         await asyncio.wait_for(self.backend.entered.wait(), 2)
         task = self.task()
         inter["created_at"] -= 1
-        await self.hub.deliver_parent_message(self.sess.session_id, "deny", request_id=inter["request_id"])
+        # A bare "deny" message is refused with deny_reason_required; a concrete rejection reason
+        # cancels the in-flight reviewer and answers the prompt.
+        with self.assertRaises(ApprovalPrincipleRequired) as bare_err:
+            await self.hub.deliver_parent_message(self.sess.session_id, "deny", request_id=inter["request_id"])
+        self.assertEqual(bare_err.exception.code, "deny_reason_required")
+        await self.hub.deliver_parent_message(
+            self.sess.session_id, "不要删这个文件，先保留现场", request_id=inter["request_id"]
+        )
         await asyncio.gather(task, return_exceptions=True)
         self.backend.release.set()
-        self.assertEqual(self.inputs(), ["\x1b"])
+        self.assertTrue(any("不要删这个文件" in item for item in self.inputs()))
         reviews = await self.hub.db.list_approval_reviews(self.sess.session_id)
         self.assertEqual(reviews[0]["actor"], "parent")
         self.assertTrue(any(row["state"] == "abandoned" for row in reviews))
@@ -731,15 +738,20 @@ class IntegrationTests(IntegrationCase):
         with patch("session_manager.HubSessionManager", return_value=self.hub):
             server = importlib.import_module("server")
         request = AsyncMock()
-        request.json.return_value = {"decision": "deny", "request_id": inter["request_id"]}
+        request.json.return_value = {
+            "decision": "deny",
+            "deny_reason": "不要删这个文件，改用只读检查",
+            "request_id": inter["request_id"],
+        }
         with patch.object(server, "hub", self.hub):
             status = await server.get_subagent_status_and_trace(self.sess.session_id)
             self.assertIsNone(status["pending_interaction"])
             result = await server.api_parent_respond(self.sess.session_id, request)
             self.assertTrue(result["response"]["delivered"])
+            self.assertEqual(result["response"]["deny_reason_delivery"], "inline")
         await asyncio.gather(task, return_exceptions=True)
         self.backend.release.set()
-        self.assertEqual(self.inputs(), ["\x1b"])
+        self.assertTrue(any("不要删这个文件" in item for item in self.inputs()))
 
     async def test_agy_uses_matching_transcript_and_live_digit(self):
         sess = self.make_session("agy")
@@ -1568,9 +1580,14 @@ class PrincipleLoopTests(IntegrationCase):
         sess._agy_response_tools = [bypass_call("call-2", "rm agy2.txt")]
         sess._prompt_quiet_until = 0
         second = await self.hub.poll_tui_screen_interactions_once(sess)
-        bare = await self.hub.respond_to_interaction(
-            sess.session_id, decision="deny", request_id=second["request_id"])
-        self.assertEqual(bare["principle_recorded"]["decision"], "forbid")
+        with self.assertRaises(ApprovalPrincipleRequired) as bare_err:
+            await self.hub.respond_to_interaction(
+                sess.session_id, decision="deny", request_id=second["request_id"])
+        self.assertEqual(bare_err.exception.code, "deny_reason_required")
+        denied = await self.hub.respond_to_interaction(
+            sess.session_id, decision="deny", deny_reason="不要删 agy2.txt，保留该文件",
+            request_id=second["request_id"])
+        self.assertEqual(denied["principle_recorded"]["decision"], "forbid")
         stored = await self.hub.approval_principles_for_session(sess.session_id)
         self.assertNotIn(permit_id, [item["principle_id"] for item in stored])
         self.assertEqual({item["decision"] for item in stored}, {"forbid"})
@@ -1613,15 +1630,23 @@ class PrincipleLoopTests(IntegrationCase):
         self.assertFalse(response["principle_recorded"]["allow_sandbox_bypass"])
         self.assertEqual(len(self.inputs(sess)), 1)  # a deny writes its own key
 
-        # Human console (require_principle=False): bare deny stays one-click and records fallback forbid.
+        # Human console (require_principle=False): bare deny without deny_reason is refused, while
+        # denying with a concrete deny_reason and blank approval_principle records fallback forbid.
         sess2 = self.make_session("agy", sid="agy-deny-console-bare")
         inter2 = await self.escalate_bypass(sess2)
-        bare = await self.hub.respond_to_interaction(
-            sess2.session_id, decision="deny", request_id=inter2["request_id"], require_principle=False)
-        self.assertEqual(bare["approval_action"], "deny")
-        self.assertEqual(bare["principle_recorded"]["decision"], "forbid")
-        self.assertFalse(bare["principle_recorded"]["allow_sandbox_bypass"])
-        self.assertIn("rm", bare["principle_recorded"]["text"])
+        with self.assertRaises(ApprovalPrincipleRequired) as console_bare:
+            await self.hub.respond_to_interaction(
+                sess2.session_id, decision="deny", request_id=inter2["request_id"], require_principle=False)
+        self.assertEqual(console_bare.exception.code, "deny_reason_required")
+        self.assertEqual(self.inputs(sess2), [])
+        denied2 = await self.hub.respond_to_interaction(
+            sess2.session_id, decision="deny", deny_reason="不要删该文件，先保留现场",
+            request_id=inter2["request_id"], require_principle=False)
+        self.assertEqual(denied2["approval_action"], "deny_feedback")
+        self.assertEqual(denied2["deny_reason_delivery"], "scheduled")
+        self.assertEqual(denied2["principle_recorded"]["decision"], "forbid")
+        self.assertFalse(denied2["principle_recorded"]["allow_sandbox_bypass"])
+        self.assertEqual(denied2["principle_recorded"]["text"], "不要删该文件，先保留现场")
 
     async def test_attach_escalation_view_appends_principle_required_prompt_across_all_stages(self):
         cases = (
@@ -1718,12 +1743,20 @@ class IncompleteApprovalGuardTests(IntegrationCase):
         self.assertEqual(denied_bare.exception.code, "principle_required")
         self.assertEqual(self.inputs(sess), [])
         self.assertIs(sess.pending_interaction, inter)
-        # Deny with a usable approval_principle succeeds, presses the deny key, and records forbid.
+        # Guard 3: deny with approval_principle but without deny_reason raises deny_reason_required.
         forbid_text = "禁止放行截断命令或不可核验命令，此类请求一律拒绝"
+        with self.assertRaises(ApprovalPrincipleRequired) as missing_reason:
+            await self.hub.respond_to_interaction(
+                sess.session_id, decision="deny", require_principle=True,
+                approval_principle=forbid_text)
+        self.assertEqual(missing_reason.exception.code, "deny_reason_required")
+        self.assertEqual(self.inputs(sess), [])
+        # Deny with both approval_principle and deny_reason succeeds, sends feedback, and records forbid.
         result = await self.hub.respond_to_interaction(
-            sess.session_id, decision="deny", require_principle=True,
-            approval_principle=forbid_text)
-        self.assertEqual(result["approval_action"], "deny")
+            sess.session_id, decision="deny", deny_reason="命令被截断，请重新展示完整命令",
+            require_principle=True, approval_principle=forbid_text)
+        self.assertEqual(result["approval_action"], "deny_feedback")
+        self.assertEqual(result["deny_reason_delivery"], "inline")
         self.assertEqual(result["principle_recorded"]["decision"], "forbid")
         self.assertEqual(result["principle_recorded"]["text"], forbid_text)
         await asyncio.sleep(0.8)
@@ -1780,10 +1813,17 @@ class IncompleteApprovalGuardTests(IntegrationCase):
         self.assertEqual(self.inputs(sess), [])
         self.assertIs(sess.pending_interaction, inter)
         forbid_text = "禁止放行截断命令，必须让子代理重发完整命令"
+        with self.assertRaises(ApprovalPrincipleRequired) as missing_reason:
+            await self.hub.respond_to_interaction(
+                sess.session_id, option_index=deny_index, require_principle=True,
+                approval_principle=forbid_text)
+        self.assertEqual(missing_reason.exception.code, "deny_reason_required")
+        self.assertEqual(self.inputs(sess), [])
         result = await self.hub.respond_to_interaction(
-            sess.session_id, option_index=deny_index, require_principle=True,
-            approval_principle=forbid_text)
-        self.assertEqual(result["approval_action"], "deny")
+            sess.session_id, option_index=deny_index, deny_reason="请给出完整命令再重试",
+            require_principle=True, approval_principle=forbid_text)
+        self.assertEqual(result["approval_action"], "deny_feedback")
+        self.assertEqual(result["deny_reason_delivery"], "inline")
         self.assertEqual(result["principle_recorded"]["decision"], "forbid")
         self.assertEqual(result["principle_recorded"]["text"], forbid_text)
         await asyncio.sleep(0.8)
@@ -1846,8 +1886,12 @@ class AgentEntryDeliveryGateTests(IntegrationCase):
             self.assertEqual(caught.exception.reason_code, "incomplete_command")
             self.assertEqual(self.inputs(sess), [], "a refused approval must press nothing")
             self.assertIs(sess.pending_interaction, inter)
-            # The same agent entry can still deny: denials are never gated.
-            result = await server.send_to_subagent(sess.session_id, "deny")
+            # Bare "deny" text is refused with deny_reason_required; a concrete rejection reason works.
+            with self.assertRaises(ApprovalPrincipleRequired) as bare_deny:
+                await server.send_to_subagent(sess.session_id, "deny")
+            self.assertEqual(bare_deny.exception.code, "deny_reason_required")
+            self.assertEqual(self.inputs(sess), [])
+            result = await server.send_to_subagent(sess.session_id, "命令被截断，请重发完整命令后再执行")
             self.assertTrue(result["delivery"]["delivered"])
         await asyncio.sleep(0.8)
         self.assertTrue(self.inputs(sess))

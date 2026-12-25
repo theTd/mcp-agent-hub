@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { morph } from './feedback';
-import { interactionKey, normalizeDraftScope, principleFields } from './approval-deck';
+import { denyReasonIsUsable, interactionKey, normalizeDraftScope, principleFields } from './approval-deck';
 import type {
   ApprovalApi, ApprovalDeckModel, ApprovalState, ConsolePrincipleRow, HumanResponse, PrincipleScope, SettledResponse,
 } from './approval-deck';
@@ -24,6 +24,7 @@ const SCOPES = [
 
 /** A click that outlived the card it was rendered for says so, instead of doing nothing. */
 const STALE_REQUEST = '请求已切换，请在新卡片上处理';
+const DENY_REASON_ERROR = '请填写具体的拒绝原因（例如为什么拒绝、希望代理改做什么），不能留空或只填「拒绝」「no」等空话';
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -57,6 +58,10 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
     const input = focusNext.current === 'principle' ? principleInput : feedbackInput;
     if (!input.current) return;
     input.current.focus();
+    if (focusNext.current === 'feedback') {
+      const target = input.current.closest('form') ?? input.current;
+      if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' });
+    }
     focusNext.current = undefined;
   });
 
@@ -76,9 +81,31 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
 
   function showFeedback() {
     draft.feedbackOpen = true;
+    draft.error = '';
     focusNext.current = 'feedback';
     setCollapsed(false);
     repaint();
+  }
+
+  function submitDenyReason(trigger: Element) {
+    const value = draft.feedback.trim();
+    if (!denyReasonIsUsable(value)) {
+      draft.error = DENY_REASON_ERROR;
+      focusNext.current = 'feedback';
+      feedbackInput.current?.focus();
+      repaint();
+      return;
+    }
+    void submit({ decision: 'deny', deny_reason: value, ...fields() }, trigger);
+  }
+
+  function openOrSubmitDeny(trigger: Element) {
+    if (!draft.feedbackOpen) {
+      showFeedback();
+      return;
+    }
+    const submitBtn = trigger.closest('.ad-actions')?.querySelector<HTMLButtonElement>('.ad-deny-submit') ?? trigger;
+    submitDenyReason(submitBtn);
   }
 
   /** Render-time permission and click-time permission are not the same thing; re-ask on click. */
@@ -110,7 +137,11 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
         || model.options.some((option) => option.index === fields.option_index && option.action === 'approve_session');
       const approved = fields.decision === 'approve' || action.startsWith('approve')
         || model.options.some((option) => option.index === fields.option_index && option.action === 'approve_once');
-      const label = denied ? '✗ 已拒绝' : receipt.response?.principle_recorded ? '✓ 已批准并记原则'
+      const label = denied
+        ? (receipt.response?.response_state === 'unconfirmed'
+          ? '✗ 已拒绝 · 等待终端确认'
+          : '✗ 已拒绝并发送原因')
+        : receipt.response?.principle_recorded ? '✓ 已批准并记原则'
         : persisted ? '✓ 已批准本会话' : approved ? '✓ 已批准一次' : '✓ 已回复';
       const time = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
       accept({ key, id, text: label + ' · ' + time, queueIndex: model.queueIndex,
@@ -254,8 +285,16 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
                     }}>批准并记录原则</button>
                 </>
               )}
-              {approval && model.canDeny && <button type="button" class="btn ad-deny" data-ad-shortcut="r"
-                onClick={(ev) => void submit({ decision: 'deny' }, ev.currentTarget)}><span>拒绝</span></button>}
+              {approval && model.canDeny && (
+                <>
+                  <button type="button" class="btn ad-deny" data-ad-shortcut="r" aria-expanded={draft.feedbackOpen}
+                    onClick={(ev) => openOrSubmitDeny(ev.currentTarget)}><span>拒绝</span></button>
+                  <button type="button" tabIndex={-1} hidden data-ad-shortcut="c"
+                    onClick={(ev) => openOrSubmitDeny(
+                      ev.currentTarget.parentElement?.querySelector('.ad-deny') ?? ev.currentTarget,
+                    )}>拒绝并填写原因</button>
+                </>
+              )}
               {model.options.filter((option) => option.action !== 'approve_once' && option.action !== 'deny'
                 && option.action !== 'deny_feedback').map((option) => (
                 <button type="button" class="btn ad-option" key={option.index} data-ad-choice={option.index}
@@ -264,23 +303,55 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
                     ev.currentTarget,
                   )}><span>{option.label}</span></button>
               ))}
-              {(!approval || model.canDeny) && <button type="button" class="btn btn-ghost" data-ad-shortcut="c"
-                onClick={showFeedback}>{approval ? '拒绝并反馈' : '自定义回复'}</button>}
+              {!approval && <button type="button" class="btn btn-ghost" data-ad-shortcut="c"
+                onClick={showFeedback}>自定义回复</button>}
               {approval && <button type="button" hidden data-ad-shortcut="p" onClick={focusPrinciple}>填写原则</button>}
-              {draft.feedbackOpen && (
+              {draft.feedbackOpen && (approval ? (
+                <form class="ad-feedback ad-deny-panel" noValidate onSubmit={(ev) => {
+                  ev.preventDefault();
+                  const button = ev.currentTarget.querySelector<HTMLButtonElement>('button[type="submit"]');
+                  if (button) submitDenyReason(button);
+                }}>
+                  <div class="ad-deny-head">
+                    <label for="adDenyReason">拒绝原因（必填）</label>
+                    <span class="ad-deny-hint">拒绝后会自动发给代理继续处理，避免停工</span>
+                  </div>
+                  <textarea id="adDenyReason" class="ad-deny-input" ref={feedbackInput} required aria-required="true"
+                    aria-invalid={Boolean(draft.error) || undefined}
+                    placeholder="说明为什么拒绝以及希望代理改做什么…（Ctrl+Enter 发送）"
+                    value={draft.feedback}
+                    onInput={(ev) => {
+                      draft.feedback = ev.currentTarget.value;
+                      if (draft.error) draft.error = '';
+                      repaint();
+                    }}
+                    onKeyDown={(ev) => {
+                      if (!ev.defaultPrevented && (ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'Enter') {
+                        ev.preventDefault();
+                        ev.currentTarget.form?.requestSubmit();
+                      }
+                    }} />
+                  <div class="ad-deny-actions">
+                    <button type="button" class="btn btn-ghost ad-deny-cancel" onClick={() => {
+                      draft.feedbackOpen = false;
+                      draft.error = '';
+                      repaint();
+                    }}>取消</button>
+                    <button type="submit" class="btn btn-danger ad-deny-submit"><span>确认拒绝并发送</span></button>
+                  </div>
+                </form>
+              ) : (
                 <form class="ad-feedback" onSubmit={(ev) => {
                   ev.preventDefault();
                   const value = draft.feedback.trim();
                   const button = ev.currentTarget.querySelector('button');
-                  if (value && button) void submit(
-                    { ...(approval ? { decision: 'deny' } as const : {}), custom_input: value }, button,
-                  );
+                  if (value && button) void submit({ custom_input: value }, button);
                 }}>
-                  <textarea ref={feedbackInput} aria-label={approval ? '拒绝反馈' : '自定义回复'} value={draft.feedback}
+                  <textarea ref={feedbackInput} aria-label="自定义回复" value={draft.feedback}
                     onInput={(ev) => { draft.feedback = ev.currentTarget.value; repaint(); }} />
-                  <button type="submit" class="btn"><span>{approval ? '发送拒绝反馈' : '发送回复'}</span></button>
+                  <button type="submit" class="btn"><span>发送回复</span></button>
                 </form>
-              )}
+              ))}
             </div>
           )}
           {draft.error && <div class="ad-error" role="alert">{draft.error}</div>}

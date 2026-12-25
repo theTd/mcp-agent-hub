@@ -271,8 +271,9 @@ class HubApprovalReviewHost:
             return None
         words = str(decision or "").casefold().strip()
         denied = words in ("deny", "denied", "deny_feedback", "reject", "rejected")
-        approved = words in ("approve", "approved", "approve_once", "accept", "accepted",
-                             "allow", "allowed", "allow_once")
+        approved = words in ("approve", "approved", "approve_once", "approve_session",
+                             "accept", "accepted", "allow", "allowed", "allow_once",
+                             "allow_session", "approve_for_this_session", "allow_for_this_session")
         if not denied and not approved:
             # An answer this method cannot read must not become a permit by default.
             return None

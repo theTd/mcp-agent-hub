@@ -9,6 +9,7 @@ export interface HumanResponse {
   decision?: 'approve' | 'deny';
   option_index?: number;
   custom_input?: string;
+  deny_reason?: string;
   approval_principle?: string;
   principle_one_off?: boolean;
   principle_group_scope?: boolean;
@@ -16,7 +17,34 @@ export interface HumanResponse {
 
 export interface ResponseReceipt {
   accepted?: boolean;
-  response?: { principle_recorded?: boolean; approval_action?: string };
+  response?: {
+    principle_recorded?: boolean;
+    approval_action?: string;
+    response_state?: string;
+    deny_reason_delivery?: string;
+  };
+}
+
+const DENY_REASON_FILLERS = new Set([
+  'no', 'n', 'nope', 'deny', 'denied', 'reject', 'rejected',
+  'decline', 'declined', 'cancel', 'stop',
+  '拒绝', '不行', '不允许', '不同意', '不可以', '不要',
+  '不批准', '不通过', '不放行', '禁止', '取消', '算了',
+]);
+
+/** Mirrors backend `deny_reason_is_usable`: normalized alnum/CJK length >= 2 and not a bare filler. */
+export function denyReasonIsUsable(text: string): boolean {
+  const raw = String(text ?? '').trim();
+  if (!raw) return false;
+  let key = '';
+  for (const ch of raw.toLowerCase()) {
+    const code = ch.charCodeAt(0);
+    if ((code >= 0x4e00 && code <= 0x9fff) || /[\p{L}\p{N}]/u.test(ch)) {
+      key += ch;
+    }
+  }
+  if (key.length < 2) return false;
+  return !DENY_REASON_FILLERS.has(key);
 }
 
 export interface ApprovalApi {

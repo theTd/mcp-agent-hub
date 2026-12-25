@@ -843,8 +843,23 @@ def test_denial_requires_principle_when_escalated(server_module, tmp_path, selec
         with sqlite3.connect(hub.db.db_path) as db:
             assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
 
+        if "custom_input" not in selector:
+            # With principle but without deny_reason, Guard 3 refuses with deny_reason_required
+            # before claiming any answer or pressing any key.
+            no_reason = await choose(
+                "cmd-deny-no-reason", approval_principle=principle, **selector
+            )
+            assert no_reason.status_code == 403
+            assert no_reason.json()["error"] == "deny_reason_required"
+            assert no_reason.json()["code"] == "deny_reason_required"
+            assert no_reason.json()["reason_code"] == "deny_reason_required"
+            s.write_input.assert_not_called()
+            with sqlite3.connect(hub.db.db_path) as db:
+                assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+
+        extra = {} if "custom_input" in selector else {"deny_reason": "不要删除外部目录，改用只读检查"}
         reply = await choose(
-            "cmd-deny-with-principle", approval_principle=principle, **selector
+            "cmd-deny-with-principle", approval_principle=principle, **selector, **extra
         )
         assert reply.status_code == 200, reply.text
         assert reply.json()["state"] == "succeeded"
@@ -1081,14 +1096,25 @@ def test_incomplete_command_approval_is_refused_before_any_claim(server_module, 
             assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_receipts").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
-        # The refusal left nothing durable behind: the very same request can still be denied,
-        # because a denial needs no approval gate.
+        # The refusal left nothing durable behind: a bare deny is refused with deny_reason_required
+        # (still no claim), and denying with a concrete deny_reason succeeds.
+        bare_deny = command("winner", command_id="cmd-deny-bare",
+                            payload=dict(payload, option_index=1))
+        reply = await client.post(API + "commands", headers=HEADERS, json=bare_deny)
+        assert reply.status_code == 403, reply.text
+        assert reply.json()["error"] == "deny_reason_required"
+        assert reply.json()["code"] == "deny_reason_required"
+        s.write_input.assert_not_called()
+        with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+
         deny = command("winner", command_id="cmd-deny",
-                       payload=dict(payload, option_index=1))
+                       payload=dict(payload, option_index=1, deny_reason="命令被截断，请重新输出完整命令"))
         reply = await client.post(API + "commands", headers=HEADERS, json=deny)
         assert reply.status_code == 200, reply.text
         assert reply.json()["state"] == "succeeded"
         assert reply.json()["result"]["approval_action"] == "deny"
+        assert reply.json()["result"]["deny_reason_delivery"] == "scheduled"
         s.write_input.assert_called_once_with("n")
 
     run_isolated(server_module, tmp_path, case)
@@ -1199,5 +1225,82 @@ def test_incomplete_command_appearing_after_admission_races_to_a_typed_refusal(s
         with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
             assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM hub_v2_command_pending").fetchone() == (0,)
+
+    run_isolated(server_module, tmp_path, case)
+
+
+def test_hub_v2_standalone_deny_reason_without_custom_allowed_and_filler_refusal(server_module, tmp_path):
+    """Hub V2 allows standalone deny_reason even when meta.custom_allowed is False, refuses
+    empty/filler deny_reason with 403 deny_reason_required before claiming, and rejects
+    approving + deny_reason with 400."""
+
+    async def case(hub, client):
+        s, _ = setup(hub, "winner", {"options": APPROVE_OR_DENY})
+        s.pending_interaction["metadata"]["custom_allowed"] = False
+        base = dict(request_id="request-1", scope="once", option_digest=digest(APPROVE_OR_DENY))
+
+        for cid, extra in (
+            ("cmd-filler", dict(decision="deny", deny_reason="拒绝")),
+            ("cmd-empty", dict(decision="deny", deny_reason="   ")),
+            ("cmd-standalone-filler", dict(deny_reason="no")),
+        ):
+            refused = await client.post(
+                API + "commands", headers=HEADERS,
+                json=command("winner", command_id=cid, payload=dict(base, **extra)),
+            )
+            assert refused.status_code == 403, refused.text
+            body = refused.json()
+            assert body["error"] == "deny_reason_required"
+            assert body["code"] == "deny_reason_required"
+            assert body["reason_code"] == "deny_reason_required"
+        s.write_input.assert_not_called()
+        with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
+
+        conflict = await client.post(
+            API + "commands", headers=HEADERS,
+            json=command("winner", command_id="cmd-conflict",
+                         payload=dict(base, option_index=0, deny_reason="不要删文件")),
+        )
+        assert conflict.status_code == 400, conflict.text
+        s.write_input.assert_not_called()
+
+        ok = await client.post(
+            API + "commands", headers=HEADERS,
+            json=command("winner", command_id="cmd-standalone",
+                         payload=dict(base, deny_reason="不要执行该命令，改为只读排查")),
+        )
+        assert ok.status_code == 200, ok.text
+        obody = ok.json()
+        assert obody["state"] == "succeeded"
+        assert obody["result"]["deny_reason_delivery"] == "scheduled"
+        s.write_input.assert_called_once_with("n")
+
+    run_isolated(server_module, tmp_path, case)
+
+
+def test_hub_v2_standalone_deny_reason_refused_for_question_kind(server_module, tmp_path):
+    """Standalone deny_reason on a question interaction must return 400 invalid before claiming
+    or pressing any key (never falling back to option 1)."""
+
+    async def case(hub, client):
+        q_opts = [
+            dict(label="Yes", action="once"),
+            dict(label="No", action="deny"),
+        ]
+        s, _ = setup(hub, "winner", {"custom_allowed": True, "options": q_opts})
+        assert s.pending_interaction["kind"] == "question"
+        base = dict(request_id="request-1", scope="once", option_digest=digest(q_opts))
+        for cid, reason in (("cmd-q-reason", "因为不安全"), ("cmd-q-ws", "   ")):
+            reply = await client.post(
+                API + "commands",
+                headers=HEADERS,
+                json=command("winner", command_id=cid, payload=dict(base, deny_reason=reason)),
+            )
+            assert reply.status_code == 400, reply.text
+            assert reply.json()["error"] == "invalid"
+        s.write_input.assert_not_called()
+        with contextlib.closing(sqlite3.connect(hub.db.db_path)) as db:
+            assert db.execute("SELECT count(*) FROM hub_v2_answer_claims").fetchone() == (0,)
 
     run_isolated(server_module, tmp_path, case)

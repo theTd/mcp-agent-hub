@@ -918,6 +918,58 @@ class SmartWaitCliTests(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["state"], "waiting")
 
+    def test_deny_reason_flag_works_standalone_with_decision_and_in_respond_json(self):
+        # Standalone --deny-reason and --decision deny --deny-reason both forward deny_reason.
+        clock = FakeClock()
+        transport = ScriptedTransport(clock, [
+            make_receipt(handle="wh_dr1"),
+            {"state": "done", "results": [{"session_id": "s1", "outcome": "answered"}]},
+        ])
+        out = io.StringIO()
+        with patch.object(hub_wait.urllib.request, "build_opener", lambda *a, **k: transport), \
+                redirect_stdout(out):
+            code = hub_wait.main([
+                "--respond-session", "s1", "--request-id", "r1",
+                "--deny-reason", "不要删文件，改用只读排查",
+            ])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(transport.posts[0]["body"], {
+            "request_id": "r1",
+            "deny_reason": "不要删文件，改用只读排查",
+            "agent_entry": True,
+        })
+
+        # Combined with --decision deny + --respond-json shape.
+        parsed_json = hub_wait.parse_respond_payload(json.dumps({
+            "session_id": "s2", "request_id": "r2", "decision": "deny",
+            "deny_reason": "先别推远程，先跑完本地测试",
+        }))
+        self.assertEqual(parsed_json, [{
+            "session_id": "s2", "request_id": "r2", "decision": "deny",
+            "deny_reason": "先别推远程，先跑完本地测试",
+        }])
+
+        # A bare deny rejected by the hub with 400 deny_reason_required exits 3 without waiting.
+        self.hub.respond_receipt = (400, {
+            "error": "deny_reason_required",
+            "code": "deny_reason_required",
+            "reason_code": "deny_reason_required",
+            "detail": "missing_or_filler_deny_reason",
+            "message": "deny_reason_required: 拒绝审批请求必须填写具体的拒绝原因",
+        })
+        proc = self.run_cli(
+            "--respond-session", "s1", "--request-id", "r1", "--decision", "deny",
+            "--hub", self.hub.base_url, "--hard-cap-seconds", "5",
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], "respond_error")
+        err_body = json.loads(payload["responses"][0]["error"])
+        self.assertEqual(err_body["error"], "deny_reason_required")
+        self.assertEqual(err_body["code"], "deny_reason_required")
+        self.assertEqual(err_body["reason_code"], "deny_reason_required")
+        self.assertEqual(self.hub.wait_calls, {})
+
 
 if __name__ == "__main__":
     unittest.main()
