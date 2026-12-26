@@ -125,10 +125,11 @@ ROUTING_RULES = (
     "completion, wait for done.",
     "Optional routing_reason explains your choice; user_directive=explicit user preferences. With the routing "
     "critic on, every spawn with work is audited BEFORE it starts: WARNING/HIGH_RISK refuses it (error "
-    "routing_audit_rejected: reason, recommendation, review_token; nothing started). Prefer rerouting as "
-    "recommended and respawning without review_token; to keep route, retry same spec + review_token + one-line "
-    "routing_override_reason. spawn_subagents is all-or-nothing: one refusal starts none; fix/override flagged "
-    "specs and resubmit (passing specs cached 5 min). Critic timeout/error never blocks (routing_review unreviewed).",
+    "routing_audit_rejected: reason, recommendation, review_token; nothing started). Prefer following the "
+    "recommendation (skip unnecessary review/companion, or reroute and respawn without review_token); to keep "
+    "route, retry same spec + review_token + one-line routing_override_reason. spawn_subagents is "
+    "all-or-nothing: one refusal starts none; drop/fix/override flagged specs and resubmit (passing specs "
+    "cached 5 min). Critic timeout/error never blocks (routing_review unreviewed).",
 )
 
 SERVER_INSTRUCTIONS = (
