@@ -2040,6 +2040,11 @@ class RoutingCriticCoreTests(unittest.TestCase):
         assert "For WARNING and HIGH_RISK supply reason and recommendation only." in SYSTEM_PROMPT
         assert SYSTEM_PROMPT.count("verdict must be MATCH, OVERRIDE, UNCERTAIN, WARNING or HIGH_RISK.") \
             == 1
+        assert "explicitly says to skip this dispatch" in SYSTEM_PROMPT
+        assert "never guess tests passed or skip" in SYSTEM_PROMPT
+        assert "explicit skip-review or no-R2+-companion" in SYSTEM_PROMPT
+        assert "skip the spawn" in NEXT_ACTIONS_SINGLE
+        assert "drop unnecessary review/companion specs" in NEXT_ACTIONS_BATCH
         assert len(PROMPT_VERSION) == 64
 
 

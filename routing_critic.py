@@ -77,15 +77,16 @@ _PERSIST_BACKOFF_CAP = 2.0
 _TOKEN_PATTERN = re.compile(r"rtok_[A-Za-z0-9_-]{16,64}")
 
 NEXT_ACTIONS_SINGLE = (
-    "Prefer rerouting to the recommended engine/model/thinking_level and calling spawn_subagent "
-    "again (without review_token). If this is a false positive or must keep the current route, "
-    "retry the exact same spec with review_token and a non-empty single-line "
-    "routing_override_reason."
+    "Prefer following the recommendation: skip the spawn if the review/companion is "
+    "unnecessary, or reroute to the recommended engine/model/thinking_level and call "
+    "spawn_subagent again (without review_token). If this is a false positive or must keep "
+    "the current route, retry the exact same spec with review_token and a non-empty "
+    "single-line routing_override_reason."
 )
 NEXT_ACTIONS_BATCH = (
-    "No subagents in this batch were started. Fix the flagged spec(s) (or add review_token + "
-    "routing_override_reason on flagged spec(s)) and resubmit the batch; unchanged passing specs "
-    "are cached for 5 minutes."
+    "No subagents in this batch were started. Follow the recommendation on flagged spec(s) "
+    "(drop unnecessary review/companion specs, reroute, or add review_token + "
+    "routing_override_reason) and resubmit; unchanged passing specs are cached for 5 minutes."
 )
 
 # Echo policy: a whole-field copy matters from 12 normalized characters, a verbatim
