@@ -65,6 +65,7 @@ from session_manager import (
     hub_api_base_url,
     hub_port,
     parent_turn_outcome_fields,
+    turn_response_fields,
     resolve_session_approval_fields,
 )
 from transcript_feed import PROMPT_TEXT_LIMIT
@@ -1355,13 +1356,18 @@ async def _compact_trace(session_id):
     session = hub.sessions.get(session_id)
     if session is None:
         result = await hub.get_subagent_status_and_trace(session_id=session_id, recent_tools_limit=0, recent_messages_limit=0)
-        return {key: result.get(key) for key in ("session_id", "status", "current_activity", "pending_interaction", "final_response")}
+        return {"status": result.get("lifecycle_status"), **{
+            key: result[key] for key in ("session_id", "turn_id", "current_activity", "pending_interaction",
+                                         "final_response", "final_response_source", "turn_outcome", "turn_error")
+            if key in result}}
     return {
         "session_id": session.session_id,
         "turn_id": session.turn_id,
         "status": session.status,
         "current_activity": session.current_activity,
         "pending_interaction": hub.parent_pending_interaction(session),
+        "final_response": getattr(session, "final_response", None),
+        "final_response_source": getattr(session, "final_response_source", None),
         # A parent polling a full engine can tell a throttled session from a busy one.
         "group": extract_model_group(session.effective_model or ""),
         "turn_open": bool(getattr(session, "turn_open", False)),
@@ -1537,7 +1543,8 @@ async def send_to_subagent(
         handle = _live_wait_handle(session) or session.wait_handle
         await hub.wait_inbox.update_turn(handle, session.session_id, session.turn_id)
         wait = {"wait_handle": handle, "wait_url": f"{hub_api_base_url()}/api/wait/{handle}"}
-    return {**_control_status(session), **wait, "resumed": resumed, "delivery": delivery}
+    return {**_control_status(session, accepted=bool(delivery.get("ok", True))),
+            **wait, "resumed": resumed, "delivery": delivery}
 
 
 @mcp.tool()
@@ -1657,6 +1664,18 @@ async def _respond_to_subagent_impl(
     session = hub.sessions.get(session_id)
     if not session:
         raise ValueError(f"Session '{session_id}' not found in active sessions.")
+    # Native questions use request-id idempotency even after the panel closed.
+    # A retry via the answer alias must never become a new ordinary message.
+    pending = getattr(session, "pending_interaction", None) or {}
+    prior = getattr(session, "_responded_request_ids", {}).get(request_id, {})
+    if (getattr(session, "engine", None) == "codex" and answer is not None
+            and (pending.get("kind") == "question" or prior.get("interaction_kind") == "question")
+            and decision is None and option_index is None and custom_input is None):
+        if pending.get("options") and str(answer).strip().isdigit():
+            option_index = int(str(answer).strip())
+        else:
+            custom_input = answer
+        answer = None
     if (
         answer is not None
         and decision is None
@@ -1714,8 +1733,11 @@ async def _respond_to_subagent_impl(
     else:
         wait = await _wait_contract([session_id], turn_ids={session_id: live_session.turn_id})
         live_session.wait_handle = wait["wait_handle"]
+    reply_keys = RESPOND_REPLY_KEYS
+    if action_result.get("delivered") is False:
+        reply_keys += ("reason", "recovery_hint", "recovery_required", "pty_written")
     return {**_control_status(live_session, accepted=bool(action_result.get("ok", True))), **wait,
-            "response": {key: action_result.get(key) for key in RESPOND_REPLY_KEYS if key in action_result}}
+            "response": {key: action_result[key] for key in reply_keys if key in action_result}}
 
 
 # What a respond reply echoes from the interaction answer. The chosen option (1-based index, label,
@@ -1889,8 +1911,7 @@ async def read_subagent_screen(
         "resume_block_reason": persisted.get("resume_block_reason") or "",
         "step_count": max(persisted.get("step_count", 0), transcript_summary.get("step_count", 0)),
         "current_activity": persisted.get("current_activity", ""),
-        "final_response": persisted.get("final_response") or transcript_summary.get("latest_conclusion"),
-        "final_response_source": persisted.get("final_response_source"),
+        **turn_response_fields(persisted, transcript_summary),
         "transcript_summary": transcript_summary,
         "sanitized_screen_lines": sanitized_lines,
         # K6: an ended record has no live composer to report; the field stays null so a caller can
@@ -2255,7 +2276,8 @@ async def _close_with_answer(session_id: str, closed: Optional[Dict[str, Any]] =
         **({"codex_cancel": result["codex_cancel"]} if "codex_cancel" in result else {}),
         "was_alive": result.get("was_alive"),
         "status": result.get("status"),
-        "persisted_in_sqlite": hub.db.status()["pending_writes"] == 0,
+        # The consistent get_subagent_final_response read flushed the close.
+        "persisted_in_sqlite": True,
         "interrupted": False,
         "final_response": final_info.get("final_response"),
         "final_response_source": final_info.get("final_response_source"),
@@ -2271,7 +2293,9 @@ async def _terminate_mid_turn(session) -> Dict[str, Any]:
     """
     session_id = session.session_id
     status_before, activity = session.status, session.current_activity
-    previous_answer = session.final_response if session.final_response_from_previous_turn else None
+    previous_answer = getattr(session, "previous_turn_answer", None)
+    if not previous_answer and session.final_response_from_previous_turn:
+        previous_answer = session.final_response
     answer_before = _this_turns_answer(session)
     # Summarised before the close: a running session's summary never becomes its final response.
     try:
@@ -2285,11 +2309,18 @@ async def _terminate_mid_turn(session) -> Dict[str, Any]:
     else:
         # Engines without a separate field: their conclusion, unless it is a stored earlier answer.
         last_text = summary.get("latest_conclusion")
-        if last_text and last_text == session.final_response:
-            last_text = None
+    if last_text and last_text in (session.final_response, previous_answer):
+        last_text = None
     result = await hub.close_session(session_id, source="mcp")
     if _this_turns_answer(session) != answer_before:
         return await _close_with_answer(session_id, closed=result)
+    # A global pending count also includes unrelated sessions. Wait only for
+    # the writes accepted through this close, using the bounded SQLite barrier.
+    try:
+        await hub.db.flush()
+        persisted = True
+    except PersistenceUnavailable:
+        persisted = False
     from cwd_git_status import collect_git_status
     progress = {
         "note": "Stopped mid-turn: this is how far the worker got, not its answer.",
@@ -2304,6 +2335,7 @@ async def _terminate_mid_turn(session) -> Dict[str, Any]:
     }
     if previous_answer:
         progress["previous_turn_answer"] = previous_answer
+        progress["previous_turn_id"] = getattr(session, "previous_turn_id", None)
     if summary.get("summary_error"):
         progress["summary_error"] = summary["summary_error"]
     return {
@@ -2312,7 +2344,8 @@ async def _terminate_mid_turn(session) -> Dict[str, Any]:
         **({"codex_cancel": result["codex_cancel"]} if "codex_cancel" in result else {}),
         "was_alive": result.get("was_alive"),
         "status": result.get("status"),
-        "persisted_in_sqlite": hub.db.status()["pending_writes"] == 0,
+        "persisted_in_sqlite": persisted,
+        "outcome": result.get("status") or "interrupted",
         "interrupted": True,
         "final_response": None,
         "final_response_source": None,

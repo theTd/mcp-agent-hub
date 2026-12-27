@@ -6,7 +6,8 @@ import importlib.util
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,11 +15,34 @@ import httpx
 import pytest
 
 import hub_v2_events as native
+import hub_v2_commands as commands
+import hub_v2_store
 from hub_v2_schema import API_VERSION, digest
 from hub_database import HubDatabase
 
 ROOT = Path(__file__).resolve().parent
 API = "/api/v2/"
+
+
+def memory_backend(conn):
+    """Exercise the real schema and writer on one in-memory connection, without a file WAL."""
+    conn.row_factory = sqlite3.Row
+    db = HubDatabase.__new__(HubDatabase)
+    db._conn = lambda: nullcontext(conn)
+    db._create_schema()
+    return db
+
+
+def assert_command_admitted(conn, hub, session, turn, action, payload):
+    sid = session.session_id
+    event = hub_v2_store.task_for(conn, sid)
+    grant = dict(actor="parent", allowed_targets=[sid], allowed_scopes=["fixture"], allowed_actions=[action])
+    cmd = dict(command_id="check-" + action, actor=grant["actor"], target_id=sid,
+               expected_revision=event["revision"], expected_turn=turn, session_instance=session.session_instance,
+               action=action, payload=payload, payload_digest=digest(payload),
+               expires_at=commands.stamp(commands.now() + timedelta(minutes=1)))
+    result = commands.begin(conn, cmd, grant, commands.live_state(hub, sid))
+    assert result[0] is None, result
 
 
 def test_v2_reader_cannot_write_even_without_pragma(tmp_path):
@@ -118,7 +142,7 @@ def test_http_errors_outside_v2_handlers(server_module, tmp_path):
 
 
 def test_native_transient_and_read_purity(server_module, tmp_path):
-    from session_manager import AgentSession
+    from session_manager import AgentSession, ScreenRead
 
     async def case(hub, client):
         async def spawn(owner):
@@ -137,11 +161,24 @@ def test_native_transient_and_read_purity(server_module, tmp_path):
         inter = await hub.register_pending_interaction(
             a, "question", "choice", "pick", ["一", "二"], "test", "native"
         )
+        # start_pty is stubbed. Model the actual question panel and its close
+        # so a delivered event requires a verified answer in this fixture too.
+        keys = []
+
+        def screen(**kwargs):
+            text = ("Question 1/1\npick\n› 1. 一\n  2. 二\nenter to submit answer | esc to interrupt"
+                    if not keys else "─" * 60 + "\n› \n" + "─" * 60 + "\n  GPT-6 · fixture")
+            return ScreenRead(text, 2, 0, 120, 36, 0)
+
         with (
             patch.object(hub, "poll_tui_screen_interactions_once"),
             patch.object(hub, "_write_keys_scheduled"),
+            patch.object(a, "is_process_alive", return_value=True),
+            patch.object(a, "read_screen", screen),
+            patch.object(a, "write_input", lambda key: keys.append(key) or True),
         ):
             await hub.respond_to_interaction(sid, option_index=2, request_id="native")
+        assert keys == ["2"]
         await hub.db.flush()
         await hub.wait_inbox._run_db(lambda: None)
 

@@ -929,6 +929,9 @@ class FreshRespawnHandoffTests(RecoveryHubCase):
         sess._pending_mcp_bridge_note = note
         sess.final_response = "上一轮的答案"
         sess.final_response_source = "screen"
+        sess.previous_turn_answer = "更早的答案"
+        sess.previous_turn_answer_source = "native_transcript"
+        sess.previous_turn_id = "older-turn"
         sess._turn_submitted_for_turn_id = sess.turn_id
         record = {"profile_snapshot": dict(sess.profile_snapshot), "turn_id": sess.turn_id,
                   "created_at": sess.created_at, "step_count": 0, "resume_count": 0,
@@ -951,8 +954,11 @@ class FreshRespawnHandoffTests(RecoveryHubCase):
                 sess.session_id, record, "把日志整理成 CSV\n\n[Hub Session: session_id=doubao-auto]")
         self.assertIs(new, self.hub.sessions[sess.session_id])
         self.assertEqual(new._pending_mcp_bridge_note, note)
-        self.assertEqual(new.final_response, "上一轮的答案")
-        self.assertEqual(new.final_response_source, "screen")
+        self.assertIsNone(new.final_response)
+        self.assertIsNone(new.final_response_source)
+        self.assertEqual(new.previous_turn_answer, "上一轮的答案")
+        self.assertEqual(new.previous_turn_answer_source, "screen")
+        self.assertEqual(new.previous_turn_id, sess.turn_id)
         self.assertTrue(new.final_response_from_previous_turn)
         # P0-1 rides the same handoff: the successor knows this turn's text already landed.
         self.assertEqual(new._turn_submitted_for_turn_id, sess.turn_id)

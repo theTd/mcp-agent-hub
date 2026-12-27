@@ -839,7 +839,7 @@ def evidence(db, action, key, ok=True):
             result = json.loads(body)["result"]
             if not result:
                 continue
-            result.update(response_state="delivered", delivered=True)
+            result.update(response_state="delivered" if ok else "undelivered", delivered=ok)
         c = dict(
             action=action,
             actor=actor,

@@ -537,12 +537,63 @@ class HubIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hub.parent_messages.get("test-tui", []), [])
             lock.rollback()
             await hub.db.flush()
-            await hub.deliver_parent_message("test-tui", "accepted answer", request_id=request_id)
+            # cmd.exe cannot draw a Codex widget. Simulate its answer field and
+            # accepted transition, keeping admission, v2 claims and the mailbox real.
+            from session_manager import ScreenRead
+            keys = []
+            def screen(**kwargs):
+                field = "accepted answer" if keys else "Type your answer (optional)"
+                text = (f"Question 1/1\nquestion\n› {field}\nenter to submit answer | esc to interrupt"
+                        if "\r" not in keys else "─" * 60 + "\n› \n" + "─" * 60 + "\n  GPT-6 · fixture")
+                return ScreenRead(text, 2, 0, 120, 36, 0)
+            with (patch.object(self.session, "read_screen", screen),
+                  patch.object(self.session, "write_input", lambda key: keys.append(key) or True)):
+                reply = await hub.deliver_parent_message("test-tui", "accepted answer", request_id=request_id)
+            self.assertTrue(reply["delivered"])
+            self.assertEqual(keys, ["\x1b[200~accepted answer\x1b[201~", "\r"])
             self.assertIsNone(self.session.pending_interaction)
             record = await hub.db.get_session_record("test-tui")
             self.assertEqual([m["content"] for m in record["parent_messages"] if m["direction"] == "parent"], ["accepted answer"])
         finally:
             lock.close()
+
+    async def test_http_codex_question_alias_unconfirmed_keeps_the_durable_claim_unread(self):
+        from session_manager import ScreenRead
+        from test_codex_question_delivery import LIVE, panel
+        hub = self.module.hub
+        await hub.register_pending_interaction(
+            self.session, "question", "Fixture", "Which test fixture should we use?",
+            ["First sample", "Second sample"], "codex_jsonl_request_user_input", request_id="async-q",
+            metadata={"tool_name": "request_user_input_async"})
+        keys = []
+
+        def screen(**kwargs):
+            return ScreenRead(panel() if keys else LIVE, 2, 0, 120, 36, 0)
+
+        with (patch.object(self.session, "read_screen", screen),
+              patch.object(self.session, "write_input", lambda key: keys.append(key) or True),
+              patch("session_manager.TUI_SUBMIT_EVIDENCE_SEC", .15)):
+            for alias in ({"answer": "2"}, {"option_index": 2}):
+                response = await self.client.post("/api/sessions/test-tui/respond",
+                                                  json={"request_id": "async-q", **alias})
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertFalse(body["accepted"])
+                self.assertFalse(body["response"]["delivered"])
+                self.assertEqual(body["response"]["response_state"], "unconfirmed")
+                self.assertTrue(body["response"]["recovery_hint"])
+            retry = await self.module.send_to_subagent("test-tui", "2")
+            self.assertFalse(retry["accepted"])
+            self.assertFalse(retry["delivery"]["delivered"])
+            self.assertNotEqual((await hub._wait_state_snapshot(["test-tui"]))["state"], "ask")
+        self.assertEqual(keys, ["\x1b[1;2D", "2"])
+        self.assertFalse(hub.pending_questions["async-q"]["answered"])
+        await hub.db.flush()
+        with closing(sqlite3.connect(self.directory / "hub_state.db")) as db:
+            row = db.execute("SELECT result FROM hub_v2_answer_claims WHERE native_id='async-q'").fetchone()
+        self.assertFalse(json.loads(row[0])["delivered"])
+        self.assertEqual(json.loads(row[0])["response_state"], "accepted")
+        self.assertFalse(hub.parent_messages.get("test-tui"))
 
     async def test_health_reports_the_real_terminal_listener(self):
         # §6.4: the listener's own state, from the real core (a fake core's case is in

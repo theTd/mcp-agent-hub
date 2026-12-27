@@ -204,7 +204,25 @@ class NativeRecordTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(received)
             self.assertEqual(sess.status, "waiting_parent")
             self.assertEqual(sess.pending_interaction["prompt"], "选择哪个分支？")
-            await self.hub.respond_to_interaction(sess.session_id, option_index=1)
+            if engine == "codex":
+                self.fake.set_screen(sess.session_id, "Question 1/1 (1 unanswered)\n选择哪个分支？\n"
+                                     "› 1. main\n  2. dev\nenter to submit answer | esc to interrupt")
+                native_write = sess.write_input
+
+                def answer(key):
+                    written = native_write(key)
+                    if key == "1" and written:
+                        self.append(path, {"type": "response_item", "payload": {
+                            "type": "function_call_output", "call_id": "q1",
+                            "output": '{"answers":{"branch":{"answers":["main"]}}}'}})
+                    return written
+
+                with patch.object(sess, "write_input", answer):
+                    result = await self.hub.respond_to_interaction(sess.session_id, option_index=1)
+                self.assertTrue(result["delivered"])
+                self.assertEqual(self.fake.inputs_of(sess.session_id), ["1"])
+            else:
+                await self.hub.respond_to_interaction(sess.session_id, option_index=1)
             await self.until(lambda: bool(self.fake.inputs_of(sess.session_id)))
             self.assertIsNone(sess.pending_interaction)
             # Re-reading a native question after it was answered must not register it again.
@@ -229,7 +247,8 @@ class NativeRecordTests(unittest.IsolatedAsyncioTestCase):
                           [{"origin": e.get("origin"), "text": e.get("text")} for e in feed["entries"] if e["kind"] == "parent"])
             await self.hub.record_telemetry(sess.session_id, {"hook_event": "AssistantMessage", "intermediate_messages": ["还在工作？"], "final_assistant_text": "还在工作？"})
             result = await self.hub.get_subagent_final_response(sess.session_id)
-            self.assertEqual(result["final_response"], "原生最终结果")
+            self.assertIsNone(result["final_response"])
+            self.assertEqual(result["previous_turn_answer"], "原生最终结果")
             self.assertTrue(result["from_previous_turn"])
             self.assertEqual(sess.status, "running")
             if engine == "kimi":
@@ -723,7 +742,8 @@ class NativeRecordTests(unittest.IsolatedAsyncioTestCase):
             with path.open("ab") as f:
                 f.write(encoded[:-2])
             await asyncio.sleep(0.9)
-            self.assertEqual(sess.final_response, "old")
+            self.assertIsNone(sess.final_response)
+            self.assertEqual(sess.previous_turn_answer, "old")
             with path.open("ab") as f:
                 f.write(encoded[-2:])
             await self.until(lambda: sess.final_response == "new")
@@ -748,7 +768,8 @@ class NativeRecordTests(unittest.IsolatedAsyncioTestCase):
             await self.hub.record_telemetry(sess.session_id, {"hook_event": "TurnComplete", "final_assistant_text": ""})
         self.assertEqual(sess.status, "completed")
         self.assertTrue(sess.final_response_from_previous_turn)
-        self.assertEqual(sess.final_response, "previous answer")
+        self.assertIsNone(sess.final_response)
+        self.assertEqual(sess.previous_turn_answer, "previous answer")
         self.assertEqual(sum(e["type"] == "turn_completed" for e in self.hub.worker_events), 1)
         before = {"status": sess.status, "completion_reported": sess.completion_reported,
                   "from_previous_turn": sess.final_response_from_previous_turn,
@@ -770,7 +791,9 @@ class NativeRecordTests(unittest.IsolatedAsyncioTestCase):
             await self.until(lambda: sess.pending_interaction is None)
             self.append(path, row("function_call", name="request_user_input_async", call_id="async", arguments=args))
             await self.until(lambda: sess.pending_question_id == "async")
-            self.append(path, row("function_call_output", call_id="async", output="Question presented"),
+            self.append(path, row("function_call_output", call_id="async", output='{"accepted":true}'),
+                        row("function_call_output", call_id="async", output="Question presented"),
+                        row("message", role="user", content=[{"type": "input_text", "text": "Separate steer"}]),
                         row("function_call", name="read_file", call_id="progress", arguments="{}"))
             await self.until(lambda: sess.step_count == 3)
             self.assertEqual(sess.pending_question_id, "async")

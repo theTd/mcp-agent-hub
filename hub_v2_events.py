@@ -41,12 +41,20 @@ def dispatch(caller, owner, scopes, responder, parent, required):
 
 def context(session):
     snapshot = session.profile_snapshot or {}
-    return dict(
+    ctx = dict(
         snapshot.get("v2_context") or {},
         session_instance=session.session_instance,
         turn_id=session.turn_id,
         parent_session_id=(snapshot.get("spawned_by") or {}).get("hub_session_id"),
     )
+    # A rollback is a one-write instruction, never inherited from a launch.
+    ctx.pop("rollback_from_turn_id", None)
+    ctx.pop("async_question_pending", None)
+    pending = getattr(session, "pending_interaction", None) or {}
+    if (pending.get("kind") == "question"
+            and (pending.get("metadata") or {}).get("tool_name") == "request_user_input_async"):
+        ctx["async_question_pending"] = True
+    return ctx
 
 
 def options(inter):
@@ -226,8 +234,21 @@ def transition(
         if ctx.get("task_id") and ctx["task_id"] != data["task_id"]:
             return
         if turn_id and turn_id != data["turn_id"]:
-            # Reject late observations of an already superseded turn.
-            if conn.execute(
+            # Only the writer that rolled back this exact speculative turn
+            # may reactivate its predecessor. Late telemetry still loses.
+            rollback = (bool(ctx.get("rollback_from_turn_id"))
+                        and ctx["rollback_from_turn_id"] == data["turn_id"]
+                        and ctx.get("session_instance") == data["session_instance"]
+                        and data["state"] not in TERMINAL)
+            if rollback:
+                predecessor = conn.execute(
+                    """SELECT json_extract(event,'$.payload.turn_id') FROM hub_v2_events
+                       WHERE object_id=? AND json_extract(event,'$.payload.turn_id')<>?
+                       ORDER BY seq DESC LIMIT 1""",
+                    (data["task_id"], data["turn_id"]),
+                ).fetchone()
+                rollback = predecessor is not None and predecessor[0] == turn_id
+            if not rollback and conn.execute(
                 """SELECT 1 FROM hub_v2_events WHERE object_id=?
                             AND json_extract(event,'$.payload.turn_id')=? LIMIT 1""",
                 (data["task_id"], turn_id),
@@ -241,9 +262,14 @@ def transition(
             )
             data.pop("end_reason", None)
             data["session_instance"] = ctx["session_instance"]
-            append(conn, data.copy(), data["owner_ref"])
+            if not rollback:
+                append(conn, data.copy(), data["owner_ref"])
         elif data["state"] in TERMINAL:
-            return
+            # The asynchronous question can be registered after task_complete.
+            if not (data["state"] == "completed" and state == "waiting"
+                    and ctx.get("async_question_pending")
+                    and ctx.get("session_instance") == data["session_instance"]):
+                return
         elif context:
             data["session_instance"] = ctx["session_instance"]
     if reason:
@@ -265,6 +291,8 @@ def observe(conn, row, context):
         state = "failed"
     elif outcome == "aborted":
         state = "cancelled"
+    elif status in ("waiting_parent", "completed", "idle") and (context or {}).get("async_question_pending"):
+        state = "waiting"
     elif row.get("completion_reported") or status == "completed":
         state = "completed"
     elif status in ("terminated", "cancelled", "interrupted"):

@@ -1125,12 +1125,19 @@ class AgyDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_queued_agy_message_never_uses_blind_write(self):
         self.screen = AGY_PERMISSION
+        self.enterContext(patch("session_manager.AGY_BOX_CALL_WAIT_SEC", .01))
         handle = (await self.hub.wait_inbox.create([self.sess.session_id]))["wait_handle"]
         reply = await self.hub.deliver_parent_message(self.sess.session_id, "do something")
+        woke = await self.hub.wait_inbox.wait(handle, 2)
+        self.assertEqual(woke["state"], "ask")
+        rid = self.sess.pending_interaction["request_id"]
+        self.assertEqual(woke["requests"][0]["request_id"], rid)
+        await self.hub.clear_pending_interaction(self.sess)
         woke = await self.hub.wait_inbox.wait(handle, 2)
         self.assertEqual(woke["state"], "undelivered")
         self.assertEqual(woke["messages"][0]["message_id"], reply["submit_id"])
         self.assertEqual(woke["messages"][0]["reason"], "blocked_by_dialog")
+        self.assertEqual(woke["messages"][0]["interaction"]["request_id"], rid)
         self.assertEqual(self.pty_inputs, [])
 
     async def test_agy_does_not_press_enter_without_composer_echo(self):
