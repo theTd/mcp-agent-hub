@@ -50,6 +50,7 @@ def undelivered_entry(event: Dict[str, Any]) -> Dict[str, Any]:
         "message_id": data.get("message_id") or event.get("request_id"),
         "reason": data.get("reason") or event.get("content") or "undelivered",
         "confirmed_failure": bool(data.get("confirmed_failure")),
+        **{key: data[key] for key in ("delivery_context", "interaction") if key in data},
         "session_status": data.get("session_status"),
         "recovery_hint": data.get("recovery_hint") or "",
         "at": data.get("at") or event.get("timestamp"),

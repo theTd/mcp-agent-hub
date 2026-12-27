@@ -213,6 +213,9 @@ class HubDatabase:
                 raise RuntimeError("Hub database requires WAL mode")
         finally:
             conn.close()
+        self._create_schema()
+
+    def _create_schema(self):
         with self._conn() as conn:
             # DDL on a multi-GB live database can lose the schema lock to the running hub for a
             # moment; a 5 s wait turns the occasional `database is locked` into a short pause.
@@ -407,6 +410,9 @@ class HubDatabase:
                 "ALTER TABLE sessions ADD COLUMN completion_reported INTEGER",
                 "ALTER TABLE sessions ADD COLUMN last_turn_outcome TEXT",
                 "ALTER TABLE sessions ADD COLUMN last_turn_error_json TEXT",
+                "ALTER TABLE sessions ADD COLUMN previous_turn_answer TEXT",
+                "ALTER TABLE sessions ADD COLUMN previous_turn_answer_source TEXT",
+                "ALTER TABLE sessions ADD COLUMN previous_turn_id TEXT",
                 # Transcript feed: structured tool fields (tool, call id, input, output, ok) of an event.
                 "ALTER TABLE worker_events ADD COLUMN data_json TEXT",
                 # Layered gate (plan §6.11): which stage refused, what subject it judged, which
@@ -495,7 +501,8 @@ class HubDatabase:
         with self._v2_writer() as conn:
             task = v2_store.task_for(conn, sid)
             if not task or task["payload"]["turn_id"] != turn_id or (
-                    state == "open" and task["payload"]["state"] == "running"):
+                    state == "open" and (task["payload"]["state"] == "running" or (
+                        (context or {}).get("async_question_pending") and task["payload"]["state"] == "completed"))):
                 task = native.transition(conn, sid, "waiting", turn_id=turn_id, context=context)
             if task and task["payload"]["state"] not in native.TERMINAL:
                 native.request_event(conn, task["payload"], item, state, answer)
@@ -997,6 +1004,9 @@ class HubDatabase:
             "effective_thinking_level": s_dict.get("effective_thinking_level"),
             "final_response": s_dict.get("final_response"),
             "final_response_source": s_dict.get("final_response_source"),
+            "previous_turn_answer": s_dict.get("previous_turn_answer"),
+            "previous_turn_answer_source": s_dict.get("previous_turn_answer_source"),
+            "previous_turn_id": s_dict.get("previous_turn_id"),
             "files_changed_json": json.dumps(s_dict.get("files_changed", []), ensure_ascii=False),
             "scrollback_text": scrollback_text,
             "transcript_path": s_dict.get("transcript_path") or "",
@@ -1033,13 +1043,15 @@ class HubDatabase:
         for col in columns:
             if col == "session_id":
                 continue
-            # A12: a plain telemetry persist (which knows none of these) must never erase what the
-            # final record already wrote. D2 removed the one clear that used to exist: a resume now
-            # keeps the previous answer too, and the new turn overwrites it through set_final_response.
-            if col in ("ended_at", "exit_code", "archived_at", "spawned_at",
+            # An explicit NULL is a turn reset. A sparse same-turn telemetry write
+            # can omit the answer, but must never carry it into another turn.
+            if col in ("final_response", "final_response_source", "previous_turn_answer",
+                       "previous_turn_answer_source", "previous_turn_id") and col not in s_dict:
+                updates.append(f"{col}=CASE WHEN COALESCE(excluded.turn_id,'')=COALESCE(sessions.turn_id,'') "
+                               f"THEN sessions.{col} END")
+            elif col in ("ended_at", "exit_code", "archived_at", "spawned_at",
                        "profile_snapshot", "conversation_ref", "parent_messages",
-                       "last_resumed_at", "end_reason", "final_response", "final_response_source",
-                       "context_window_json"):
+                       "last_resumed_at", "end_reason", "context_window_json"):
                 updates.append(f"{col}=COALESCE(NULLIF(excluded.{col}, ''), sessions.{col})")
             elif col == "scrollback_text":
                 updates.append(
@@ -1102,9 +1114,15 @@ class HubDatabase:
                 (session_id, step_num, round(time.time() if timestamp is None else timestamp, 3), tool_name, input_summary[:1000], output_summary[:1000], status, source),
             )
 
-    def complete_latest_tool_call(self, session_id: str, tool_name: Optional[str], output_summary: str):
+    def complete_latest_tool_call(self, session_id: str, tool_name: Optional[str], output_summary: str,
+                                  *, step_num: Optional[int] = None):
         with self._conn() as conn:
-            if tool_name:
+            if step_num is not None:
+                row = conn.execute(
+                    "SELECT id FROM tool_calls WHERE session_id=? AND step_num=? AND status='running'"
+                    " ORDER BY id DESC LIMIT 1", (session_id, step_num),
+                ).fetchone()
+            elif tool_name:
                 row = conn.execute(
                     "SELECT id FROM tool_calls WHERE session_id=? AND tool_name=? ORDER BY id DESC LIMIT 1",
                     (session_id, tool_name),
@@ -1186,6 +1204,17 @@ class HubDatabase:
             d["last_turn_error"] = self._decode_json_column(d.pop("last_turn_error_json", None), None)
             raw_reported = d.pop("completion_reported", None)
             d["completion_reported"] = None if raw_reported is None else bool(raw_reported)
+            # Older builds retained a previous answer without recording ownership.
+            # Quarantine it on read, without a full rewrite of the archive on startup.
+            if d.get("final_response") and (
+                (not d["completion_reported"] and d["status"] in ("crashed", "terminated", "interrupted", "failed", "cancelled"))
+                or (d["status"] == "exited" and d["completion_reported"] is False)
+            ):
+                if not d.get("previous_turn_answer"):
+                    d["previous_turn_answer"] = d["final_response"]
+                    d["previous_turn_answer_source"] = d["final_response_source"]
+                d["previous_turn_id"] = None
+                d["final_response"] = d["final_response_source"] = None
             d.pop("scrollback", None)
             d["archived"] = bool(d.get("archived_at"))
             return d
@@ -1257,7 +1286,7 @@ class HubDatabase:
                 SELECT session_id, profile_id, profile_name, kind, title, cwd, status,
                        created_at, updated_at, ended_at, exit_code, step_count,
                        current_activity, last_task, engine, effective_model, effective_thinking_level,
-                       CASE WHEN final_response IS NOT NULL AND length(final_response) > 0 THEN 1 ELSE 0 END AS has_final_response,
+                       {self.HAS_FINAL_RESPONSE_SQL} AS has_final_response,
                        final_response_source, completion_reported, last_turn_outcome,
                        last_turn_error_json, profile_snapshot
                 FROM sessions
@@ -1270,6 +1299,8 @@ class HubDatabase:
             result = []
             for row in rows:
                 item = dict(row)
+                if not item["has_final_response"]:
+                    item["final_response_source"] = None
                 # Same decoding as get_session_record: compact rows name an ended turn's error
                 # with its stored kind, not a kind inferred from the answer text.
                 item["last_turn_error"] = self._decode_json_column(
@@ -1288,14 +1319,21 @@ class HubDatabase:
 
     # ---- Archive & resume storage (spec archive-spec.md §3, §6) ----------------------------
 
-    ARCHIVE_SUMMARY_COLUMNS = """
+    # NULL predates per-turn reporting. A clean exit with an answer used to
+    # mean completion; an explicit 0 says this turn exited without answering.
+    HAS_FINAL_RESPONSE_SQL = """
+        CASE WHEN status IN ('crashed','terminated','interrupted','failed','cancelled')
+                  AND NOT COALESCE(completion_reported,0) THEN 0
+             WHEN status='exited' AND completion_reported=0 THEN 0
+             WHEN length(final_response) > 0 THEN 1 ELSE 0 END
+    """
+    ARCHIVE_SUMMARY_COLUMNS = f"""
         session_id, profile_id, profile_name, kind, title, cwd, status, engine,
         created_at, updated_at, ended_at, exit_code, step_count, last_task,
         effective_model, effective_thinking_level, end_reason, archived_at,
         resume_count, last_resumed_at, resumable, resume_block_reason,
         profile_snapshot, conversation_ref,
-        CASE WHEN final_response IS NOT NULL AND length(final_response) > 0 THEN 1 ELSE 0 END
-            AS has_final_response
+        {HAS_FINAL_RESPONSE_SQL} AS has_final_response
     """
 
     def list_archived(self, limit: int = 50, offset: int = 0, query: str = "") -> List[Dict[str, Any]]:
@@ -1409,9 +1447,8 @@ class HubDatabase:
     def reset_session_after_resume(self, session_id: str) -> None:
         """A revived session is live again: it leaves the archive and its end state (§5.3).
 
-        D2: the stored final answer is deliberately left in place. The previous turn's reply stays
-        readable until the revived turn writes its own; begin_new_turn marks it in memory as
-        "from_previous_turn" and the next final-response source overwrites it.
+        This step alone does not open a turn. The first persist after begin_new_turn
+        writes the new turn id, history and cleared answer together.
         """
         with self._conn() as conn:
             conn.execute(

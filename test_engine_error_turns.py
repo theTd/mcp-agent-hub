@@ -807,7 +807,7 @@ class EngineErrorTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["state"], "failed")
 
     async def test_a_member_closed_mid_turn_after_a_previous_answer_is_failed(self):
-        # Finding 1: turn 1 reported "A"; the parent's follow-up kept that answer (D2) and the
+        # Finding 1: turn 1 reported "A"; the parent's follow-up kept it in history and the
         # member died mid-turn. The stale answer must not read as this turn's completion.
         sess = self.session("omp", "-mid-turn")
         sess.status = "completed"
@@ -820,10 +820,13 @@ class EngineErrorTurnTests(unittest.IsolatedAsyncioTestCase):
         await self.hub.persist_session(sess)
         record = await self.hub.db.get_session_record(sess.session_id)
         self.assertEqual((record["status"], record["final_response"], record["completion_reported"]),
-                         ("crashed", "A (turn 1)", False))
+                         ("crashed", None, False))
+        self.assertEqual(record["previous_turn_answer"], "A (turn 1)")
         del self.hub.sessions[sess.session_id]
         snapshot = await self.hub._wait_state_snapshot([sess.session_id])
         self.assertEqual(snapshot["state"], "failed")
+        self.assertEqual(snapshot["results"][0]["outcome"], "crashed")
+        self.assertIsNone(snapshot["results"][0]["final_response"])
 
     async def test_a_row_without_stored_per_turn_state_keeps_master_behavior(self):
         # Rows written before the per-turn columns existed: a clean exit with an answer was done,
@@ -867,7 +870,9 @@ class EngineErrorTurnTests(unittest.IsolatedAsyncioTestCase):
         view = await self.hub.get_subagent_status_and_trace(sess.session_id)
         self.assertNotIn("turn_outcome", view)
         self.assertNotIn("turn_error", view)
-        self.assertEqual(view["final_response"], sess.final_response)
+        self.assertIsNone(view["final_response"])
+        self.assertEqual(view["previous_turn_answer"], sess.previous_turn_answer)
+        self.assertEqual(view["previous_turn_answer_source"], "engine_error")
         self.assertTrue(view["from_previous_turn"])
         # The archived row of that running turn keeps the flag's effect too.
         await self.hub.persist_session(sess)
@@ -890,7 +895,9 @@ class EngineErrorTurnTests(unittest.IsolatedAsyncioTestCase):
         await self.hub.close_session(sess.session_id, source="mcp")
         record = await self.hub.db.get_session_record(sess.session_id)
         self.assertEqual((record["final_response_source"], record["completion_reported"]),
-                         ("engine_error", True))
+                         (None, True))
+        self.assertIsNone(record["final_response"])
+        self.assertEqual(record["previous_turn_answer_source"], "engine_error")
         self.assertEqual(parent_turn_outcome_fields(record), {})
         snapshot = await self.hub._wait_state_snapshot([sess.session_id])
         self.assertEqual(snapshot["state"], "done")

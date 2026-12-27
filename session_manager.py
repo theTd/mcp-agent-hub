@@ -671,15 +671,29 @@ def parent_interaction_view(interaction: Optional[Dict[str, Any]]) -> Optional[D
     return view
 
 
+def turn_response_fields(record: Dict[str, Any], summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a turn without promoting a session-wide transcript during a follow-up."""
+    answer, source = record.get("final_response"), record.get("final_response_source")
+    previous = record.get("previous_turn_answer")
+    if (record.get("status") in ("completed", "exited") and not previous
+            and record.get("completion_reported") is not False
+            and (not answer or source == "terminal_turn_snapshot") and summary.get("latest_conclusion")):
+        answer, source = summary["latest_conclusion"], "transcript_summarizer"
+    fields = {"final_response": answer, "final_response_source": source,
+              "turn_id": record.get("turn_id"), "from_previous_turn": bool(previous and not answer)}
+    if previous:
+        fields.update(previous_turn_answer=previous, previous_turn_id=record.get("previous_turn_id"),
+                      previous_turn_answer_source=record.get("previous_turn_answer_source"))
+    return fields
+
+
 def parent_turn_outcome_fields(record: Dict[str, Any]) -> Dict[str, Any]:
     """turn_outcome / turn_error for a status, collect or list reply (empty for a normal answer).
 
     A live session keeps the ended turn's outcome (`last_turn_outcome`); a *row stored before that
     state was persisted* (`completion_reported` NULL) only keeps the final response and its source,
     and an engine error always wrote that source, so such an archived error turn is still named as
-    one (its kind is not stored). Every live `to_dict` and every row written now carries a bool:
-    a follow-up that ends with an empty turn_completed reports completion under the previous
-    turn's answer and its source (D2), and must not read as that answer's engine error.
+    one (its kind is not stored). Every live `to_dict` and every row written now carries a bool.
     """
     outcome = str(record.get("last_turn_outcome") or "")
     if (
@@ -2660,7 +2674,7 @@ def _normalized_approval_action(action: str, label: str) -> str:
     return action
 
 
-def _numbered_options(lines: List[str]) -> List[Dict[str, Any]]:
+def _numbered_options(lines: List[str], *, agy_panel: bool = False) -> List[Dict[str, Any]]:
     """The last block of `N. label` lines; a wrapped label's continuation lines are joined to it."""
     blocks: List[List[Dict[str, Any]]] = []
     current: Optional[List[Dict[str, Any]]] = None
@@ -2676,9 +2690,12 @@ def _numbered_options(lines: List[str]) -> List[Dict[str, Any]]:
         stripped = raw.strip()
         # A continuation of the previous label (agy wraps long ones at the screen edge); a blank
         # line or the prompt's own key hint line ends the block.
-        if current and stripped and not any(
+        if agy_panel and current and not stripped:
+            # AGY interpolates raw command lines inside rule options, including blanks.
+            continue
+        if current and stripped and (agy_panel or not any(
             h in stripped for h in ("Navigate", "Press enter", "choose", "esc to cancel")
-        ):
+        )):
             current[-1]["label"] = f"{current[-1]['label']} {stripped}"
             continue
         current = None
@@ -2861,9 +2878,12 @@ def omp_approval_request_id(call_id: str) -> str:
     return "omp-" + hashlib.sha1(str(call_id).encode("utf-8")).hexdigest()[:12]
 
 
+_AGY_HIDDEN_LINES = re.compile(r"(?:⋯|…|\.\.\.)\s*\(\s*\d+\s+lines?\s+hidden\s*\)\s*$", re.I)
+
+
 def screen_command_clipped(command: str) -> bool:
     """A command read off a TUI box that the box cut short (omp: `…` and `[…Nch elided…]`)."""
-    return "…" in str(command or "")
+    return "…" in str(command or "") or bool(_AGY_HIDDEN_LINES.search(str(command or "")))
 
 
 def tool_call_for_approval_box(
@@ -2925,11 +2945,36 @@ def agy_command_key(value: str) -> str:
     return "".join(result)
 
 
+def _agy_preview_matches(preview: List[str], command: str, hidden: bool) -> bool:
+    """Match complete native lines, allowing a narrow viewport to wrap within a line."""
+    rows = [row.strip() for row in command.splitlines() if row.strip()]
+    index = 0
+    tail = ""
+    for part in preview:
+        if not tail:
+            if index == len(rows):
+                return False
+            tail = rows[index]
+            index += 1
+        if not tail.startswith(part):
+            return False
+        tail = tail[len(part):].lstrip()
+    return not tail and (index < len(rows) if hidden else index == len(rows))
+
+
 def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> Optional[str]:
     """The full native command if one open call matches the terminal's spelling."""
     screen = str(screen_command or "").strip()
     clipped = screen_command_clipped(screen)
-    key = agy_command_key(screen.split("…", 1)[0].removesuffix("[") if clipped else screen)
+    hidden = _AGY_HIDDEN_LINES.search(screen)
+    multiline = bool(hidden or "\n" in screen)
+    if multiline:
+        # AGY hides whole lines. Compare every visible row, including token boundaries
+        # inside quotes. The archive removes empty rows and the TUI indents the preview.
+        preview = screen[:hidden.start()] if hidden else screen
+        key = [row.strip() for row in preview.splitlines() if row.strip()]
+    else:
+        key = agy_command_key(screen.split("…", 1)[0].removesuffix("[") if clipped else screen)
     if not key:
         return None
     fits = []
@@ -2939,8 +2984,12 @@ def agy_transcript_command(screen_command: str, calls: List[Dict[str, Any]]) -> 
         if call.get("tool_name") and _agy_simple_tool(call["tool_name"]) != "run_command":
             continue
         command = str(call.get("command") or "").strip()
-        candidate = agy_command_key(command)
-        if (clipped and candidate.startswith(key)) or candidate == key:
+        if multiline:
+            matches = _agy_preview_matches(key, command, bool(hidden))
+        else:
+            candidate = agy_command_key(command)
+            matches = (clipped and candidate.startswith(key)) or candidate == key
+        if matches:
             fits.append(command)
     return fits[0] if len(fits) == 1 else None
 
@@ -3470,6 +3519,23 @@ def _agy_line_range_note(args: Any) -> str:
     return ""
 
 
+def _agy_result_call(row, open_calls):
+    """Identify the owner of the output, separately from the batch's completion count."""
+    row = row if isinstance(row, dict) else {}
+    named = next((str(row.get(k) or "").strip() for k in ("call_id", "tool_call_id", "id")
+                  if str(row.get(k) or "").strip()), "")
+    if named:
+        matches = [call for call in open_calls if call.get("call_id") == named]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    text = str(row.get("content") or "").strip()
+    if text:
+        matches = [call for call in open_calls if str(call.get("command") or "").strip() == text]
+        if len(matches) == 1:
+            return matches[0]
+    return open_calls[0] if len(open_calls) == 1 and not named else None
+
+
 def agy_calls_and_pending_after_generic(
     row: Dict[str, Any], calls: Any, pending: Optional[int] = None
 ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
@@ -3493,23 +3559,7 @@ def agy_calls_and_pending_after_generic(
     left = None if pending is None else max(0, int(pending))
     if not open_calls:
         return [], (0 if left is not None else None)
-    named = ""
-    for key in ("call_id", "tool_call_id", "id"):
-        value = row.get(key) if isinstance(row, dict) else None
-        if isinstance(value, str) and value.strip():
-            named = value.strip()
-            break
-    finished = None
-    if named:
-        matches = [call for call in open_calls if str(call.get("call_id") or "") == named]
-        finished = matches[0] if len(matches) == 1 else None
-    if finished is None:
-        # The row may echo the command it finished (`content` equal to one call's own command):
-        # that is proof about exactly that call, better than any rule about issue order.
-        text = str(row.get("content") or "").strip() if isinstance(row, dict) else ""
-        if text:
-            echoed = [call for call in open_calls if str(call.get("command") or "").strip() == text]
-            finished = echoed[0] if len(echoed) == 1 else None
+    finished = _agy_result_call(row, open_calls)
     if finished is not None:
         remaining = [call for call in open_calls if call is not finished]
         return remaining, (None if left is None else max(0, min(left - 1, len(remaining))))
@@ -3710,6 +3760,12 @@ def agy_user_request(content: Any) -> str:
     return wrapped["request"].strip() if wrapped else text
 
 
+def _agy_command_controls(text: str) -> bool:
+    # The narrow viewport can break the key hint inside a word.
+    compact = "".join(text.split())
+    return "ctrl+gedit/expandcommand" in compact and "esctocancel" in compact
+
+
 def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     """agy's permission prompt (`Run this command?` + numbered Yes/No options, digits act at once).
 
@@ -3719,9 +3775,9 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     """
     lines = str(screen or "").splitlines()
     text = "\n".join(lines)
+    rows = [row.strip().strip("│┃║").strip() for row in lines]
     head = None
-    for idx, line in enumerate(lines):
-        s = line.strip().strip("│┃║").strip()
+    for idx, s in enumerate(rows):
         # Round 3: agy's other prompt questions (its string table): `Allow calling this tool?`
         # (MCP tools not covered by an allow rule, 6 options), `Allow access to this file?`,
         # `Allow creation of this file?`, `Allow sandbox bypass for command execution?`, ...
@@ -3731,25 +3787,74 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
     header_override = ""
     if head is None:
         found = _agy_unheadered_prompt(lines)
+        # A short viewport can scroll the entire question off screen. Require
+        # AGY's command-specific controls AND the visible one-shot selector.
+        if not found and _agy_command_controls(text):
+            found = next(((i, "Run this command?") for i, row in enumerate(rows)
+                          if re.fullmatch(r"[>❯›▶]?\s*1\.\s+Yes, run command", row)), None)
+            if not found:
+                # The one-shot key itself may have scrolled away. Offer only
+                # the cancellation actually shown directly above the footer.
+                for i, row in enumerate(rows[:-1]):
+                    cancel = re.fullmatch(r"[>❯›▶]?\s*([1-9])\.\s+No, cancel", row)
+                    if cancel and rows[i + 1].startswith("↑/↓ Navigate"):
+                        return {"header": "Run this command?", "reason": "", "command": "",
+                                "prompt_kind": "command", "path": "", "subject_rows": [],
+                                "options": [{"key": cancel[1], "label": "No, cancel", "action": "deny"}]}
         if found is None:
             return None
         head, header_override = found
-    opts = _numbered_options([row.strip().strip("│┃║").strip() for row in lines[head:]])
-    if not opts and "Yes, allow" in text and "No, deny" in text:
-        # The older two-row prompt without numbers: Enter takes the first row, Down+Enter the second.
-        opts = [{"key": "\r", "label": "Yes, allow"}, {"key": "\x1b[B\r", "label": "No, deny"}]
+    option_rows = rows[head:]
+    # Never join unrelated numbered lists across a blank without native modal
+    # hints. Words such as "choose" in the quoted command are not footer rows.
+    footer = next((i for i, row in enumerate(option_rows)
+                   if row.startswith(("esc to cancel", "↑/↓ Navigate", "ctrl+g edit/expand command"))), None)
+    option_rows = option_rows[:footer]
+    opts = _numbered_options(option_rows, agy_panel=footer is not None)
     if not opts:
-        return None
+        # The older two-row prompt without numbers: Enter takes the first row, Down+Enter the second.
+        pair = [row for row in option_rows if row][-2:]
+        if (len(pair) != 2 or not re.fullmatch(r"[>❯›▶]?\s*Yes, allow", pair[0]) or pair[1] != "No, deny"):
+            return None
+        opts = [{"key": "\r", "label": "Yes, allow"}, {"key": "\x1b[B\r", "label": "No, deny"}]
+    else:
+        keys = [o["key"] for o in opts]
+        # The file access selector may start at 2, even with the full
+        # question visible. Other selectors still need the first row.
+        if ((keys[0] != "1" and rows[head] != "Allow access to this file?")
+                or keys != sorted(set(keys)) or any(not re.fullmatch(r"[1-9]", k) for k in keys)
+                or (rows[head] == "Allow access to this file?"
+                    and any(int(key) != int(keys[0]) + i for i, key in enumerate(keys)))
+                or sum(bool(_OPTION_LINE_RE.match(row)) for row in option_rows) != len(keys)
+                or not all(_agy_decision_word(o["label"]) for o in opts)):
+            return None
     for o in opts:
-        o["action"] = classify_approval_label(o["label"])
+        label = o["label"]
+        if o["key"] == "2" and "inthisconversation" in "".join(label.lower().split()):
+            # A quoted command can itself mention persistence. Keep any
+            # explicit settings grant *after* the quoted command intact.
+            label = re.sub(r"""['"‘“].*['"’”]\s*$""", "", label, flags=re.S)
+        o["action"] = classify_approval_label(label)
+        # A narrow screen can split "always" or "Persist" in the middle.
+        compact = "".join(label.lower().split())
+        if "persist" in compact or "settings.json" in compact:
+            o["action"] = "persist"
+        elif "always" in compact:
+            scope = compact.split("'", 1)[0]
+            if "alwaysdeny" in scope:
+                o["action"] = "deny_session"
+            elif "inthisconversation" in scope:
+                o["action"] = "approve_session"
+            else:
+                o["action"] = "persist"
     if not any(o["action"] == "approve_once" for o in opts) or not any(o["action"] == "deny" for o in opts):
         return None
     reason = ""
     command_lines: List[str] = []
     collecting = False
-    for line in lines:
-        # agy draws its prompt inside a box; the frame characters are not part of any field.
-        s = line.strip().strip("│┃║").strip()
+    for idx, s in enumerate(rows):
+        if idx >= head and _OPTION_LINE_RE.match(s):
+            break
         if s.startswith("Reason:"):
             reason = s.split(":", 1)[1].strip()
             collecting = False
@@ -3759,12 +3864,14 @@ def parse_agy_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
         elif collecting:
             # The command block ends at the question, its own field labels, the numbered options
             # or the key hints — never let `Reason:` or an option row into the command text.
-            if (not s or s.startswith(_AGY_COMMAND_BLOCK_STOPS) or _OPTION_LINE_RE.match(s)):
+            if s.startswith(_AGY_COMMAND_BLOCK_STOPS) or _OPTION_LINE_RE.match(s):
                 collecting = False
-            else:
+            elif s:
                 command_lines.append(s)
-    header = header_override or (lines[head].strip().strip("│┃║").strip() if lines else "")
-    command = " ".join(command_lines).strip()
+    header = header_override or rows[head]
+    separator = "\n" if command_lines and (_AGY_HIDDEN_LINES.search(command_lines[-1])
+                                           or command_lines[0] in ("@'", '@"')) else " "
+    command = separator.join(command_lines).strip()
     if not command and header.startswith(("Allow ", "Accept this file edit")):
         # The subject of an `Allow …?` prompt is the block between the section's rule line and the
         # question: the MCP tool (`server/tool`) or the file path (captured 2026-11-07, agy2\run6).
@@ -4624,6 +4731,107 @@ def _codex_options_after(lines: List[str]) -> List[Dict[str, Any]]:
             body = body[:i]
             break
     return _numbered_options(body)
+
+
+_CODEX_QUEUED_QUESTION = re.compile(
+    r"(?im)^[ \t]*[•·]?\s*Queued follow-up inputs\s+\?\s+1 question\s+shift\+← to answer[ \t]*$"
+)
+_CODEX_QUESTION_HINT = re.compile(r"(?im)^\s*(?:\?\s+\d+ questions?|shift\+← to answer)\s*$")
+_CODEX_QUEUE_ACTIVE = re.compile(r"(?im)^\s*(?:[•·]?\s*Working \(.*esc to interrupt\)|tab to queue message)\s*$")
+_CODEX_QUESTION_HEADER = re.compile(r"(?im)^[ \t]*Question (\d+/\d+)\b[^\n]*$")
+_CODEX_QUESTION_FOOTER = re.compile(
+    r"(?i)(?:(?:tab to add notes\s*\|\s*)?enter to submit answer\s*\|\s*esc to interrupt"
+    r"|tab or esc to clear notes\s*\|\s*enter to submit answer)"
+)
+
+
+class CodexQuestionPanel(NamedTuple):
+    selected: Optional[int]
+    other: Optional[int]
+    draft: str
+    notes_focus: bool
+    unanswered: bool
+
+
+def _codex_question_panel(screen: str, inter: dict) -> Optional[CodexQuestionPanel]:
+    """Bind a single native panel to the JSONL prompt AND its numbered labels."""
+    headers = list(_CODEX_QUESTION_HEADER.finditer(screen))
+    if not headers or headers[-1][1] != "1/1":
+        return None
+    rows = screen[headers[-1].end():].strip().splitlines()
+    # Only plain Enter bindings. A custom shortcut (e.g. Ctrl+X Enter)
+    # must not receive an unmodified Enter.
+    if not rows or not _CODEX_QUESTION_FOOTER.fullmatch(rows[-1].strip()):
+        return None
+    footer = rows.pop().lower()
+    options = inter.get("options") or []
+    selected = other = None
+    labels = []
+    prompt = []
+    draft = ""
+    for i, row in enumerate(rows):
+        match = re.fullmatch(r"\s*(›?)\s*(\d+)\.\s+(.+)", row)
+        if match and not (match[1] and (not options or selected is not None or len(labels) > len(options))):
+            if int(match[2]) != len(labels) + 1:
+                return None
+            labels.append(match[3].strip())
+            if match[1]:
+                selected = len(labels)
+        elif row.lstrip().startswith("›"):
+            draft = "\n".join([row.lstrip()[1:], *rows[i+1:]]).strip()
+            break
+        elif not labels:
+            prompt.append(row)
+    if not prompt or " ".join(" ".join(prompt).split()) != " ".join(inter.get("prompt", "").split()):
+        return None
+    if len(labels) == len(options) + 1 and re.match(r"None of the above(?:\s|$)", labels[-1]):
+        other = len(labels)
+        labels.pop()
+    if len(labels) != len(options) or any(
+        row != label and not row.startswith(label + "  ") for row, label in zip(labels, options)
+    ):
+        return None
+    if draft in ("Type your answer (optional)", "Add notes", "Select an option to add notes"):
+        draft = ""
+    unanswered = bool(re.search(r"\b1 unanswered\b", headers[-1][0], re.I))
+    return CodexQuestionPanel(selected, other, draft, "clear notes" in footer, unanswered)
+
+
+@dataclass
+class CodexQuestionAttempt:
+    interaction: dict
+    turn: str
+    text: str
+    index: Optional[int]
+    composer: bool = False
+    starts_turn: bool = False
+    submitted: bool = False
+    confirmed: bool = False
+    written: bool = False
+    widget_pasted: bool = False
+    native_floor: Optional[Tuple[Path, int]] = None
+
+    def covers_record(self, path, offset) -> bool:
+        return bool(self.submitted and self.native_floor
+                    and self.native_floor[0] == Path(path) and offset >= self.native_floor[1])
+
+    def matches_output(self, output) -> bool:
+        """A matching tool result, never the async presentation ACK."""
+        try:
+            data = json.loads(output) if isinstance(output, str) else output
+        except ValueError:
+            return False
+        answers = data.get("answers") if isinstance(data, dict) else None
+        if not isinstance(answers, dict) or len(answers) != 1:
+            return False
+        value = next(iter(answers.values()))
+        if isinstance(value, dict):
+            value = value.get("answers")
+        if self.index is None:
+            note = f"user_note: {self.text}"
+            if value == [note] or value == ["None of the above", note]:
+                return True
+        return value == self.text or value == [self.text]
 
 
 def parse_codex_approval_prompt(screen: str) -> Optional[Dict[str, Any]]:
@@ -5864,8 +6072,10 @@ class AgentSession:
         self.current_activity: str = INITIAL_SESSION_ACTIVITY
         self.final_response: Optional[str] = None
         self.final_response_source: Optional[str] = None
-        # D2: True while the stored answer belongs to the turn that ended (set by begin_new_turn on
-        # a resume and on a follow-up). The next turn's first source overwrites it whatever its rank.
+        self.previous_turn_answer: Optional[str] = None
+        self.previous_turn_answer_source: Optional[str] = None
+        self.previous_turn_id: Optional[str] = None
+        # Compatibility signal for readers waiting for this turn's first response.
         self.final_response_from_previous_turn: bool = False
         self.files_changed: List[str] = []
         self._mutation_calls: Deque[tuple] = deque(maxlen=128)
@@ -5874,6 +6084,9 @@ class AgentSession:
         self.pending_interaction: Optional[Dict[str, Any]] = None
         self._console_approval_subject = (None, None)
         self._responded_request_ids: Dict[str, Dict[str, Any]] = {}
+        self._codex_question_attempt: Optional[CodexQuestionAttempt] = None
+        self._codex_question_seen = None
+        self._codex_question_absent_since: Optional[float] = None
         self.engine: str = "generic"
         self.transcript_path: Optional[Path] = None
         # K3 (fix 9): user messages the transcript watcher has read from this session's transcript
@@ -6088,24 +6301,24 @@ class AgentSession:
         self._core().feed(self.session_id, data)
         self.last_output_at = time.time()
 
+    def retain_previous_answer(self):
+        """Move the last answer out of the current turn, preserving its original identity."""
+        if self.final_response:
+            self.previous_turn_answer = self.final_response
+            self.previous_turn_answer_source = self.final_response_source
+            self.previous_turn_id = self.turn_id
+        self.final_response = self.final_response_source = None
+        self.final_response_from_previous_turn = bool(self.previous_turn_answer)
+
     def set_final_response(self, text: Optional[str], source: str):
         text = (text or "").strip()
         if not text:
             return
         new_prio = FINAL_SOURCE_PRIORITY.get(source, 1)
-        if self.final_response_from_previous_turn:
-            # D2: the previous turn's answer is kept only until this turn writes one. The new turn's
-            # first source wins whatever its rank, so an old report_complete_mcp can no longer
-            # outrank the turn that is running now; the flag clears with that first write.
+        if new_prio >= FINAL_SOURCE_PRIORITY.get(self.final_response_source, 0):
             self.final_response = text
             self.final_response_source = source
             self.final_response_from_previous_turn = False
-        else:
-            # Within one turn the source priority stays exactly as the K4 table defines it.
-            cur_prio = FINAL_SOURCE_PRIORITY.get(self.final_response_source, 0)
-            if new_prio >= cur_prio:
-                self.final_response = text
-                self.final_response_source = source
         # Spec §1.4: "reported completion" is what separates a clean exit from an abnormal one.
         if str(source) in ("report_complete_mcp", "codex_task_complete"):
             self.completion_reported = True
@@ -6320,7 +6533,8 @@ class AgentSession:
         except Exception:
             logger.exception("terminal core: exit snapshot of %s failed", self.session_id)
             return
-        if text and not self.final_response_from_previous_turn:
+        # The last screen can contain previous turns or an unfinished draft.
+        if text and self.completion_reported and not self.final_response_from_previous_turn:
             self.set_final_response(text, "terminal_turn_snapshot")
 
     async def _death_snapshot_async(self) -> Dict[str, Any]:
@@ -6831,13 +7045,15 @@ class AgentSession:
             "pending_interaction": parent_interaction_view(self.pending_interaction),
             "final_response": self.final_response,
             "final_response_source": self.final_response_source,
+            "previous_turn_answer": self.previous_turn_answer,
+            "previous_turn_answer_source": self.previous_turn_answer_source,
+            "previous_turn_id": self.previous_turn_id,
             # None for an ordinary answer; "error" / "aborted" for a turn that ended without one.
             "last_turn_outcome": self.last_turn_outcome,
             "last_turn_error": self.last_turn_error,
-            # Stored with the row so a closed member's wait state reads this turn's evidence
-            # instead of inferring it from an answer that D2 keeps across turns.
+            # A closed member's wait state uses the same completion evidence as a live one.
             "completion_reported": bool(self.completion_reported),
-            # D2: true while the answer above still belongs to the turn before the current one.
+            # True while only the separately tagged previous answer is available.
             "from_previous_turn": self.final_response_from_previous_turn,
             "files_changed": self.files_changed,
             "pid": self.pid,
@@ -7861,7 +8077,7 @@ class HubSessionManager:
                     "completion_reported": bool(reported),
                 }
                 outcome_fields = parent_turn_outcome_fields(rec)
-                state["outcome"] = str(outcome_fields.get("turn_outcome") or "answered")
+                state["outcome"] = outcome_fields.get("turn_outcome") or ("answered" if reported else status)
                 if isinstance(outcome_fields.get("turn_error"), dict):
                     state["error"] = outcome_fields["turn_error"]
                 states.append(state)
@@ -7870,7 +8086,8 @@ class HubSessionManager:
         # A turn that already reported completion is settled even if the process was closed after it
         # (collect_and_terminate / terminate_subagent): only a member that ends without reporting its
         # turn failed.
-        settled_statuses = ("completed", "exited", "terminated", "interrupted", "crashed")
+        ended = ("exited", "terminated", "interrupted", "crashed", "failed", "cancelled")
+        settled_statuses = ("completed", *ended)
         if states and all(s.get("completion_reported") and s["status"] in settled_statuses for s in states):
             results = [
                 {
@@ -7899,7 +8116,7 @@ class HubSessionManager:
                 payload["engine_errors"] = errors
             return payload
         if any(
-            s["status"] in ("crashed", "terminated", "interrupted") and not s.get("completion_reported")
+            s["status"] in ended and not s.get("completion_reported")
             for s in states
         ):
             return {"state": "failed", "error": "one or more sessions failed", "results": states}
@@ -7922,9 +8139,9 @@ class HubSessionManager:
     @staticmethod
     def _session_turn_outcome(session: AgentSession) -> Dict[str, Any]:
         """The live session's ended-turn outcome, for a wait result entry."""
-        outcome = str(getattr(session, "last_turn_outcome", None) or "answered")
+        outcome = getattr(session, "last_turn_outcome", None)
         if outcome not in ("error", "aborted"):
-            return {"outcome": "answered"}
+            return {"outcome": "answered" if session.completion_reported else session.status}
         fields: Dict[str, Any] = {"outcome": outcome}
         if outcome == "error":
             error = getattr(session, "last_turn_error", None)
@@ -11998,7 +12215,7 @@ class HubSessionManager:
     @logical_write
     async def persist_session(
         self, session: AgentSession, force_scrollback: bool = False, final: bool = False,
-        snapshot: Optional[Dict[str, Any]] = None,
+        snapshot: Optional[Dict[str, Any]] = None, *, rollback_from_turn_id: Optional[str] = None,
     ):
         """Writes the row. `final` marks the exit/archive write, the only one that rebuilds the
         mailbox thread (A11) instead of leaving the stored one alone. `snapshot` is `snapshot_all`'s
@@ -12020,9 +12237,12 @@ class HubSessionManager:
             else:
                 scrollback = session.read_scrollback(250).text
         record = self._record_from_session(session)
+        context = v2_events.context(session)
+        if rollback_from_turn_id:
+            context["rollback_from_turn_id"] = rollback_from_turn_id
         await self.db.upsert_session(
             record,
-            v2_context=v2_events.context(session),
+            v2_context=context,
             scrollback_text=scrollback,
             archive=self._archive_payload(session, force_scrollback=force_scrollback, final=final,
                                           snapshot=snapshot),
@@ -12681,12 +12901,17 @@ class HubSessionManager:
                 sess._recent_injections = list(old_live.recent_injections)
             if old_live.last_injection:
                 sess.__dict__["_last_injection"] = dict(old_live.last_injection)
-        # D2: the ended turn's answer comes back with the revived object, and begin_new_turn marks it
-        # as from_previous_turn at the resume call site. It is kept only until the revived turn
-        # writes its own; set_final_response lets that first source win whatever its rank. The
-        # archived pane still replays the scrollback, so the old answer is visible there too.
+        # A textless resume retains the existing turn. A submitted follow-up moves
+        # its answer into history in begin_new_turn before publishing the new id.
         sess.final_response = record.get("final_response") or None
         sess.final_response_source = record.get("final_response_source") or None
+        sess.previous_turn_answer = record.get("previous_turn_answer")
+        sess.previous_turn_answer_source = record.get("previous_turn_answer_source")
+        sess.previous_turn_id = record.get("previous_turn_id")
+        sess.final_response_from_previous_turn = bool(sess.previous_turn_answer and not sess.final_response)
+        sess.completion_reported = bool(record.get("completion_reported"))
+        sess.last_turn_outcome = record.get("last_turn_outcome") or None
+        sess.last_turn_error = record.get("last_turn_error")
         # Spec §5.3: the pane starts with the archived output, then the resume separator.
         archived = await self._load_scrollback_text(session_id)
         seed = f"{archived}{resume_banner(count)}" if archived else resume_banner(count)
@@ -13436,9 +13661,7 @@ class HubSessionManager:
                 sess._turn_submitted_for_turn_id = getattr(old, "_turn_submitted_for_turn_id", None)
             self._begin_recovered_turn(sess)
         elif message and str(message).strip():
-            # D2: the same shared helper the live follow-up uses marks the archived answer as the
-            # previous turn's; it stays readable until the resumed turn writes its own. Only a
-            # resume that really carries the new turn's text opens one.
+            # A resume with text opens a turn just like a live follow-up.
             self.begin_new_turn(sess)
         else:
             # P1-2: a resume WITHOUT text revives an idle session. It opens no turn, so it must
@@ -13643,11 +13866,13 @@ class HubSessionManager:
         if not rec:
             return None
         summary = self._archive_summary(await self._refresh_resumable(rec))
+        summary.update(turn_response_fields(rec, {}))
+        summary.update(parent_turn_outcome_fields(rec))
+        summary["completion_reported"] = rec.get("completion_reported")
         if inspector:
             snapshot = rec.get("profile_snapshot")
             caller = snapshot.get("spawned_by") if isinstance(snapshot, dict) else None
-            summary.update(turn_id=rec.get("turn_id") or None,
-                           files_changed=normalized_changed_paths(rec.get("files_changed")),
+            summary.update(files_changed=normalized_changed_paths(rec.get("files_changed")),
                            spawned_by=console_spawned_by(caller),
                            **{key: rec[key] for key in ("git_root", "worktree_name", "git_repo_label", "git_project_root")
                               if rec.get(key)})
@@ -14923,7 +15148,8 @@ class HubSessionManager:
             self._transcript_message_marks.get(session_id, 0),
             len(box), str(last.get("id") or ""),
             str(sess.status or ""), bool(sess.final_response_from_previous_turn),
-            str(sess.final_response or ""), str(sess.last_task or ""),
+            sess.turn_id, str(sess.final_response or ""), str(sess.previous_turn_answer or ""),
+            str(sess.last_task or ""),
             pending,
             context_window_signature(sess.context_window_snapshot()),
             [item.view() for item in getattr(sess, "steer_deliveries", ())],
@@ -15086,7 +15312,19 @@ class HubSessionManager:
                 )
 
         elif hook_event == "PostToolUse":
-            await self.db.complete_latest_tool_call(session_id, tool_name, resp_str)
+            if source == "agy_transcript":
+                # A nameless parallel result belongs to the batch. Never attach its
+                # output to an arbitrary step, even when the batch has just drained.
+                if not call_id:
+                    tool_data["unattributed"] = True
+                closed = data.get("closed_calls") or []
+                tool_data["closed_call_ids"] = [cid for cid, _ in closed]
+                for cid, step in closed:
+                    if step is not None:
+                        await self.db.complete_latest_tool_call(
+                            session_id, None, resp_str if cid == call_id else "", step_num=step)
+            else:
+                await self.db.complete_latest_tool_call(session_id, tool_name, resp_str)
             if sess and tool_name:
                 sess.current_activity = f"Step {sess.step_count}: Completed tool [{tool_name}]"
 
@@ -15100,8 +15338,7 @@ class HubSessionManager:
         ):
             if sess:
                 self._record_mutation_evidence(sess, hook_event, tool_data, tool_fields["patch_applied"])
-            # A result without a tool name (Claude, Kimi, AGY records) still closes its call in the
-            # transcript; the feed pairs it by call id or call order.
+            # Forward unnamed results as well. An ambiguous AGY result stays unpaired.
             body = resp_str if hook_event == "PostToolUse" else input_str
             await self.record_worker_event(session_id, {
                 "type": "tool_result" if hook_event == "PostToolUse" else "tool_call",
@@ -15326,6 +15563,7 @@ class HubSessionManager:
             if undelivered:
                 record["undelivered_messages"] = undelivered
         elif ev_type == UNDELIVERED_EVENT_TYPE:
+            record["interaction"] = data.get("interaction")
             record["result_id"] = f"undelivered:{session_id}:{data.get('message_id') or seq}"
         if sess:
             await self.persist_session(sess)
@@ -15382,15 +15620,21 @@ class HubSessionManager:
             raw_screen_fallback=raw_fallback,
         )
 
-        # Only inactive sessions can acquire a derived conclusion. During a new turn the native
-        # end record must replace the kept answer; a summary may still describe the previous turn.
-        if sess:
+        # Recovery may reset the answer while preserving the turn id.
+        current_meta = sess.to_dict() if sess else meta
+        if current_meta.get("previous_turn_answer") and not current_meta.get("final_response"):
+            summary["latest_conclusion"] = None
+            if summary.get("last_assistant_text") == current_meta["previous_turn_answer"]:
+                summary["last_assistant_text"] = None
+        if sess and sess.turn_id == meta.get("turn_id") and self.sessions.get(session_id) is sess:
             changed = False
             if int(summary.get("step_count") or 0) > sess.step_count:
                 sess.step_count = int(summary["step_count"])
                 changed = True
-            if summary.get("latest_conclusion") and sess.status not in ("starting", "running", "waiting_parent") and not sess.final_response_from_previous_turn:
-                sess.set_final_response(summary["latest_conclusion"], "transcript_summarizer")
+            projected = turn_response_fields(current_meta, summary)
+            if (projected["final_response_source"] == "transcript_summarizer"
+                    and projected["final_response"] != sess.final_response):
+                sess.set_final_response(projected["final_response"], "transcript_summarizer")
                 changed = True
             if changed:
                 await self.persist_session(sess)
@@ -15423,11 +15667,8 @@ class HubSessionManager:
         inter_msgs = await self.db.get_recent_intermediate_messages(session_id, limit=recent_messages_limit)
         transcript_summary = await self.summarize_transcript(session_id, **({"console": True} if console else {}))
 
-        final_resp = meta.get("final_response")
-        final_src = meta.get("final_response_source")
-        if (not final_resp or final_src == "terminal_turn_snapshot") and (sess is None or sess.status not in ("starting", "running", "waiting_parent")) and transcript_summary.get("latest_conclusion"):
-            final_resp = transcript_summary["latest_conclusion"]
-            final_src = "transcript_summarizer"
+        if sess:
+            meta = sess.to_dict()
 
         view = {
             "session_id": session_id,
@@ -15452,10 +15693,7 @@ class HubSessionManager:
             ),
             "recent_tool_calls": tools,
             "intermediate_messages": inter_msgs,
-            "final_response": final_resp,
-            "final_response_source": final_src,
-            # D2: the answer is still the previous turn's while the flag says so.
-            "from_previous_turn": bool(meta.get("from_previous_turn", False)),
+            **turn_response_fields(meta, transcript_summary),
             "files_changed": meta.get("files_changed", []),
             # A10: the real outcome of the startup/resume text, when there was one.
             "last_injection": meta.get("last_injection"),
@@ -15499,19 +15737,11 @@ class HubSessionManager:
         transcript_summary = await self.summarize_transcript(session_id, **({"console": True} if console else {}))
         sess = self.sessions.get(session_id)
         if sess:
-            if not sess.final_response and sess.status not in ("starting", "running", "waiting_parent") and transcript_summary.get("latest_conclusion"):
-                sess.set_final_response(transcript_summary["latest_conclusion"], "transcript_summarizer")
             await self.persist_session(sess)
 
         rec = await self.db.get_session_record(session_id)
         if not rec:
             raise ValueError(f"Session '{session_id}' not found in live memory or SQLite history.")
-
-        final_resp = rec.get("final_response")
-        final_src = rec.get("final_response_source")
-        if (not final_resp or final_src == "terminal_turn_snapshot") and (sess is None or sess.status not in ("starting", "running", "waiting_parent")) and transcript_summary.get("latest_conclusion"):
-            final_resp = transcript_summary["latest_conclusion"]
-            final_src = "transcript_summarizer"
 
         return {
             "session_id": session_id,
@@ -15521,13 +15751,8 @@ class HubSessionManager:
             "created_at": rec.get("created_at"),
             "ended_at": rec.get("ended_at"),
             "exit_code": rec.get("exit_code"),
-            "final_response": final_resp,
-            "final_response_source": final_src,
-            # D2: a live session knows the answer above is the previous turn's; an archived record
-            # has no live flag and shows the stored value exactly as before.
-            "from_previous_turn": bool(
-                sess is not None and getattr(sess, "final_response_from_previous_turn", False)
-            ),
+            **turn_response_fields(rec, transcript_summary),
+            **parent_turn_outcome_fields(rec),
             "files_changed": rec.get("files_changed", []),
             "transcript_summary": transcript_summary,
         }
@@ -16466,6 +16691,10 @@ class HubSessionManager:
         session.pending_interaction = interaction
         session.pending_question_id = req_id
         session.status = "waiting_parent"
+        if session.engine == "codex" and interaction["metadata"].get("tool_name") == "request_user_input_async":
+            # A human can answer a visible question before the first periodic poll.
+            session._codex_question_seen = session._codex_question_absent_since = None
+            await self._refresh_codex_question(session)
 
         if req_id not in self.pending_questions:
             self.pending_questions[req_id] = {
@@ -16863,6 +17092,13 @@ class HubSessionManager:
                 metadata["response_state"] = "confirmed"
             else:
                 await self.review_host.abandon_input(session)
+        elif (metadata.get("response_state") == "unconfirmed"
+              and session.pending_interaction.get("kind") == "question"
+              and session.engine == "codex" and not session.pending_interaction.get("v2_answer")):
+            # A cancellation/expiry cannot turn an unanswered submit into a success.
+            attempt = session._codex_question_attempt
+            if attempt and attempt.interaction is session.pending_interaction:
+                await self._release_codex_question(session, attempt)
         elif metadata.get("response_state") in ("sent", "unconfirmed"):
             metadata["response_state"] = "confirmed"
         inter = session.pending_interaction
@@ -16898,7 +17134,12 @@ class HubSessionManager:
         session._prompt_quiet_until = time.time() + TUI_PROMPT_REDETECT_QUIET_SEC
         session._seen_tui_prompt_signatures.clear()
         if session.status == "waiting_parent":
-            session.status = "running"
+            session.status = ("completed" if metadata.get("tool_name") == "request_user_input_async"
+                              and session.completion_reported and not session.turn_open else "running")
+        if getattr(session, "_codex_question_attempt", None) and session._codex_question_attempt.interaction is inter:
+            session._codex_question_attempt = None
+        if getattr(session, "_codex_question_seen", None) is inter:
+            session._codex_question_seen = session._codex_question_absent_since = None
         await self.persist_session(session)
         if pending_fb:
             if native_confirmed and closure not in ("expired", "cancelled"):
@@ -18428,6 +18669,9 @@ class HubSessionManager:
             raise ValueError("没有待处理的审批或选择请求；未发送按键")
         if request_id and request_id not in self._interaction_ids(inter):
             raise ValueError("request_id 已过期或不匹配当前请求；未发送按键")
+        if (not conditional_binding and eng == "codex" and inter.get("kind") == "question"
+                and inter.get("request_id") in getattr(sess, "_responded_request_ids", {})):
+            return dict(sess._responded_request_ids[inter["request_id"]], idempotent=True)
         if (inter.get("metadata") or {}).get("response_state") in APPROVAL_ANSWERED_STATES:
             raise ValueError("该请求已发送回应，正在等待原生确认；不会重复发送按键")
         target_qid = request_id or inter.get("request_id") or sess.pending_question_id
@@ -18538,8 +18782,28 @@ class HubSessionManager:
             if principle_refusal is not None:
                 raise principle_refusal
 
+        # Question text is literal. In particular "no" is not a denial, a substring
+        # isn't a selection, and an empty answer must never choose a default.
+        codex_question = eng == "codex" and kind == "question"
+        if codex_question:
+            if dec_norm.isdigit() and option_index is None:
+                chosen_idx_1based = int(dec_norm)
+            elif decision:
+                raise ValueError("Use option_index or custom_input for a Codex question")
+            if chosen_idx_1based is not None:
+                if (type(chosen_idx_1based) is not int or not 1 <= chosen_idx_1based <= min(9, len(options))
+                        or custom_input_clean):
+                    raise ValueError("Select exactly one valid Codex option")
+                effective_custom_input = None
+            elif not custom_input_clean:
+                raise ValueError("A nonempty Codex answer without terminal controls is required")
+            else:
+                effective_custom_input = custom_input_clean.replace("\r\n", "\n").replace("\r", "\n")
+            literal = options[chosen_idx_1based - 1] if chosen_idx_1based else effective_custom_input
+            if not literal.strip() or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", literal):
+                raise ValueError("A nonempty Codex answer without terminal controls is required")
         # Map semantic decision or custom_input matching onto 1-based option_index
-        if approval_action is not None:
+        elif approval_action is not None:
             pass
         elif chosen_idx_1based is None:
             if dec_norm in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
@@ -18551,7 +18815,7 @@ class HubSessionManager:
                         chosen_idx_1based = idx + 1
                         break
 
-        if approval_action is None and chosen_idx_1based is None and dec_norm:
+        if not codex_question and approval_action is None and chosen_idx_1based is None and dec_norm:
             if dec_norm in ("approve", "allow", "allow_once", "yes", "y", "ok", "accept"):
                 chosen_idx_1based = 1
             elif dec_norm in ("approve_session", "allow_session", "always", "a", "session"):
@@ -18629,6 +18893,8 @@ class HubSessionManager:
                 raise ValueError("Interaction already claimed")
             if (self.sessions.get(session_id) is not sess or sess.pending_interaction is not inter
                     or sess.turn_id != turn or sess.terminated_by_user):
+                if codex_question:
+                    await self.db.v2_command("release_answer", key)
                 raise ValueError("Interaction replaced")
 
         action_trace = ""
@@ -18949,15 +19215,60 @@ class HubSessionManager:
                         )
                 delivered = True
             else:
-                # For Codex `request_user_input_async` / question prompt:
-                reply_txt = effective_custom_input.strip() if effective_custom_input else chosen_label
-                sess.write_input(reply_txt)
-                if loop:
-                    loop.call_later(0.25, sess.write_input, "\r")
-                else:
-                    time.sleep(0.25)
-                    sess.write_input("\r")
-                action_trace = f"Codex question reply {reply_txt!r} + '\\r'"
+                attempt = CodexQuestionAttempt(inter, turn, chosen_label, chosen_idx_1based)
+                cancelled = False
+                try:
+                    result = await self._submit_codex_question(sess, attempt)
+                except asyncio.CancelledError:
+                    # A disconnect can cancel the HTTP handler after the submit.
+                    # Preserve its idempotency and late-proof binding as on timeout.
+                    cancelled = True
+                    result = dict(ok=False, reason="question_response_cancelled",
+                                  attempts=int(attempt.submitted), recovery_required=attempt.written)
+                if result.get("ok") is not True:
+                    # A rejected preflight/paste can release the claim. Once a submit
+                    # reached the PTY its outcome is unknown: retain the undelivered
+                    # claim and make a repeat of the same request id read-only.
+                    if not conditional_binding and not attempt.submitted:
+                        release = self.db.v2_command("release_answer", key)
+                        if cancelled:
+                            await asyncio.shield(release)
+                        else:
+                            await release
+                    if attempt.submitted:
+                        hint = "Submission is unconfirmed. Inspect the Codex question and transcript. Do not resend."
+                    elif result["reason"] == "question_write_in_unavailable":
+                        hint = "No write-in option was visible. Inspect the choices and use option_index or answer manually."
+                    else:
+                        hint = "No answer submitted. Inspect the screen and open the matching Codex question before retrying."
+                    if attempt.widget_pasted or (attempt.submitted and not attempt.composer):
+                        hint += (" If the same question still shows an unanswered selection or the original notes,"
+                                 " inspect it and use empty text with clear_input=true to reset that reply.")
+                    elif result.get("recovery_required"):
+                        hint += (" Inspect any draft first. Only clear an ordinary composer between turns"
+                                 " with empty text and clear_input=true.")
+                    response = dict(
+                        ok=False, session_id=session_id, engine=eng, interaction_kind=kind,
+                        delivered=False, resolved_request_id=None, reason=result["reason"],
+                        response_state="unconfirmed" if attempt.submitted else "undelivered",
+                        recovery_required=bool(result.get("recovery_required")),
+                        pty_written=attempt.written, recovery_hint=hint,
+                    )
+                    if attempt.submitted:
+                        sess._responded_request_ids[target_qid] = response.copy()
+                        if sess.pending_interaction is inter and sess.turn_id == turn:
+                            inter.setdefault("metadata", {})["response_state"] = "unconfirmed"
+                            await self._v2_request(sess, inter, answer=dict(response_state="unconfirmed", delivered=False))
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    if self.sessions.get(session_id) is sess and sess.turn_id == turn:
+                        await self._record_tui_injection(sess, dict(
+                            result, mode="interaction_response", submit_id=target_qid,
+                            at=round(time.time(), 3), ok=None if attempt.submitted else False,
+                        ))
+                    return response
+                action_trace = result["reason"]
+                response_state = "delivered"
                 delivered = True
 
         # ── Engine 4: AGY CLI (Permission prompt & `ask_question` selector) ───────────────────
@@ -19112,6 +19423,9 @@ class HubSessionManager:
             await self._v2_request(sess, inter, answer=inter["v2_answer"])
         else:
             await self.clear_pending_interaction(sess, target_qid)
+            if (codex_question and attempt.starts_turn and sess.completion_reported
+                    and not sess.turn_open and sess.turn_id == turn):
+                self.begin_new_turn(sess, status="running")
         if actor == "parent":
             await self.review_host.parent_answer(
                 sess, inter, approval_action, "unknown" if response_state == "unconfirmed" else response_state,
@@ -19135,7 +19449,8 @@ class HubSessionManager:
             {
                 "at": round(time.time(), 3),
                 "ok": bool(delivered),
-                "reason": f"interaction_{kind}",
+                "reason": action_trace if codex_question else f"interaction_{kind}",
+                **({"submit_id": target_qid} if codex_question else {}),
                 "attempts": 1,
                 "mode": "interaction_response",
                 "label": "未确认" if response_state == "unconfirmed" else ("成功" if delivered else "失败"),
@@ -19182,24 +19497,15 @@ class HubSessionManager:
         return response
 
     def begin_new_turn(self, session: AgentSession, status: Optional[str] = None) -> None:
-        """T1/D2: a message to a completed session (or a resume) starts a new turn.
-
-        This is the one definition of the decision "the previous final reply is kept until the new
-        turn overwrites it". Both paths call it: a live follow-up from deliver_parent_message and
-        both resume paths (§5.3), right after db.reset_session_after_resume. The answer and its
-        source stay in place, and the flag marks them as belonging to the ended turn:
-        set_final_response lets the new turn's first source replace them whatever its rank. The
-        priority table still governs the rest of that turn. completion_reported restarts with the
-        turn, so a later exit is judged on this turn's evidence.
-        """
+        """Start a turn with its own response, completion evidence and wait binding."""
         session._turn_completion_emitted = False
+        session.retain_previous_answer()
         session.turn_id = f"turn-{uuid.uuid4().hex[:12]}"
         # Concurrency: this session owns a turn again, so its engine/group slot is taken
         # (`turn_open` is the one metering flag; a reserved slot hands the count over here).
         session.turn_open = True
         # P0-1: a new turn has submitted nothing yet; its own submit proves it again.
         session._turn_submitted_for_turn_id = None
-        session.final_response_from_previous_turn = bool(session.final_response)
         # Doubao auto-recovery: a turn that really completed earns the next one a fresh per-turn
         # attempt counter. The rolling window across turns is kept, which is what caps a service
         # that keeps dropping; only a clean turn says the service is well again.
@@ -19257,6 +19563,7 @@ class HubSessionManager:
         priority, exactly as `begin_new_turn` decides for a resume.
         """
         session._turn_completion_emitted = False
+        session.retain_previous_answer()
         session.final_response_from_previous_turn = True
         # Concurrency: the revived process continues the same turn, so the slot stays taken --
         # and the hold the death path kept for it hands over to this turn here (P1-3).
@@ -19531,6 +19838,12 @@ class HubSessionManager:
                 result = guard
             elif not sess.is_process_alive():
                 result = {"ok": False, "reason": "process_gone", "attempts": 0, "label": "失败"}
+            elif (sess.engine in ("omp", "claude", "kimi")
+                  and (dialog := self._tui_blocking_dialog(
+                      sess.read_screen(max_lines=max(40, sess.rows)).text, sess))):
+                # These engines also have an unchecked writer when no composer is
+                # visible. Never paste into a permission panel on that path.
+                result = {"ok": False, "reason": "blocked_by_dialog", "dialog": dialog, "attempts": 0}
             elif sess.engine in ("codex", "agy") or self._live_submit_checked(sess):
                 result = await self._submit_text_to_tui(sess, text, submit_key, **submit_options)
                 retypes = 0
@@ -19638,10 +19951,11 @@ class HubSessionManager:
             if (result.get("ok") is False and steering_activity
                     and sess.current_activity == steering_activity):
                 sess.current_activity = activity_before
-            if result.get("ok") is not True and result.get("recovery_required") and turn_before is not None:
-                self._restore_turn_after_failed_message(sess, turn_before)
-            elif result.get("ok") is False and turn_before is not None:
-                self._restore_turn_after_failed_message(sess, turn_before)
+            if (turn_before is not None and result.get("ok") is not True
+                    and (result.get("ok") is False or result.get("recovery_required"))):
+                restored_from = self._restore_turn_after_failed_message(sess, turn_before)
+                if restored_from:
+                    submit_options["rollback_from_turn_id"] = restored_from
             if result.get("ok") is False and pending_note:
                 # A definite failure: the worker never read the [Hub MCP] block either, so it goes
                 # back on the session for the next message that really lands.  ok is None means the
@@ -19669,14 +19983,20 @@ class HubSessionManager:
 
     def _restore_turn_after_failed_message(
         self, sess: AgentSession, turn_before: Dict[str, Any]
-    ) -> None:
+    ) -> Optional[str]:
         """K6 (fix 9c): undo begin_new_turn for a message that certainly never reached the engine.
 
         Only while nothing has moved the session on since (still "running", no completion reported).
         """
-        if sess.status != "running" or sess.completion_reported:
+        if (sess.status != "running" or sess.completion_reported
+                or turn_before.get("opened_turn_id", sess.turn_id) != sess.turn_id):
             return
         sess.status = turn_before["status"]
+        if "turn_id" in turn_before:
+            for key in ("turn_id", "final_response", "final_response_source", "previous_turn_answer",
+                        "previous_turn_answer_source", "previous_turn_id"):
+                setattr(sess, key, turn_before[key])
+            self.wait_inbox.rearm_session_turn(sess.session_id, sess.turn_id)
         sess.completion_reported = bool(turn_before["completion_reported"])
         sess.last_turn_outcome = turn_before.get("last_turn_outcome")
         sess.last_turn_error = turn_before.get("last_turn_error")
@@ -19690,6 +20010,7 @@ class HubSessionManager:
         sess.turn_open = bool(turn_before.get("turn_open", False))
         if not sess.turn_open:
             self._kick_queue()
+        return turn_before.get("opened_turn_id")
 
     @logical_write
     async def deliver_parent_message(
@@ -19732,7 +20053,9 @@ class HubSessionManager:
                 raise conflict
             if sess is not None and steer not in sess.steer_deliveries:
                 sess.steer_deliveries.append(steer)
-        if sess and sess.engine == "codex" and (
+        is_question_reply = (not steer and sess and sess.engine == "codex"
+                             and (sess.pending_interaction or {}).get("kind") == "question")
+        if sess and sess.engine == "codex" and not is_question_reply and (
                 self._codex_draft_needs_recovery(sess) if steer else getattr(sess, "_tui_draft_pending", None)):
             if not self._reconcile_codex_submit(sess):
                 if steer:
@@ -19755,12 +20078,22 @@ class HubSessionManager:
         # status is captured before the delivery branches change it, and the reset itself runs at
         # the end, only when the text really reached the session — a failed delivery must not leave
         # the session "running" with no turn behind it.
-        starts_new_turn = bool(sess is not None and sess.status == "completed")
+        starts_new_turn = bool(sess is not None and (
+            sess.status == "completed" or (not sess.turn_open and (
+                sess.completion_reported or sess.final_response or sess.resume_attach
+            ))
+        ))
         # K6 (fix 9c): what begin_new_turn changes, so a live message whose submit later fails for
         # certain can put the completed turn back (see _submit_queued_live_text).
         turn_before = (
             {
                 "status": sess.status,
+                "turn_id": sess.turn_id,
+                "final_response": sess.final_response,
+                "final_response_source": sess.final_response_source,
+                "previous_turn_answer": sess.previous_turn_answer,
+                "previous_turn_answer_source": sess.previous_turn_answer_source,
+                "previous_turn_id": sess.previous_turn_id,
                 "completion_reported": sess.completion_reported,
                 "last_turn_outcome": sess.last_turn_outcome,
                 "last_turn_error": sess.last_turn_error,
@@ -19778,9 +20111,9 @@ class HubSessionManager:
             t_clean = text.strip()
             opt_idx: Optional[int] = None
             dec: Optional[str] = None
-            if t_clean.isdigit():
+            if t_clean.isdigit() and (not is_question_reply or sess.pending_interaction.get("options")):
                 opt_idx = int(t_clean)
-            elif t_clean.lower() in (
+            elif not is_question_reply and t_clean.lower() in (
                 "approve",
                 "allow",
                 "allow once",
@@ -19811,10 +20144,12 @@ class HubSessionManager:
                 "delivered": res.get("delivered", True),
                 "session_id": session_id,
                 "resolved_question_id": res.get("resolved_request_id"),
-                "pty_written": True,
+                "pty_written": res.get("pty_written", True),
                 "injection": "interaction",
                 "interaction_response": res,
             }
+            if res.get("engine") == "codex" and res.get("interaction_kind") == "question":
+                result.update(res)
             # The receipt an agent reads should say what its answer recorded, exactly as the
             # decision path does: an answer that stored a principle must not look like one that
             # stored nothing (P0-1).
@@ -19984,6 +20319,7 @@ class HubSessionManager:
                     # the turn now too, so that wait does not return at once; a submit that then
                     # fails for certain undoes it.
                     self.begin_new_turn(sess, status="running")
+                    turn_before["opened_turn_id"] = sess.turn_id
                     if getattr(steer, "conditional_binding", None):
                         steer.conditional_binding = (id(sess), sess.turn_id)
                 elif not getattr(sess, "turn_open", False):
@@ -20311,6 +20647,46 @@ class HubSessionManager:
             return None
         return next(iter(calls.values())) if len(calls) == 1 else None
 
+    async def _release_codex_question(self, session, attempt):
+        """Settle the old command before making a verified discarded draft retryable."""
+        inter = attempt.interaction
+        if attempt.submitted:
+            key = controls.answer_key(session, inter)
+            await self.db.v2_command("evidence", "respond_approval", key, False)
+            await self.db.v2_command("release_answer", key)
+        session._responded_request_ids.pop(inter["request_id"], None)
+        inter["metadata"].pop("response_state", None)
+        if session._codex_question_attempt is attempt:
+            session._codex_question_attempt = None
+
+    async def _confirm_codex_question(self, session, attempt):
+        """The watcher can prove a submit either during the writer's wait or after a timeout."""
+        if attempt.confirmed or not attempt.submitted or not self._codex_question_current(session, attempt):
+            return
+        attempt.confirmed = True
+        inter = attempt.interaction
+        qid = inter["request_id"]
+        response = session._responded_request_ids.get(qid)
+        if not response or response.get("response_state") != "unconfirmed":
+            return  # still in the writer's evidence window
+        await self.db.v2_command("confirm_answer", controls.answer_key(session, inter))
+        if not self._codex_question_current(session, attempt):
+            return
+        inter["v2_answer"] = dict(answered_by="parent", resolved_request_id=qid,
+                                  chosen_option_index=attempt.index, chosen_label=attempt.text,
+                                  response_state="delivered", delivered=True)
+        session._responded_request_ids[qid] = dict(inter["v2_answer"], ok=True, engine="codex",
+                                                   session_id=session.session_id, interaction_kind="question")
+        self.parent_messages.setdefault(session.session_id, []).append({
+            "id": f"pmsg-{uuid.uuid4().hex[:8]}", "session_id": session.session_id,
+            "timestamp": round(time.time(), 3), "content": attempt.text,
+            "resolved_question_id": qid, "read_by_worker": True,
+        })
+        await self.clear_pending_interaction(session, qid)
+        await self._record_tui_injection(session, dict(mode="interaction_response", submit_id=qid,
+            at=round(time.time(), 3), ok=True, attempts=1, reason="codex_question_answer", label="成功"))
+        await self.persist_session(session, final=True)
+
     async def _watch_codex_rollout(self, session: AgentSession, root: Optional[Path] = None):
         """Live tails the Codex rollout jsonl files for a spawned Codex session.
 
@@ -20438,6 +20814,8 @@ class HubSessionManager:
                                 q_title = str(q0.get("header") or q0.get("id") or "Codex Question")
                                 q_prompt = str(q0.get("question") or q0.get("title") or targs)
                                 raw_opts = q0.get("options") or []
+                                secret = bool(q0.get("isSecret") or q0.get("is_secret"))
+                                answerable = len(qs) == 1 and not secret
                                 opt_labels = [
                                     str(o.get("label") or o.get("value") or o) if isinstance(o, dict) else str(o)
                                     for o in raw_opts
@@ -20450,7 +20828,10 @@ class HubSessionManager:
                                     options=opt_labels,
                                     source="codex_jsonl_request_user_input",
                                     request_id=payload.get("call_id") or f"codex-q-{uuid.uuid4().hex[:6]}",
-                                    metadata={"raw_options_count": len(opt_labels), "tool_name": tname},
+                                    metadata={"raw_options_count": len(opt_labels), "tool_name": tname,
+                                              "question_count": len(qs), "secret": secret,
+                                              "option_actions": ["custom"] * len(opt_labels) if answerable else [],
+                                              "custom_allowed": answerable},
                                 )
                         elif ptype in ("custom_tool_call_output", "function_call_output"):
                             out_val = payload.get("output") or ""
@@ -20465,30 +20846,28 @@ class HubSessionManager:
                                     "call_id": payload.get("call_id"),
                                 },
                             )
-                            if (
-                                session.pending_interaction
-                                and (
-                                    (
-                                        payload.get("call_id") in self._interaction_ids(session.pending_interaction)
-                                        and (session.pending_interaction.get("metadata") or {}).get("tool_name") == "request_user_input"
-                                    )
-                                    or (
-                                        ptype == "custom_tool_call_output"
-                                        and session.pending_interaction.get("kind") == "approval_request"
-                                        and (
-                                            (session.pending_interaction.get("metadata") or {}).get("codex_prompt") != "mcp"
-                                            or payload.get("call_id") == (session.pending_interaction.get("metadata") or {}).get("native_call_id")
-                                        )
-                                    )
-                                )
-                            ):
-                                inter_meta = session.pending_interaction.get("metadata") or {}
+                            inter = session.pending_interaction
+                            inter_meta = (inter or {}).get("metadata") or {}
+                            tool = inter_meta.get("tool_name")
+                            call_id = payload.get("call_id")
+                            if (tool in ("request_user_input", "request_user_input_async")
+                                    and call_id in self._interaction_ids(inter)):
+                                # Async calls acknowledge presentation immediately. Only a
+                                # post-submit answer can prove delivery, never that ACK.
+                                attempt = session._codex_question_attempt
+                                if (attempt and attempt.interaction is inter and attempt.submitted
+                                        and (tool == "request_user_input" or attempt.covers_record(target_file, record_start))
+                                        and attempt.matches_output(out_val)):
+                                    await self._confirm_codex_question(session, attempt)
+                                elif tool == "request_user_input":
+                                    await self.clear_pending_interaction(session)
+                            elif (ptype == "custom_tool_call_output" and inter and inter.get("kind") == "approval_request"
+                                  and (inter_meta.get("codex_prompt") != "mcp"
+                                       or call_id == inter_meta.get("native_call_id"))):
                                 mcp_confirmed = bool(
-                                    ptype == "custom_tool_call_output"
-                                    and inter_meta.get("codex_prompt") == "mcp"
+                                    inter_meta.get("codex_prompt") == "mcp"
                                     and inter_meta.get("response_state") in ("sent", "unconfirmed")
                                     and inter_meta.get("native_call_id")
-                                    and payload.get("call_id") == inter_meta.get("native_call_id")
                                 )
                                 await self.clear_pending_interaction(session, native_confirmed=mcp_confirmed)
                         elif ptype == "message" and payload.get("role") == "user":
@@ -20505,7 +20884,15 @@ class HubSessionManager:
                                     session, " ".join(user_txts).strip(), native_position=(target_file, record_start),
                                     native_timestamp=obj.get("timestamp"),
                                 )
-                                if session.pending_interaction:
+                                # An unrelated steer can arrive while an async question is
+                                # still queued. It neither cancels nor confirms that question.
+                                inter = session.pending_interaction
+                                attempt = session._codex_question_attempt
+                                if (attempt and attempt.interaction is inter
+                                        and attempt.covers_record(target_file, record_start)
+                                        and " ".join(user_txts).strip().replace("\r\n", "\n") == attempt.text):
+                                    await self._confirm_codex_question(session, attempt)
+                                elif inter and (inter.get("metadata") or {}).get("tool_name") != "request_user_input_async":
                                     await self.clear_pending_interaction(session, closure="cancelled")
                                 turn_has_step = False
                                 # The deny's feedback (or any message) arrived: the held abort was not
@@ -20515,7 +20902,10 @@ class HubSessionManager:
                                 session._deny_feedback_inflight = None
                                 session._deny_feedback_scheduled_count = 0
                                 session._codex_deny_feedback_failed = False
-                                if session.status == "completed":
+                                # A separate steer is not an answer to a queued question.
+                                # Keep the turn binding while it is outstanding, including
+                                # after task_complete, so v2 cannot supersede a live request.
+                                if session.status == "completed" and not session.pending_interaction:
                                     self.begin_new_turn(session, status="running")
                         elif ptype == "message" and payload.get("role") == "assistant":
                             parts = payload.get("content") or []
@@ -22092,10 +22482,16 @@ class HubSessionManager:
                         # dropped every later approval of the same batch. A row that names no
                         # call only decrements the batch's pending-result count - which call
                         # finished is unknowable, so no candidate is dropped early.
+                        calls = session._agy_response_tools
+                        owner = _agy_result_call(obj, calls)
                         remaining, pending_left = agy_calls_and_pending_after_generic(
-                            obj, session._agy_response_tools,
+                            obj, calls,
                             getattr(session, "_agy_open_results", None),
                         )
+                        # A named last result can follow an anonymous one. In that
+                        # case there are unmatched calls but no open candidates.
+                        if pending_left == 0:
+                            remaining = []
                         session._agy_response_tools = remaining
                         session._agy_open_results = pending_left
                         session._inflight_transcript_tool = remaining[-1] if remaining else None
@@ -22117,6 +22513,10 @@ class HubSessionManager:
                             {
                                 "source": "agy_transcript",
                                 "hook_event": "PostToolUse",
+                                "tool_name": (owner or {}).get("tool_name"),
+                                "call_id": (owner or {}).get("call_id"),
+                                "closed_calls": [(c["call_id"], c.get("step_num"))
+                                                 for c in calls if c not in remaining],
                                 "tool_response": gen_content[:2000],
                             },
                         )
@@ -22188,15 +22588,17 @@ class HubSessionManager:
                                     "call_id": str(tc.get("id") or f"agy-call-{uuid.uuid4().hex}"),
                                 }
                                 response_calls.append(session._inflight_transcript_tool)
-                                await self.record_telemetry(
+                                recorded = await self.record_telemetry(
                                     session.session_id,
                                     {
                                         "source": "agy_transcript",
                                         "hook_event": "PreToolUse",
+                                        "call_id": response_calls[-1]["call_id"],
                                         "tool_name": tname,
                                         "tool_input": targs,
                                     },
                                 )
+                                response_calls[-1]["step_num"] = recorded["step_count"]
                                 if tname in ("ask_question", "default_api:ask_question"):
                                     parsed_args = targs if isinstance(targs, dict) else {}
                                     if isinstance(targs, str):
@@ -23655,7 +24057,7 @@ class HubSessionManager:
         turn_text: Optional[str] = None
         turn_evidence = False
         baseline_reply: Optional[str] = (
-            str(session.final_response or "").strip() or None
+            str(session.previous_turn_answer or "").strip() or None
             if session.resume_attach and session.final_response_from_previous_turn
             else None
         )
@@ -24675,13 +25077,14 @@ class HubSessionManager:
         )
 
     @classmethod
-    def _tui_blocking_dialog(cls, screen_text: str, session: Any = None) -> str:
+    def _tui_blocking_dialog(cls, screen_text: str, session: Any = None, *, answering=None) -> str:
         """D3: the dialog that owns the screen ("" when there is none).
 
         A dialog the hub already registered as a structured interaction counts as known too: an
         Enter there would answer that dialog for the agent instead of submitting the task.
         """
-        if session is not None and getattr(session, "pending_interaction", None):
+        if (session is not None and getattr(session, "pending_interaction", None)
+                and session.pending_interaction is not answering):
             return "pending_interaction"
         text = str(screen_text or "")
         for phrase in TUI_TRUST_DIALOG_PHRASES + TUI_UPDATE_DIALOG_PHRASES:
@@ -24693,13 +25096,27 @@ class HubSessionManager:
         engine = getattr(session, "engine", "")
         if engine == "agy" and parse_agy_approval_prompt(text):
             return "agy_approval_modal"
+        if engine == "agy" and _agy_command_controls(text):
+            return "agy_approval_modal"
+        if engine == "omp" and parse_omp_approval_prompt(text):
+            return "omp_approval_modal"
+        if engine == "claude" and parse_claude_approval_prompt(text):
+            return "claude_approval_modal"
+        if engine == "kimi" and "Approve once" in text and "Approve for this session" in text:
+            return "kimi_approval_modal"
         if engine == "agy" and parse_agy_quota_limit_prompt(text) is not None:
             # The pure-TUI quota-limit modal: an extra Enter would select `Add AI credits`.
             return "agy_quota_limit_modal"
+        if engine == "agy" and ("Question 1/" in text or "Navigate · enter Select" in text or "Write-in..." in text):
+            return "agy_question_modal"
         if engine == "kimi" and parse_kimi_cache_expired_prompt(text) is not None:
             # The pure-TUI "Cache expired" picker: an extra Enter would choose its highlighted row.
             return "kimi_cache_expired_modal"
         if engine == "codex":
+            if _CODEX_QUESTION_HEADER.search(text) and "enter to submit answer" in text.lower():
+                return "codex_question_modal"
+            if answering and (parse_codex_approval_prompt(text) or parse_codex_trust_prompt(text)):
+                return "codex_approval_modal"
             lines = text.rstrip().splitlines()
             if not lines or not _NUMBERED_SELECTOR_FOOTER_RE.fullmatch(lines[-1].strip()):
                 return ""
@@ -24937,6 +25354,8 @@ class HubSessionManager:
 
     def _reconcile_codex_submit(self, session: AgentSession) -> bool:
         draft = getattr(session, "_tui_draft_pending", None) or {}
+        if draft.get("question_path") and draft["question_path"] != session.transcript_path:
+            return False
         steer = draft.get("steer")
         if steer and steer.native_floor and steer.native_floor[0] != session.transcript_path:
             return False
@@ -25025,6 +25444,189 @@ class HubSessionManager:
         # the same words has its cursor after the text, so must still count as a draft.
         return line.strip() == "Ask Codex to do anything" and session.read_screen().cursor_x == 2
 
+    def _codex_question_current(self, session, attempt):
+        return (self.sessions.get(session.session_id) is session and session.turn_id == attempt.turn
+                and session.pending_interaction is attempt.interaction and not self._session_input_frozen()
+                and self._tui_startup_session_current(session))
+
+    async def _submit_codex_question(self, session, attempt: CodexQuestionAttempt) -> dict:
+        """One writer owns navigation, paste, submit and proof. Never fall through a missed shortcut."""
+        claim = self._tui_writer_queue(session).claim("question_response")
+        try:
+            await claim.wait_turn()
+            if not self._codex_question_current(session, attempt):
+                return self._tui_submit_superseded_result()
+            if session._tui_draft_pending or self._codex_draft_needs_recovery(session):
+                return dict(ok=False, reason="input_recovery_required", attempts=0, recovery_required=True)
+            session._codex_question_attempt = attempt
+            return await self._drive_codex_question(session, attempt)
+        except (controls.WriteRefused, OSError, RuntimeError):
+            return dict(ok=False, reason="question_write_failed", attempts=int(attempt.submitted),
+                        recovery_required=attempt.written)
+        finally:
+            if session._codex_question_attempt is attempt and (
+                    attempt.confirmed or not (attempt.submitted or attempt.widget_pasted)
+                    or session.turn_id != attempt.turn or session.pending_interaction is not attempt.interaction):
+                session._codex_question_attempt = None
+            claim.release()
+
+    async def _drive_codex_question(self, session, attempt: CodexQuestionAttempt) -> dict:
+        inter = attempt.interaction
+        meta = inter.get("metadata") or {}
+        queued = meta.get("tool_name") == "request_user_input_async"
+        max_lines = max(40, session.rows)
+
+        def read():
+            return session.read_screen(max_lines=max_lines).text
+
+        def write(key):
+            if not self._codex_question_current(session, attempt) or not session.write_input(key):
+                return False
+            attempt.written = True
+            return True
+
+        def failed(reason, draft=False):
+            return dict(ok=False, reason=reason, attempts=int(attempt.submitted), recovery_required=draft)
+
+        async def wait_panel(selected=None):
+            deadline = time.monotonic() + TUI_SUBMIT_CONFIRM_SEC
+            while time.monotonic() < deadline and self._codex_question_current(session, attempt):
+                await asyncio.sleep(TUI_TYPE_SETTLE_POLL_SEC)
+                panel = _codex_question_panel(read(), inter)
+                if panel and (selected is None or panel.selected == selected):
+                    return panel
+            return None
+
+        if meta.get("question_count", 1) != 1 or meta.get("secret"):
+            return failed("unsupported_question_panel")
+        screen = read()
+        panel = _codex_question_panel(screen, inter)
+        if not panel:
+            if (not queued or self._tui_blocking_dialog(screen, session, answering=inter)
+                    or _CODEX_QUESTION_HEADER.search(screen)):
+                return failed("question_panel_unavailable")
+            line = self._tui_input_line(screen, "codex")
+            if line is None:
+                return failed("composer_unavailable")
+            if not self._codex_composer_empty(session, line):
+                return failed("input_recovery_required", True)
+            if not _CODEX_QUESTION_HINT.search(screen):
+                # A plain async follow-up can use the regular steer path. Tab queues
+                # another message and is never evidence that the worker received it.
+                attempt.composer = True
+                return await self._submit_codex_text(session, attempt.text, "\r", question=attempt)
+            if not _CODEX_QUEUED_QUESTION.search(screen) or not write("\x1b[1;2D"):
+                return failed("question_shortcut_unavailable")
+            panel = await wait_panel()
+        if not panel or panel.draft or panel.notes_focus:
+            return failed("question_panel_unavailable")
+        if attempt.index is not None:
+            # Native option shortcuts commit immediately. A second Enter could
+            # submit the next dialog or a completely different draft.
+            attempt.native_floor = self._steer_native_floor(session)
+            if not write(str(attempt.index)):
+                return failed("write_failed")
+        else:
+            if inter.get("options"):
+                # Pasting into a selector attaches notes to its highlighted answer.
+                # Select the native write-in row first, checking each redraw.
+                if panel.other is None:
+                    return failed("question_write_in_unavailable")
+                while panel.selected != panel.other:
+                    target = (panel.selected or 0) + 1
+                    if not write("\x1b[B"):
+                        return failed("write_failed")
+                    panel = await wait_panel(target)
+                    if not panel or panel.draft or panel.notes_focus or panel.other is None:
+                        return failed("question_selection_changed")
+            if not write(f"\x1b[200~{attempt.text}\x1b[201~"):
+                return failed("write_failed")
+            attempt.widget_pasted = True
+            # The widget's notes field has no ordinary composer frame. Require
+            # the whole echo to settle in the SAME bound field before Enter.
+            deadline = time.monotonic() + TUI_TYPE_SETTLE_CAP_SEC
+            since = None
+            while time.monotonic() < deadline and self._codex_question_current(session, attempt):
+                await asyncio.sleep(TUI_TYPE_SETTLE_POLL_SEC)
+                field = _codex_question_panel(read(), inter)
+                if not field or field.selected != panel.selected:
+                    return failed("question_selection_changed", True)
+                if (self._codex_composer_shows_whole(field.draft, attempt.text)
+                        or self._tui_paste_placeholder_holds("codex", field.draft, len(attempt.text))):
+                    since = since or time.monotonic()
+                    if time.monotonic() - since >= TUI_TYPE_SETTLE_SEC:
+                        break
+                else:
+                    since = None
+            else:
+                return failed("typed_text_not_settled", True)
+            attempt.native_floor = self._steer_native_floor(session)
+            if not write("\r"):
+                return failed("submit_write_failed", True)
+
+        attempt.submitted = True
+        deadline = time.monotonic() + TUI_SUBMIT_EVIDENCE_SEC
+        since = None
+        while self._codex_question_current(session, attempt):
+            if attempt.confirmed:
+                return dict(ok=True, reason="codex_question_answer", attempts=1)
+            if time.monotonic() >= deadline:
+                break
+            screen = read()
+            # A spinner, a blank redraw, or the original queued hint isn't proof.
+            # Require a stable return from the bound widget to an empty composer.
+            if (queued or not session.transcript_path) and self._codex_question_closed(session, inter, screen):
+                since = since or time.monotonic()
+                if time.monotonic() - since >= TUI_TYPE_SETTLE_SEC:
+                    attempt.confirmed = True
+                    return dict(ok=True, reason="codex_question_submitted", attempts=1)
+            else:
+                since = None
+            await asyncio.sleep(TUI_SUBMIT_CONFIRM_POLL_SEC)
+        return failed("question_submit_unconfirmed", attempt.index is None)
+
+    def _codex_question_closed(self, session, inter, screen):
+        return (not _CODEX_QUESTION_HINT.search(screen)
+                and not _CODEX_QUESTION_HEADER.search(screen)
+                and not self._tui_blocking_dialog(screen, session, answering=inter)
+                and self._codex_composer_empty(session, self._tui_input_line(screen, "codex")))
+
+    async def _clear_codex_widget_reply(self, session, attempt, panel):
+        """Explicit reset only. Never send Ctrl+C or Enter to a question."""
+        inter = attempt.interaction
+        if not panel.draft and not panel.unanswered:
+            raise ValueError("Cannot verify that the Codex question is still unanswered.")
+        if panel.draft:
+            # This binding is advertised only inside the notes field. Tab
+            # elsewhere can queue a message or move the selection.
+            if (not attempt.widget_pasted or not panel.notes_focus or panel.selected != panel.other
+                    or not (self._codex_composer_shows_whole(panel.draft, attempt.text)
+                            or self._tui_paste_placeholder_holds("codex", panel.draft, len(attempt.text)))):
+                raise ValueError("Cannot verify the Codex notes draft. Inspect the question manually.")
+            if not session.write_input("\t"):
+                raise ValueError("Failed to clear Codex notes")
+        deadline = time.monotonic() + TUI_CLEAR_VERIFY_SEC
+        since = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(TUI_TYPE_SETTLE_POLL_SEC)
+            if (not self._codex_question_current(session, attempt) or attempt.confirmed
+                    or session._codex_question_attempt is not attempt):
+                break
+            screen = session.read_screen(max_lines=max(40, session.rows)).text
+            current = _codex_question_panel(screen, inter)
+            if (not current or current.draft or current.notes_focus or current.selected != panel.selected
+                    or (not panel.draft and not current.unanswered)):
+                since = None
+                continue
+            since = since or time.monotonic()
+            if time.monotonic() - since >= TUI_TYPE_SETTLE_SEC:
+                await self._release_codex_question(session, attempt)
+                self._clear_codex_recovery(session)
+                await self._v2_request(session, inter)
+                return dict(delivered=False, reason="input_cleared", pty_written=bool(panel.draft),
+                            injection="none", session_id=session.session_id, input_cleared=True)
+        raise ValueError("Could not verify a cleared Codex question. Inspect it before retrying.")
+
     async def _clear_tui_draft(self, session: Optional[AgentSession]) -> Dict[str, Any]:
         if session is None or session.engine != "codex" or not session.is_process_alive():
             raise ValueError("clear_input requires a live Codex TUI session")
@@ -25032,19 +25634,41 @@ class HubSessionManager:
         try:
             await claim.wait_turn()
             await self.poll_tui_screen_interactions_once(session)
-            if self._steer_interaction(session) or session.status not in ("completed", "idle"):
+            inter = session.pending_interaction
+            attempt = session._codex_question_attempt
+            if (attempt and not attempt.composer and not attempt.confirmed
+                    and self._codex_question_current(session, attempt)):
+                screen = session.read_screen(max_lines=max(40, session.rows)).text
+                panel = _codex_question_panel(screen, inter)
+                if panel:
+                    return await self._clear_codex_widget_reply(session, attempt, panel)
+            # An async question may outlive task_complete. Only its ordinary,
+            # idle composer is clearable; Ctrl+C in a widget interrupts Codex.
+            question = (inter if inter and inter.get("kind") == "question"
+                        and (inter.get("metadata") or {}).get("tool_name") == "request_user_input_async"
+                        and not session.turn_open and (session.completion_reported or session.status == "idle")
+                        else None)
+            if (not self._tui_startup_session_current(session)
+                    or (not question and (self._steer_interaction(session) or session.status not in ("completed", "idle")))
+                    or (question and session.status not in ("waiting_parent", "completed", "idle"))):
                 raise ValueError("Cannot clear input during an approval or active turn")
             # K8/F3: the whole viewport, as in _submit_codex_text: a tall draft on a 50-60 row
             # terminal keeps its frame in rows a fixed 40-row read never returns.
             max_lines = max(40, int(getattr(session, "rows", 0) or 0))
             screen = session.read_screen(max_lines=max_lines).text
             line = self._tui_input_line(screen, "codex")
-            if line is None or self._tui_blocking_dialog(screen, session):
+            if (line is None or self._tui_blocking_dialog(screen, session, answering=question)
+                    or (question and (_CODEX_QUEUE_ACTIVE.search(screen) or self._tui_busy_indicator(screen, "codex")))):
                 raise ValueError("Cannot locate a safe Codex composer to clear")
             if self._codex_composer_empty(session, line):
                 self._clear_codex_recovery(session)
                 return {"delivered": False, "reason": "input_already_empty", "pty_written": False,
                         "injection": "none", "session_id": session.session_id}
+            clearing_reply = (question and attempt and attempt.interaction is question
+                              and attempt.composer and attempt.submitted and not attempt.confirmed
+                              and (self._codex_composer_shows_whole(line, attempt.text)
+                                   or self._tui_paste_placeholder_holds("codex", line, len(attempt.text)))
+                              and not self._reconcile_codex_submit(session))
             # Only a visible nonempty idle draft receives Ctrl+C. Never send it to an empty box.
             if not session.write_input("\x03"):
                 raise ValueError("Failed to write clear-input key")
@@ -25057,6 +25681,10 @@ class HubSessionManager:
                     blank_since = blank_since or time.monotonic()
                     if time.monotonic() - blank_since >= .5:
                         self._clear_codex_recovery(session)
+                        if (clearing_reply and self._codex_question_current(session, attempt)
+                                and not attempt.confirmed):
+                            await self._release_codex_question(session, attempt)
+                            await self._v2_request(session, question)
                         return {"delivered": False, "reason": "input_cleared", "pty_written": True,
                                 "injection": "none", "session_id": session.session_id,
                                 "input_cleared": True}
@@ -25070,7 +25698,8 @@ class HubSessionManager:
             claim.release()
 
     async def _submit_codex_text(self, session: AgentSession, text: str, submit_key: str,
-                                 *, steer: Optional[SteerDelivery] = None) -> Dict[str, Any]:
+                                 *, steer: Optional[SteerDelivery] = None,
+                                 question: Optional[CodexQuestionAttempt] = None) -> Dict[str, Any]:
         """One paste, at most one Enter, and exact native user-message proof. Never retry Enter."""
         # P1-4: the paste and the Enter are PTY writes; a replaced/abandoned object types nothing.
         if not self._tui_startup_session_current(session):
@@ -25092,10 +25721,13 @@ class HubSessionManager:
         line = self._tui_input_line(screen, "codex")
         # Three different problems, three different recovery hints: the parent is waiting on a
         # prompt, a dialog owns the screen, or the composer simply is not there (yet).
-        if session.pending_interaction:
+        answering = question.interaction if question else None
+        if session.pending_interaction and session.pending_interaction is not answering:
             return {"ok": False, "reason": "waiting_for_interaction", "attempts": 0, "label": "失败",
                     "interaction_id": (session.pending_interaction or {}).get("request_id")}
-        dialog = self._tui_blocking_dialog(screen, session)
+        dialog = self._tui_blocking_dialog(screen, session, answering=answering)
+        if question and (_CODEX_QUESTION_HINT.search(screen) or not self._codex_question_current(session, question)):
+            return self._tui_submit_superseded_result()
         if dialog:
             return {"ok": False, "reason": "blocked_by_dialog", "attempts": 0, "label": "失败",
                     "dialog": dialog}
@@ -25115,10 +25747,14 @@ class HubSessionManager:
         except OSError:
             return {"ok": False, "reason": "native_transcript_unavailable", "attempts": 0, "label": "失败"}
         draft = {"expected_text": clean, "size_before": size, "attempts": 0, "steer": steer}
+        if question:
+            draft["question_path"] = session.transcript_path
         session._tui_draft_pending = draft
         if not session.write_input(f"\x1b[200~{clean}\x1b[201~"):
             session._tui_draft_pending = None
             return {"ok": False, "reason": "write_failed", "attempts": 0, "label": "失败"}
+        if question:
+            question.written = True
         if steer:
             steer.update("landed", "pty_write")
         screen, echoed, settled, waited = await self._await_typed_text_settled(
@@ -25128,15 +25764,25 @@ class HubSessionManager:
         if guard := self._steer_guard_result(session, steer, pasted=True):
             return {**guard, **extra}
         reason = "typed_text_not_settled"
-        if settled and not self._tui_blocking_dialog(screen, session) and not session.pending_interaction:
+        if (settled and not self._tui_blocking_dialog(screen, session, answering=answering)
+                and (not question or (self._codex_question_current(session, question)
+                                      and not _CODEX_QUESTION_HINT.search(screen)))):
             # P1-4: re-check after the settle await: the Enter must never reach a successor's PTY.
             if not self._tui_startup_session_current(session):
                 session._tui_draft_pending = None
                 return self._tui_submit_superseded_result(steer)
-            floor = self._steer_native_floor(session) if steer else None
+            floor = self._steer_native_floor(session) if steer or question else None
+            if question:
+                if not floor or draft["question_path"] != session.transcript_path or floor[1] < size:
+                    return dict(ok=False, reason="native_transcript_changed", attempts=0,
+                                recovery_required=True, **extra)
+                question.native_floor = floor
+                question.starts_turn = session.completion_reported and not session.turn_open
             if floor:
                 draft["size_before"] = floor[1]
             if session.write_input(submit_key):
+                if question:
+                    question.submitted = True
                 if steer:
                     # P2: the native proof is armed by a submit that really happened, never before
                     # the Enter: a refused Enter submitted nothing, so an identical native user
@@ -25144,8 +25790,15 @@ class HubSessionManager:
                     self._arm_steer_proof(session, steer, clean, floor)
                 draft["attempts"] = 1
                 deadline = time.monotonic() + TUI_SUBMIT_EVIDENCE_SEC
-                while time.monotonic() < deadline:
-                    if (steer and steer.state == "acknowledged") or self._reconcile_codex_submit(session):
+                while True:
+                    if question and not self._codex_question_current(session, question):
+                        break
+                    if time.monotonic() >= deadline and not (question and question.confirmed):
+                        break
+                    if ((steer and steer.state == "acknowledged") or (question and question.confirmed)
+                            or self._reconcile_codex_submit(session)):
+                        if question:
+                            question.confirmed = True
                         return {"ok": True, "reason": "transcript_user_message", "attempts": 1,
                                 "label": "成功", **extra}
                     await asyncio.sleep(TUI_SUBMIT_CONFIRM_POLL_SEC)
@@ -25506,7 +26159,7 @@ class HubSessionManager:
             if session.pending_interaction:
                 return {"ok": False, "reason": "waiting_for_interaction", "recovery_required": False,
                         "attempts": 0, "label": "失败"}
-            screen = session.read_screen(max_lines=40).text
+            screen = session.read_screen(max_lines=max(40, int(getattr(session, "rows", 0) or 0))).text
             if dialog := self._tui_blocking_dialog(screen, session):
                 return {"ok": False, "reason": "blocked_by_dialog", "dialog": dialog,
                         "attempts": 0, "recovery_required": False, "label": "失败"}
@@ -25682,7 +26335,8 @@ class HubSessionManager:
             return False
 
     async def _record_tui_injection(self, session: AgentSession, result: Dict[str, Any],
-                                    *, steer: Optional[SteerDelivery] = None) -> None:
+                                    *, steer: Optional[SteerDelivery] = None,
+                                    rollback_from_turn_id: Optional[str] = None) -> None:
         """W3/K6: last_injection, the pane's red/grey line and the persisted row for one typed text.
 
         K6 (fix 9c): a live message (mode "parent_message") is recorded here too, under its own name;
@@ -25718,7 +26372,8 @@ class HubSessionManager:
             "content": str(result.get("reason") or result.get("label") or delivery_status),
             "request_id": result.get("submit_id"),
         })
-        if session.engine == "codex" and session.has_process and result.get("ok") is not True:
+        if (session.engine == "codex" and (session.has_process or result.get("mode") == "interaction_response")
+                and result.get("ok") is not True):
             # Native TUIs redraw differences against their own screen. Hub-added ANSI moves
             # the emulator's cursor without moving that native screen and can introduce drift.
             logger.warning("[%s] %s: %s", session.session_id, what, result.get("reason"))
@@ -25726,7 +26381,9 @@ class HubSessionManager:
                 "type": "input_delivery", "status": "warning", "content": result.get("reason", "unconfirmed"),
                 "request_id": result.get("submit_id"),
             })
-        elif result.get("ok") is False and not (session.engine == "agy" and result.get("recovery_required")):
+        elif (result.get("ok") is False and not (session.engine == "agy" and result.get("recovery_required"))
+              and result.get("reason") not in ("composer_unavailable", "blocked_by_dialog",
+                                               "waiting_for_interaction", "interaction_pending")):
             # W3: only confirm failures here. For AGY recovery, preserve the screen for inspection.
             session.emit_virtual_ansi(
                 f"\r\n\x1b[1;31m✖ {what}失败（{result.get('reason')}，尝试 {result.get('attempts')} 次）\x1b[0m\r\n"
@@ -25831,7 +26488,10 @@ class HubSessionManager:
                         session.session_id)
             return
         try:
-            await self.persist_session(session)
+            if rollback_from_turn_id:
+                await self.persist_session(session, rollback_from_turn_id=rollback_from_turn_id)
+            else:
+                await self.persist_session(session)
         except PersistenceUnavailable:
             raise
         except Exception:
@@ -25858,6 +26518,11 @@ class HubSessionManager:
         if result.get("reason") in ("process_gone", "write_failed") or not session.is_process_alive():
             return ("The worker's terminal took nothing (its process is gone or refused the text): "
                     "GET wait_url again for the session's end, then resume_subagent with this message.")
+        if result.get("delivery_context") in ("pending_approval", "pending_interaction") and not result.get("recovery_required"):
+            return ("A prompt is blocking input. Wait for review or answer the pending request via wait_url. "
+                    "No message was typed or automatically retried.")
+        if result.get("delivery_context") == "executing":
+            return "The worker is executing and has no visible composer. Wait for the current step to finish."
         if result.get("reason") == "waiting_for_interaction":
             return ("The worker is waiting for the parent on a prompt, so nothing was typed. Answer it first: "
                     "respond_to_subagent with the request_id from get_subagent_status_and_trace (or "
@@ -25893,12 +26558,52 @@ class HubSessionManager:
 
     async def _publish_undelivered(self, session: AgentSession, result: Dict[str, Any]) -> None:
         """Wake the parent's wait_url with state=undelivered and list the message in the turn's result."""
+        context = {}
+        reason = result.get("reason")
+        if reason in ("blocked_by_dialog", "composer_unavailable", "interaction_pending", "waiting_for_interaction"):
+            # A failed submit can see the modal before the periodic screen watcher.
+            # Run its normal registration path once, without replaying any input.
+            if not session.pending_interaction and self._tui_startup_session_current(session):
+                try:
+                    await self.poll_tui_screen_interactions_once(session)
+                except PersistenceUnavailable:
+                    raise
+                except (OSError, RuntimeError, ValueError):
+                    # An exit or a concurrent prompt change must not swallow the
+                    # delivery failure that prompted this last check.
+                    logger.warning("[%s] dialog rescan unavailable", session.session_id, exc_info=True)
+            pending = session.pending_interaction
+            dialog = result.get("dialog") or ""
+            if pending:
+                context["interaction"] = {k: pending.get(k) for k in ("request_id", "kind", "waiting_on")}
+                state = "pending_approval" if pending.get("kind") == "approval_request" else "pending_interaction"
+            elif dialog.endswith("_approval_modal"):
+                state = "pending_approval"
+            elif (dialog.endswith("_question_modal") or dialog == "pending_interaction"
+                  or reason in ("interaction_pending", "waiting_for_interaction")):
+                state = "pending_interaction"
+            elif reason == "composer_unavailable":
+                # Unlike submit confirmation, old "Worked for" text and a bare
+                # cancellation hint are not evidence of a currently executing step.
+                try:
+                    screen = session.read_screen(max_lines=40).text
+                except (OSError, RuntimeError):
+                    screen = ""
+                busy = self._tui_status_row_shows_work(screen, session.engine) or any(
+                    re.match(r"^\s*(?:Generating|Working|Thinking|Running a command)(?:…|\.{3})?\s*$", row, re.I)
+                    for row in self._tui_chrome_rows(screen, session.engine)
+                )
+                state = "executing" if busy else reason
+            else:
+                state = reason
+            context["delivery_context"] = state
         data = {
+            **context,
             "message_id": result.get("submit_id"),
             "reason": str(result.get("reason") or "undelivered"),
             "confirmed_failure": result.get("ok") is False,
             "session_status": session.status,
-            "recovery_hint": self._undelivered_recovery_hint(session, result),
+            "recovery_hint": self._undelivered_recovery_hint(session, {**result, **context}),
             "at": result.get("at") or round(time.time(), 3),
         }
         session.undelivered_messages = [
@@ -26740,6 +27445,7 @@ class HubSessionManager:
         sess.current_activity = attempt_activity(attempt, max_attempts)
         # D2: whatever answer the row still holds belongs to an earlier turn; the recovered turn's
         # first source replaces it whatever its rank.
+        sess.retain_previous_answer()
         sess.final_response_from_previous_turn = True
         sess._recovery_abandoned = True
         try:
@@ -27145,8 +27851,10 @@ class HubSessionManager:
             # live API report that old answer as THIS recovered turn's answer.
             if getattr(old, "final_response", None) \
                     or getattr(old, "final_response_from_previous_turn", False):
-                sess.final_response = getattr(old, "final_response", None)
-                sess.final_response_source = getattr(old, "final_response_source", None)
+                sess.previous_turn_answer = old.final_response or old.previous_turn_answer
+                sess.previous_turn_answer_source = (old.final_response_source if old.final_response
+                                                    else old.previous_turn_answer_source)
+                sess.previous_turn_id = old.turn_id if old.final_response else old.previous_turn_id
                 sess.final_response_from_previous_turn = True
         installed = False
         try:
@@ -27444,7 +28152,7 @@ class HubSessionManager:
             command, command_source = screen_cmd, "screen"
             # A command prompt shows a cut copy; a record that is missing, ambiguous or names
             # another call leaves only that copy, which the parent has to treat as cut.
-            truncated = screen_command_clipped(screen_cmd) or bool(screen_cmd and is_command_prompt)
+            truncated = screen_command_clipped(screen_cmd) or is_command_prompt
         elif is_bypass and matched is not None:
             # The bypass prompt only names the intent; the command it would run is in the record.
             command, command_source = str(_agy_arg(args, "CommandLine") or screen_cmd).strip(), "transcript"
@@ -28001,6 +28709,46 @@ class HubSessionManager:
     def _codex_mcp_identity(parsed: Dict[str, Any]) -> tuple:
         return (parsed.get("server"), parsed.get("tool"), parsed.get("arguments"))
 
+    async def _refresh_codex_question(self, session: AgentSession) -> None:
+        """Reconcile a previously visible async question after the native UI closes."""
+        inter = session.pending_interaction
+        if (not inter or inter.get("kind") != "question"
+                or (inter.get("metadata") or {}).get("tool_name") != "request_user_input_async"):
+            return
+        attempt = session._codex_question_attempt
+        if attempt and attempt.interaction is not inter:
+            return
+        # The writer owns the evidence window. A plain composer reply always
+        # requires native transcript proof, even when the composer looks empty.
+        if self._tui_writer_queue(session).busy("question_response"):
+            return
+        if attempt and (attempt.composer or attempt.confirmed
+                        or (attempt.submitted and inter["request_id"] not in session._responded_request_ids)):
+            return
+        screen = session.read_screen(max_lines=max(40, session.rows)).text
+        if _CODEX_QUEUED_QUESTION.search(screen) or _codex_question_panel(screen, inter):
+            session._codex_question_seen = inter
+            session._codex_question_absent_since = None
+            return
+        if not attempt and session._codex_question_seen is not inter:
+            return  # JSONL can precede the first paint.
+        if not self._codex_question_closed(session, inter, screen):
+            session._codex_question_absent_since = None
+            return
+        now = time.monotonic()
+        if session._codex_question_absent_since is None:
+            session._codex_question_absent_since = now
+            return
+        if now - session._codex_question_absent_since < TUI_TYPE_SETTLE_SEC:
+            return
+        if attempt and attempt.submitted:
+            await self._confirm_codex_question(session, attempt)
+        else:
+            # A human closed the widget. No Hub-delivery claim or event.
+            if attempt and attempt.widget_pasted:
+                self._clear_codex_recovery(session)
+            await self.clear_pending_interaction(session, inter["request_id"], closure="resolved")
+
     async def _refresh_codex_mcp_response(self, session: AgentSession) -> None:
         inter = session.pending_interaction
         meta = (inter or {}).get("metadata") or {}
@@ -28443,6 +29191,7 @@ class HubSessionManager:
         eng = (session.engine or self._infer_engine(session.profile_id, {})).lower()
         if eng == "codex":
             await self._refresh_codex_mcp_response(session)
+            await self._refresh_codex_question(session)
         if eng == "doubao":
             await self._refresh_doubao_prompt_state(session)
         if eng == "kimi":

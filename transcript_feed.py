@@ -786,16 +786,24 @@ def build_transcript_feed(
         elif ev_type == "tool_result":
             legacy_name, legacy_body = _split_legacy(content)
             call_id = str(data.get("call_id") or "")
-            if not call_id and legacy_name.startswith("call_"):
+            unattributed = data.get("unattributed") is True
+            if not unattributed and not call_id and legacy_name.startswith("call_"):
                 call_id = legacy_name
             name = str(data.get("tool") or ("" if legacy_name.startswith("call_") else legacy_name))
             raw_output = data.get("output") if data.get("output") is not None else legacy_body
             output = tool_output_text(raw_output)
             match = next((item for item in open_tools if call_id and item["_call_id"] == call_id), None)
-            if match is None and name:
+            if not unattributed and match is None and name:
                 match = next((item for item in open_tools if item["tool"]["name"] == name and not item["_call_id"]), None)
-            if match is None:
+            if not unattributed and match is None:
                 match = next((item for item in open_tools if not (call_id and item["_call_id"])), None)
+            # AGY may finish a parallel batch without naming each result. Preserve
+            # those outputs separately and retire the other calls without guessing.
+            closed = data.get("closed_call_ids") or ()
+            for item in list(open_tools) if closed else ():
+                if item is not match and item["_call_id"] in closed:
+                    item["tool"].update(status="unknown", ended_at=stamp)
+                    open_tools.remove(item)
             paired = match is not None
             if match is None:
                 match = {
@@ -914,7 +922,10 @@ def build_transcript_feed(
     sent_keys = [_prompt_key(text) for text in sent]
     entries.extend(item for item in typed if not _is_sent_copy(_prompt_key(item["text"]), sent_keys))
 
-    final_text = _text(meta.get("final_response"))
+    current_text = None if meta.get("from_previous_turn") else _text(meta.get("final_response")) or None
+    previous_text = _text(meta.get("previous_turn_answer") or (
+        meta.get("final_response") if meta.get("from_previous_turn") else None))
+    final_text = current_text or previous_text
     if final_text and not any(item["kind"] == "final" and item.get("text") == final_text for item in entries):
         # Engines that end a turn without a native completion event still have a stored answer.
         for item in entries:
@@ -924,9 +935,9 @@ def build_transcript_feed(
         else:
             entries.append({"id": "final:stored", "kind": "final", "text": final_text,
                             "timestamp": _ts(meta.get("ended_at")) or _ts(meta.get("updated_at"))})
-    if meta.get("from_previous_turn"):
+    if previous_text and previous_text != current_text:
         for item in entries:
-            if item["kind"] == "final" and item.get("text") == final_text:
+            if item["kind"] == "final" and item.get("text") == previous_text:
                 item["previous_turn"] = True
 
     pending = pending_interaction
@@ -994,7 +1005,7 @@ def build_transcript_feed(
         "step_count": meta.get("step_count", 0),
         "current_activity": meta.get("current_activity", ""),
         "pending_interaction": pending,
-        "final_response": final_text,
+        "final_response": current_text,
         "updated_at": meta.get("updated_at"),
         "context_window": meta.get("context_window") if isinstance(meta.get("context_window"), dict) else None,
         "entries": result,
