@@ -333,7 +333,8 @@ impl SocketConnection {
     }
 
     fn note_progress(&self) {
-        self.last_progress_ms.store(self.now_ms(), Ordering::Release);
+        self.last_progress_ms
+            .store(self.now_ms(), Ordering::Release);
     }
 
     fn log_once(&self, message: String) {

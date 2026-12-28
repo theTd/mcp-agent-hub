@@ -26,12 +26,106 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / ".local-build" / f"rust-import-{os.getpid()}"
 HUB = ROOT / "terminal-core/target/debug/hub.exe"
 REHEARSAL = []
+LEGACY_COMMIT = "01e4e76"
+LEGACY_STORAGE_MODULES = (
+    "account_usage", "hub_database", "hub_v2_events", "hub_v2_reads",
+    "hub_v2_schema", "hub_v2_store", "parent_waiting", "wait_inbox",
+)
 sys.path.insert(0, str(ROOT))
+from tools.subprocess_no_window import hidden_window_kwargs as _hidden_window_kwargs  # noqa: E402
 
-import hub_v2_events  # noqa: E402
-from account_usage import AccountUsageStore  # noqa: E402
-from hub_database import HubDatabase  # noqa: E402
-from wait_inbox import WaitInbox  # noqa: E402
+_LEGACY_DIR = None
+hub_v2_events = None
+AccountUsageStore = None
+HubDatabase = None
+WaitInbox = None
+
+
+def stage_legacy_modules(dest: Path, *, commit: str = LEGACY_COMMIT,
+                         modules: tuple[str, ...] = LEGACY_STORAGE_MODULES) -> Path:
+    """Extract frozen 1.3.7 storage blobs into `dest`; cleans up partial output on failure."""
+    dest = dest.resolve()
+    dest.mkdir(parents=True, exist_ok=False)
+    try:
+        for mod in modules:
+            proc = subprocess.run(
+                ["git", "cat-file", "blob", f"{commit}:{mod}.py"],
+                cwd=ROOT,
+                capture_output=True,
+                check=False,
+                **_hidden_window_kwargs(),
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.decode("utf-8", "replace").strip()
+                raise RuntimeError(f"missing git blob {commit}:{mod}.py: {err}")
+            (dest / f"{mod}.py").write_bytes(proc.stdout)
+    except BaseException:
+        shutil.rmtree(dest)
+        raise
+    return dest
+
+
+def _load_legacy_modules(base: Path) -> Path:
+    global _LEGACY_DIR, hub_v2_events, AccountUsageStore, HubDatabase, WaitInbox
+    if _LEGACY_DIR is not None:
+        return _LEGACY_DIR
+    staged = stage_legacy_modules(base / "legacy-01e4e76")
+    sys.path.insert(0, str(staged))
+    try:
+        import hub_v2_events as _events
+        from account_usage import AccountUsageStore as _usage
+        from hub_database import HubDatabase as _db
+        from wait_inbox import WaitInbox as _wait
+    except BaseException:
+        if str(staged) in sys.path:
+            sys.path.remove(str(staged))
+        shutil.rmtree(staged)
+        raise
+    _LEGACY_DIR = staged
+    hub_v2_events = _events
+    AccountUsageStore = _usage
+    HubDatabase = _db
+    WaitInbox = _wait
+    return staged
+
+
+def _unload_legacy_modules() -> None:
+    global _LEGACY_DIR, hub_v2_events, AccountUsageStore, HubDatabase, WaitInbox
+    staged = _LEGACY_DIR
+    if staged is None:
+        return
+    for mod in LEGACY_STORAGE_MODULES:
+        sys.modules.pop(mod, None)
+    if str(staged) in sys.path:
+        sys.path.remove(str(staged))
+    _LEGACY_DIR = None
+    hub_v2_events = None
+    AccountUsageStore = None
+    HubDatabase = None
+    WaitInbox = None
+    if staged.exists():
+        shutil.rmtree(staged)
+
+
+_OWNED_WORK = False
+
+
+def setUpModule():
+    global _OWNED_WORK
+    if not WORK.exists():
+        WORK.mkdir(parents=True)
+        _OWNED_WORK = True
+    _load_legacy_modules(WORK)
+
+
+def tearDownModule():
+    global _OWNED_WORK
+    try:
+        _unload_legacy_modules()
+    finally:
+        if _OWNED_WORK and WORK.exists():
+            _OWNED_WORK = False
+            shutil.rmtree(WORK)
 
 T0 = 1_790_000_000.0
 SECRET = "synthetic-secret"
@@ -861,6 +955,14 @@ class ImportTests(unittest.TestCase):
         self.assertIn("use a new directory", self.hub(*self.sources()[:-1], other))
         self.assertEqual(set(hashes(other)), {"notes.txt"})
 
+    def test_legacy_staging_cleans_on_missing_blob_and_surfaces_cleanup_errors(self):
+        missing_dir = self.dir / "missing-blob-stage"
+        with self.assertRaisesRegex(RuntimeError, "missing git blob"):
+            stage_legacy_modules(missing_dir, modules=("hub_database", "definitely_missing_blob_xyz"))
+        self.assertFalse(missing_dir.exists())
+        self.assertIsNotNone(_LEGACY_DIR)
+        self.assertEqual(_LEGACY_DIR.parent, WORK.resolve())
+
     def test_data_of_a_real_old_hub(self):
         if not REHEARSAL:
             self.skipTest("needs --rehearsal")
@@ -899,6 +1001,10 @@ if __name__ == "__main__":
     WORK.mkdir(parents=True)
     os.environ.update(TEMP=str(WORK), TMP=str(WORK))
     try:
+        _load_legacy_modules(WORK)
         unittest.main()
     finally:
-        shutil.rmtree(WORK)
+        try:
+            _unload_legacy_modules()
+        finally:
+            shutil.rmtree(WORK)

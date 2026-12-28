@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 sys.path[:0] = [str(p) for p in Path(__file__).resolve().parents[:2]]
 from omp_fixture import MODEL, ROOT, _prepare, _Upstream
-from subprocess_no_window import hidden_window_kwargs
+from tools.subprocess_no_window import hidden_window_kwargs
 
 HUB = ROOT / "terminal-core/target/debug/hub.exe"
 PWSH = shutil.which("pwsh.exe")

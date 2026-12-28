@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Console::{CreatePseudoConsole, HPCON, COORD};
+use windows::Win32::System::Console::{CreatePseudoConsole, COORD, HPCON};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, OpenProcess,
@@ -165,8 +165,9 @@ pub fn spawn(spec: &SpawnSpec<'_>) -> Result<ConPtyProcess, String> {
         let pre_hosts = crate::job_tree::try_conhost_children_of(std::process::id());
         // SAFETY: both pipe ends are open and stay open until the console has them; dwFlags = 0 is
         // the OS default.
-        let console = unsafe { CreatePseudoConsole(size, input_read.get(), console_output.get(), 0) }
-            .map_err(|e| format!("CreatePseudoConsole: {}", win32_message(&e)))?;
+        let console =
+            unsafe { CreatePseudoConsole(size, input_read.get(), console_output.get(), 0) }
+                .map_err(|e| format!("CreatePseudoConsole: {}", win32_message(&e)))?;
         let console = OwnedPseudoConsole::new(console);
         let post_hosts = crate::job_tree::try_conhost_children_of(std::process::id());
         (console, pick_spawned_console_host(pre_hosts, post_hosts))
@@ -196,7 +197,8 @@ pub fn spawn(spec: &SpawnSpec<'_>) -> Result<ConPtyProcess, String> {
         if resumed == u32::MAX {
             // SAFETY: GetLastError reads this thread's last error, set by the failed ResumeThread.
             let last = unsafe { windows::Win32::Foundation::GetLastError() };
-            let error = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(last.0));
+            let error =
+                windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(last.0));
             return Err(format!("ResumeThread: {}", win32_message(&error)));
         }
         Ok((job, job_assigned, job_error))

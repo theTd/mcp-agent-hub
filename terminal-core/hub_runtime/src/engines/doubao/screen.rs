@@ -380,7 +380,13 @@ impl<'a> Screen<'a> {
         let mut live: Vec<usize> = (first..rows.len())
             .filter(|i| !rows[*i].is_empty())
             .collect();
+        while live.last().is_some_and(|i| rows[*i].trim() == "(null)") {
+            live.pop();
+        }
         if live.last().is_some_and(|i| queued(rows[*i])) {
+            live.pop();
+        }
+        while live.last().is_some_and(|i| rows[*i].trim() == "(null)") {
             live.pop();
         }
         Self {
@@ -621,16 +627,31 @@ impl<'a> Screen<'a> {
         })
     }
 
-    /// A receipt needs one unambiguous tool row. A prefix, a suffix or the
-    /// newest of several identical commands cannot distinguish two calls.
+    /// A receipt needs one unambiguous tool row on non-prose column-0 chrome
+    /// separated from any preceding `◆`/`▍` prose block. A prefix, a suffix,
+    /// an inline/quoted row, or the newest of several identical commands cannot
+    /// distinguish two calls.
     pub fn fate(&self, waiting: &str) -> Option<String> {
+        self.fate_with_prose_count(waiting)
+            .map(|(status, _)| status)
+    }
+
+    /// Like `fate`, also returning how many `◆` assistant prose blocks appear
+    /// above the matched row so callers can reject a newly printed `◆ ...\n\n◇ ...`
+    /// block forged after card submission.
+    pub fn fate_with_prose_count(&self, waiting: &str) -> Option<(String, usize)> {
         if waiting.is_empty() {
             return None;
         }
         let want = waiting.replace('\n', " ");
         let mut found = None;
         for at in (0..self.rows.len()).rev().filter(|i| !self.prose[*i]) {
-            let Some(first) = self.rows[at].trim_start().strip_prefix('◇') else {
+            // Real Doubao tool chrome sits at column 0 and never immediately below
+            // a prose row without a blank separator.
+            if at > 0 && self.prose[at - 1] {
+                continue;
+            }
+            let Some(first) = self.rows[at].strip_prefix('◇') else {
                 continue;
             };
             let first = first.trim();
@@ -651,7 +672,13 @@ impl<'a> Screen<'a> {
                     if found.is_some() {
                         return None;
                     }
-                    found = Some(row.rsplit(['·', '•']).next()?.trim().to_lowercase());
+                    let outcome = row.rsplit(['·', '•']).next()?.trim().to_lowercase();
+                    let above = self.rows[..at]
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, r)| self.prose[*i] && r.trim_start().starts_with('◆'))
+                        .count();
+                    found = Some((outcome, above));
                 }
                 break;
             }
@@ -1045,6 +1072,18 @@ mod tests {
         ] {
             assert_eq!(Screen::new(&quote).failure(), None, "{quote}");
         }
+    }
+
+    #[test]
+    fn trailing_null_rows_do_not_hide_a_live_card() {
+        let foot = "\n  Ctrl+S submit | Space/Enter select | ↑↓ move | Esc skip\n";
+        let q = format!(
+            "  (required) Which environment?\n❯ ( ) staging · test\n  ( ) production · prod\n  Submit\n  Skip\n{foot}\n\n(null)\n(null)\n"
+        );
+        let card = Screen::new(&q).card().expect("question card behind (null)");
+        assert!(card.question && card.complete && card.selected == 0);
+        let confirm = format!("{}\n\n(null)\n", wide());
+        assert!(Screen::new(&confirm).card().is_some());
     }
 
     #[test]

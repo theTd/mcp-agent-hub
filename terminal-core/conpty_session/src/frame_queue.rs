@@ -55,10 +55,7 @@ impl FrameQueue {
     /// Closes the queue and discards what it still held: the socket these bytes were meant for is gone,
     /// and the drop is intentional (the hub closes a retired session's panes with code 1000 today).
     pub fn close(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.closed = true;
         while state.ring.pop().is_some() {}
         self.closed.store(true, Ordering::Release);
@@ -71,10 +68,7 @@ impl FrameQueue {
     /// Takes every queued frame in arrival order and clears the queue. Never waits for a producer: the
     /// list is moved out and the mutex released before the caller writes anything.
     pub fn take(&self) -> Frames {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let mut frames = Vec::with_capacity(state.ring.len());
         while let Some(frame) = state.ring.pop() {
             frames.push(frame);
@@ -107,10 +101,7 @@ impl FrameQueue {
 
 impl FrameSink for FrameQueue {
     fn deliver(&self, _session_id: &str, frame: &[u8]) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.closed {
             // The socket is gone: nothing to count, nothing to queue (§5.4's drop accounting is for a
             // live client that falls behind).

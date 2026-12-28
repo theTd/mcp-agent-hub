@@ -25,7 +25,9 @@ const DEADLINE: Duration = Duration::from_millis(500);
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serialized() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn core() -> Arc<Core> {
@@ -131,7 +133,10 @@ impl GateSink {
 
     fn wait_entered(&self, within: Duration) -> bool {
         let end = Instant::now() + within;
-        let mut entered = self.entered.lock().unwrap_or_else(|error| error.into_inner());
+        let mut entered = self
+            .entered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         while !*entered {
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -154,7 +159,10 @@ impl GateSink {
 
 impl FrameSink for GateSink {
     fn deliver(&self, _session_id: &str, _frame: &[u8]) {
-        *self.entered.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        *self
+            .entered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
         self.entered_cv.notify_all();
         let mut open = self.open.lock().unwrap_or_else(|error| error.into_inner());
         while !*open {
@@ -172,14 +180,20 @@ impl FrameSink for GateSink {
 fn park_a_resume_inside_its_claim(
     core: &Arc<Core>,
     id: &str,
-) -> (Arc<GateSink>, thread::JoinHandle<Result<conpty_session::SpawnReply, CoreError>>) {
+) -> (
+    Arc<GateSink>,
+    thread::JoinHandle<Result<conpty_session::SpawnReply, CoreError>>,
+) {
     core.attach_text(text_request(id, None))
         .expect("incarnation 1");
     let gate = GateSink::new();
     core.attach_sink(id, Arc::clone(&gate) as Arc<dyn FrameSink>)
         .expect("attach the gate sink");
     core.kill(id, Duration::from_millis(200)).expect("kill 1");
-    assert!(wait_dead(core, id, Duration::from_secs(3)), "the exit record");
+    assert!(
+        wait_dead(core, id, Duration::from_secs(3)),
+        "the exit record"
+    );
 
     let resume = {
         let core = Arc::clone(core);
@@ -206,13 +220,20 @@ fn a_resume_inside_its_claim_refuses_retire_and_keeps_delivering() {
     let refused = core
         .retire("claimed")
         .expect_err("retire must not run while a resume of the id is in flight");
-    assert!(matches!(refused, CoreError::Invalid(_)), "refused={refused:?}");
+    assert!(
+        matches!(refused, CoreError::Invalid(_)),
+        "refused={refused:?}"
+    );
     assert!(
         refused.to_string().contains("in flight"),
         "the refusal says what to retry: {refused}"
     );
     // The predecessor is still in the table: a refused retire removed nothing.
-    assert_eq!(core.stats(DEADLINE).sessions, 1, "the predecessor was left in place");
+    assert_eq!(
+        core.stats(DEADLINE).sessions,
+        1,
+        "the predecessor was left in place"
+    );
 
     gate.release();
     let spawned = resume.join().expect("the resume thread");
@@ -245,7 +266,10 @@ fn a_resume_inside_its_claim_refuses_retire_and_keeps_delivering() {
     // And the id is retirable once it really has ended: kill, drain the exit record, retire.
     core.kill("claimed", Duration::from_millis(200))
         .expect("kill the successor");
-    assert!(wait_dead(&core, "claimed", Duration::from_secs(3)), "the successor's exit record");
+    assert!(
+        wait_dead(&core, "claimed", Duration::from_secs(3)),
+        "the successor's exit record"
+    );
     assert!(core.retire("claimed").expect("retire the ended successor"));
     core.shutdown();
 }
@@ -257,10 +281,15 @@ fn a_resume_inside_its_claim_refuses_retire_and_keeps_delivering() {
 fn a_resume_after_a_completed_retire_builds_a_fresh_fanout() {
     let _serial = serialized();
     let core = core();
-    core.attach_text(text_request("fresh", None)).expect("incarnation 1");
+    core.attach_text(text_request("fresh", None))
+        .expect("incarnation 1");
     core.feed("fresh", "OLD", DEADLINE).expect("feed OLD");
-    core.kill("fresh", Duration::from_millis(200)).expect("kill 1");
-    assert!(wait_dead(&core, "fresh", Duration::from_secs(3)), "the exit record");
+    core.kill("fresh", Duration::from_millis(200))
+        .expect("kill 1");
+    assert!(
+        wait_dead(&core, "fresh", Duration::from_secs(3)),
+        "the exit record"
+    );
     assert!(core.retire("fresh").expect("retire the predecessor"));
 
     core.attach_text(text_request("fresh", Some("BANNER")))
@@ -269,7 +298,8 @@ fn a_resume_after_a_completed_retire_builds_a_fresh_fanout() {
     let (replay, handle) = core
         .attach_sink("fresh", Arc::clone(&queue) as Arc<dyn FrameSink>)
         .expect("attach_sink");
-    core.feed("fresh", "AFTER", DEADLINE).expect("feed the successor");
+    core.feed("fresh", "AFTER", DEADLINE)
+        .expect("feed the successor");
     let (text, dropped, closed) = collect(&queue, Duration::from_secs(2));
     assert!(!closed, "a fresh incarnation's queue is open");
     assert_eq!(dropped, 0, "nothing was dropped");
@@ -282,7 +312,8 @@ fn a_resume_after_a_completed_retire_builds_a_fresh_fanout() {
         "a retire ends the id's history: no predecessor bytes survived it: {text:?}"
     );
     assert!(core.detach_sink("fresh", handle).expect("detach_sink"));
-    core.kill("fresh", Duration::from_millis(200)).expect("kill 2");
+    core.kill("fresh", Duration::from_millis(200))
+        .expect("kill 2");
     core.shutdown();
 }
 
@@ -309,13 +340,18 @@ fn the_owner_arc_is_released_after_the_delivery_lock() {
         },
     )
     .expect("core");
-    core.attach_text(text_request("owner", None)).expect("incarnation 1");
-    let old = core.session_for_test("owner").expect("incarnation 1 in the table");
-    core.kill("owner", Duration::from_millis(100)).expect("kill 1");
+    core.attach_text(text_request("owner", None))
+        .expect("incarnation 1");
+    let old = core
+        .session_for_test("owner")
+        .expect("incarnation 1 in the table");
+    core.kill("owner", Duration::from_millis(100))
+        .expect("kill 1");
     drain_until_quiet(&core);
     core.attach_text(text_request("owner", Some("SEED")))
         .expect("incarnation 2");
-    core.kill("owner", Duration::from_millis(100)).expect("kill 2");
+    core.kill("owner", Duration::from_millis(100))
+        .expect("kill 2");
     assert!(
         wait_dead(&core, "owner", Duration::from_secs(2)),
         "the exit record"

@@ -33,7 +33,7 @@ def check(condition, reason):
 def stage(source, target):
     """Read exactly the pinned list, including the matched client and native extension."""
     # Only the parent fixture adds the checkout to sys.path. Keep it out of the legacy child.
-    from subprocess_no_window import hidden_window_kwargs
+    from tools.subprocess_no_window import hidden_window_kwargs
 
     manifest = subprocess.check_output(["git", "cat-file", "blob", MANIFEST], cwd=ROOT, **hidden_window_kwargs())
     names = [n.removeprefix("desktop/portable/") for n in manifest.decode().splitlines()]

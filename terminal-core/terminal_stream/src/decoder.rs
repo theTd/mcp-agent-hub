@@ -98,7 +98,10 @@ mod tests {
         // Expected values are CPython's: b'\xe0\x80'.decode('utf-8', 'replace') etc.
         assert_eq!(decode_all(&[b"\xe0\x80"]), "\u{FFFD}\u{FFFD}");
         assert_eq!(decode_all(&[b"\xed\xa0\x80"]), "\u{FFFD}\u{FFFD}\u{FFFD}");
-        assert_eq!(decode_all(&[b"\xf4\x90\x80\x80"]), "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(
+            decode_all(&[b"\xf4\x90\x80\x80"]),
+            "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
         assert_eq!(decode_all(&[b"\xc0\xaf"]), "\u{FFFD}\u{FFFD}");
         assert_eq!(decode_all(&[b"a\xe0\x80b"]), "a\u{FFFD}\u{FFFD}b");
         assert_eq!(decode_all(&[b"\xe4\xb8"]), "\u{FFFD}");

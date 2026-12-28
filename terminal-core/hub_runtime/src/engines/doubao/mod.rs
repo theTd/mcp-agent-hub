@@ -15,7 +15,7 @@ use crate::contract::{digest, key, Binding};
 use bridge::Bridge;
 use conpty_session::{SessionFlags, SpawnRequest};
 use pool::Pool;
-use record::{conversation, marker, Call, Export, Record};
+use record::{conversation, marker, Call, Export, Mark, Record};
 pub(crate) use recycle::DoubaoRecycler;
 use reply::{Key, Keys, Reply};
 use screen::{squash, Card, Screen};
@@ -121,7 +121,9 @@ fn lost(failure: &(&'static str, String, Instant)) -> (&'static str, Value) {
 #[derive(Deserialize)]
 struct Lost {
     session_id: String,
-    marks: BTreeMap<PathBuf, u64>,
+    marks: BTreeMap<PathBuf, Mark>,
+    #[serde(default)]
+    main: Option<PathBuf>,
     since: SystemTime,
 }
 impl Lost {
@@ -164,6 +166,8 @@ struct Subject {
     call: Option<String>,
     /// Instance of the open native call, even if its id is later reused.
     native: Option<usize>,
+    /// Trajectory path that owns `native`, preventing cross-trajectory resolution.
+    from: Option<PathBuf>,
     command: String,
     complete: bool,
     /// The rows of the card, if some of them are not part of the command.
@@ -174,6 +178,14 @@ struct Open {
     subject: Subject,
     /// The row above the card that will tell what became of the tool.
     row: String,
+    /// Number of `◆` assistant prose blocks above `row` when submitted.
+    row_prose_above: usize,
+    /// Security prompt text for Doubao 2.41+ native security-refusal matching.
+    security_prompt: String,
+    /// Normalized question title for Doubao 2.41+ post-answer `interaction.ask` matching.
+    question_title: String,
+    /// Monotonic `Record::result_cursor()` captured at submission for post-answer receipts.
+    since_result: usize,
     request: Value,
     reply: Option<Reply>,
     origin: Option<Value>,
@@ -185,14 +197,195 @@ struct Open {
     closed: bool,
 }
 
+fn is_ask_tool(tool: &str) -> bool {
+    let low = tool.trim().to_lowercase();
+    matches!(
+        low.as_str(),
+        "interaction.ask"
+            | "ask"
+            | "ask_user"
+            | "ask_user_question"
+            | "askuserquestion"
+            | "ask_question"
+            | "askquestion"
+            | "user_question"
+            | "request_user_input"
+    )
+}
+
+fn is_security_action_tool(tool: &str) -> bool {
+    let low = tool.trim().to_lowercase();
+    let leaf = low.rsplit(['.', ':']).next().unwrap_or(&low);
+    matches!(
+        leaf,
+        "bash"
+            | "terminal"
+            | "powershell"
+            | "shell"
+            | "cmd"
+            | "write"
+            | "edit"
+            | "delete"
+            | "move"
+            | "copy"
+            | "patch"
+            | "webfetch"
+            | "websearch"
+            | "web_fetch"
+            | "web_search"
+            | "run_command"
+            | "execute_command"
+            | "exec_command"
+            | "file_write"
+            | "file_delete"
+            | "file_edit"
+            | "write_file"
+            | "edit_file"
+            | "delete_file"
+    )
+}
+
+fn normalize_question_title(shown: &[String]) -> String {
+    let joined = shown.join(" ");
+    let mut s = joined.trim();
+    for tag in [
+        "(required)",
+        "(optional)",
+        "(必填)",
+        "(可选)",
+        "[required]",
+        "[optional]",
+    ] {
+        if let Some(head) = s.get(..tag.len()) {
+            if head.eq_ignore_ascii_case(tag) {
+                s = s[tag.len()..].trim_start();
+                break;
+            }
+        }
+    }
+    s.to_owned()
+}
+
+fn read_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next()?),
+            '"' => return Some(out),
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+/// Extract strict `"<question>"="<answer>"` pairs from Doubao's `interaction.ask` tool result.
+fn parse_answered_pairs(content: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = content.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c != '"' {
+            chars.next();
+            continue;
+        }
+        let Some(key) = read_quoted(&mut chars) else {
+            break;
+        };
+        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() != Some(&'=') {
+            continue;
+        }
+        chars.next();
+        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+            chars.next();
+        }
+        if let Some(val) = read_quoted(&mut chars) {
+            out.push((key, val));
+        }
+    }
+    out
+}
+
+/// Exact comparison of a parsed question answer (either Doubao 2.41 `"q"="a"`
+/// pairs or structured JSON `{"answer":...}` / `{"answers":{"q":...}}`) against
+/// the submitted option/text. Never uses loose substring containment.
+fn question_answer_matches(content: &str, want_q: &str, reply_said: &str) -> bool {
+    let expected_full = squash(reply_said);
+    let expected_label = reply_said.split_once(" · ").map(|(label, _)| squash(label));
+    let exact_val = |val: &str| {
+        let got = squash(val);
+        (!expected_full.is_empty() && got == expected_full)
+            || expected_label
+                .as_deref()
+                .is_some_and(|l| !l.is_empty() && got == l)
+    };
+    let pairs = parse_answered_pairs(content);
+    if !pairs.is_empty() {
+        return pairs.len() == 1
+            && (want_q.is_empty() || squash(&pairs[0].0) == want_q)
+            && exact_val(&pairs[0].1);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(content.trim()) {
+        if let Some(s) = val.as_str() {
+            return exact_val(s);
+        }
+        if let Some(obj) = val.as_object() {
+            if let Some(ans) = obj.get("answer").and_then(Value::as_str) {
+                return exact_val(ans);
+            }
+            if let Some(map) = obj.get("answers").and_then(Value::as_object) {
+                if map.len() == 1 {
+                    if let Some((q, v)) = map.iter().next() {
+                        return (want_q.is_empty() || squash(q) == want_q)
+                            && v.as_str().is_some_and(exact_val);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parse Doubao 2.41+ native security-gate refusal:
+/// `工具执行前，安全检测给用户提示：“<prompt>”。 用户拒绝执行该操作，本次未执行。`
+fn parse_security_refusal_prompt(content: &str) -> Option<&str> {
+    let rest = content
+        .trim()
+        .strip_prefix("工具执行前，安全检测给用户提示：")?;
+    let (prompt, tail) = if let Some(after) = rest.strip_prefix('“') {
+        after.split_once('”')?
+    } else if let Some(after) = rest.strip_prefix('"') {
+        after.split_once('"')?
+    } else {
+        return None;
+    };
+    (!prompt.trim().is_empty() && reply::refused(tail)).then_some(prompt)
+}
+
 impl Open {
     /// Capture the baseline when submitting, including after cursor movements.
-    fn submitting(&mut self, screen: &Screen, card: &Card) {
+    fn submitting(&mut self, screen: &Screen, card: &Card, since_result: usize) {
         self.row.clear();
-        if card.waiting == self.subject.command
-            && screen.fate(&card.waiting).as_deref() == Some("running")
-        {
-            self.row.clone_from(&card.waiting);
+        self.row_prose_above = 0;
+        self.security_prompt.clear();
+        self.question_title.clear();
+        self.since_result = since_result;
+        if card.waiting == self.subject.command {
+            if let Some((status, prose_above)) = screen.fate_with_prose_count(&card.waiting) {
+                if status == "running" {
+                    self.row.clone_from(&card.waiting);
+                    self.row_prose_above = prose_above;
+                }
+            }
+        }
+        if card.question {
+            self.question_title = normalize_question_title(&card.shown);
+        } else {
+            self.security_prompt = card.command.clone();
         }
     }
 }
@@ -210,8 +403,8 @@ pub struct Doubao {
     env: HashMap<String, String>,
     record: Option<Record>,
     bridge: Option<Bridge>,
-    /// Where this turn starts in the native files.
-    marks: BTreeMap<PathBuf, u64>,
+    /// Where this turn starts in the native files (with copy-truncate anchors).
+    marks: BTreeMap<PathBuf, Mark>,
 
     text: String,
     /// All that is typed in this turn, in pieces that differ from each other.
@@ -298,7 +491,8 @@ impl Doubao {
             self.failure.as_ref().map(|(code, ..)| error(code))
         };
         let state = json!({"session_id":self.session,"turn_id":self.turn,"root":self.root,
-            "conversation":record.conversation,"marks":self.marks,"since":record.since,
+            "conversation":record.conversation,"main":record.main_trajectory(),
+            "marks":self.marks,"since":record.since,
             "prompt":self.text,"halted":halted});
         let new = self.dir.join("doubao.json.new");
         fs::write(&new, state.to_string())?;
@@ -423,21 +617,28 @@ impl Doubao {
             let tool = tool.to_lowercase();
             words.iter().any(|w| tool.contains(w))
         };
-        let open = |words: &[&str]| -> Vec<&Call> {
-            let calls = record.into_iter().flat_map(Record::open_calls);
-            calls.filter(|c| named(&c.tool, words)).collect()
+        let open = |words: &[&str]| -> Vec<(&Path, &Call)> {
+            let calls = record.into_iter().flat_map(Record::subject_open_calls);
+            calls.filter(|(_, c)| named(&c.tool, words)).collect()
         };
         let mut subject = Subject {
             call: None,
             native: None,
+            from: None,
             command: card.command.clone(),
             complete: card.complete && bound,
             remark: Vec::new(),
         };
         if card.question {
-            if let [call] = open(&["ask", "question"])[..] {
+            let ask_calls: Vec<(&Path, &Call)> = record
+                .into_iter()
+                .flat_map(Record::subject_open_calls)
+                .filter(|(_, c)| is_ask_tool(&c.tool))
+                .collect();
+            if let [(from, call)] = ask_calls[..] {
                 subject.call = Some(call.id.clone());
                 subject.native = Some(call.serial);
+                subject.from = Some(from.to_path_buf());
             }
             return subject;
         }
@@ -447,10 +648,12 @@ impl Doubao {
         }
         let calls = open(&SHELLS);
         let same = |a: &str, b: &str| squash(a) == squash(b);
-        let fits = |c: &&&Call| same(&c.command, &card.command) || card.begins(&c.command);
+        let fits =
+            |(_, c): &&(&Path, &Call)| same(&c.command, &card.command) || card.begins(&c.command);
         match calls.iter().filter(fits).collect::<Vec<_>>()[..] {
-            [call] => {
+            [(from, call)] => {
                 subject.native = Some(call.serial);
+                subject.from = Some((*from).to_path_buf());
                 let whole = same(&call.command, &card.command);
                 // The record, the running row and the card agree on where the
                 // command ends. What follows on the card is a remark.
@@ -469,8 +672,8 @@ impl Doubao {
                 let shown = squash(&card.command);
                 let longer = calls
                     .iter()
-                    .find(|c| squash(&c.command).starts_with(&shown));
-                if let Some(call) = longer {
+                    .find(|(_, c)| squash(&c.command).starts_with(&shown));
+                if let Some((_, call)) = longer {
                     subject.command = call.command.clone();
                 }
             }
@@ -514,6 +717,10 @@ impl Doubao {
         Open {
             signature: card.signature.clone(),
             row: String::new(),
+            row_prose_above: 0,
+            security_prompt: String::new(),
+            question_title: String::new(),
+            since_result: 0,
             subject,
             request,
             reply: None,
@@ -531,34 +738,110 @@ impl Doubao {
         let (subject, record) = (&open.subject, self.record.as_ref()?);
         let serial = subject.native?;
         subject.call.as_ref()?;
-        let said = record.result(serial)?;
-        let named = squash(said).contains(&squash(&reply.said));
+        let res = record.result_for(subject.from.as_deref(), serial)?;
+        let said = res.content.as_str();
         let question = open.request["details"]["question"] == true;
         let refused = reply::refused(said);
+        let want_q = squash(&open.question_title);
+        let named = question && !refused && question_answer_matches(said, &want_q, &reply.said);
         (question && reply.approve && named
             || !question && reply.approve && !refused
             || !reply.approve && refused)
             .then_some(reply.approve)
     }
 
+    /// Match Doubao 2.41+ native tool results written only after the user answers an unbound
+    /// card (`open.subject.native.is_none()`). Requires verified main-agent trajectory identity,
+    /// exact tool category, exact question/prompt match, exact parsed answer, and unambiguity.
+    fn taken_post_native(&self, open: &Open) -> Option<bool> {
+        if open.subject.native.is_some() {
+            return None;
+        }
+        let reply = open.reply.as_ref().filter(|r| r.sent)?;
+        let record = self.record.as_ref()?;
+        let main = record.main_trajectory()?;
+        let question = open.request["details"]["question"] == true;
+        if question {
+            let want_q = squash(&open.question_title);
+            if want_q.is_empty() {
+                return None;
+            }
+            let mut matches = 0usize;
+            for res in record.results_since(open.since_result) {
+                if res.from.as_path() != main || !is_ask_tool(&res.tool) {
+                    continue;
+                }
+                if !res.questions.is_empty()
+                    && (res.questions.len() != 1 || squash(&res.questions[0]) != want_q)
+                {
+                    continue;
+                }
+                let refused = reply::refused(&res.content);
+                if reply.approve {
+                    if !refused && question_answer_matches(&res.content, &want_q, &reply.said) {
+                        matches += 1;
+                    }
+                } else if res.questions.len() == 1 && squash(&res.questions[0]) == want_q && refused
+                {
+                    matches += 1;
+                }
+            }
+            return (matches == 1).then_some(reply.approve);
+        }
+        if !reply.approve && !open.security_prompt.is_empty() {
+            let want = squash(&open.security_prompt);
+            let mut matches = 0usize;
+            for res in record.results_since(open.since_result) {
+                if res.from.as_path() != main || !is_security_action_tool(&res.tool) {
+                    continue;
+                }
+                if parse_security_refusal_prompt(&res.content)
+                    .is_some_and(|prompt| squash(prompt) == want)
+                {
+                    matches += 1;
+                }
+            }
+            return (matches == 1).then_some(false);
+        }
+        None
+    }
+
     /// Whether anything proves that the CLI took the answer. A card that is
     /// gone proves nothing by itself: it may also have run out of time.
-    fn taken(&self, open: &Open, screen: &Screen, gone: bool) -> Option<bool> {
+    /// Screen-only `Handled` lines are never trusted, and a `fate` row may not
+    /// be forged below a newly printed `◆` assistant block.
+    fn taken(&self, open: &Open, screen: &Screen, gone: bool, absent: bool) -> Option<bool> {
         if open.subject.native.is_some() {
             return self.taken_native(open);
         }
         let reply = open.reply.as_ref().filter(|r| r.sent)?;
-        let fate = gone.then(|| screen.fate(&open.row)).flatten()?;
-        reply::agrees(reply.approve, &fate).then_some(reply.approve)
+        if let Some((fate, prose_above)) = gone
+            .then(|| screen.fate_with_prose_count(&open.row))
+            .flatten()
+        {
+            if prose_above <= open.row_prose_above && reply::agrees(reply.approve, &fate) {
+                return Some(reply.approve);
+            }
+        }
+        if gone || absent {
+            return self.taken_post_native(open);
+        }
+        None
     }
 
     /// On process exit (`pid == 0`), settle any open card that already has definitive native
-    /// evidence in trajectory.jsonl, keeping screen-only heuristics disabled.
+    /// evidence in trajectory.jsonl, keeping screen-only heuristics disabled and never falling
+    /// back to `taken_post_native` when an original native call was already bound.
     fn resolve_native_on_exit(&mut self, out: &mut Map<String, Value>) {
         let Some(open) = &self.open else {
             return;
         };
-        let Some(approved) = self.taken_native(open) else {
+        let approved = if open.subject.native.is_some() {
+            self.taken_native(open)
+        } else {
+            self.taken_post_native(open)
+        };
+        let Some(approved) = approved else {
             return;
         };
         let open = self.open.take().unwrap();
@@ -596,7 +879,10 @@ impl Doubao {
         if let Some(open) = &self.open {
             let same = card.as_ref().map(|c| c.signature == open.signature);
             let gone = same.map_or(open.closed, |same| !same);
-            if let Some(approved) = self.taken(open, screen, gone) {
+            let absent = card.is_none()
+                && !screen.submitting()
+                && open.missing.is_some_and(|at| now - at >= ECHO);
+            if let Some(approved) = self.taken(open, screen, gone, absent) {
                 if same == Some(true) {
                     // The next frame is without it, or it is a new one.
                     self.seen = Some((open.signature.clone(), now + EXPORT));
@@ -647,7 +933,8 @@ impl Doubao {
                 open.closed = false;
                 if let Some(keys) = reply.next(&card, &mut self.keys) {
                     if reply.sent {
-                        open.submitting(screen, &card);
+                        let cursor = self.record.as_ref().map_or(0, Record::result_cursor);
+                        open.submitting(screen, &card, cursor);
                     }
                     open.waiting_key = Some(now);
                     out.insert("input".into(), json!(keys));
@@ -1060,7 +1347,8 @@ impl Doubao {
         let keys = reply.next(&card, &mut self.keys);
         let keys = keys.ok_or_else(|| refuse("no key gives this answer"))?;
         if reply.sent {
-            open.submitting(&screen, &card);
+            let cursor = self.record.as_ref().map_or(0, Record::result_cursor);
+            open.submitting(&screen, &card, cursor);
         }
         self.proposed = Some((keys.clone(), Write::FirstKey));
         open.waiting_key = None;
@@ -1179,7 +1467,13 @@ impl Adapter for Doubao {
         let root = self.root.clone();
         self.record = Some(match &lost {
             Some(lost) => {
-                let mut record = Record::reopen(root, &self.session, resumed, &lost.marks);
+                let mut record = Record::reopen(
+                    root,
+                    &self.session,
+                    resumed,
+                    &lost.marks,
+                    lost.main.as_deref(),
+                );
                 record.since = lost.since;
                 record
             }
@@ -1360,7 +1654,14 @@ impl Adapter for Doubao {
         self.marks = serde_json::from_value(state["marks"].clone())?;
         self.text = state["prompt"].as_str().unwrap_or_default().into();
         let id = state["conversation"].as_str().filter(|id| conversation(id));
-        let mut record = Record::reopen(self.root.clone(), &self.session, id, &self.marks);
+        let main: Option<PathBuf> = serde_json::from_value(state["main"].clone()).ok();
+        let mut record = Record::reopen(
+            self.root.clone(),
+            &self.session,
+            id,
+            &self.marks,
+            main.as_deref(),
+        );
         record.begin(&self.text);
         self.record = Some(record);
         self.halted = state["halted"].as_str().map(str::to_owned);
@@ -1383,6 +1684,40 @@ impl Adapter for Doubao {
             let _ = fs::remove_file(self.dir.join("bridge.json"));
         }
         self.export = None;
+    }
+
+    fn cancel_before_kill(&mut self, screen: &str) -> Option<Vec<u8>> {
+        if self.phase == Phase::Ended {
+            return None;
+        }
+        let s = Screen::new(screen);
+        if s.card().is_none() && !s.submitting() && s.idle() && !s.agents() {
+            return None;
+        }
+        if s.submitting() {
+            return None;
+        }
+        if let Some(c) = s.card() {
+            // Never emit a consent-capable Enter on termination (a cached screen could
+            // show Stop while the live cursor moved to Allow). Only send Esc when Esc
+            // is explicitly bound to Stop; otherwise skip straight to `core.kill`.
+            if c.esc != "stop" {
+                return None;
+            }
+        }
+        Some(self.keys.press(Key::Esc).into_bytes())
+    }
+
+    fn cancel_written(&mut self) {
+        if !self.interrupted {
+            self.interrupted = true;
+            let _ = self.save();
+        }
+    }
+
+    fn cancel_settled(&self, screen: &str) -> bool {
+        let s = Screen::new(screen);
+        s.card().is_none() && !s.submitting() && (s.idle() || s.stop_failures() > 0)
     }
 }
 impl Drop for Doubao {

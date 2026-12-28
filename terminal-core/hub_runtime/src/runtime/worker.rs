@@ -86,6 +86,99 @@ pub(super) type Engine = Arc<Mutex<Box<dyn Adapter>>>;
 pub(super) fn lock(engine: &Engine) -> MutexGuard<'_, Box<dyn Adapter>> {
     engine.lock().unwrap_or_else(|e| e.into_inner())
 }
+fn try_lock_deadline(engine: &Engine, limit: Duration) -> Option<MutexGuard<'_, Box<dyn Adapter>>> {
+    let end = Instant::now() + limit;
+    loop {
+        match engine.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let rem = end.checked_duration_since(Instant::now())?;
+                if rem.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
+/// Best-effort bounded graceful cancel before `core.kill` on `terminate_subagent`
+/// (for engines whose local tools execute in a detached shared service).
+/// Enforces a single overall end-to-end deadline across screen capture, engine locking,
+/// input write, state persistence, and settle polling, and skips input when the screen
+/// frame is cached/stale.
+pub(super) fn cancel_before_kill(core: &Core, engine: &Engine, instance: &str) {
+    cancel_before_kill_with(
+        engine,
+        Duration::from_millis(3500),
+        |timeout| core.screen(instance, ROWS, timeout).ok(),
+        |bytes, timeout| core.write(instance, bytes, timeout).is_ok(),
+    );
+}
+
+fn cancel_before_kill_with(
+    engine: &Engine,
+    budget: Duration,
+    mut read_screen: impl FnMut(Duration) -> Option<conpty_session::ScreenReply>,
+    mut write_input: impl FnMut(&[u8], Duration) -> bool,
+) {
+    let deadline = Instant::now() + budget;
+    let rem = |cap: Duration| -> Option<Duration> {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        (!left.is_zero()).then(|| left.min(cap))
+    };
+    let Some(t) = rem(Duration::from_millis(100)) else {
+        return;
+    };
+    let Some(screen) = read_screen(t) else {
+        return;
+    };
+    if screen.cached {
+        return;
+    }
+    let Some(t) = rem(Duration::from_millis(200)) else {
+        return;
+    };
+    let Some(bytes) = try_lock_deadline(engine, t)
+        .and_then(|mut g| g.cancel_before_kill(&screen.text))
+        .filter(|b| !b.is_empty())
+    else {
+        return;
+    };
+    let Some(t) = rem(INPUT) else {
+        return;
+    };
+    if !write_input(&bytes, t) {
+        return;
+    }
+    if let Some(t) = rem(Duration::from_millis(200)) {
+        if let Some(mut g) = try_lock_deadline(engine, t) {
+            g.cancel_written();
+        }
+    }
+    while let Some(sleep_for) = rem(Duration::from_millis(150)) {
+        std::thread::sleep(sleep_for);
+        let Some(t) = rem(Duration::from_millis(100)) else {
+            return;
+        };
+        let Some(screen) = read_screen(t) else {
+            return;
+        };
+        if screen.cached {
+            continue;
+        }
+        let Some(t) = rem(Duration::from_millis(100)) else {
+            return;
+        };
+        let Some(g) = try_lock_deadline(engine, t) else {
+            return;
+        };
+        if g.cancel_settled(&screen.text) {
+            return;
+        }
+    }
+}
 
 pub(super) struct Worker {
     pub usage: crate::config::accounts::Usage,
@@ -1038,7 +1131,7 @@ pub(super) fn step(
         w.pending = Some(Effect::Stop(true));
     }
     if !s.archived && !w.retired {
-        let ending = killed_all || stopping || w.exit.is_some();
+        let ending = killed_all || stopping || s.closing.is_some() || w.exit.is_some();
         observe(store, &mut s, w, Some(core).filter(|_| !ending))?;
         if !ending && !w.gone {
             super::draft::observe_idle(store, core, w, &mut s)?;
@@ -1352,5 +1445,115 @@ mod tests {
             accounts.rests("agy", Some("gemini-4-neon"), "default", &[legacy]),
             9_000
         );
+    }
+
+    #[test]
+    fn cancel_before_kill_skips_cached_screen_respects_write_failure_and_overall_budget() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Probe {
+            written: Arc<AtomicUsize>,
+            settle_at: usize,
+            polls: Arc<AtomicUsize>,
+        }
+        impl Adapter for Probe {
+            fn launch(
+                &mut self,
+                _: &Value,
+                _: &Value,
+                _: &Path,
+                _: &Binding,
+            ) -> io::Result<conpty_session::SpawnRequest> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn observe(&mut self, _: &Binding, _: u32, _: &str) -> io::Result<Value> {
+                Ok(Value::Null)
+            }
+            fn respond(&mut self, _: &Binding, _: &Value, _: &str, _: &str) -> io::Result<Vec<u8>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn cancel_before_kill(&mut self, _: &str) -> Option<Vec<u8>> {
+                Some(b"\x1b".to_vec())
+            }
+            fn cancel_written(&mut self) {
+                self.written.fetch_add(1, Ordering::SeqCst);
+            }
+            fn cancel_settled(&self, _: &str) -> bool {
+                self.polls.fetch_add(1, Ordering::SeqCst) + 1 >= self.settle_at
+            }
+        }
+
+        let frame = |cached: bool| conpty_session::ScreenReply {
+            text: "busy".into(),
+            cursor_x: 0,
+            cursor_y: 0,
+            cols: 80,
+            rows: 24,
+            rev: 1,
+            cached,
+        };
+
+        // 1. Cached screen (lock timeout fallback) must emit NO input and NEVER call cancel_written.
+        let written = Arc::new(AtomicUsize::new(0));
+        let engine: Engine = Arc::new(Mutex::new(Box::new(Probe {
+            written: written.clone(),
+            settle_at: 1,
+            polls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let wrote = AtomicBool::new(false);
+        cancel_before_kill_with(
+            &engine,
+            Duration::from_millis(200),
+            |_| Some(frame(true)),
+            |_, _| {
+                wrote.store(true, Ordering::SeqCst);
+                true
+            },
+        );
+        assert!(!wrote.load(Ordering::SeqCst));
+        assert_eq!(written.load(Ordering::SeqCst), 0);
+
+        // 2. Rejected write must NOT call cancel_written.
+        cancel_before_kill_with(
+            &engine,
+            Duration::from_millis(200),
+            |_| Some(frame(false)),
+            |_, _| false,
+        );
+        assert_eq!(written.load(Ordering::SeqCst), 0);
+
+        // 3. Contended engine lock respects the overall deadline instead of hanging.
+        let held = engine.lock().unwrap();
+        let engine2 = engine.clone();
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            cancel_before_kill_with(
+                &engine2,
+                Duration::from_millis(80),
+                |_| Some(frame(false)),
+                |_, _| true,
+            );
+        });
+        handle.join().unwrap();
+        drop(held);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(written.load(Ordering::SeqCst), 0);
+
+        // 4. Stalled CLI output (never settles) exits bounded by the overall budget after write.
+        let written2 = Arc::new(AtomicUsize::new(0));
+        let engine_stall: Engine = Arc::new(Mutex::new(Box::new(Probe {
+            written: written2.clone(),
+            settle_at: usize::MAX,
+            polls: Arc::new(AtomicUsize::new(0)),
+        })));
+        let start = Instant::now();
+        cancel_before_kill_with(
+            &engine_stall,
+            Duration::from_millis(120),
+            |_| Some(frame(false)),
+            |_, _| true,
+        );
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(written2.load(Ordering::SeqCst), 1);
     }
 }

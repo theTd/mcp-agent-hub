@@ -46,7 +46,7 @@ from bench_fixture import request, require
 from bench_report import HostNoise, summarize, thread_delta
 from bench_rust import RustHub
 from legacy_rehearsal import PAYLOAD, stage
-from subprocess_no_window import hidden_window_kwargs
+from tools.subprocess_no_window import hidden_window_kwargs
 
 PYTHON = sys._base_executable  # avoid a Windows venv redirector outside the Job
 SCRIPT = str(Path(fixture.__file__).resolve())

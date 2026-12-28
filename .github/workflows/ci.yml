@@ -27,6 +27,8 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # test_rust_import.py and test_legacy_rehearsal read 01e4e76 blobs
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6
@@ -93,8 +95,8 @@ jobs:
       - name: Check release version parity
         run: python tools/version_sync.py --check
 
-      - name: Run version and release tests
-        run: python -m unittest test_version_sync test_portable_release -v
+      - name: Run version, release, token-sync and tooling tests
+        run: python -m unittest test_version_sync test_portable_release test_splash_tokens_sync test_fake_tui_engine -v
 
       - name: Run console update contract tests
         run: node --test desktop/scripts/test-console-update.mjs
@@ -163,6 +165,8 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # test_rust_import.py and test_legacy_rehearsal read 01e4e76 blobs
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -183,6 +187,8 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # test_rust_import.py and test_legacy_rehearsal read 01e4e76 blobs
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -204,19 +210,14 @@ jobs:
           cache-on-failure: true
 
       - name: Run the terminal core test gate
-        env:
-          PYO3_PYTHON: ${{ env.pythonLocation }}\python.exe
-        run: cargo test --locked --manifest-path terminal-core/Cargo.toml
+        run: cargo test --workspace --locked --manifest-path terminal-core/Cargo.toml
 
       - name: Run the terminal core test gate with ConPTY test hooks
-        env:
-          PYO3_PYTHON: ${{ env.pythonLocation }}\python.exe
-        run: cargo test --locked --manifest-path terminal-core/Cargo.toml --features conpty_session/test-hooks
+        run: cargo test --workspace --locked --manifest-path terminal-core/Cargo.toml --features conpty_session/test-hooks
 
-      - name: Build the release hub and the PyO3 extension
+      - name: Build the release hub
         shell: pwsh
         env:
-          PYO3_PYTHON: ${{ env.pythonLocation }}\python.exe
           CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: |
           $ErrorActionPreference = "Stop"
@@ -234,20 +235,14 @@ jobs:
             "--remap-path-prefix=$sysroot=/toolchain"
             "--remap-path-prefix=$env:USERPROFILE=/build-user"
           )
-          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
-          & cargo build --workspace --exclude hub_runtime --release --locked --manifest-path (Join-Path $repoDir "terminal-core/Cargo.toml") --target-dir (Join-Path $repoDir "terminal-core/target")
-          if ($LASTEXITCODE -ne 0) { throw "The terminal core release build failed." }
           # hub.exe runs on machines without a Visual C++ runtime. --target keeps the flag away from
-          # build scripts, and the extension is loaded by a Python that has a runtime.
+          # build scripts.
           $target = "x86_64-pc-windows-msvc"
           $env:CARGO_ENCODED_RUSTFLAGS = (@("-Ctarget-feature=+crt-static") + $flags) -join [char]31
           & cargo build -p hub_runtime --bin hub --target $target --release --locked --manifest-path (Join-Path $repoDir "terminal-core/Cargo.toml") --target-dir (Join-Path $repoDir "terminal-core/target")
           if ($LASTEXITCODE -ne 0) { throw "The hub release build failed." }
+          New-Item -ItemType Directory -Path (Join-Path $repoDir "terminal-core/target/release") -Force | Out-Null
           Copy-Item -LiteralPath (Join-Path $repoDir "terminal-core/target/$target/release/hub.exe") -Destination (Join-Path $repoDir "terminal-core/target/release/hub.exe") -Force
-          Copy-Item -LiteralPath (Join-Path $repoDir "terminal-core/target/release/hub_terminal_core.dll") -Destination (Join-Path $repoDir "hub_terminal_core.pyd") -Force
-          if (-not (Test-Path -LiteralPath (Join-Path $repoDir "hub_terminal_core.pyd") -PathType Leaf)) {
-            throw "hub_terminal_core.pyd was not produced."
-          }
           if (-not (Test-Path -LiteralPath (Join-Path $repoDir "terminal-core/target/release/hub.exe") -PathType Leaf)) {
             throw "hub.exe was not produced."
           }
@@ -255,7 +250,7 @@ jobs:
       - name: Run the portable source and hub.exe privacy gate
         run: node desktop/scripts/check-portable-privacy.mjs
 
-      - name: Test the release Hub CLI, legacy imports and benchmark reports offline
+      - name: Test the release Hub CLI, legacy imports, policy, Doubao sim and benchmark reports offline
         shell: pwsh
         env:
           TEMP: ${{ runner.temp }}\hub-tests
@@ -267,16 +262,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B -S -X utf8 tools/test_rust_import.py --hub $hub -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -S -X utf8 tools/rust_doubao_test.py --hub $hub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B -S -X utf8 tools/bench_test.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload the PyO3 extension
-        uses: actions/upload-artifact@v6
-        with:
-          name: hub-terminal-core-pyd
-          path: hub_terminal_core.pyd
-          retention-days: 1
-          if-no-files-found: error
+          python -B -X utf8 -m unittest test_legacy_rehearsal -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload hub.exe
         uses: actions/upload-artifact@v6
@@ -286,75 +277,6 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  python:
-    name: Python test suite (Windows)
-    runs-on: windows-latest
-    needs: [terminal-core]
-    timeout-minutes: 40
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0  # legacy_payload.py reads the Python edition's file list from history
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: desktop/portable/requirements.lock
-
-      - name: Download the PyO3 extension
-        uses: actions/download-artifact@v7
-        with:
-          name: hub-terminal-core-pyd
-          path: .
-
-      - name: Install locked dependencies
-        run: |
-          python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r desktop/portable/requirements.lock
-
-      - name: Verify the installed dependencies
-        run: python -m pip check
-
-      - name: Run the unittest discovery suite
-        shell: pwsh
-        env:
-          HUB_DATA_DIR: ${{ runner.temp }}\hub-data
-          # Keep tempfiles off GitHub's default C:\Users\RUNNER~1\AppData\Local\Temp: the
-          # RUNNER~1 8.3 short name breaks Path.resolve() round-trips, and paths under
-          # AppData are rejected by the spawn_extra_roots allowlist.
-          TEMP: ${{ runner.temp }}\tmp
-          TMP: ${{ runner.temp }}\tmp
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not (Test-Path -LiteralPath $env:HUB_DATA_DIR)) {
-            New-Item -ItemType Directory -Path $env:HUB_DATA_DIR -Force | Out-Null
-          }
-          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
-          python -m unittest discover -s . -t . -p "test_*.py" -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run the desktop theme bridge tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          # Discovery already covers this module; running it explicitly keeps the console/splash
-          # theme mirror contract from being dropped by a rename or an import error.
-          python -m unittest test_desktop_theme_bridge -v
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run the standalone desktop API smoke test
-        shell: pwsh
-        env:
-          TEMP: ${{ runner.temp }}\tmp
-          TMP: ${{ runner.temp }}\tmp
-        run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
-          python test_hub_desktop_api.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
   desktop:
     name: Desktop shell tests (Windows)
     runs-on: windows-latest
@@ -363,6 +285,8 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # test_rust_import.py and test_legacy_rehearsal read 01e4e76 blobs
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

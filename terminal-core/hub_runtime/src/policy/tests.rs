@@ -1642,7 +1642,7 @@ fn advice_is_kept_once_and_the_audit_is_redacted() {
     );
 }
 
-/// Judge the requests of a JSON file, for `tools/rust_policy_test.py`.
+/// Offline batch evaluator for a JSON policy corpus (set `HUB_POLICY_CORPUS` and `HUB_POLICY_RESULT`).
 #[test]
 #[ignore = "needs HUB_POLICY_CORPUS and HUB_POLICY_RESULT"]
 fn corpus() {

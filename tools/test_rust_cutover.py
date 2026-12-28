@@ -176,7 +176,7 @@ def inject(active, case):
 
 
 def command(directory, *args, error=None):
-    from subprocess_no_window import hidden_window_kwargs
+    from tools.subprocess_no_window import hidden_window_kwargs
     result = subprocess.run([staged_hub(directory), *args], cwd=directory, env=dict(os.environ),
                             capture_output=True, timeout=45, stdin=subprocess.DEVNULL, **hidden_window_kwargs())
     if error:
@@ -372,7 +372,7 @@ def exclusion(root):
 
 def old_paths_absent(root):
     # The former desktop launch command and CLI path must both actually fail.
-    from subprocess_no_window import hidden_window_kwargs
+    from tools.subprocess_no_window import hidden_window_kwargs
     for path in (OLD["program"], "legacy/tools/hub_wait.py", "legacy/server.py"):
         program = root / "active" / path
         assert not program.exists()
@@ -494,7 +494,7 @@ def exercise(root, cases, rows, fx):
     # Only development harness files go on the controller's import path in its children.
     driver = root / "tools"
     driver.mkdir()
-    for name in (SCRIPT.name, "runtime_e2e.py", "legacy_rehearsal.py", "omp_fixture.py"):
+    for name in (SCRIPT.name, "runtime_e2e.py", "legacy_rehearsal.py", "omp_fixture.py", "subprocess_no_window.py"):
         shutil.copyfile(SCRIPT.parent / name, driver / name)
     active, pending, backup = root / "active", root / "pending", root / "backup"
     shutil.copyfile(active / "legacy/subprocess_no_window.py", root / "subprocess_no_window.py")

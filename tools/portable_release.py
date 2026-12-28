@@ -21,7 +21,7 @@ else:
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-from subprocess_no_window import hidden_window_kwargs  # noqa: E402
+from tools.subprocess_no_window import hidden_window_kwargs  # noqa: E402
 
 
 PLATFORM = "windows-x64-portable"

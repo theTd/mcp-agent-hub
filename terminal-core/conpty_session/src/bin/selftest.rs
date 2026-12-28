@@ -61,7 +61,12 @@ fn environment() -> HashMap<String, String> {
 }
 
 /// Waits until the session's raw tail contains `needle`.
-fn wait_for_output(core: &Core, id: &str, needle: &str, deadline: Duration) -> Result<String, String> {
+fn wait_for_output(
+    core: &Core,
+    id: &str,
+    needle: &str,
+    deadline: Duration,
+) -> Result<String, String> {
     let end = Instant::now() + deadline;
     let mut last_len = 0usize;
     while Instant::now() < end {
@@ -150,9 +155,13 @@ fn run_selftest() -> u32 {
     failures += check(
         "write-echo",
         match wrote {
-            Ok(bytes) if bytes > 0 => wait_for_output(&core, session, "hub-core-ok", ECHO_DEADLINE)
-                .map(|_| ()),
-            Ok(_) => Err(format!("write accepted 0 of {} bytes", b"echo hub-core-ok\r\n".len())),
+            Ok(bytes) if bytes > 0 => {
+                wait_for_output(&core, session, "hub-core-ok", ECHO_DEADLINE).map(|_| ())
+            }
+            Ok(_) => Err(format!(
+                "write accepted 0 of {} bytes",
+                b"echo hub-core-ok\r\n".len()
+            )),
             Err(error) => Err(error.to_string()),
         },
     );
@@ -168,7 +177,11 @@ fn run_selftest() -> u32 {
 
     // A grandchild that would outlive its parent if only the root pid were killed. `ping` never reads
     // input, so the console input pipe stays backed up — harmless here, and it keeps the tree simple.
-    let ping_written = core.write(session, b"cmd /c ping -n 60 127.0.0.1\r\n", Duration::from_millis(50));
+    let ping_written = core.write(
+        session,
+        b"cmd /c ping -n 60 127.0.0.1\r\n",
+        Duration::from_millis(50),
+    );
     let ping_ok = matches!(&ping_written, Ok(bytes) if *bytes > 0);
     let mut grandchild: Option<u32> = None;
     if ping_ok {
@@ -231,7 +244,11 @@ fn run_selftest() -> u32 {
     failures += check(
         "drain-exit",
         match record {
-            Some(record) if !record.alive && record.exit_code.is_some() && record.bytes_total > 0 => Ok(()),
+            Some(record)
+                if !record.alive && record.exit_code.is_some() && record.bytes_total > 0 =>
+            {
+                Ok(())
+            }
             Some(record) => Err(format!(
                 "alive={} exit={:?} bytes={}",
                 record.alive, record.exit_code, record.bytes_total
@@ -239,15 +256,16 @@ fn run_selftest() -> u32 {
             None => Err("the session was not in the drain record".to_string()),
         },
     );
-    failures += check(
-        "drain-clears-flags",
-        drain_settles(&core),
-    );
+    failures += check("drain-clears-flags", drain_settles(&core));
 
     let stats = core.stats(Duration::from_millis(5));
     failures += check(
         "stats",
-        if stats.sessions >= 1 && stats.bytes_total > 0 && stats.notify_calls > 0 && stats.panics == 0 {
+        if stats.sessions >= 1
+            && stats.bytes_total > 0
+            && stats.notify_calls > 0
+            && stats.panics == 0
+        {
             Ok(())
         } else {
             Err(format!("{stats:?}"))
@@ -275,7 +293,10 @@ fn run_selftest() -> u32 {
     // The child re-executes this binary with the outer job in place and reports its own checks.
     failures += check("nested-job", run_nested_child());
     if failures > 0 {
-        let lines = log_lines.lock().map(|lines| lines.clone()).unwrap_or_default();
+        let lines = log_lines
+            .lock()
+            .map(|lines| lines.clone())
+            .unwrap_or_default();
         for line in lines {
             println!("log: {line}");
         }
@@ -319,7 +340,10 @@ fn natural_exit_check() -> Result<(), String> {
     }
     let record = record.ok_or_else(|| "no dead record within 1 s".to_string())?;
     if record.exit_code != Some(7) {
-        return Err(format!("exit code {:?}, crashed {}", record.exit_code, record.crashed));
+        return Err(format!(
+            "exit code {:?}, crashed {}",
+            record.exit_code, record.crashed
+        ));
     }
     let tail = core
         .raw_tail(id, 64 * 1024, Duration::from_millis(50))
@@ -329,7 +353,12 @@ fn natural_exit_check() -> Result<(), String> {
     }
     core.spawn(SpawnRequest {
         session_id: id.to_string(),
-        argv: vec!["cmd.exe".to_string(), "/c".to_string(), "exit".to_string(), "0".to_string()],
+        argv: vec![
+            "cmd.exe".to_string(),
+            "/c".to_string(),
+            "exit".to_string(),
+            "0".to_string(),
+        ],
         cwd: None,
         env: environment(),
         cols: 80,
@@ -356,7 +385,9 @@ fn natural_exit_check() -> Result<(), String> {
     core.shutdown();
     match code {
         Some(0) => Ok(()),
-        other => Err(format!("the respawned session reported {other:?}, expected 0")),
+        other => Err(format!(
+            "the respawned session reported {other:?}, expected 0"
+        )),
     }
 }
 
@@ -396,7 +427,9 @@ fn spawn_timing_check() -> Result<(), String> {
         p50, p99, slowest
     );
     if slowest > Duration::from_secs(2) {
-        return Err(format!("the slowest spawn took {slowest:?}, over the 2 s bound"));
+        return Err(format!(
+            "the slowest spawn took {slowest:?}, over the 2 s bound"
+        ));
     }
     Ok(())
 }
@@ -410,7 +443,10 @@ fn run_nested_child() -> Result<(), String> {
         .output()
         .map_err(|error| error.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if output.status.success() && stdout.contains("PASS nested-assign") && stdout.contains("PASS nested-tree-kill") {
+    if output.status.success()
+        && stdout.contains("PASS nested-assign")
+        && stdout.contains("PASS nested-tree-kill")
+    {
         Ok(())
     } else {
         Err(format!(
@@ -472,7 +508,11 @@ fn nested_outer() -> i32 {
         }
     };
     let _ = wait_for_output(&core, "nested", ">", ECHO_DEADLINE);
-    let _ = core.write("nested", b"cmd /c ping -n 60 127.0.0.1\r\n", Duration::from_millis(50));
+    let _ = core.write(
+        "nested",
+        b"cmd /c ping -n 60 127.0.0.1\r\n",
+        Duration::from_millis(50),
+    );
 
     let mut grandchild = None;
     let end = Instant::now() + TREE_DEADLINE;
@@ -484,7 +524,10 @@ fn nested_outer() -> i32 {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let log = log_lines.lock().map(|lines| lines.clone()).unwrap_or_default();
+    let log = log_lines
+        .lock()
+        .map(|lines| lines.clone())
+        .unwrap_or_default();
     let assignment_refused = log
         .iter()
         .any(|line| line.contains("job assignment failed"));

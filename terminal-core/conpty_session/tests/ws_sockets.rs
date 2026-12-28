@@ -6,13 +6,13 @@
 //! subject, so a case costs milliseconds; the input case spawns a headless `cmd.exe`, which is what the
 //! PTY write contract needs.
 
-use std::io::Write;
 #[cfg(feature = "test-hooks")]
 use std::io::Read;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(feature = "test-hooks")]
 use std::sync::MutexGuard;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,9 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 #[cfg(feature = "test-hooks")]
 fn serialized() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// `tungstenite::connect` wraps the TCP stream: `ws://` is `Plain`.
@@ -57,7 +59,12 @@ fn core() -> Arc<Core> {
 }
 
 fn core_with_options(opts: CoreOptions, log: Arc<dyn Fn(&str) + Send + Sync>) -> Arc<Core> {
-    Core::new(Box::new(|| false), Box::new(move |line: &str| log(line)), opts).expect("core")
+    Core::new(
+        Box::new(|| false),
+        Box::new(move |line: &str| log(line)),
+        opts,
+    )
+    .expect("core")
 }
 
 fn text_request(id: &str, cols: u16, rows: u16) -> TextRequest {
@@ -86,8 +93,12 @@ fn connect(core: &Core, id: &str) -> Client {
         .expect("host and path");
     let address: std::net::SocketAddr = authority.parse().expect("loopback host:port");
     let stream = TcpStream::connect_timeout(&address, IO_TIMEOUT).expect("the tcp connect");
-    stream.set_read_timeout(Some(IO_TIMEOUT)).expect("read timeout");
-    stream.set_write_timeout(Some(IO_TIMEOUT)).expect("write timeout");
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .expect("write timeout");
     let stream = MaybeTlsStream::Plain(stream);
     let (ws, _response) = tungstenite::client::client_with_config(url.as_str(), stream, None)
         .expect("the handshake is accepted");
@@ -97,8 +108,12 @@ fn connect(core: &Core, id: &str) -> Client {
 /// The client's own read/write timeouts, so a case never blocks on a socket that says nothing.
 fn set_client_timeouts(ws: &Client) {
     if let MaybeTlsStream::Plain(stream) = ws.get_ref() {
-        stream.set_read_timeout(Some(IO_TIMEOUT)).expect("read timeout");
-        stream.set_write_timeout(Some(IO_TIMEOUT)).expect("write timeout");
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .expect("write timeout");
     }
 }
 
@@ -205,7 +220,10 @@ fn wait_for_log(lines: &Arc<Mutex<Vec<String>>>, needle: &str, timeout: Duration
     }
 }
 
-fn drain_until(core: &Core, mut predicate: impl FnMut(&conpty_session::DrainRecord) -> bool) -> Option<conpty_session::DrainRecord> {
+fn drain_until(
+    core: &Core,
+    mut predicate: impl FnMut(&conpty_session::DrainRecord) -> bool,
+) -> Option<conpty_session::DrainRecord> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         for record in core.drain() {
@@ -223,7 +241,8 @@ fn drain_until(core: &Core, mut predicate: impl FnMut(&conpty_session::DrainReco
 #[test]
 fn the_replay_then_replay_end_then_every_frame_exactly_once() {
     let core = core();
-    core.attach_text(text_request("order", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("order", 40, 8))
+        .expect("attach_text");
     let mut ws = connect(&core, "order");
     let opened = read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
     assert!(opened.contains("{\"type\":\"replay_end\"}"), "{opened:?}");
@@ -234,14 +253,22 @@ fn the_replay_then_replay_end_then_every_frame_exactly_once() {
         let core = Arc::clone(&core);
         thread::spawn(move || {
             for index in 0..400 {
-                core.feed("order", &format!("line {index}\r\n"), FEED_DEADLINE).expect("feed");
+                core.feed("order", &format!("line {index}\r\n"), FEED_DEADLINE)
+                    .expect("feed");
             }
         })
     };
     join_within(feed, Duration::from_secs(15), "the feeder thread");
     let expected: String = (0..400).map(|index| format!("line {index}\r\n")).collect();
-    let seen = read_until(&mut ws, &expected[expected.len() - 12..], Duration::from_secs(5));
-    assert_eq!(seen, expected, "the frames were not the fed bytes, once and in order");
+    let seen = read_until(
+        &mut ws,
+        &expected[expected.len() - 12..],
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        seen, expected,
+        "the frames were not the fed bytes, once and in order"
+    );
     core.shutdown();
 }
 
@@ -250,7 +277,8 @@ fn the_replay_then_replay_end_then_every_frame_exactly_once() {
 #[test]
 fn a_socket_that_connects_during_a_write_storm_loses_nothing() {
     let core = core();
-    core.attach_text(text_request("storm", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("storm", 40, 8))
+        .expect("attach_text");
     let stop = Arc::new(AtomicBool::new(false));
     let feeder = {
         let core = Arc::clone(&core);
@@ -258,7 +286,8 @@ fn a_socket_that_connects_during_a_write_storm_loses_nothing() {
         thread::spawn(move || {
             let mut index = 0;
             while !stop.load(Ordering::Acquire) {
-                core.feed("storm", &format!("{index}\r\n"), FEED_DEADLINE).expect("feed");
+                core.feed("storm", &format!("{index}\r\n"), FEED_DEADLINE)
+                    .expect("feed");
                 index += 1;
             }
             index
@@ -295,7 +324,10 @@ fn a_socket_that_connects_during_a_write_storm_loses_nothing() {
         .lines()
         .map(|line| line.trim().parse::<u64>().expect("a fed line"))
         .collect();
-    assert!(!numbers.is_empty(), "the replay and the frames were both empty");
+    assert!(
+        !numbers.is_empty(),
+        "the replay and the frames were both empty"
+    );
     for (index, number) in numbers.iter().enumerate() {
         assert_eq!(
             *number, index as u64,
@@ -315,17 +347,23 @@ fn a_socket_that_connects_during_a_write_storm_loses_nothing() {
 #[test]
 fn a_resume_banner_reaches_an_attached_socket() {
     let core = core();
-    core.attach_text(text_request("carry", 40, 8)).expect("attach one");
+    core.attach_text(text_request("carry", 40, 8))
+        .expect("attach one");
     let mut ws = connect(&core, "carry");
     let opened = read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
     assert!(opened.contains("replay_end"), "{opened:?}");
 
-    core.feed("carry", "OLD-OUTPUT", FEED_DEADLINE).expect("feed");
+    core.feed("carry", "OLD-OUTPUT", FEED_DEADLINE)
+        .expect("feed");
     let seen = read_until(&mut ws, "OLD-OUTPUT", Duration::from_secs(2));
     assert!(seen.contains("OLD-OUTPUT"), "{seen:?}");
 
-    core.kill("carry", Duration::from_millis(100)).expect("kill");
-    assert!(drain_until(&core, |record| !record.alive).is_some(), "no death record");
+    core.kill("carry", Duration::from_millis(100))
+        .expect("kill");
+    assert!(
+        drain_until(&core, |record| !record.alive).is_some(),
+        "no death record"
+    );
     core.attach_text(TextRequest {
         session_id: "carry".to_string(),
         cols: 40,
@@ -336,8 +374,12 @@ fn a_resume_banner_reaches_an_attached_socket() {
     })
     .expect("attach two");
     let seen = read_until(&mut ws, "RESUME-BANNER", Duration::from_secs(2));
-    assert!(seen.contains("RESUME-BANNER"), "the banner missed the attached socket: {seen:?}");
-    core.feed("carry", "NEW-OUTPUT", FEED_DEADLINE).expect("feed");
+    assert!(
+        seen.contains("RESUME-BANNER"),
+        "the banner missed the attached socket: {seen:?}"
+    );
+    core.feed("carry", "NEW-OUTPUT", FEED_DEADLINE)
+        .expect("feed");
     let seen = read_until(&mut ws, "NEW-OUTPUT", Duration::from_secs(2));
     assert!(seen.contains("NEW-OUTPUT"), "{seen:?}");
     assert_eq!(core.socket_count(), 1, "the socket survived the resume");
@@ -376,10 +418,12 @@ fn input_reaches_the_pty_and_osc_replies_do_not() {
         !tail.contains("]11;rgb"),
         "the OSC reply reached the PTY and was echoed: {tail:?}"
     );
-    ws.send(Message::text("echo bare-ok\r\n")).expect("send bare text");
+    ws.send(Message::text("echo bare-ok\r\n"))
+        .expect("send bare text");
     wait_for_text(&core, "pty", "bare-ok", Duration::from_secs(10));
     // No process of ours outlives the case.
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -412,7 +456,9 @@ fn a_restricted_ticket_cannot_type_move_origin_or_outlive_its_incarnation() {
     let open = |url: &str, origins: &[&'static str]| {
         let mut request = url.into_client_request().expect("request");
         for origin in origins {
-            request.headers_mut().append("origin", HeaderValue::from_static(origin));
+            request
+                .headers_mut()
+                .append("origin", HeaderValue::from_static(origin));
         }
         tungstenite::connect(request).map(|(ws, _)| {
             set_client_timeouts(&ws);
@@ -420,7 +466,12 @@ fn a_restricted_ticket_cannot_type_move_origin_or_outlive_its_incarnation() {
         })
     };
     spawn();
-    for origins in [&[][..], &["http://evil.example"], &[ORIGIN, ORIGIN], &["null"]] {
+    for origins in [
+        &[][..],
+        &["http://evil.example"],
+        &[ORIGIN, ORIGIN],
+        &["null"],
+    ] {
         let url = ticket(true);
         for attempt in [origins, &[ORIGIN]] {
             // The first refusal spends the ticket, so the right page cannot use it afterwards.
@@ -434,20 +485,37 @@ fn a_restricted_ticket_cannot_type_move_origin_or_outlive_its_incarnation() {
 
     let mut viewer = open(&ticket(false), &[ORIGIN]).expect("viewer");
     let mut typist = open(&ticket(true), &[ORIGIN]).expect("typist");
-    read_until(&mut viewer, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
-    read_until(&mut typist, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut viewer,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
+    read_until(
+        &mut typist,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     viewer
-        .send(Message::text(r#"{"type":"input","data":"echo refused-json\r\n"}"#))
+        .send(Message::text(
+            r#"{"type":"input","data":"echo refused-json\r\n"}"#,
+        ))
         .expect("json");
-    viewer.send(Message::text("echo refused-bare\r\n")).expect("bare");
+    viewer
+        .send(Message::text("echo refused-bare\r\n"))
+        .expect("bare");
     // Its size request still reaches the hub, and it sees what the other socket caused.
     viewer
         .send(Message::text(r#"{"type":"resize","cols":90,"rows":25}"#))
         .expect("resize");
     assert!(drain_until(&core, |record| !record.resize_requests.is_empty()).is_some());
-    typist.send(Message::text("echo typed-ok\r\n")).expect("typed");
+    typist
+        .send(Message::text("echo typed-ok\r\n"))
+        .expect("typed");
     let screen = wait_for_text(&core, "bound", "typed-ok", Duration::from_secs(10));
-    assert!(!screen.contains("refused-"), "a read-only socket typed: {screen:?}");
+    assert!(
+        !screen.contains("refused-"),
+        "a read-only socket typed: {screen:?}"
+    );
     read_until(&mut viewer, "typed-ok", Duration::from_secs(5));
 
     let stale = ticket(true);
@@ -455,13 +523,20 @@ fn a_restricted_ticket_cannot_type_move_origin_or_outlive_its_incarnation() {
     assert!(drain_until(&core, |record| !record.alive).is_some());
     spawn();
     // The pane follows its id for output. Its input must not reach the successor.
-    typist.send(Message::text("echo late-input\r\n")).expect("late");
-    let (code, _) = read_to_close(&mut open(&stale, &[ORIGIN]).expect("handshake"), Duration::from_secs(3));
+    typist
+        .send(Message::text("echo late-input\r\n"))
+        .expect("late");
+    let (code, _) = read_to_close(
+        &mut open(&stale, &[ORIGIN]).expect("handshake"),
+        Duration::from_secs(3),
+    );
     assert_eq!(code, 1000);
-    core.write("bound", b"echo hub-owned\r\n", IO_TIMEOUT).expect("the hub's own input");
+    core.write("bound", b"echo hub-owned\r\n", IO_TIMEOUT)
+        .expect("the hub's own input");
     let screen = wait_for_text(&core, "bound", "hub-owned", Duration::from_secs(10));
     assert!(!screen.contains("late-input"), "{screen:?}");
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -486,7 +561,8 @@ fn wait_for_text(core: &Core, id: &str, needle: &str, timeout: Duration) -> Stri
 #[test]
 fn a_resize_frame_becomes_a_drain_request_and_is_not_applied() {
     let core = core();
-    core.attach_text(text_request("size", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("size", 40, 8))
+        .expect("attach_text");
     let mut ws = connect(&core, "size");
     let opened = read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
     assert!(opened.contains("replay_end"), "{opened:?}");
@@ -510,17 +586,29 @@ fn a_resize_frame_becomes_a_drain_request_and_is_not_applied() {
     assert_eq!(
         seen,
         vec![
-            ResizeRequest { cols: 140, rows: 44, propagate: false },
-            ResizeRequest { cols: 120, rows: 30, propagate: true },
+            ResizeRequest {
+                cols: 140,
+                rows: 44,
+                propagate: false
+            },
+            ResizeRequest {
+                cols: 120,
+                rows: 30,
+                propagate: true
+            },
         ],
         "both requests, in arrival order, with their propagate flags"
     );
     // The core did not apply it: the screen still has the size the hub gave it.
-    let screen = core.screen("size", 10, Duration::from_millis(50)).expect("screen");
+    let screen = core
+        .screen("size", 10, Duration::from_millis(50))
+        .expect("screen");
     assert_eq!((screen.cols, screen.rows), (40, 8));
     // Taken once.
     assert!(
-        core.drain().iter().all(|record| record.resize_requests.is_empty()),
+        core.drain()
+            .iter()
+            .all(|record| record.resize_requests.is_empty()),
         "a request was reported twice"
     );
     core.shutdown();
@@ -531,49 +619,93 @@ fn a_resize_frame_becomes_a_drain_request_and_is_not_applied() {
 #[test]
 fn close_sockets_retire_and_shutdown_all_close_with_1000() {
     let core = core();
-    core.attach_text(text_request("closes", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("closes", 40, 8))
+        .expect("attach_text");
 
     let mut first = connect(&core, "closes");
-    read_until(&mut first, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut first,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     let mut sibling = connect(&core, "closes");
-    read_until(&mut sibling, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut sibling,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     assert_eq!(core.socket_count(), 2);
-    assert_eq!(core.close_sockets("closes"), 2, "both sockets were asked to close");
+    assert_eq!(
+        core.close_sockets("closes"),
+        2,
+        "both sockets were asked to close"
+    );
     let (code, _) = read_to_close(&mut first, Duration::from_secs(3));
     assert_eq!(code, 1000);
     let (code, _) = read_to_close(&mut sibling, Duration::from_secs(3));
     assert_eq!(code, 1000, "the second socket of the id closes too");
-    assert_eq!(core.close_sockets("closes"), 0, "a closed socket is not asked twice");
+    assert_eq!(
+        core.close_sockets("closes"),
+        0,
+        "a closed socket is not asked twice"
+    );
 
     // `retire` closes the id's sockets too (it already closes its queues).
     let mut second = connect(&core, "closes");
-    read_until(&mut second, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
-    core.kill("closes", Duration::from_millis(100)).expect("kill");
-    assert!(drain_until(&core, |record| !record.alive).is_some(), "no death record");
+    read_until(
+        &mut second,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
+    core.kill("closes", Duration::from_millis(100))
+        .expect("kill");
+    assert!(
+        drain_until(&core, |record| !record.alive).is_some(),
+        "no death record"
+    );
     assert!(core.retire("closes").expect("retire"));
     let (code, _) = read_to_close(&mut second, Duration::from_secs(3));
     assert_eq!(code, 1000);
 
     // A respawn of the retired id starts fresh: the old socket stays closed and receives nothing.
-    core.attach_text(text_request("closes", 40, 8)).expect("attach_text again");
+    core.attach_text(text_request("closes", 40, 8))
+        .expect("attach_text again");
     let mut successor = connect(&core, "closes");
-    read_until(&mut successor, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
-    assert_eq!(core.socket_count(), 1, "only the successor's socket is registered");
-    core.feed("closes", "AFTER-RESPAWN\n", FEED_DEADLINE).expect("feed");
+    read_until(
+        &mut successor,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        core.socket_count(),
+        1,
+        "only the successor's socket is registered"
+    );
+    core.feed("closes", "AFTER-RESPAWN\n", FEED_DEADLINE)
+        .expect("feed");
     assert!(
-        read_until(&mut successor, "AFTER-RESPAWN", Duration::from_secs(2)).contains("AFTER-RESPAWN"),
+        read_until(&mut successor, "AFTER-RESPAWN", Duration::from_secs(2))
+            .contains("AFTER-RESPAWN"),
         "the successor's socket did not get the new output"
     );
     // The retired socket was closed with 1000 and is gone from the registry, not reused.
     assert!(core.close_sockets("closes") >= 1);
 
     // `shutdown` closes what is left and ends the listener.
-    core.attach_text(text_request("last", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("last", 40, 8))
+        .expect("attach_text");
     let mut third = connect(&core, "last");
-    read_until(&mut third, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut third,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     let started = Instant::now();
     core.shutdown();
-    assert!(started.elapsed() < Duration::from_secs(3), "shutdown outlived its budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown outlived its budget"
+    );
     let (code, _) = read_to_close(&mut third, Duration::from_secs(3));
     assert_eq!(code, 1000);
     assert!(!core.ws_listening(), "the accept thread ended");
@@ -585,13 +717,17 @@ fn close_sockets_retire_and_shutdown_all_close_with_1000() {
 #[test]
 fn a_tampered_or_reused_ticket_is_refused_at_the_handshake() {
     let core = core();
-    core.attach_text(text_request("ticket", 40, 8)).expect("attach_text");
-    let (url, _) = core.ws_ticket("ticket", Duration::from_secs(30)).expect("ticket");
+    core.attach_text(text_request("ticket", 40, 8))
+        .expect("attach_text");
+    let (url, _) = core
+        .ws_ticket("ticket", Duration::from_secs(30))
+        .expect("ticket");
 
     let mut tampered = url.clone();
     let last = tampered.pop().expect("a token");
     tampered.push(if last == 'A' { 'B' } else { 'A' });
-    let refusal = tungstenite::connect(tampered.as_str()).expect_err("a broken ticket must not connect");
+    let refusal =
+        tungstenite::connect(tampered.as_str()).expect_err("a broken ticket must not connect");
     match refusal {
         WsError::Http(response) => {
             assert_eq!(response.status().as_u16(), 401, "a bad MAC is 401");
@@ -622,8 +758,11 @@ fn an_unknown_session_closes_with_1008_and_takes_no_ticket() {
         core.ws_ticket("no-such-session", Duration::from_secs(30)),
         Err(CoreError::UnknownSession(_))
     ));
-    core.attach_text(text_request("gone", 40, 8)).expect("attach_text");
-    let (url, _) = core.ws_ticket("gone", Duration::from_secs(30)).expect("ticket");
+    core.attach_text(text_request("gone", 40, 8))
+        .expect("attach_text");
+    let (url, _) = core
+        .ws_ticket("gone", Duration::from_secs(30))
+        .expect("ticket");
     core.kill("gone", Duration::from_millis(100)).expect("kill");
     assert!(drain_until(&core, |record| !record.alive).is_some());
     assert!(core.retire("gone").expect("retire"));
@@ -632,7 +771,10 @@ fn an_unknown_session_closes_with_1008_and_takes_no_ticket() {
         tungstenite::connect(url.as_str()).expect("the handshake itself is valid");
     set_client_timeouts(&ws);
     let (code, _) = read_to_close(&mut ws, Duration::from_secs(3));
-    assert_eq!(code, 1008, "an id with no core entry is the endpoint's 1008");
+    assert_eq!(
+        code, 1008,
+        "an id with no core entry is the endpoint's 1008"
+    );
     core.shutdown();
 }
 
@@ -651,14 +793,20 @@ fn a_failed_accept_keeps_the_listener_serving() {
                 .push(line.to_string())
         }),
     );
-    core.attach_text(text_request("accept", 40, 8)).expect("attach_text");
-    let (url, _) = core.ws_ticket("accept", Duration::from_secs(30)).expect("ticket");
+    core.attach_text(text_request("accept", 40, 8))
+        .expect("attach_text");
+    let (url, _) = core
+        .ws_ticket("accept", Duration::from_secs(30))
+        .expect("ticket");
 
     // One accept fails, as a client that drops mid-accept makes it fail; the connection that fails is
     // never served.
     core.fail_next_accepts(1);
     let refused = tungstenite::connect(url.as_str());
-    assert!(refused.is_err(), "the injected failure served a connection anyway");
+    assert!(
+        refused.is_err(),
+        "the injected failure served a connection anyway"
+    );
 
     // The listener survived: `connect` mints a fresh ticket for the next attempt. The ticket the
     // injected failure's connection carried was never read, so it was never consumed.
@@ -668,10 +816,22 @@ fn a_failed_accept_keeps_the_listener_serving() {
         opened.contains("replay_end"),
         "the connection after the failure was not served: {opened:?}"
     );
-    assert!(core.ws_accept_failures() >= 1, "the injected failure did not reach the loop");
-    assert!(core.ws_listening(), "one connection's failure ended the listener");
-    let logged = lines.lock().unwrap_or_else(|error| error.into_inner()).join("\n");
-    assert!(logged.contains("ws accept failed"), "the first failure was not logged: {logged}");
+    assert!(
+        core.ws_accept_failures() >= 1,
+        "the injected failure did not reach the loop"
+    );
+    assert!(
+        core.ws_listening(),
+        "one connection's failure ended the listener"
+    );
+    let logged = lines
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .join("\n");
+    assert!(
+        logged.contains("ws accept failed"),
+        "the first failure was not logged: {logged}"
+    );
     core.shutdown();
 }
 
@@ -688,7 +848,8 @@ fn a_slow_socket_drops_on_its_own_handle_only() {
         },
         Arc::new(|_line: &str| {}),
     );
-    core.attach_text(text_request("slow", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("slow", 40, 8))
+        .expect("attach_text");
     conpty_session::test_hooks::hold_socket_writes();
     let mut ws = connect(&core, "slow");
     let opened = read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
@@ -708,7 +869,12 @@ fn a_slow_socket_drops_on_its_own_handle_only() {
     }
     let record = drain_until(&core, |record| !record.socket_drops.is_empty())
         .expect("no record reported the socket's drops");
-    assert_eq!(record.socket_drops.len(), 1, "one socket, one handle: {:?}", record.socket_drops);
+    assert_eq!(
+        record.socket_drops.len(),
+        1,
+        "one socket, one handle: {:?}",
+        record.socket_drops
+    );
     let (handle, dropped) = record.socket_drops[0];
     assert!(handle > 0);
     assert!(dropped > 0, "the parked socket dropped nothing");
@@ -727,7 +893,8 @@ fn a_socket_that_takes_nothing_is_closed_with_1000() {
     let _serial = serialized();
     let core = core();
     core.set_socket_stall_limit(Duration::from_millis(150));
-    core.attach_text(text_request("stalled", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("stalled", 40, 8))
+        .expect("attach_text");
     conpty_session::test_hooks::hold_socket_writes();
     let mut ws = connect(&core, "stalled");
     let opened = read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
@@ -737,8 +904,12 @@ fn a_socket_that_takes_nothing_is_closed_with_1000() {
         "the socket never parked its write"
     );
 
-    core.feed("stalled", "a frame the socket will not take\n", FEED_DEADLINE)
-        .expect("feed");
+    core.feed(
+        "stalled",
+        "a frame the socket will not take\n",
+        FEED_DEADLINE,
+    )
+    .expect("feed");
     let (code, _) = read_to_close(&mut ws, Duration::from_secs(5));
     assert_eq!(code, 1000, "a stalled socket is closed with 1000");
     conpty_session::test_hooks::release_socket_writes();
@@ -746,7 +917,11 @@ fn a_socket_that_takes_nothing_is_closed_with_1000() {
     while core.socket_count() > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(core.socket_count(), 0, "the stalled socket's thread did not end");
+    assert_eq!(
+        core.socket_count(),
+        0,
+        "the stalled socket's thread did not end"
+    );
     core.shutdown();
 }
 
@@ -757,7 +932,8 @@ fn a_socket_that_takes_nothing_is_closed_with_1000() {
 #[test]
 fn text_session_input_is_discarded_not_echoed_or_recorded() {
     let core = core();
-    core.attach_text(text_request("virtual", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("virtual", 40, 8))
+        .expect("attach_text");
     let mut ws = connect(&core, "virtual");
     read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
     ws.send(Message::text("hello ")).expect("bare text");
@@ -771,12 +947,15 @@ fn text_session_input_is_discarded_not_echoed_or_recorded() {
         .expect("unknown type");
     ws.send(Message::text("{\"type\":\"input\",\"data\":\"x\""))
         .expect("truncated json");
-    ws.send(Message::text(r#"{"type":"input","data":7}"#)).expect("numeric data");
+    ws.send(Message::text(r#"{"type":"input","data":7}"#))
+        .expect("numeric data");
 
     // The core has nothing to deliver: no screen echo, no pending record, and the socket is still
     // attached (the frames were consumed, not refused).
     thread::sleep(Duration::from_millis(150));
-    let screen = core.screen("virtual", 10, Duration::from_millis(100)).expect("screen");
+    let screen = core
+        .screen("virtual", 10, Duration::from_millis(100))
+        .expect("screen");
     for typed in ["hello", "world", "ignored"] {
         assert!(
             !screen.text.contains(typed),
@@ -784,7 +963,11 @@ fn text_session_input_is_discarded_not_echoed_or_recorded() {
             screen.text
         );
     }
-    assert_eq!(core.socket_count(), 1, "a text-session input frame closed its socket");
+    assert_eq!(
+        core.socket_count(),
+        1,
+        "a text-session input frame closed its socket"
+    );
     core.shutdown();
 }
 
@@ -795,7 +978,8 @@ fn text_session_input_is_discarded_not_echoed_or_recorded() {
 fn an_idle_pane_keeps_its_socket() {
     let core = core();
     core.set_socket_stall_limit(Duration::from_millis(150));
-    core.attach_text(text_request("idle", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("idle", 40, 8))
+        .expect("attach_text");
     let mut ws = connect(&core, "idle");
     read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
 
@@ -805,9 +989,13 @@ fn an_idle_pane_keeps_its_socket() {
 
     ws.send(Message::Ping(vec![1, 2, 3].into())).expect("ping");
     let reply = next_message(&mut ws, Instant::now() + Duration::from_secs(2)).expect("a pong");
-    assert!(matches!(reply, Message::Pong(_)), "expected a pong, got {reply:?}");
+    assert!(
+        matches!(reply, Message::Pong(_)),
+        "expected a pong, got {reply:?}"
+    );
 
-    core.feed("idle", "STILL-HERE\n", FEED_DEADLINE).expect("feed");
+    core.feed("idle", "STILL-HERE\n", FEED_DEADLINE)
+        .expect("feed");
     assert!(
         read_until(&mut ws, "STILL-HERE", Duration::from_secs(2)).contains("STILL-HERE"),
         "the idle socket stopped receiving frames"
@@ -835,7 +1023,8 @@ fn a_detached_socket_reports_its_final_drops() {
                 .push(line.to_string())
         }),
     );
-    core.attach_text(text_request("detached", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("detached", 40, 8))
+        .expect("attach_text");
     conpty_session::test_hooks::hold_socket_writes();
     let mut ws = connect(&core, "detached");
     read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
@@ -863,19 +1052,32 @@ fn a_detached_socket_reports_its_final_drops() {
     while core.socket_count() > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(core.socket_count(), 0, "the socket did not leave the registry");
+    assert_eq!(
+        core.socket_count(),
+        0,
+        "the socket did not leave the registry"
+    );
 
     let record = match drain_until(&core, |record| !record.socket_drops.is_empty()) {
         Some(record) => record,
         None => {
-            let logged = debug_lines.lock().unwrap_or_else(|e| e.into_inner()).join("\n");
+            let logged = debug_lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .join("\n");
             panic!("the detached socket's final drops never reached a record; log: {logged}")
         }
     };
     assert_eq!(record.socket_drops.len(), 1, "one socket, one handle");
     let (handle, dropped) = record.socket_drops[0];
-    assert!(handle > 0 && dropped > 0, "dropped={dropped} handle={handle}");
-    assert_eq!(record.dropped_bytes, 0, "a socket's loss is never the session's");
+    assert!(
+        handle > 0 && dropped > 0,
+        "dropped={dropped} handle={handle}"
+    );
+    assert_eq!(
+        record.dropped_bytes, 0,
+        "a socket's loss is never the session's"
+    );
     core.shutdown();
 }
 
@@ -893,13 +1095,23 @@ fn two_sessions_can_share_a_sink_handle_number() {
         },
         Arc::new(|_line: &str| {}),
     );
-    core.attach_text(text_request("left", 40, 8)).expect("attach left");
-    core.attach_text(text_request("right", 40, 8)).expect("attach right");
+    core.attach_text(text_request("left", 40, 8))
+        .expect("attach left");
+    core.attach_text(text_request("right", 40, 8))
+        .expect("attach right");
     conpty_session::test_hooks::hold_socket_writes();
     let mut left = connect(&core, "left");
-    read_until(&mut left, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut left,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     let mut right = connect(&core, "right");
-    read_until(&mut right, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut right,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     assert!(
         conpty_session::test_hooks::wait_until_socket_write_held(Duration::from_secs(2)),
         "a socket never parked its write"
@@ -907,7 +1119,8 @@ fn two_sessions_can_share_a_sink_handle_number() {
     for index in 0..40 {
         let line = format!("frame {index} padded out to a few dozen bytes\r\n");
         core.feed("left", &line, FEED_DEADLINE).expect("feed left");
-        core.feed("right", &line, FEED_DEADLINE).expect("feed right");
+        core.feed("right", &line, FEED_DEADLINE)
+            .expect("feed right");
     }
     thread::sleep(Duration::from_millis(200));
     conpty_session::test_hooks::release_socket_writes();
@@ -922,9 +1135,18 @@ fn two_sessions_can_share_a_sink_handle_number() {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(drops.len(), 2, "each session reports its own socket: {drops:?}");
+    assert_eq!(
+        drops.len(),
+        2,
+        "each session reports its own socket: {drops:?}"
+    );
     for id in ["left", "right"] {
-        assert_eq!(drops[id].len(), 1, "{id} reported one handle: {:?}", drops[id]);
+        assert_eq!(
+            drops[id].len(),
+            1,
+            "{id} reported one handle: {:?}",
+            drops[id]
+        );
         assert!(drops[id][0].1 > 0, "{id} reported no dropped bytes");
     }
     assert_eq!(
@@ -939,17 +1161,27 @@ fn two_sessions_can_share_a_sink_handle_number() {
 #[test]
 fn a_socket_error_costs_one_socket_and_the_listener_keeps_serving() {
     let core = core();
-    core.attach_text(text_request("errors", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("errors", 40, 8))
+        .expect("attach_text");
     let first = connect(&core, "errors");
     let mut first = first;
-    read_until(&mut first, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut first,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     let mut second = connect(&core, "errors");
-    read_until(&mut second, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut second,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     assert_eq!(core.socket_count(), 2);
 
     // The first peer's TCP connection ends under its thread: its next write fails, only it ends.
     drop(first);
-    core.feed("errors", "STILL-SERVED\n", FEED_DEADLINE).expect("feed");
+    core.feed("errors", "STILL-SERVED\n", FEED_DEADLINE)
+        .expect("feed");
     assert!(
         read_until(&mut second, "STILL-SERVED", Duration::from_secs(3)).contains("STILL-SERVED"),
         "the surviving socket lost its frames"
@@ -958,11 +1190,22 @@ fn a_socket_error_costs_one_socket_and_the_listener_keeps_serving() {
     while core.socket_count() > 1 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(core.socket_count(), 1, "the dead peer's socket was not removed");
+    assert_eq!(
+        core.socket_count(),
+        1,
+        "the dead peer's socket was not removed"
+    );
 
     let mut third = connect(&core, "errors");
-    let opened = read_until(&mut third, "{\"type\":\"replay_end\"}", Duration::from_secs(3));
-    assert!(opened.contains("replay_end"), "the listener stopped accepting: {opened:?}");
+    let opened = read_until(
+        &mut third,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(3),
+    );
+    assert!(
+        opened.contains("replay_end"),
+        "the listener stopped accepting: {opened:?}"
+    );
     core.shutdown();
 }
 
@@ -982,7 +1225,8 @@ fn a_panicking_socket_costs_one_socket() {
                 .push(line.to_string())
         }),
     );
-    core.attach_text(text_request("panic", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("panic", 40, 8))
+        .expect("attach_text");
     conpty_session::test_hooks::panic_socket_writes_for("panic");
     let _ws = connect(&core, "panic");
     // A panicking socket dies without a close frame, and the RST can discard what it had already
@@ -992,11 +1236,22 @@ fn a_panicking_socket_costs_one_socket() {
         logged.contains("panicked and was closed"),
         "the panic was not logged: {logged}"
     );
-    assert_eq!(core.socket_count(), 0, "the panicking socket was not removed");
+    assert_eq!(
+        core.socket_count(),
+        0,
+        "the panicking socket was not removed"
+    );
 
     let mut second = connect(&core, "panic");
-    let opened = read_until(&mut second, "{\"type\":\"replay_end\"}", Duration::from_secs(3));
-    assert!(opened.contains("replay_end"), "the listener did not survive the panic");
+    let opened = read_until(
+        &mut second,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(3),
+    );
+    assert!(
+        opened.contains("replay_end"),
+        "the listener did not survive the panic"
+    );
     core.shutdown();
 }
 
@@ -1006,11 +1261,17 @@ fn a_panicking_socket_costs_one_socket() {
 fn two_cores_get_different_ports_and_own_their_sessions() {
     let first = core();
     let second = core();
-    assert_ne!(first.ws_port(), second.ws_port(), "two cores bound the same port");
+    assert_ne!(
+        first.ws_port(),
+        second.ws_port(),
+        "two cores bound the same port"
+    );
     assert!(first.ws_port() > 0 && second.ws_port() > 0);
     assert!(first.ws_listening() && second.ws_listening());
 
-    first.attach_text(text_request("only-first", 40, 8)).expect("attach_text");
+    first
+        .attach_text(text_request("only-first", 40, 8))
+        .expect("attach_text");
     assert!(
         matches!(
             second.ws_ticket("only-first", Duration::from_secs(30)),
@@ -1019,20 +1280,29 @@ fn two_cores_get_different_ports_and_own_their_sessions() {
         "a session of one core was visible to another"
     );
     // The other core's port refuses this core's ticket: it never minted it.
-    let (url, _) = first.ws_ticket("only-first", Duration::from_secs(30)).expect("ticket");
+    let (url, _) = first
+        .ws_ticket("only-first", Duration::from_secs(30))
+        .expect("ticket");
     let foreign = url.replacen(
         &format!("127.0.0.1:{}", first.ws_port()),
         &format!("127.0.0.1:{}", second.ws_port()),
         1,
     );
-    let refusal = tungstenite::connect(foreign.as_str()).expect_err("a foreign ticket must be refused");
+    let refusal =
+        tungstenite::connect(foreign.as_str()).expect_err("a foreign ticket must be refused");
     match refusal {
         WsError::Http(response) => assert_eq!(response.status().as_u16(), 401),
         other => panic!("expected an HTTP refusal, got {other}"),
     }
     first.shutdown();
-    assert!(!first.ws_listening(), "a stopped accept thread reports not listening");
-    assert!(second.ws_listening(), "the other core's listener is untouched");
+    assert!(
+        !first.ws_listening(),
+        "a stopped accept thread reports not listening"
+    );
+    assert!(
+        second.ws_listening(),
+        "the other core's listener is untouched"
+    );
     second.shutdown();
 }
 
@@ -1051,8 +1321,11 @@ fn the_ticket_never_reaches_a_log_line() {
                 .push(line.to_string())
         }),
     );
-    core.attach_text(text_request("secret", 40, 8)).expect("attach_text");
-    let (url, _) = core.ws_ticket("secret", Duration::from_secs(30)).expect("ticket");
+    core.attach_text(text_request("secret", 40, 8))
+        .expect("attach_text");
+    let (url, _) = core
+        .ws_ticket("secret", Duration::from_secs(30))
+        .expect("ticket");
     let token = url
         .split("ticket=")
         .nth(1)
@@ -1068,8 +1341,14 @@ fn the_ticket_never_reaches_a_log_line() {
     assert_eq!(core.close_sockets("secret"), 1);
     let _ = read_to_close(&mut ws, Duration::from_secs(3));
 
-    let logged = lines.lock().unwrap_or_else(|error| error.into_inner()).join("\n");
-    assert!(logged.contains("401"), "the refused handshake was not logged: {logged}");
+    let logged = lines
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .join("\n");
+    assert!(
+        logged.contains("401"),
+        "the refused handshake was not logged: {logged}"
+    );
     assert!(
         !logged.contains(&token),
         "the ticket reached a log line: {logged}"
@@ -1138,11 +1417,14 @@ fn upgrade_request(url: &str) -> String {
 #[test]
 fn a_silent_or_dribbling_peer_does_not_block_a_console_attach() {
     let core = core();
-    core.attach_text(text_request("slow-peer", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("slow-peer", 40, 8))
+        .expect("attach_text");
 
     let silent = raw_connect(&core);
     let mut dribbling = raw_connect(&core);
-    let (url, _) = core.ws_ticket("slow-peer", Duration::from_secs(30)).expect("ticket");
+    let (url, _) = core
+        .ws_ticket("slow-peer", Duration::from_secs(30))
+        .expect("ticket");
     let request = upgrade_request(&url);
     let writer = thread::spawn(move || {
         for byte in request.as_bytes() {
@@ -1161,7 +1443,10 @@ fn a_silent_or_dribbling_peer_does_not_block_a_console_attach() {
         opened.contains("replay_end"),
         "a hanging handshake blocked the console attach: {opened:?}"
     );
-    assert!(core.ws_listening(), "the listener is serving while the peers hang");
+    assert!(
+        core.ws_listening(),
+        "the listener is serving while the peers hang"
+    );
     drop(silent);
     join_within(writer, Duration::from_secs(10), "the dribbling peer");
     core.shutdown();
@@ -1173,12 +1458,16 @@ fn a_silent_or_dribbling_peer_does_not_block_a_console_attach() {
 #[test]
 fn a_flood_of_half_open_handshakes_is_refused_at_the_cap() {
     let core = core();
-    core.attach_text(text_request("cap", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("cap", 40, 8))
+        .expect("attach_text");
     // More peers than the listener's handshake cap, none of which sends a byte.
     let mut peers: Vec<TcpStream> = (0..24).map(|_| raw_connect(&core)).collect();
     let statuses = read_statuses(&mut peers, Duration::from_secs(2));
     let refused = statuses.iter().filter(|line| line.contains("503")).count();
-    assert!(refused >= 1, "not one peer over the cap was refused: {statuses:?}");
+    assert!(
+        refused >= 1,
+        "not one peer over the cap was refused: {statuses:?}"
+    );
     assert!(core.ws_listening(), "a full cap stopped the listener");
     drop(peers);
 
@@ -1189,7 +1478,10 @@ fn a_flood_of_half_open_handshakes_is_refused_at_the_cap() {
     }
     let mut ws = connect(&core, "cap");
     let opened = read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(5));
-    assert!(opened.contains("replay_end"), "the listener stopped serving: {opened:?}");
+    assert!(
+        opened.contains("replay_end"),
+        "the listener stopped serving: {opened:?}"
+    );
     core.shutdown();
 }
 
@@ -1206,7 +1498,9 @@ fn a_peer_that_takes_no_replay_is_closed_after_the_stall_limit() {
 
     // The handshake is all this client ever reads: the replay stays in tungstenite's buffer and in the
     // stream's own buffers, and the write path makes no progress.
-    let (url, _) = core.ws_ticket("stalled-replay", Duration::from_secs(30)).expect("ticket");
+    let (url, _) = core
+        .ws_ticket("stalled-replay", Duration::from_secs(30))
+        .expect("ticket");
     let (ws, _response) = tungstenite::connect(url.as_str()).expect("the handshake is accepted");
     // The 101 is written before the attach registers the socket, so the registration is polled for.
     let registered = Instant::now() + Duration::from_secs(2);
@@ -1260,7 +1554,11 @@ fn a_close_and_a_shutdown_wake_a_blocked_write() {
     while core.socket_count() > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(core.socket_count(), 0, "the blocked socket survived its close request");
+    assert_eq!(
+        core.socket_count(),
+        0,
+        "the blocked socket survived its close request"
+    );
     drop(peer);
 
     let peer = open_blocked(&core);
@@ -1314,8 +1612,11 @@ fn refused_handshakes_are_logged_at_the_accept_cadence() {
                 .push(line.to_string())
         }),
     );
-    core.attach_text(text_request("cadence", 40, 8)).expect("attach_text");
-    let (url, _) = core.ws_ticket("cadence", Duration::from_secs(30)).expect("ticket");
+    core.attach_text(text_request("cadence", 40, 8))
+        .expect("attach_text");
+    let (url, _) = core
+        .ws_ticket("cadence", Duration::from_secs(30))
+        .expect("ticket");
     let mut tampered = url.clone();
     let last = tampered.pop().expect("a token");
     tampered.push(if last == 'A' { 'B' } else { 'A' });
@@ -1334,8 +1635,17 @@ fn refused_handshakes_are_logged_at_the_accept_cadence() {
     }
     let logged = wait_for_log(&lines, "console socket refused", Duration::from_secs(3));
     let first = refusals(&lines);
-    assert_eq!(first.len(), 1, "three refusals wrote {} lines: {logged}", first.len());
-    assert!(first[0].contains("401"), "the wrong status was logged: {}", first[0]);
+    assert_eq!(
+        first.len(),
+        1,
+        "three refusals wrote {} lines: {logged}",
+        first.len()
+    );
+    assert!(
+        first[0].contains("401"),
+        "the wrong status was logged: {}",
+        first[0]
+    );
 
     for _ in 0..97 {
         let _ = tungstenite::connect(tampered.as_str());
@@ -1345,8 +1655,16 @@ fn refused_handshakes_are_logged_at_the_accept_cadence() {
         thread::sleep(Duration::from_millis(20));
     }
     let at_hundred = refusals(&lines);
-    assert_eq!(at_hundred.len(), 2, "the hundredth refusal was not logged: {at_hundred:?}");
-    assert!(at_hundred[1].contains("100"), "the line does not name the count: {}", at_hundred[1]);
+    assert_eq!(
+        at_hundred.len(),
+        2,
+        "the hundredth refusal was not logged: {at_hundred:?}"
+    );
+    assert!(
+        at_hundred[1].contains("100"),
+        "the line does not name the count: {}",
+        at_hundred[1]
+    );
 
     // A valid ticket for another id is the one 403, and it logs its own first line.
     let elsewhere = url.replacen("/ws/pty/cadence", "/ws/pty/elsewhere", 1);
@@ -1387,16 +1705,23 @@ fn a_non_string_data_frame_is_ignored_and_logged_once() {
                 .push(line.to_string())
         }),
     );
-    core.attach_text(text_request("odd-data", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("odd-data", 40, 8))
+        .expect("attach_text");
     let mut ws = connect(&core, "odd-data");
     read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
 
-    ws.send(Message::text(r#"{"type":"input","data":7}"#)).expect("numeric data");
-    ws.send(Message::text(r#"{"type":"input","data":[]}"#)).expect("array data");
-    ws.send(Message::text(r#"{"type":"input","data":"kept"}"#)).expect("string data");
+    ws.send(Message::text(r#"{"type":"input","data":7}"#))
+        .expect("numeric data");
+    ws.send(Message::text(r#"{"type":"input","data":[]}"#))
+        .expect("array data");
+    ws.send(Message::text(r#"{"type":"input","data":"kept"}"#))
+        .expect("string data");
 
     wait_for_log(&lines, "was not a string", Duration::from_secs(2));
-    let logged = lines.lock().unwrap_or_else(|error| error.into_inner()).join("\n");
+    let logged = lines
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .join("\n");
     assert_eq!(
         logged.matches("was not a string").count(),
         1,
@@ -1419,11 +1744,17 @@ fn a_drop_that_lands_during_a_drain_is_not_marked_reported() {
         },
         Arc::new(|_line: &str| {}),
     );
-    core.attach_text(text_request("drain-a", 40, 8)).expect("attach a");
-    core.attach_text(text_request("drain-b", 40, 8)).expect("attach b");
+    core.attach_text(text_request("drain-a", 40, 8))
+        .expect("attach a");
+    core.attach_text(text_request("drain-b", 40, 8))
+        .expect("attach b");
     conpty_session::test_hooks::hold_socket_writes();
     let mut socket_b = connect(&core, "drain-b");
-    read_until(&mut socket_b, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(
+        &mut socket_b,
+        "{\"type\":\"replay_end\"}",
+        Duration::from_secs(2),
+    );
     assert!(
         conpty_session::test_hooks::wait_until_socket_write_held(Duration::from_secs(2)),
         "the socket never parked its write"
@@ -1490,7 +1821,8 @@ fn a_log_callback_may_call_back_into_the_core() {
     });
     let core = core_with_options(CoreOptions::default(), log);
     *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&core));
-    core.attach_text(text_request("reentrant", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("reentrant", 40, 8))
+        .expect("attach_text");
 
     // One more than the backlog cap (1024) overflows it and logs.
     let run = {
@@ -1525,7 +1857,8 @@ fn a_stall_log_runs_without_the_registry_lock() {
     let core = core_with_options(CoreOptions::default(), log);
     *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&core));
     core.set_socket_stall_limit(Duration::from_millis(150));
-    core.attach_text(text_request("stall-log", 40, 8)).expect("attach_text");
+    core.attach_text(text_request("stall-log", 40, 8))
+        .expect("attach_text");
     conpty_session::test_hooks::hold_socket_writes();
     let mut ws = connect(&core, "stall-log");
     read_until(&mut ws, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
@@ -1533,8 +1866,12 @@ fn a_stall_log_runs_without_the_registry_lock() {
         conpty_session::test_hooks::wait_until_socket_write_held(Duration::from_secs(2)),
         "the socket never parked its write"
     );
-    core.feed("stall-log", "a frame the socket will not take\n", FEED_DEADLINE)
-        .expect("feed");
+    core.feed(
+        "stall-log",
+        "a frame the socket will not take\n",
+        FEED_DEADLINE,
+    )
+    .expect("feed");
     // The close reaches the peer only if the ticker survived its own log call.
     let (code, _) = read_to_close(&mut ws, Duration::from_secs(5));
     assert_eq!(code, 1000, "the stalled socket was not closed");

@@ -243,7 +243,11 @@ mod tests {
     #[test]
     fn kill_tree_does_not_break_away() {
         let job = JobObject::new_kill_on_close().expect("job");
-        assert_eq!(job.policy(), JobPolicy::KillTree, "the default is the tree policy");
+        assert_eq!(
+            job.policy(),
+            JobPolicy::KillTree,
+            "the default is the tree policy"
+        );
         assert!(
             !silent_breakaway_set(&job),
             "KillTree must keep the client's children inside the job: {:?}",
@@ -280,14 +284,18 @@ mod tests {
     /// kill the session owes it.
     #[test]
     fn kill_tree_allow_breakaway_sets_kill_on_close_and_explicit_breakaway_only() {
-        let job = JobObject::new_kill_on_close_with(JobPolicy::KillTreeAllowBreakaway).expect("job");
+        let job =
+            JobObject::new_kill_on_close_with(JobPolicy::KillTreeAllowBreakaway).expect("job");
         assert_eq!(job.policy(), JobPolicy::KillTreeAllowBreakaway);
         assert!(
             breakaway_set(&job),
             "KillTreeAllowBreakaway must allow CREATE_BREAKAWAY_FROM_JOB: {:?}",
             job.limit_flags()
         );
-        assert!(kill_on_close_set(&job), "KillTreeAllowBreakaway keeps kill-on-close");
+        assert!(
+            kill_on_close_set(&job),
+            "KillTreeAllowBreakaway keeps kill-on-close"
+        );
         assert!(
             !silent_breakaway_set(&job),
             "the silent flag would move every child of the client out of the job, the session's own \
@@ -403,7 +411,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = client.wait();
-        assert!(!process_alive(client_pid), "the client {client_pid} survived the job's termination");
+        assert!(
+            !process_alive(client_pid),
+            "the client {client_pid} survived the job's termination"
+        );
         // A member would already be gone; the settle window only keeps a dying process from reading alive.
         std::thread::sleep(Duration::from_millis(300));
         assert!(
@@ -428,7 +439,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = client.wait();
-        assert!(!process_alive(client_pid), "the client {client_pid} survived the job's termination");
+        assert!(
+            !process_alive(client_pid),
+            "the client {client_pid} survived the job's termination"
+        );
         assert!(
             !process_alive(child),
             "the client's child {child} outlived the job under KillTree"
@@ -453,7 +467,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = client.wait();
-        assert!(!process_alive(client_pid), "the client {client_pid} survived the job's termination");
+        assert!(
+            !process_alive(client_pid),
+            "the client {client_pid} survived the job's termination"
+        );
         assert!(
             !process_alive(child),
             "the client's plain child {child} outlived the job under KillTreeAllowBreakaway"
@@ -563,9 +580,9 @@ mod tests {
 
     fn report_pid(report: &[(String, String)], key: &str, context: &str) -> u32 {
         match report.iter().find(|(name, _)| name == key) {
-            Some((_, value)) => value
-                .parse()
-                .unwrap_or_else(|_| panic!("{context}: {key} is not a pid ({value:?}) in {report:?}")),
+            Some((_, value)) => value.parse().unwrap_or_else(|_| {
+                panic!("{context}: {key} is not a pid ({value:?}) in {report:?}")
+            }),
             None => panic!("{context}: no {key} in {report:?}"),
         }
     }
@@ -576,7 +593,8 @@ mod tests {
     /// the launcher reports as `breakaway-failed=` and this case reads as a failure.
     #[test]
     fn kill_tree_allow_breakaway_lets_an_explicit_breakaway_child_outlive_the_job() {
-        let job = JobObject::new_kill_on_close_with(JobPolicy::KillTreeAllowBreakaway).expect("job");
+        let job =
+            JobObject::new_kill_on_close_with(JobPolicy::KillTreeAllowBreakaway).expect("job");
         let dir = scratch_dir();
         let report_path = dir.join("report.txt");
         let go_path = dir.join("go");
@@ -623,7 +641,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = client.wait();
-        assert!(!process_alive(client_pid), "the client {client_pid} survived the job's termination");
+        assert!(
+            !process_alive(client_pid),
+            "the client {client_pid} survived the job's termination"
+        );
         assert!(
             !process_alive(normal),
             "the plain child {normal} outlived the job, so the policy stopped owning the tree"

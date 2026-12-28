@@ -17,7 +17,7 @@ use std::io::Write;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::{
-    CreateProcessW, WaitForSingleObject, GetExitCodeProcess, INFINITE, PROCESS_CREATION_FLAGS,
+    CreateProcessW, GetExitCodeProcess, WaitForSingleObject, INFINITE, PROCESS_CREATION_FLAGS,
     PROCESS_INFORMATION, STARTUPINFOW,
 };
 
@@ -33,11 +33,12 @@ fn child_creation_flags() -> PROCESS_CREATION_FLAGS {
     match std::env::var("CONPTY_TEST_CHILD_FLAGS") {
         Ok(value) => {
             let text = value.trim();
-            let parsed = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-                u32::from_str_radix(hex, 16)
-            } else {
-                text.parse::<u32>()
-            };
+            let parsed =
+                if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16)
+                } else {
+                    text.parse::<u32>()
+                };
             PROCESS_CREATION_FLAGS(parsed.unwrap_or(DETACHED_PROCESS.0))
         }
         Err(_) => DETACHED_PROCESS,
@@ -50,7 +51,9 @@ fn wide(value: &str) -> Vec<u16> {
 
 fn usage() -> ! {
     eprintln!("usage: detached_client <program> [args...]");
-    eprintln!("       detached_client --sleep <seconds>   (service mode: sleeps with no console, no I/O)");
+    eprintln!(
+        "       detached_client --sleep <seconds>   (service mode: sleeps with no console, no I/O)"
+    );
     std::process::exit(2)
 }
 
@@ -70,7 +73,10 @@ fn main() {
         usage();
     }
     if argv[0] == "--sleep" {
-        let seconds = argv.get(1).and_then(|value| value.parse().ok()).unwrap_or(30);
+        let seconds = argv
+            .get(1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(30);
         sleep_mode(seconds);
         return;
     }
@@ -108,7 +114,10 @@ fn main() {
         )
     };
     if let Err(error) = created {
-        eprintln!("detached_client: CreateProcessW({command_line:?}): {}", error.message());
+        eprintln!(
+            "detached_client: CreateProcessW({command_line:?}): {}",
+            error.message()
+        );
         std::process::exit(3);
     }
     if process_info.hProcess.is_invalid() || process_info.hThread.is_invalid() {
@@ -126,7 +135,11 @@ fn main() {
     let _ = std::io::stdout().flush();
 
     // Optional wrapper mode: leave the child running after its parent (the session's client) exits.
-    if std::env::var("CONPTY_TEST_EXIT_AFTER_SPAWN").ok().as_deref() == Some("1") {
+    if std::env::var("CONPTY_TEST_EXIT_AFTER_SPAWN")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
         if let Ok(ms) = std::env::var("CONPTY_TEST_EXIT_AFTER_MS")
             .unwrap_or_default()
             .trim()

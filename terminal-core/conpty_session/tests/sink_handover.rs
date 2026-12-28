@@ -21,7 +21,9 @@ const DEADLINE: Duration = Duration::from_millis(500);
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serialized() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn core() -> Arc<Core> {
@@ -124,8 +126,12 @@ fn wait_for_marker(sink: &RecordingSink, marker: &str, within: Duration) -> Stri
 fn a_spawn_resume_delivers_the_old_bytes_then_the_prefix_then_the_new_output() {
     let _serial = serialized();
     let core = core();
-    core.spawn(spawn_request("resume", &["cmd.exe", "/c", "echo OLD"], None))
-        .expect("first spawn");
+    core.spawn(spawn_request(
+        "resume",
+        &["cmd.exe", "/c", "echo OLD"],
+        None,
+    ))
+    .expect("first spawn");
     let sink = Arc::new(RecordingSink::default());
     let (replay, handle) = core
         .attach_sink("resume", sink.clone())
@@ -144,11 +150,15 @@ fn a_spawn_resume_delivers_the_old_bytes_then_the_prefix_then_the_new_output() {
     wait_dead(&core, "resume", Duration::from_secs(5)).expect("second death");
 
     let text = sink.text();
-    let old = text.find("OLD").unwrap_or_else(|| panic!("no incarnation 1 output: {text:?}"));
+    let old = text
+        .find("OLD")
+        .unwrap_or_else(|| panic!("no incarnation 1 output: {text:?}"));
     let prefix = text
         .find("PREFIX")
         .unwrap_or_else(|| panic!("the resume separator never reached the sink: {text:?}"));
-    let new = text.find("NEW").unwrap_or_else(|| panic!("no incarnation 2 output: {text:?}"));
+    let new = text
+        .find("NEW")
+        .unwrap_or_else(|| panic!("no incarnation 2 output: {text:?}"));
     assert!(old < prefix && prefix < new, "wire order: {text:?}");
     assert_eq!(text.matches("OLD").count(), 1, "wire text: {text:?}");
     assert_eq!(text.matches("PREFIX").count(), 1, "wire text: {text:?}");
@@ -160,7 +170,8 @@ fn a_spawn_resume_delivers_the_old_bytes_then_the_prefix_then_the_new_output() {
         core.detach_sink("resume", handle).expect("detach_sink"),
         "a handle registered on incarnation 1 must detach against incarnation 2"
     );
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -208,7 +219,8 @@ fn an_attach_text_resume_delivers_the_pending_batch_then_the_seed() {
         "expected the old batch, the seed and the new output, in that order"
     );
     assert!(
-        core.detach_sink("text-resume", handle).expect("detach_sink"),
+        core.detach_sink("text-resume", handle)
+            .expect("detach_sink"),
         "a handle registered on incarnation 1 must detach against incarnation 2"
     );
 
@@ -232,8 +244,11 @@ fn an_attach_text_resume_delivers_the_pending_batch_then_the_seed() {
         "the replay and the frames of a sink attached after the swap are the stream from the swap on {}",
         "(the old incarnation's bytes and the seed went to the sinks attached before it)"
     );
-    assert!(core.detach_sink("text-resume", later_handle).expect("detach"));
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    assert!(core
+        .detach_sink("text-resume", later_handle)
+        .expect("detach"));
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -265,10 +280,14 @@ fn a_superseded_incarnation_drops_its_late_bytes_and_counts_them() {
         .expect("attach_text incarnation 2");
     let before = old.counters().2;
     let logged_before = superseded_lines(&log);
-    assert!(logged_before >= 1, "the retirement itself is not logged once: {log:?}");
+    assert!(
+        logged_before >= 1,
+        "the retirement itself is not logged once: {log:?}"
+    );
     // Due, or not: a final flush takes the frame anyway, and `fan_out` is what refuses it.
     for _ in 0..2 {
-        old.feed("LATE", DEADLINE).expect("feed into the retired incarnation");
+        old.feed("LATE", DEADLINE)
+            .expect("feed into the retired incarnation");
         old.flush_frames(Instant::now() + Duration::from_secs(1));
     }
     let after = old.counters().2;
@@ -294,7 +313,8 @@ fn a_superseded_incarnation_drops_its_late_bytes_and_counts_them() {
         "a superseded incarnation delivered a frame after the banner: {text:?}"
     );
     assert!(core.detach_sink("late", handle).expect("detach"));
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -357,6 +377,7 @@ fn a_sink_attached_during_the_swap_is_kept_exactly_once() {
         core.detach_sink("swap", handle).expect("detach_sink"),
         "a sink registered through incarnation 1 must detach against incarnation 2"
     );
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }

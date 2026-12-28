@@ -95,7 +95,10 @@ mod tests {
         assert_eq!(strip_color_queries("\x1b]11;?\x07ok"), "ok");
         assert_eq!(strip_color_queries("\x1b]4;1;?\x1b\\x"), "x");
         assert_eq!(strip_color_queries("\x1b]0;title\x07"), "\x1b]0;title\x07");
-        assert_eq!(strip_color_queries("\x1b]11;rgb:0000/0000/0000\x07"), "\x1b]11;rgb:0000/0000/0000\x07");
+        assert_eq!(
+            strip_color_queries("\x1b]11;rgb:0000/0000/0000\x07"),
+            "\x1b]11;rgb:0000/0000/0000\x07"
+        );
     }
 
     #[test]

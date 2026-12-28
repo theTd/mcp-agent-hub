@@ -263,11 +263,12 @@ MCP `initialize` 的 `instructions` 是 [parent_guide.md](../terminal-core/hub_r
 | PowerShell 7 | 不适用 | 实测 | 不支持 | 仅所有者可用，实测 84 个并开 |
 | Claude、Kimi、AGY | 实测 | 实测 | 实测 | 各一条主流程，更多项由适配器自测 |
 | Codex | 实测 | 实测 | 实测 | 另测额度用尽、换登录和备用指引，以及 Hub 崩溃后从守护进程读回结果。首次启动守护进程常超过 5 秒 |
-| 豆包 | 仅模拟 CLI | 仅模拟 CLI | 仅模拟 CLI | 已离线核验真实 CLI 2.41.1 的启动、未登录错误、ACP 握手、MCP 工具列表与退出。登录后派发及审批待验 |
+| 豆包 | 实测（真实 CLI 2.41.1 + 模拟 CLI） | 实测（真实 CLI 2.41.1 + 模拟 CLI） | 实测（多轮 `assignment.md` + 模拟恢复） | 已完成离线未登录边界（18/18）与真实账号实测：`AskUserQuestion` 选答与 `trajectory.jsonl` 回执、`ask_risky` 不透明卡 403 防盲批 + `deny`/`◇ Reject · Handled`/`[Hub Feedback]` 投递、终止前 `Esc` 回收共享服务子进程、模型自主 `hub mcp --bridge` 与桥接回收 |
 
 ### 已知限制
 
-- 豆包的 MCP 连接随会话关闭。另有多个 CLI 共用的后台服务，Hub 目前不能证明自己独占该服务。即使本地队列为空，检测到服务降级后也会跳过自动停服并记录原因（如 `external_exclusivity_unproven`）。空闲自有服务的自动回收仍未通过验收。
+- 豆包的 MCP 连接随会话关闭。另有多个 CLI 共用的后台服务，Hub 目前不能证明自己独占该服务。即使本地队列为空，检测到服务降级后也会跳过自动停服并记录原因（`external_exclusivity_unproven`），保持 fail-closed（经阶段 5 确认不作为阻塞项）。
+- 豆包 CLI 2.41.1 在 `--permission-mode ask_risky` 下对高风险命令仅绘制自然语言安全提问（审批前不在屏幕或 `trajectory.jsonl` 中展示原始命令行），Hub 按既有防盲批红线标为 `incomplete_command: true` 并拒绝自动批准（HTTP 403 `incomplete_command_cannot_approve`），仅允许带理由 `deny`（并由 `◇ Reject · Handled` 确认后送出 `[Hub Feedback]`）；完整结构化 `AskUserQuestion` 卡与显式路径/命令卡可正常审批。
 - AGY 和 Kimi 的 `ask` 会为写文件、改文件和命令出卡片，工作区内外相同，由两个适配器各自对真实 CLI 验证。AGY 的只读命令和工作区外的读取也会出卡片。Kimi 用户自己的 `allow` 规则仍会免卡片放行。
 - AGY 拒绝一项会同时取消同一步里的其他调用。拒绝是否成立与反馈是否送达分别判断。`feedback` 按原生证据返回 delivered、failed 或 unconfirmed，未确认时不要重发。
 - 窗口太小、卡片显示不全时只能拒绝。子 Agent 的页面打开时，AGY 和 Kimi 不接受中断。 AGY 的子任务请求如果连拒绝选项也显示不下，`input_refused` 会记录 `helper_hidden`，回执显示 `failed` 和放大终端的提示。这种拒绝没有输入，卡片仍可答复。相同命令号只会取回原回执。

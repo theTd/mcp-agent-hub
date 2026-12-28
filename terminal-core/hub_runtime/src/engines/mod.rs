@@ -99,6 +99,21 @@ pub trait Adapter: Send {
     /// Release hooks, sockets and daemon subscriptions. Runs on its own thread,
     /// and the session starts no other process before it returns.
     fn close(&mut self) {}
+
+    /// Optional bounded graceful-cancel bytes written before `core.kill` during
+    /// `terminate_subagent` (for engines whose local tools run in a detached shared service).
+    /// Must never emit consent-capable keys or persist cancellation before write succeeds.
+    fn cancel_before_kill(&mut self, _screen: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Called only after `cancel_before_kill` bytes were actually accepted by the terminal.
+    fn cancel_written(&mut self) {}
+
+    /// Whether the cancel initiated by `cancel_before_kill` has visibly settled.
+    fn cancel_settled(&self, _screen: &str) -> bool {
+        true
+    }
 }
 
 /// Stands in where only the record of a session is left.

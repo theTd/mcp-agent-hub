@@ -426,7 +426,11 @@ mod tests {
             "https://127.0.0.1:9999",
             "http://127.0.0.1:0",
         ] {
-            assert_eq!(probe(&["--hub", bad, "list"]).unwrap_err()["code"], "invalid", "{bad}");
+            assert_eq!(
+                probe(&["--hub", bad, "list"]).unwrap_err()["code"],
+                "invalid",
+                "{bad}"
+            );
         }
     }
 
@@ -448,7 +452,10 @@ mod tests {
         let conflict = probe(&["--hub", "http://127.0.0.1:9999", "list"]).unwrap_err();
         assert_eq!(conflict["code"], "invalid");
         // Half a bridge never falls back to the parent's token, with or without --hub.
-        let _half = Vars::set(&[("HUB_BRIDGE_TOKEN", None), ("HUB_API_URL", Some("http://127.0.0.1:9999"))]);
+        let _half = Vars::set(&[
+            ("HUB_BRIDGE_TOKEN", None),
+            ("HUB_API_URL", Some("http://127.0.0.1:9999")),
+        ]);
         assert_eq!(probe(&["list"]).unwrap_err()["code"], "invalid_token");
         assert_eq!(
             probe(&["--hub", "http://127.0.0.1:9999", "list"]).unwrap_err()["code"],
@@ -474,7 +481,8 @@ mod tests {
         let file = path.to_str().unwrap();
         let scoped = probe(&["--bridge", file, "list"]).unwrap();
         assert_eq!(scoped, ("http://127.0.0.1:7778".into(), true));
-        let conflict = probe(&["--bridge", file, "--hub", "http://127.0.0.1:9999", "list"]).unwrap_err();
+        let conflict =
+            probe(&["--bridge", file, "--hub", "http://127.0.0.1:9999", "list"]).unwrap_err();
         assert_eq!(conflict["code"], "invalid");
         let _ = std::fs::remove_file(&path);
     }

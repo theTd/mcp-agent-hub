@@ -118,9 +118,7 @@ impl TerminalStream {
         // vte reads a CSI whose parameters include `:` `<` `=` as one sequence and draws nothing for it,
         // which is what the oracle's `_split_marker_csi` filter makes pyte do (step 2c). The ring and the
         // socket frames keep the raw text either way.
-        let Self {
-            parser, screen, ..
-        } = self;
+        let Self { parser, screen, .. } = self;
         // K4: vte cannot fail on bad input, so this only fires on a bug in the model itself; the chunk
         // costs itself (the ring already has it) and the parser restarts, as `HubTerminalStream` does.
         if catch_unwind(AssertUnwindSafe(|| parser.advance(screen, data.as_bytes()))).is_err() {

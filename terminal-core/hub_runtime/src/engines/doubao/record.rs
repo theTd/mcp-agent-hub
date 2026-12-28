@@ -3,9 +3,10 @@
 //! next to them is never opened.
 use super::screen::squash;
 use conpty_session::job::{JobObject, JobPolicy};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     os::windows::{io::AsRawHandle, process::CommandExt},
@@ -45,6 +46,14 @@ fn invalid(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
 }
 
+/// Persisted byte position and copy-truncation anchor of one tailed file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub at: u64,
+    #[serde(default)]
+    pub anchor: Vec<u8>,
+}
+
 /// Complete rows appended to one file. `None` once if the file was replaced or
 /// truncated: reading then starts over.
 #[derive(Default)]
@@ -53,21 +62,52 @@ struct Tail {
     partial: Vec<u8>,
     /// The bytes right before `at`, to notice a copy-truncate that regrew.
     anchor: Vec<u8>,
+    /// Offset and trailing anchor at the end of the last complete `\n`-terminated row.
+    row_at: u64,
+    row_anchor: Vec<u8>,
 }
 impl Tail {
     fn end(path: &Path) -> Self {
-        let mut tail = Self {
-            at: fs::metadata(path).map_or(0, |m| m.len()),
-            ..Self::default()
-        };
-        let from = tail.at.saturating_sub(64);
-        let _ = File::open(path).and_then(|mut f| {
-            f.seek(SeekFrom::Start(from))?;
-            f.take(tail.at - from).read_to_end(&mut tail.anchor)
-        });
+        let mut tail = Self::default();
+        if let Ok(mut file) = File::open(path) {
+            if let Ok(meta) = file.metadata() {
+                tail.at = meta.len();
+                tail.row_at = tail.at;
+                let from = tail.at.saturating_sub(64);
+                if file.seek(SeekFrom::Start(from)).is_ok()
+                    && (&mut file)
+                        .take(tail.at - from)
+                        .read_to_end(&mut tail.anchor)
+                        .is_ok()
+                {
+                    tail.row_anchor = tail.anchor.clone();
+                } else {
+                    return Self::default();
+                }
+            }
+        }
         tail
     }
+    fn from_mark(mark: &Mark) -> Self {
+        Self {
+            at: mark.at,
+            partial: Vec::new(),
+            anchor: mark.anchor.clone(),
+            row_at: mark.at,
+            row_anchor: mark.anchor.clone(),
+        }
+    }
+    fn mark(&self) -> Mark {
+        Mark {
+            at: self.row_at,
+            anchor: self.row_anchor.clone(),
+        }
+    }
     fn rows(&mut self, path: &Path) -> io::Result<Option<Vec<Vec<u8>>>> {
+        if self.at > 0 && self.anchor.is_empty() {
+            *self = Self::default();
+            return Ok(None);
+        }
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
         let from = self.at - (self.anchor.len() as u64).min(self.at);
@@ -89,6 +129,16 @@ impl Tail {
         let end = self.partial.iter().rposition(|b| *b == b'\n');
         let rest = self.partial.split_off(end.map_or(0, |i| i + 1));
         let done = std::mem::replace(&mut self.partial, rest);
+        if !done.is_empty() {
+            self.row_at += done.len() as u64;
+            if done.len() >= 64 {
+                self.row_anchor = done[done.len() - 64..].to_vec();
+            } else {
+                self.row_anchor.extend_from_slice(&done);
+                let keep = self.row_anchor.len().saturating_sub(64);
+                self.row_anchor.drain(..keep);
+            }
+        }
         if self.partial.len() > MAX_ROW {
             return Err(invalid("oversized record row"));
         }
@@ -108,6 +158,31 @@ pub struct Call {
     pub id: String,
     pub tool: String,
     pub command: String,
+    /// Structured question prompts extracted from ask-user tool arguments.
+    pub questions: Vec<String>,
+}
+
+/// One completed tool call result with full trajectory and call attribution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolResult {
+    pub seq: usize,
+    pub from: PathBuf,
+    pub serial: usize,
+    pub id: String,
+    pub tool: String,
+    pub command: String,
+    pub questions: Vec<String>,
+    pub content: String,
+}
+
+#[derive(Default)]
+struct AssignSection {
+    /// Number of verified `## [<ISO-8601>] 需求` headings parsed in this file.
+    count: usize,
+    /// Accumulated body of the current section (empty before the first heading).
+    buf: String,
+    /// Whether the current section has already matched our active turn's prompt.
+    matched: bool,
 }
 
 pub struct Record {
@@ -118,14 +193,21 @@ pub struct Record {
     logs: HashMap<PathBuf, Tail>,
     pub conversation: Option<String>,
     files: BTreeMap<PathBuf, Tail>,
-    /// The file that recorded our own prompt. Sub-agents write others.
+    assignments: BTreeMap<PathBuf, Tail>,
+    sections: BTreeMap<PathBuf, AssignSection>,
+    /// Trajectories that already held bytes before this turn began (Turn 2+ / resume).
+    prior_turns: HashSet<PathBuf>,
+    /// The trajectory file of the verified main agent. Preserved across turns.
     main: Option<PathBuf>,
     probe: String,
     armed: bool,
+    armed_by_assignment: bool,
+    our_assignment_seen: bool,
     answer: Option<String>,
-    calls: BTreeMap<String, (PathBuf, Call)>,
+    calls: BTreeMap<(PathBuf, String), Call>,
     issued: usize,
-    results: VecDeque<(usize, String)>,
+    finished: usize,
+    results: VecDeque<ToolResult>,
     /// Processes whose dispatch channel is down, and its last stage. The shared
     /// service writes into this log, and so do the user's other terminals.
     pub degraded: BTreeMap<u32, String>,
@@ -144,6 +226,214 @@ fn text(content: &Value) -> String {
         _ => String::new(),
     }
 }
+fn extract_questions(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(list) = args["questions"].as_array() {
+        for item in list {
+            if let Some(q) = ["display_message", "question", "prompt", "title", "header"]
+                .iter()
+                .find_map(|k| item[*k].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(q.to_owned());
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(q) = ["display_message", "question", "prompt"]
+            .iter()
+            .find_map(|k| args[*k].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(q.to_owned());
+        }
+    }
+    out
+}
+
+fn is_iso8601_ts(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    if !(digit(0)
+        && digit(1)
+        && digit(2)
+        && digit(3)
+        && b[4] == b'-'
+        && digit(5)
+        && digit(6)
+        && b[7] == b'-'
+        && digit(8)
+        && digit(9)
+        && b[10] == b'T'
+        && digit(11)
+        && digit(12)
+        && b[13] == b':'
+        && digit(14)
+        && digit(15)
+        && b[16] == b':'
+        && digit(17)
+        && digit(18))
+    {
+        return false;
+    }
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == start || i - start > 9 {
+            return false;
+        }
+    }
+    match b.get(i) {
+        Some(&b'Z') => i + 1 == b.len(),
+        Some(&b'+' | &b'-') => {
+            i + 6 == b.len()
+                && digit(i + 1)
+                && digit(i + 2)
+                && b[i + 3] == b':'
+                && digit(i + 4)
+                && digit(i + 5)
+        }
+        _ => false,
+    }
+}
+
+fn is_assignment_heading(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("## [") else {
+        return false;
+    };
+    let Some((ts, tail)) = rest.split_once("] ") else {
+        return false;
+    };
+    is_iso8601_ts(ts) && tail.trim() == "需求"
+}
+
+fn is_assignment_heading_prefix(partial: &str) -> bool {
+    let s = partial.trim_end_matches('\r');
+    if s.is_empty() {
+        return false;
+    }
+    if s.len() <= 4 {
+        return "## [".starts_with(s);
+    }
+    let Some(rest) = s.strip_prefix("## [") else {
+        return false;
+    };
+    if let Some((ts, after_bracket)) = rest.split_once(']') {
+        return is_iso8601_ts(ts) && " 需求".starts_with(after_bracket);
+    }
+    let b = rest.as_bytes();
+    for (idx, &ch) in b.iter().enumerate() {
+        let ok = match idx {
+            0..=3 | 5..=6 | 8..=9 | 11..=12 | 14..=15 | 17..=18 => ch.is_ascii_digit(),
+            4 | 7 => ch == b'-',
+            10 => ch == b'T',
+            13 | 16 => ch == b':',
+            _ => break,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if b.len() <= 19 {
+        return true;
+    }
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i - start > 9 {
+            return false;
+        }
+        if i == b.len() {
+            return true;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    match b.get(i) {
+        Some(&b'Z') => i + 1 == b.len(),
+        Some(&b'+' | &b'-') => {
+            let tz = &b[i + 1..];
+            if tz.len() > 5 {
+                return false;
+            }
+            tz.iter().enumerate().all(|(k, &ch)| match k {
+                0 | 1 | 3 | 4 => ch.is_ascii_digit(),
+                2 => ch == b':',
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Only the main agent's `assignment.md` (`- Role: main` AND `- Assigned by: user`)
+/// may bind or arm the main turn.
+fn is_main_assignment(path: &Path) -> bool {
+    let header = head(path, 4096);
+    let mut role_main = false;
+    let mut role_other = false;
+    let mut assigned_by_user = false;
+    let mut assigned_by_other = false;
+    for raw in header.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_assignment_heading(line) {
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("- Role:") {
+            if val.trim().eq_ignore_ascii_case("main") {
+                role_main = true;
+            } else {
+                role_other = true;
+            }
+        } else if let Some(val) = trimmed.strip_prefix("- Assigned by:") {
+            if val.trim().eq_ignore_ascii_case("user") {
+                assigned_by_user = true;
+            } else {
+                assigned_by_other = true;
+            }
+        }
+    }
+    role_main && !role_other && assigned_by_user && !assigned_by_other
+}
+
+/// True when a trajectory has a sibling structured `assignment.md` header declaring
+/// role/assigner metadata that does NOT qualify as the verified main agent.
+fn is_disallowed_main_trajectory(traj: &Path) -> bool {
+    let assign = traj.with_file_name("assignment.md");
+    if !assign.is_file() {
+        return false;
+    }
+    let header = head(&assign, 4096);
+    let mut has_role_or_assigner = false;
+    for raw in header.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_assignment_heading(line) {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("- Role:") || trimmed.starts_with("- Assigned by:") {
+            has_role_or_assigner = true;
+            break;
+        }
+    }
+    has_role_or_assigner && !is_main_assignment(&assign)
+}
+
 fn call(raw: &Value, serial: usize) -> Option<Call> {
     let function = raw.get("function").filter(|f| f.is_object()).unwrap_or(raw);
     let id = raw["id"]
@@ -158,11 +448,13 @@ fn call(raw: &Value, serial: usize) -> Option<Call> {
         .find_map(|k| args[*k].as_str())
         .map(|s| s.trim().to_owned())
         .unwrap_or_else(|| args.as_str().map_or(args.to_string(), str::to_owned));
+    let questions = extract_questions(&args);
     Some(Call {
         serial,
         id: id.into(),
         tool: function["name"].as_str().unwrap_or("tool").into(),
         command,
+        questions,
     })
 }
 
@@ -181,63 +473,123 @@ impl Record {
             logs,
             conversation: resumed.map(str::to_owned),
             files: BTreeMap::new(),
+            assignments: BTreeMap::new(),
+            sections: BTreeMap::new(),
+            prior_turns: HashSet::new(),
             main: None,
             probe: String::new(),
             armed: false,
+            armed_by_assignment: false,
+            our_assignment_seen: false,
             answer: None,
             calls: BTreeMap::new(),
             results: VecDeque::new(),
             issued: 0,
+            finished: 0,
             degraded: BTreeMap::new(),
         };
         for path in record.trajectories() {
-            record.files.insert(path.clone(), Tail::end(&path));
+            let tail = Tail::end(&path);
+            if tail.at > 0 {
+                record.prior_turns.insert(path.clone());
+            }
+            record.files.insert(path, tail);
+        }
+        for path in record.assignment_files() {
+            let tail = Tail::end(&path);
+            if tail.at > 0 {
+                record
+                    .prior_turns
+                    .insert(path.with_file_name("trajectory.jsonl"));
+            }
+            record.assignments.insert(path, tail);
         }
         record
     }
 
-    /// Reopen the files of a process that is gone, at the offsets where its
-    /// last turn began. A file that is not listed appeared during that turn.
+    /// Reopen the files of a process that is gone, at the offsets and anchors
+    /// where its last turn began. A file that is not listed appeared during that turn.
     pub fn reopen(
         root: PathBuf,
         session: &str,
         conversation: Option<&str>,
-        marks: &BTreeMap<PathBuf, u64>,
+        marks: &BTreeMap<PathBuf, Mark>,
+        main: Option<&Path>,
     ) -> Self {
         let mut record = Self::new(root, session, None);
         // The conversation may be older than this process. The marker decides.
         record.since = SystemTime::UNIX_EPOCH;
         record.conversation = conversation.map(str::to_owned);
-        record.files = marks
-            .iter()
-            .map(|(path, at)| {
-                let tail = Tail {
-                    at: *at,
-                    ..Tail::default()
-                };
-                (path.clone(), tail)
-            })
-            .collect();
+        record.main = main.map(Path::to_path_buf);
+        record.files.clear();
+        record.assignments.clear();
+        record.prior_turns.clear();
+        for (path, mark) in marks {
+            let tail = Tail::from_mark(mark);
+            if path.file_name().is_some_and(|n| n == "assignment.md") {
+                if mark.at > 0 {
+                    record
+                        .prior_turns
+                        .insert(path.with_file_name("trajectory.jsonl"));
+                }
+                record.assignments.insert(path.clone(), tail);
+            } else {
+                if mark.at > 0 {
+                    record.prior_turns.insert(path.clone());
+                }
+                record.files.insert(path.clone(), tail);
+            }
+        }
         record
     }
-    /// Where the next unread row of every known file starts.
-    pub fn marks(&self) -> BTreeMap<PathBuf, u64> {
+    /// Where the next unread complete row of every known file starts, with copy-truncate anchors.
+    pub fn marks(&self) -> BTreeMap<PathBuf, Mark> {
         self.files
             .iter()
-            .map(|(path, tail)| (path.clone(), tail.at - tail.partial.len() as u64))
+            .chain(self.assignments.iter())
+            .map(|(path, tail)| (path.clone(), tail.mark()))
             .collect()
+    }
+    pub fn main_trajectory(&self) -> Option<&Path> {
+        self.main.as_deref()
     }
 
     /// Start reading for the prompt `text`. Only rows after that prompt count.
-    /// It names its session or its turn, so no other prompt contains it, and a
-    /// rewritten file cannot pass an older turn off as this one.
+    /// Verified main-agent identity is preserved across turns so a sub-agent
+    /// cannot hijack `main` on a follow-up.
     pub fn begin(&mut self, text: &str) {
         self.probe = squash(text);
         self.evidence = Default::default();
-        self.main = None;
+        for (path, tail) in &self.files {
+            if tail.at > 0 {
+                self.prior_turns.insert(path.clone());
+            }
+        }
+        for (path, tail) in &self.assignments {
+            if tail.at > 0 {
+                self.prior_turns
+                    .insert(path.with_file_name("trajectory.jsonl"));
+            }
+        }
+        if let Some(main) = &self.main {
+            if self.files.get(main).is_some_and(|t| t.at > 0)
+                || self
+                    .assignments
+                    .get(&main.with_file_name("assignment.md"))
+                    .is_some_and(|t| t.at > 0)
+            {
+                self.prior_turns.insert(main.clone());
+            }
+        }
         self.armed = false;
+        self.armed_by_assignment = false;
+        self.our_assignment_seen = false;
         self.answer = None;
         self.calls.clear();
+        for section in self.sections.values_mut() {
+            section.buf.clear();
+            section.matched = false;
+        }
     }
 
     /// Restore the prompt probe and answer saved before an unstarted feedback prompt was aborted.
@@ -259,15 +611,47 @@ impl Record {
         self.answer.as_deref().filter(|_| self.armed)
     }
     pub fn open_calls(&self) -> impl Iterator<Item = &Call> {
-        self.calls.values().map(|(_, call)| call)
+        self.calls.values()
+    }
+    /// Open calls eligible to bind a main-agent approval/question card, with trajectory path.
+    /// Once `main` is established, only `main`'s calls qualify; before `main` is known,
+    /// known sub-agent trajectories are excluded.
+    pub fn subject_open_calls(&self) -> impl Iterator<Item = (&Path, &Call)> {
+        self.calls
+            .iter()
+            .filter(move |((from, _), _)| match &self.main {
+                Some(main) => from == main,
+                None => !is_disallowed_main_trajectory(from),
+            })
+            .map(|((from, _), call)| (from.as_path(), call))
     }
     /// Only the call still open at submission can supply this result.
     pub fn result(&self, serial: usize) -> Option<&str> {
         self.results
             .iter()
             .rev()
-            .find(|(n, _)| *n == serial)
-            .map(|(_, said)| said.as_str())
+            .find(|r| r.serial == serial)
+            .map(|r| r.content.as_str())
+    }
+    /// Result for a specific bound call serial, verifying both its recorded trajectory
+    /// and (when known) verified main-agent identity.
+    pub fn result_for(&self, from: Option<&Path>, serial: usize) -> Option<&ToolResult> {
+        self.results.iter().rev().find(|r| {
+            r.serial == serial
+                && from.is_none_or(|p| r.from.as_path() == p)
+                && self
+                    .main
+                    .as_deref()
+                    .is_none_or(|main| r.from.as_path() == main)
+        })
+    }
+    /// Monotonic cursor of tool results already recorded.
+    pub fn result_cursor(&self) -> usize {
+        self.finished
+    }
+    /// Tool results recorded strictly after `since`, with trajectory and call identity preserved.
+    pub fn results_since(&self, since: usize) -> impl Iterator<Item = &ToolResult> {
+        self.results.iter().filter(move |r| r.seq > since)
     }
 
     fn sessions(&self) -> impl Iterator<Item = PathBuf> {
@@ -283,6 +667,16 @@ impl Record {
         self.sessions()
             .flat_map(|s| Self::agents(&s.join(id)).collect::<Vec<_>>())
             .map(|system| system.join("trajectory.jsonl"))
+            .filter(|p| p.is_file())
+            .collect()
+    }
+    fn assignment_files(&self) -> Vec<PathBuf> {
+        let Some(id) = &self.conversation else {
+            return Vec::new();
+        };
+        self.sessions()
+            .flat_map(|s| Self::agents(&s.join(id)).collect::<Vec<_>>())
+            .map(|system| system.join("assignment.md"))
             .filter(|p| p.is_file())
             .collect()
     }
@@ -411,14 +805,25 @@ impl Record {
             }
             _ => {}
         }
-        for path in self.trajectories() {
-            let tail = self.files.entry(path.clone()).or_default();
-            let rows = match tail.rows(&path) {
-                Ok(Some(rows)) => rows,
+        // Read assignment.md first so a fresh Turn 1 (with no prior rows in
+        // trajectory.jsonl) can arm before its assistant/tool rows are read.
+        // For Turn 2+ / resumed conversations (where trajectory.jsonl already
+        // has prior turns), assignment.md never arms prematurely — only an
+        // in-stream `role:"user"` row in trajectory.jsonl arms the new turn so
+        // delayed previous-turn assistant rows can never leak into this turn.
+        let mut fresh_arm_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for path in self.assignment_files() {
+            let tail = self.assignments.entry(path.clone()).or_default();
+            let traj = path.with_file_name("trajectory.jsonl");
+            let (rows, partial) = match tail.rows(&path) {
+                Ok(Some(rows)) => (rows, String::from_utf8_lossy(&tail.partial).into_owned()),
                 Ok(None) => {
-                    self.calls.retain(|_, (from, _)| *from != path);
-                    if self.main.as_ref() == Some(&path) {
-                        (self.armed, self.answer) = (false, None);
+                    self.sections.remove(&path);
+                    if self.main.as_ref() == Some(&traj) {
+                        self.armed = false;
+                        self.armed_by_assignment = false;
+                        self.our_assignment_seen = false;
+                        self.answer = None;
                         self.evidence.clear();
                     }
                     continue;
@@ -426,28 +831,194 @@ impl Record {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
+            if !is_main_assignment(&path) {
+                continue;
+            }
             for row in rows {
-                if let Ok(row) = serde_json::from_slice::<Value>(&row) {
-                    self.apply(&path, &row);
+                let line = String::from_utf8_lossy(&row);
+                self.apply_assignment_line(
+                    &path,
+                    &traj,
+                    line.trim_end_matches('\r'),
+                    &mut fresh_arm_candidates,
+                );
+            }
+            if !partial.is_empty() {
+                if is_assignment_heading_prefix(&partial) {
+                    if self.main.as_deref() == Some(&traj)
+                        && (self.armed_by_assignment || self.our_assignment_seen)
+                    {
+                        self.disarm_main(&traj);
+                    }
+                } else {
+                    self.check_assignment_match(&path, &traj, &partial, &mut fresh_arm_candidates);
                 }
+            }
+        }
+        // Arm a fresh Turn 1 from assignment.md only when main identity is unambiguous.
+        if !fresh_arm_candidates.is_empty() {
+            fresh_arm_candidates.sort();
+            fresh_arm_candidates.dedup();
+            let chosen = match &self.main {
+                Some(main) => fresh_arm_candidates
+                    .into_iter()
+                    .find(|(_, traj)| traj == main),
+                None if fresh_arm_candidates.len() == 1 => fresh_arm_candidates.into_iter().next(),
+                None => None,
+            };
+            if let Some((path, traj)) = chosen {
+                if let Some(sec) = self.sections.get_mut(&path) {
+                    sec.matched = true;
+                }
+                self.main = Some(traj.clone());
+                self.armed = true;
+                self.armed_by_assignment = true;
+                self.our_assignment_seen = true;
+                self.answer = None;
+                self.evidence.clear();
+                self.calls.retain(|(from, _), _| from != &traj);
+            }
+        }
+        // Parse newly appended trajectory rows. When `self.main` is still unbound, collect
+        // all eligible trajectories whose `role:"user"` matches our prompt first so ambiguous
+        // multi-trajectory matches fail closed instead of letting an arbitrary first path win.
+        let mut parsed_trajs: Vec<(PathBuf, Vec<Value>)> = Vec::new();
+        let mut user_main_candidates: Vec<PathBuf> = Vec::new();
+        for path in self.trajectories() {
+            let tail = self.files.entry(path.clone()).or_default();
+            let rows = match tail.rows(&path) {
+                Ok(Some(rows)) => rows,
+                Ok(None) => {
+                    self.calls.retain(|(from, _), _| *from != path);
+                    if self.main.as_ref() == Some(&path) {
+                        self.armed = false;
+                        self.armed_by_assignment = false;
+                        self.answer = None;
+                        self.evidence.clear();
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let vals: Vec<Value> = rows
+                .into_iter()
+                .filter_map(|row| serde_json::from_slice::<Value>(&row).ok())
+                .collect();
+            if self.main.is_none()
+                && !is_disallowed_main_trajectory(&path)
+                && vals.iter().any(|row| {
+                    row["role"].as_str() == Some("user") && self.asked(&text(&row["content"]))
+                })
+            {
+                user_main_candidates.push(path.clone());
+            }
+            parsed_trajs.push((path, vals));
+        }
+        let allow_user_bind = self.main.is_some() || user_main_candidates.len() == 1;
+        for (path, vals) in parsed_trajs {
+            for row in &vals {
+                self.apply(&path, row, allow_user_bind);
             }
         }
         Ok(())
     }
     /// Read the known files to their end.
     pub fn catch_up(&mut self) -> io::Result<()> {
+        let total = |r: &Self| {
+            r.files.values().map(|t| t.at).sum::<u64>()
+                + r.assignments.values().map(|t| t.at).sum::<u64>()
+        };
         let mut at = None;
-        while at != Some(self.files.values().map(|t| t.at).sum::<u64>()) {
-            at = Some(self.files.values().map(|t| t.at).sum());
+        while at != Some(total(self)) {
+            at = Some(total(self));
             self.refresh(0)?;
         }
         Ok(())
+    }
+    fn disarm_main(&mut self, traj: &Path) {
+        self.armed = false;
+        self.armed_by_assignment = false;
+        self.our_assignment_seen = false;
+        self.answer = None;
+        self.calls.retain(|(from, _), _| from != traj);
+    }
+    fn apply_assignment_line(
+        &mut self,
+        path: &Path,
+        traj: &Path,
+        line: &str,
+        fresh_arm_candidates: &mut Vec<(PathBuf, PathBuf)>,
+    ) {
+        if is_assignment_heading(line) {
+            let sec = self.sections.entry(path.into()).or_default();
+            sec.count += 1;
+            sec.buf.clear();
+            sec.matched = false;
+            if self.main.as_deref() == Some(traj)
+                && (self.armed_by_assignment || self.our_assignment_seen)
+            {
+                self.disarm_main(traj);
+            }
+            return;
+        }
+        let sec = self.sections.entry(path.into()).or_default();
+        if sec.count == 0 {
+            // Header metadata before the first timestamped section never arms a turn.
+            return;
+        }
+        if !sec.buf.is_empty() {
+            sec.buf.push('\n');
+        }
+        sec.buf.push_str(line);
+        self.check_assignment_match(path, traj, "", fresh_arm_candidates);
+    }
+    fn check_assignment_match(
+        &mut self,
+        path: &Path,
+        traj: &Path,
+        extra: &str,
+        fresh_arm_candidates: &mut Vec<(PathBuf, PathBuf)>,
+    ) {
+        let Some(sec) = self.sections.get(path) else {
+            return;
+        };
+        if sec.count == 0 || sec.matched {
+            return;
+        }
+        let matched_now = if extra.is_empty() {
+            self.asked(&sec.buf)
+        } else {
+            let mut full = sec.buf.clone();
+            if !full.is_empty() {
+                full.push('\n');
+            }
+            full.push_str(extra);
+            self.asked(&full)
+        };
+        if !matched_now {
+            return;
+        }
+        let allowed = self.main.is_none() || self.main.as_deref() == Some(traj);
+        if !allowed {
+            return;
+        }
+        if self.main.as_deref() == Some(traj) {
+            self.our_assignment_seen = true;
+        }
+        // Only the very first section of a fresh trajectory (no prior turns) may
+        // arm without an in-stream `role:"user"` boundary in trajectory.jsonl.
+        if sec.count == 1 && !self.prior_turns.contains(traj) {
+            fresh_arm_candidates.push((path.into(), traj.into()));
+        } else if let Some(sec) = self.sections.get_mut(path) {
+            sec.matched = true;
+        }
     }
     fn session(&self) -> &str {
         self.marker["[Hub Session: session_id=".len()..].trim_end_matches(']')
     }
 
-    fn apply(&mut self, path: &Path, row: &Value) {
+    fn apply(&mut self, path: &Path, row: &Value, allow_user_bind: bool) {
         let main = self.main.as_deref() == Some(path);
         if main && self.armed {
             self.evidence.observe("doubao", row);
@@ -456,7 +1027,9 @@ impl Record {
         match row["role"].as_str() {
             Some("user") if said.is_empty() => {}
             Some("user") => {
-                let ours = (self.main.is_none() || main) && self.asked(&said);
+                let can_bind =
+                    self.main.is_none() && allow_user_bind && !is_disallowed_main_trajectory(path);
+                let ours = (can_bind || main) && self.asked(&said);
                 if ours {
                     self.main = Some(path.into());
                     self.evidence.clear();
@@ -464,8 +1037,9 @@ impl Record {
                 if ours || main {
                     // After somebody else's prompt the answers are theirs.
                     self.armed = ours;
+                    self.armed_by_assignment = false;
                     self.answer = None;
-                    self.calls.retain(|_, (from, _)| from != path);
+                    self.calls.retain(|(from, _), _| from != path);
                 }
             }
             Some("assistant") => {
@@ -478,25 +1052,36 @@ impl Record {
                         call(raw, self.issued)
                     })
                     .collect();
-                if main {
+                if main && self.armed {
                     self.answer = (calls.is_empty() && !said.is_empty()).then_some(said);
                 }
                 if calls.is_empty() {
-                    self.calls.retain(|_, (from, _)| from != path);
+                    self.calls.retain(|(from, _), _| from != path);
                 }
                 for call in calls {
-                    self.calls.insert(call.id.clone(), (path.into(), call));
+                    self.calls.insert((path.into(), call.id.clone()), call);
                 }
             }
             Some("tool") => {
                 let id = row["tool_call_id"].as_str().or(row["id"].as_str());
-                let id = id.filter(|id| self.calls.get(*id).is_some_and(|(from, _)| from == path));
-                if let Some((_, call)) = id.and_then(|id| self.calls.remove(id)) {
+                if let Some(call) =
+                    id.and_then(|id| self.calls.remove(&(path.to_path_buf(), id.to_owned())))
+                {
                     if self.results.len() == KEPT {
                         self.results.pop_front();
                     }
-                    let said = said.chars().take(2000).collect();
-                    self.results.push_back((call.serial, said));
+                    self.finished += 1;
+                    let content = said.chars().take(2000).collect();
+                    self.results.push_back(ToolResult {
+                        seq: self.finished,
+                        from: path.into(),
+                        serial: call.serial,
+                        id: call.id,
+                        tool: call.tool,
+                        command: call.command,
+                        questions: call.questions,
+                        content,
+                    });
                 }
                 if main {
                     self.answer = None;
@@ -768,7 +1353,7 @@ pub mod tests {
         append(&main, &[user("[t1] go on"), say("previous")]);
         let marks = Record::new(dir.0.clone(), "s", Some("c")).marks();
         let reopen = || {
-            let mut record = Record::reopen(dir.0.clone(), "s", Some("c"), &marks);
+            let mut record = Record::reopen(dir.0.clone(), "s", Some("c"), &marks, None);
             record.begin("[t2] go on");
             record.refresh(0).unwrap();
             record.answer().map(str::to_owned)
@@ -799,6 +1384,228 @@ pub mod tests {
         log(&dir.0, 9, event("ready"));
         record.refresh(1).unwrap();
         assert!(record.degraded.is_empty());
+    }
+
+    #[test]
+    fn assignment_md_arms_turn_and_follow_up_without_user_rows() {
+        let dir = Scratch::new();
+        let sys = system(&dir.0, "c241", "m_0cwr1");
+        let assign = sys.join("assignment.md");
+        let traj = sys.join("trajectory.jsonl");
+
+        // Doubao 2.41+ writes Turn 1 prompt to main assignment.md (`- Role: main`) and
+        // assistant/tool rows to trajectory.jsonl without a Turn 1 role="user" row.
+        let mut record = Record::new(dir.0.clone(), "s241", None);
+        let p1 = format!("{} first task", marker("s241"));
+        record.begin(&p1);
+        fs::write(
+            &assign,
+            format!(
+                "# Assignment\n- Agent ID: m_0cwr1\n- Role: main\n- Assigned by: user\n\n## [2026-12-28T16:31:21Z] 需求\n{p1}\n"
+            ),
+        )
+        .unwrap();
+        append(&traj, &[say("clean answer 1")]);
+        record.refresh(0).unwrap();
+        assert!(record.armed());
+        assert_eq!(record.answer(), Some("clean answer 1"));
+
+        // Follow-up turn (Turn 2+) appends both assignment.md and in-stream role="user" in
+        // trajectory.jsonl. Delayed Turn 1 assistant output arriving together with Turn 2's
+        // assignment.md must NEVER become Turn 2's answer.
+        let marks = record.marks();
+        let main_path = record.main_trajectory().map(Path::to_path_buf);
+        let p2 = "[Hub Turn: turn_id=t2] second task";
+        record.begin(p2);
+        let mut f = File::options().append(true).open(&assign).unwrap();
+        writeln!(f, "\n## [2026-12-28T16:32:00Z] 需求\n{p2}").unwrap();
+        append(&traj, &[say("late previous answer")]);
+        record.refresh(0).unwrap();
+        assert!(!record.armed());
+        assert_eq!(record.answer(), None);
+
+        // Once the in-stream user row arrives, Turn 2 arms and captures its real answer.
+        append(&traj, &[user(p2), say("clean answer 2")]);
+        record.refresh(0).unwrap();
+        assert!(record.armed());
+        assert_eq!(record.answer(), Some("clean answer 2"));
+
+        // Reopen from pre-turn marks + main identity recovers Turn 2 cleanly without leaking Turn 1.
+        let mut reopened = Record::reopen(
+            dir.0.clone(),
+            "s241",
+            Some("c241"),
+            &marks,
+            main_path.as_deref(),
+        );
+        reopened.begin(p2);
+        reopened.refresh(0).unwrap();
+        assert!(reopened.armed());
+        assert_eq!(reopened.answer(), Some("clean answer 2"));
+
+        // A later section from another prompt disarms our turn.
+        writeln!(f, "\n## [2026-12-28T16:33:00Z] 需求\nforeign prompt").unwrap();
+        append(&traj, &[say("foreign answer")]);
+        record.refresh(0).unwrap();
+        assert!(!record.armed());
+        assert_eq!(record.answer(), None);
+    }
+
+    #[test]
+    fn assignment_boundaries_child_agents_split_headers_and_equal_length_truncate() {
+        // 1. Child assignment arriving FIRST (even with a matching role="user" row in its
+        //    trajectory, or a `- Role: main` file missing `- Assigned by: user`) cannot hijack main.
+        let dir = Scratch::new();
+        let p1 = format!("{} verbatim task", marker("s_b3"));
+        let child_sys = system(&dir.0, "cb3", "a_child_first");
+        let missing_assigner = system(&dir.0, "cb3", "a_missing_assigner");
+        let main_sys = system(&dir.0, "cb3", "m_main_later");
+        let mut record = Record::new(dir.0.clone(), "s_b3", Some("cb3"));
+        record.begin(&p1);
+        fs::write(
+            child_sys.join("assignment.md"),
+            format!(
+                "# Assignment\n- Agent ID: a_child_first\n- Role: subagent\n- Assigned by: m_main_later\n\n## [2026-12-28T16:40:00Z] 需求\n{p1}\n"
+            ),
+        )
+        .unwrap();
+        append(
+            &child_sys.join("trajectory.jsonl"),
+            &[user(&p1), say("child answer")],
+        );
+        fs::write(
+            missing_assigner.join("assignment.md"),
+            format!(
+                "# Assignment\n- Agent ID: a_missing_assigner\n- Role: main\n\n## [2026-12-28T16:40:00Z] 需求\n{p1}\n"
+            ),
+        )
+        .unwrap();
+        append(
+            &missing_assigner.join("trajectory.jsonl"),
+            &[user(&p1), say("unverified answer")],
+        );
+        record.refresh(0).unwrap();
+        assert!(!record.armed());
+        assert_eq!(record.answer(), None);
+        assert_eq!(record.main_trajectory(), None);
+
+        // Same Call.id reused simultaneously in main and subagent trajectories never collides.
+        let dir_id = Scratch::new();
+        let main_t = system(&dir_id.0, "cid", "m_main").join("trajectory.jsonl");
+        let sub_t = system(&dir_id.0, "cid", "s_sub").join("trajectory.jsonl");
+        let mut rec_id = Record::new(dir_id.0.clone(), "sid", Some("cid"));
+        rec_id.begin("[t1] id check");
+        append(&main_t, &[user("[t1] id check"), run("dup", "echo main")]);
+        append(&sub_t, &[run("dup", "echo sub")]);
+        rec_id.refresh(0).unwrap();
+        let main_open: Vec<_> = rec_id.subject_open_calls().collect();
+        assert_eq!(main_open.len(), 1);
+        assert_eq!(main_open[0].0, main_t.as_path());
+        assert_eq!(main_open[0].1.command, "echo main");
+        let main_serial = main_open[0].1.serial;
+        append(
+            &sub_t,
+            &[json!({"role":"tool","tool_call_id":"dup","content":"sub done"})],
+        );
+        rec_id.refresh(0).unwrap();
+        assert_eq!(rec_id.result_for(Some(&main_t), main_serial), None);
+        append(
+            &main_t,
+            &[json!({"role":"tool","tool_call_id":"dup","content":"main done"})],
+        );
+        rec_id.refresh(0).unwrap();
+        assert_eq!(
+            rec_id
+                .result_for(Some(&main_t), main_serial)
+                .map(|r| r.content.as_str()),
+            Some("main done")
+        );
+
+        // Once the verified main assignment arrives, main binds and arms cleanly.
+        fs::write(
+            main_sys.join("assignment.md"),
+            format!(
+                "# Assignment\n- Agent ID: m_main_later\n- Role: main\n- Assigned by: user\n\n## [2026-12-28T16:40:01Z] 需求\n{p1}\n## [Note] literal markdown heading\nstill part of prompt\n"
+            ),
+        )
+        .unwrap();
+        append(&main_sys.join("trajectory.jsonl"), &[say("main answer")]);
+        record.refresh(0).unwrap();
+        assert!(record.armed());
+        assert_eq!(record.answer(), Some("main answer"));
+        assert_eq!(
+            record.main_trajectory(),
+            Some(main_sys.join("trajectory.jsonl").as_path())
+        );
+
+        // 2. Literal Markdown `## [Note]` inside the prompt did not split or disarm the section,
+        //    whereas a split timestamped header WITHOUT trailing newline immediately disarms!
+        let mut f = File::options()
+            .append(true)
+            .open(main_sys.join("assignment.md"))
+            .unwrap();
+        write!(f, "## [2026-12-28T16:41:00Z]").unwrap();
+        record.refresh(0).unwrap();
+        assert!(!record.armed());
+        assert_eq!(record.answer(), None);
+
+        // 3. Equal-length copy-truncate before reopening is caught by persisted anchors.
+        let dir2 = Scratch::new();
+        let sys2 = system(&dir2.0, "ctrunc", "m_trunc");
+        let traj2 = sys2.join("trajectory.jsonl");
+        let old_row = format!("{}\n{}\n", user("[t1] alpha"), say("previous answer one"));
+        fs::write(&traj2, &old_row).unwrap();
+        let mut live = Record::new(dir2.0.clone(), "strunc", Some("ctrunc"));
+        live.begin("[t1] alpha");
+        // Capture pre-Turn-2 marks including anchor.
+        let marks = live.marks();
+        assert!(!marks[&traj2].anchor.is_empty());
+
+        // Replace file with DIFFERENT content of the EXACT SAME BYTE LENGTH + a trailing
+        // assistant row (without Turn 2's user row). Without anchor verification, reopen
+        // would skip to `old_row.len()` and misattribute `"spoof"` as Turn 2's answer.
+        let fake_prefix = " ".repeat(old_row.len());
+        let spoof = format!("{fake_prefix}{}\n", say("spoofed answer"));
+        assert!(spoof.len() > old_row.len());
+        fs::write(&traj2, &spoof).unwrap();
+        let mut reopened = Record::reopen(
+            dir2.0.clone(),
+            "strunc",
+            Some("ctrunc"),
+            &marks,
+            Some(&traj2),
+        );
+        reopened.begin("[t2] beta");
+        reopened.catch_up().unwrap();
+        assert!(!reopened.armed());
+        assert_eq!(reopened.answer(), None);
+
+        // Equal-length replacement containing our real Turn 2 at offset 0 is also detected & recovered.
+        let turn2_body = format!("{}\n{}\n", user("[t2] beta"), say("real2"));
+        let padded_len = old_row.len().max(turn2_body.len());
+        let mut real_replacement = turn2_body;
+        while real_replacement.len() < padded_len {
+            real_replacement.push('\n');
+        }
+        let marks_same = BTreeMap::from([(
+            traj2.clone(),
+            Mark {
+                at: real_replacement.len() as u64,
+                anchor: marks[&traj2].anchor.clone(),
+            },
+        )]);
+        fs::write(&traj2, &real_replacement).unwrap();
+        let mut reopened2 = Record::reopen(
+            dir2.0.clone(),
+            "strunc",
+            Some("ctrunc"),
+            &marks_same,
+            Some(&traj2),
+        );
+        reopened2.begin("[t2] beta");
+        reopened2.catch_up().unwrap();
+        assert!(reopened2.armed());
+        assert_eq!(reopened2.answer(), Some("real2"));
     }
 
     #[test]

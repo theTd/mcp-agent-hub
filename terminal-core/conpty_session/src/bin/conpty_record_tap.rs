@@ -49,9 +49,7 @@ use conpty_session::JobPolicy;
 
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Console::{ResizePseudoConsole, COORD};
-use windows::Win32::System::Threading::{
-    GetExitCodeProcess, WaitForSingleObject, INFINITE,
-};
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 
 /// `STILL_ACTIVE`: `GetExitCodeProcess`'s "has not exited" value.
 const STILL_ACTIVE: i32 = 259;
@@ -86,7 +84,10 @@ impl Frames {
         frame.push(kind);
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(payload);
-        let mut out = self.out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = self
+            .out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // A closed stdout means the recorder is gone; every later send fails the same way and the
         // stdin EOF path ends the tap, so there is nothing to report here.
         let _ = out.write_all(&frame);
@@ -139,8 +140,12 @@ fn parse_args() -> Result<TapArgs, String> {
             "--cwd" => {
                 cwd = Some(raw.next().ok_or_else(|| "--cwd needs a path".to_string())?);
             }
-            other => return Err(format!("unknown argument {other:?}; usage: \
-                conpty_record_tap [--cols N] [--rows N] [--cwd DIR] -- <argv...>")),
+            other => {
+                return Err(format!(
+                    "unknown argument {other:?}; usage: \
+                conpty_record_tap [--cols N] [--rows N] [--cwd DIR] -- <argv...>"
+                ))
+            }
         }
     }
     if argv.is_empty() {
@@ -257,7 +262,11 @@ fn run() -> i32 {
         FRAME_LOG,
         &format!(
             "spawned pid {pid} (job {}), cmdline {command_line}{}",
-            if job_assigned { "assigned" } else { "not assigned" },
+            if job_assigned {
+                "assigned"
+            } else {
+                "not assigned"
+            },
             job_error
                 .map(|error| format!("; job assignment failed: {error}"))
                 .unwrap_or_default()
@@ -282,9 +291,8 @@ fn run() -> i32 {
                 // SAFETY: the output pipe handle is open until this thread returns (the main thread
                 // closes the console only after the process exited) and `buffer` is writable for its
                 // whole length; no overlapped I/O.
-                let status = unsafe {
-                    ReadFile(output.get(), Some(&mut buffer), Some(&mut read), None)
-                };
+                let status =
+                    unsafe { ReadFile(output.get(), Some(&mut buffer), Some(&mut read), None) };
                 if status.is_err() || read == 0 {
                     break;
                 }
@@ -309,7 +317,8 @@ fn run() -> i32 {
                     // The recorder is gone: nothing may outlive it.
                     _ => break,
                 }
-                let length = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                let length =
+                    u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
                 let mut payload = vec![0u8; length];
                 if length > 0 {
                     match read_exact_or_eof(&mut stdin, &mut payload) {
@@ -333,10 +342,8 @@ fn run() -> i32 {
                                 )
                             };
                             if status.is_err() || written == 0 {
-                                control_frames.text(
-                                    FRAME_LOG,
-                                    "input pipe closed; further input is dropped",
-                                );
+                                control_frames
+                                    .text(FRAME_LOG, "input pipe closed; further input is dropped");
                                 break;
                             }
                             written_total += written as usize;
@@ -358,7 +365,8 @@ fn run() -> i32 {
                             };
                             // SAFETY: the HPCON is still open (the slot is cleared exactly once, by
                             // the close path, under this same lock).
-                            if let Err(error) = unsafe { ResizePseudoConsole(console.get(), size) } {
+                            if let Err(error) = unsafe { ResizePseudoConsole(console.get(), size) }
+                            {
                                 control_frames.text(
                                     FRAME_LOG,
                                     &format!(
@@ -392,13 +400,12 @@ fn run() -> i32 {
     let mut code = 0u32;
     // SAFETY: the process exited (or the wait failed); the handle is still owned and queryable.
     let _ = unsafe { GetExitCodeProcess(process.get(), &mut code) };
-    let exit_code = if waited == windows::Win32::Foundation::WAIT_OBJECT_0
-        && code as i32 != STILL_ACTIVE
-    {
-        code as i32
-    } else {
-        -1
-    };
+    let exit_code =
+        if waited == windows::Win32::Foundation::WAIT_OBJECT_0 && code as i32 != STILL_ACTIVE {
+            code as i32
+        } else {
+            -1
+        };
 
     // Close the console from a helper thread so the pending read returns, then let the reader file its
     // last bytes before the exit frame goes out.

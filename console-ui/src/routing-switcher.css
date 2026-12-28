@@ -15,7 +15,7 @@
 .route-options {
   position: absolute; right: 0; top: calc(100% + 8px); width: min(340px, 90vw);
   background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 12px;
-  box-shadow: 0 12px 36px #0003; padding: 6px; max-height: 78vh; overflow: auto;
+  box-shadow: var(--shadow-1); padding: 6px; max-height: 78vh; overflow: auto;
   z-index: 20;
 }
 .route-options header {

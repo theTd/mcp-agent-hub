@@ -21,7 +21,9 @@ const DEADLINE: Duration = Duration::from_millis(500);
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serialized() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn core() -> Arc<Core> {
@@ -55,12 +57,16 @@ impl GateSink {
     }
 
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.bytes.lock().unwrap_or_else(|error| error.into_inner())).into_owned()
+        String::from_utf8_lossy(&self.bytes.lock().unwrap_or_else(|error| error.into_inner()))
+            .into_owned()
     }
 
     fn wait_entered(&self, within: Duration) -> bool {
         let end = Instant::now() + within;
-        let mut entered = self.entered.lock().unwrap_or_else(|error| error.into_inner());
+        let mut entered = self
+            .entered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         while !*entered {
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -84,7 +90,10 @@ impl GateSink {
 impl FrameSink for GateSink {
     fn deliver(&self, _session_id: &str, frame: &[u8]) {
         let entered_now = {
-            let mut entered = self.entered.lock().unwrap_or_else(|error| error.into_inner());
+            let mut entered = self
+                .entered
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let first = !*entered;
             *entered = true;
             first
@@ -172,6 +181,10 @@ fn no_drain_reports_the_death_before_the_last_byte_is_delivered() {
         "the sink got the last byte before the death record: {:?}",
         gate.text()
     );
-    assert_eq!(death.bytes_total, "LAST-WORDS".len() as u64, "the record counts the batch");
+    assert_eq!(
+        death.bytes_total,
+        "LAST-WORDS".len() as u64,
+        "the record counts the batch"
+    );
     core.shutdown();
 }

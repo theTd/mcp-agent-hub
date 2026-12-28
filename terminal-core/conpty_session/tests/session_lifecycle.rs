@@ -25,7 +25,9 @@ fn conhost_children_of(parent_pid: u32) -> Vec<(u32, u64)> {
 }
 
 fn serialized() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn core() -> std::sync::Arc<Core> {
@@ -103,8 +105,11 @@ fn natural_exit_is_reported_with_its_code_and_output() {
     let _serial = serialized();
     let core = core();
     let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
-    core.spawn(request("natural", &["cmd.exe", "/c", "echo natural-exit", "&", "exit", "7"]))
-        .expect("spawn");
+    core.spawn(request(
+        "natural",
+        &["cmd.exe", "/c", "echo natural-exit", "&", "exit", "7"],
+    ))
+    .expect("spawn");
 
     // The command's own output is what says the child got past ConPTY's start-up, so wait for that first:
     // a fixed 1 s from `spawn` measured the console's cold start on Windows Server instead of the exit
@@ -152,7 +157,8 @@ fn natural_exit_is_reported_with_its_code_and_output() {
         "the replaced sessions kept their consoles: {} conhost processes",
         count_processes_named_by_parent(self_pid, "conhost.exe")
     );
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -216,7 +222,9 @@ fn kill_still_terminates_a_tree_that_was_marked_dead() {
     let _serial = serialized();
     let core = core();
     let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
-    let reply = core.spawn(request("dead-then-kill", &["cmd.exe"])).expect("spawn");
+    let reply = core
+        .spawn(request("dead-then-kill", &["cmd.exe"]))
+        .expect("spawn");
     let pid = reply.pid;
     assert!(job_tree_alive(pid), "cmd.exe {pid} did not start");
 
@@ -227,16 +235,27 @@ fn kill_still_terminates_a_tree_that_was_marked_dead() {
         core_session
     };
     assert!(!session.alive());
-    assert!(job_tree_alive(pid), "the crash mark must not have killed the tree by itself");
+    assert!(
+        job_tree_alive(pid),
+        "the crash mark must not have killed the tree by itself"
+    );
 
-    let code = core.kill("dead-then-kill", Duration::from_millis(2000)).expect("kill");
+    let code = core
+        .kill("dead-then-kill", Duration::from_millis(2000))
+        .expect("kill");
     let end = Instant::now() + Duration::from_secs(2);
     while job_tree_alive(pid) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!job_tree_alive(pid), "cmd.exe {pid} survived kill of a crashed session");
+    assert!(
+        !job_tree_alive(pid),
+        "cmd.exe {pid} survived kill of a crashed session"
+    );
     // The dead marker had no code, so the kill's termination code is what the hub sees.
-    assert!(code.is_some(), "a killed session reports its code: {code:?}");
+    assert!(
+        code.is_some(),
+        "a killed session reports its code: {code:?}"
+    );
     core.shutdown();
 }
 
@@ -254,7 +273,8 @@ fn kill_all_over_ten_sessions_returns_within_its_budget() {
         pids.push(reply.pid);
     }
     let started = Instant::now();
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     let elapsed = started.elapsed();
     assert!(
         elapsed <= Duration::from_millis(2500),
@@ -325,7 +345,8 @@ fn a_full_write_queue_times_out_with_nothing_queued() {
         ),
         "an empty write is not a timeout"
     );
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -356,8 +377,11 @@ fn shutdown_does_not_wait_for_a_notify_in_flight() {
     )
     .expect("core");
     let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
-    core.spawn(request("notify", &["cmd.exe", "/c", "echo tick & ping -n 5 127.0.0.1"]))
-        .expect("spawn");
+    core.spawn(request(
+        "notify",
+        &["cmd.exe", "/c", "echo tick & ping -n 5 127.0.0.1"],
+    ))
+    .expect("spawn");
     started_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the ticker never notified");
@@ -369,7 +393,8 @@ fn shutdown_does_not_wait_for_a_notify_in_flight() {
         "shutdown took {:?}",
         started_at.elapsed()
     );
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
 }
 
 /// B1: the death record carries every byte the session ever produced, and no later record reports more.
@@ -418,7 +443,11 @@ fn kill_during_a_natural_exit_keeps_every_byte() {
     while job_tree_alive(reply.pid) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(!job_tree_alive(reply.pid), "cmd.exe {} never exited", reply.pid);
+    assert!(
+        !job_tree_alive(reply.pid),
+        "cmd.exe {} never exited",
+        reply.pid
+    );
     let code = core
         .kill("kill-at-exit", Duration::from_millis(2000))
         .expect("kill");
@@ -473,8 +502,11 @@ fn an_oversize_write_is_accepted_on_an_idle_session() {
     let core = core();
     let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
     // `ping` never reads stdin, so the input pipe backs up and the chunk stays queued.
-    core.spawn(request("paste", &["cmd.exe", "/c", "ping", "-n", "60", "127.0.0.1"]))
-        .expect("spawn");
+    core.spawn(request(
+        "paste",
+        &["cmd.exe", "/c", "ping", "-n", "60", "127.0.0.1"],
+    ))
+    .expect("spawn");
     std::thread::sleep(Duration::from_millis(300));
     let payload = vec![b'x'; 2 * 1024 * 1024];
     match core.write("paste", &payload, Duration::from_millis(200)) {
@@ -489,9 +521,12 @@ fn an_oversize_write_is_accepted_on_an_idle_session() {
         Err(CoreError::Deadline(message)) => {
             assert!(message.contains("nothing queued"), "{message}")
         }
-        other => panic!("expected a deadline refusal while the first write is queued, got {other:?}"),
+        other => {
+            panic!("expected a deadline refusal while the first write is queued, got {other:?}")
+        }
     }
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -538,7 +573,10 @@ fn kill_all_with_a_held_console_slot_still_returns_and_publishes() {
         std::thread::sleep(Duration::from_millis(10));
     }
     for id in &ids {
-        assert!(records.contains_key(id), "{id} never published its death: {records:?}");
+        assert!(
+            records.contains_key(id),
+            "{id} never published its death: {records:?}"
+        );
     }
     core.shutdown();
 }
@@ -551,10 +589,12 @@ fn a_held_console_slot_does_not_stop_the_death_record() {
     let _serial = serialized();
     let core = core();
     let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
-    core.spawn(request("held-exit", &["cmd.exe"])).expect("spawn");
+    core.spawn(request("held-exit", &["cmd.exe"]))
+        .expect("spawn");
     conpty_session::test_hooks::hold_resize();
     let resizing = std::sync::Arc::clone(&core);
-    let holder = std::thread::spawn(move || resizing.resize("held-exit", 100, 30, Duration::from_secs(20)));
+    let holder =
+        std::thread::spawn(move || resizing.resize("held-exit", 100, 30, Duration::from_secs(20)));
     assert!(
         conpty_session::test_hooks::wait_until_resize_holds(Duration::from_secs(5)),
         "the resize never took the console slot"
@@ -567,7 +607,8 @@ fn a_held_console_slot_does_not_stop_the_death_record() {
     assert_eq!(dead.exit_code, Some(5), "{dead:?}");
     conpty_session::test_hooks::release_resize();
     let _ = holder.join();
-    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.kill_all(Duration::from_millis(2000))
+        .expect("kill_all");
     core.shutdown();
 }
 
@@ -579,12 +620,15 @@ fn a_late_exit_code_reaches_the_next_drain() {
     let _serial = serialized();
     let core = core();
     let _shutdown = ShutdownOnDrop(std::sync::Arc::clone(&core));
-    core.spawn(request("late-code", &["cmd.exe"])).expect("spawn");
+    core.spawn(request("late-code", &["cmd.exe"]))
+        .expect("spawn");
     // The shape of a reader panic: crashed and dead, no code, process still alive.
     session_of(&core, "late-code").mark_crashed_for_test("reader thread panicked");
     let first = wait_dead(&core, "late-code", Duration::from_secs(3)).expect("no death record");
     assert_eq!(first.exit_code, None, "{first:?}");
-    let code = core.kill("late-code", Duration::from_millis(2000)).expect("kill");
+    let code = core
+        .kill("late-code", Duration::from_millis(2000))
+        .expect("kill");
     assert!(code.is_some(), "the kill learned no code: {code:?}");
     let carried = wait_dead(&core, "late-code", Duration::from_secs(2))
         .expect("the late exit code never reached a drain record");
@@ -617,7 +661,8 @@ const DETACHED_CLIENT: &str = env!("CARGO_BIN_EXE_detached_client");
 /// `doubao.exe --type=service`, the process `AttachConsole` finds console-less (`ERROR_INVALID_HANDLE`)
 /// and which therefore outlives the session's pseudoconsole by itself. Only a job object can reach such a
 /// child, which is exactly what these two cases measure.
-const DETACHED_CLIENT_WITH_A_SERVICE: [&str; 4] = [DETACHED_CLIENT, DETACHED_CLIENT, "--sleep", "30"];
+const DETACHED_CLIENT_WITH_A_SERVICE: [&str; 4] =
+    [DETACHED_CLIENT, DETACHED_CLIENT, "--sleep", "30"];
 
 /// The pid the client announced on the session's console (`detached-pid <pid>`): the exact child under
 /// test, read out of the session's own output instead of guessed from a snapshot.
@@ -820,7 +865,10 @@ fn breakaway_launcher_for_the_session_lifecycle_case() {
         return;
     };
     let mut lines = Vec::new();
-    for (key, flags) in [("normal", PLAIN_CREATION_FLAGS), ("breakaway", BREAKAWY_CREATION_FLAGS)] {
+    for (key, flags) in [
+        ("normal", PLAIN_CREATION_FLAGS),
+        ("breakaway", BREAKAWY_CREATION_FLAGS),
+    ] {
         let mut command = std::process::Command::new("ping.exe");
         command.args(["-n", "30", "127.0.0.1"]);
         command
@@ -833,7 +881,10 @@ fn breakaway_launcher_for_the_session_lifecycle_case() {
             Err(error) => lines.push(format!("{key}-failed={error}")),
         }
     }
-    let _ = std::fs::write(std::path::PathBuf::from(report), format!("{}\n", lines.join("\n")));
+    let _ = std::fs::write(
+        std::path::PathBuf::from(report),
+        format!("{}\n", lines.join("\n")),
+    );
     let sleep = std::env::var(BREAKAWY_SLEEP_ENV)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -890,7 +941,9 @@ fn kill_tree_allow_breakaway_session_spares_an_explicit_breakaway_child() {
         BREAKAWY_REPORT_ENV.to_string(),
         report_path.to_string_lossy().into_owned(),
     );
-    spawn.env.insert(BREAKAWY_SLEEP_ENV.to_string(), "20000".to_string());
+    spawn
+        .env
+        .insert(BREAKAWY_SLEEP_ENV.to_string(), "20000".to_string());
     let client = core.spawn(spawn).expect("spawn").pid;
     assert_ne!(client, 0, "the session client did not start");
 
@@ -922,10 +975,7 @@ fn kill_tree_allow_breakaway_session_spares_an_explicit_breakaway_child() {
     );
 }
 
-fn wait_for_breakaway_report(
-    path: &std::path::Path,
-    within: Duration,
-) -> Vec<(String, String)> {
+fn wait_for_breakaway_report(path: &std::path::Path, within: Duration) -> Vec<(String, String)> {
     let end = Instant::now() + within;
     while Instant::now() < end {
         if let Ok(text) = std::fs::read_to_string(path) {
@@ -959,8 +1009,14 @@ fn assert_client_and_child_dead(_core: &Core, id: &str, client: u32, child: u32)
     while (job_tree_alive(client) || job_tree_alive(child)) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!job_tree_alive(client), "client {client} survived kill of {id}");
-    assert!(!job_tree_alive(child), "consoles child {child} survived kill of {id}");
+    assert!(
+        !job_tree_alive(client),
+        "client {client} survived kill of {id}"
+    );
+    assert!(
+        !job_tree_alive(child),
+        "consoles child {child} survived kill of {id}"
+    );
 }
 
 /// The new default owns a session's console members, not just its direct client.
@@ -1030,7 +1086,10 @@ fn conpty_console_spares_create_no_window_and_new_console_children() {
         while job_tree_alive(client) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!job_tree_alive(client), "{id}: client {client} survived kill");
+        assert!(
+            !job_tree_alive(client),
+            "{id}: client {client} survived kill"
+        );
         std::thread::sleep(Duration::from_millis(300));
         assert!(
             job_tree_alive(child),
@@ -1074,7 +1133,10 @@ fn conpty_console_kill_survives_a_root_that_exited_first() {
     while job_tree_alive(child) && Instant::now() < settle {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!job_tree_alive(child), "attached child {child} survived after the root exited first");
+    assert!(
+        !job_tree_alive(child),
+        "attached child {child} survived after the root exited first"
+    );
 }
 
 /// Killing immediately after spawn (before waiting for any output) still terminates the root.
@@ -1127,9 +1189,16 @@ fn conpty_console_kill_spares_the_members_of_another_session() {
     }
     assert!(!job_tree_alive(client_b), "session B client survived kill");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(job_tree_alive(client_a), "killing B killed session A's client");
-    assert!(job_tree_alive(child_a), "killing B killed session A's console child");
-    core.kill("conpty-a", Duration::from_millis(2000)).expect("kill A");
+    assert!(
+        job_tree_alive(client_a),
+        "killing B killed session A's client"
+    );
+    assert!(
+        job_tree_alive(child_a),
+        "killing B killed session A's console child"
+    );
+    core.kill("conpty-a", Duration::from_millis(2000))
+        .expect("kill A");
     assert_client_and_child_dead(&core, "conpty-a", client_a, child_a);
 }
 
@@ -1151,9 +1220,7 @@ fn conpty_console_does_not_leak_conhost_or_handles() {
     let _ = wait_dead(&core, "conpty-warm", Duration::from_secs(2));
     core.retire("conpty-warm").expect("retire warm");
     let settle = Instant::now() + Duration::from_secs(5);
-    while !conhost_children_of(self_pid).is_empty()
-        && Instant::now() < settle
-    {
+    while !conhost_children_of(self_pid).is_empty() && Instant::now() < settle {
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(200));
@@ -1177,12 +1244,15 @@ fn conpty_console_does_not_leak_conhost_or_handles() {
             .into_iter()
             .filter(|(pid, _)| !before_pids.contains(pid))
             .collect();
-        assert_eq!(new_hosts.len(), 1, "{id}: expected one new console host, got {new_hosts:?}");
+        assert_eq!(
+            new_hosts.len(),
+            1,
+            "{id}: expected one new console host, got {new_hosts:?}"
+        );
         let (host_pid, created) = new_hosts[0];
         assert!(
-            conhost_image(host_pid)
-                .is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe")
-                    || name.eq_ignore_ascii_case("openconsole.exe")),
+            conhost_image(host_pid).is_some_and(|name| name.eq_ignore_ascii_case("conhost.exe")
+                || name.eq_ignore_ascii_case("openconsole.exe")),
             "{id}: host {host_pid} is not conhost/OpenConsole"
         );
         assert!(

@@ -178,6 +178,7 @@ fn only_a_focused_idle_composer_proves_a_draft_or_a_clear() {
         cursor_x: 6,
         cursor_y: 1,
         rev: 8,
+        cached: false,
     };
     assert_eq!(composer(&f), Some(true));
     f.cursor_y = 0;

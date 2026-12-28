@@ -567,9 +567,9 @@ fn a_broken_template_profile_never_blocks_an_unaffected_account_login() {
         std::fs::write(data.join("hub.lock"), "").unwrap();
         let exe = root.join("agy.exe");
         std::fs::write(&exe, "synthetic").unwrap();
-        let base =
-            json!({"engine":"agy","executable":exe,"cwd":root,"home":root,"model":"base-model","models":["alt-model"]});
-        let base_file = json!({"v":1,"actor":"owner","token":"0123456789abcdef","profiles":{"base":base}});
+        let base = json!({"engine":"agy","executable":exe,"cwd":root,"home":root,"model":"base-model","models":["alt-model"]});
+        let base_file =
+            json!({"v":1,"actor":"owner","token":"0123456789abcdef","profiles":{"base":base}});
         let mut setup = Config::parse(base_file.to_string().as_bytes()).unwrap();
         setup.account_root = Some(data.clone());
         let created = setup
@@ -650,8 +650,9 @@ fn a_broken_template_profile_never_blocks_an_unaffected_account_login() {
         let before: String = db
             .query_row("SELECT body FROM settings", [], |r| r.get(0))
             .unwrap();
-        let idle =
-            |_: &std::path::Path, _: &std::path::Path, _: &std::collections::HashMap<String, String>| Ok(());
+        let idle = |_: &std::path::Path,
+                    _: &std::path::Path,
+                    _: &std::collections::HashMap<String, String>| Ok(());
         assert_eq!(
             local::maintain(&profile, &data, &id, |_, _, _| false, idle),
             Err(Error(403, "local_confirmation_required")),

@@ -65,7 +65,9 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn skip_space(&mut self) {
-        while self.at < self.bytes.len() && matches!(self.bytes[self.at], b' ' | b'\t' | b'\r' | b'\n') {
+        while self.at < self.bytes.len()
+            && matches!(self.bytes[self.at], b' ' | b'\t' | b'\r' | b'\n')
+        {
             self.at += 1;
         }
     }
@@ -128,7 +130,12 @@ impl<'a> Reader<'a> {
                     self.at += 1;
                     return Ok(Value::Object(map));
                 }
-                other => return Err(format!("unexpected {:?} in object at byte {}", other, self.at)),
+                other => {
+                    return Err(format!(
+                        "unexpected {:?} in object at byte {}",
+                        other, self.at
+                    ))
+                }
             }
         }
     }
@@ -150,7 +157,12 @@ impl<'a> Reader<'a> {
                     self.at += 1;
                     return Ok(Value::Array(items));
                 }
-                other => return Err(format!("unexpected {:?} in array at byte {}", other, self.at)),
+                other => {
+                    return Err(format!(
+                        "unexpected {:?} in array at byte {}",
+                        other, self.at
+                    ))
+                }
             }
         }
     }

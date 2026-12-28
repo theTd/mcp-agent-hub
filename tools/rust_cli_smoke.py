@@ -21,7 +21,7 @@ from threading import Lock, Thread
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from subprocess_no_window import hidden_window_kwargs  # noqa: E402
+from tools.subprocess_no_window import hidden_window_kwargs  # noqa: E402
 
 WORK = Path(os.environ.get("CLI_SMOKE_WORK") or ROOT / ".local-build" / f"rust-cli-smoke-{os.getpid()}")
 HUB = ROOT / "terminal-core/target/debug/hub.exe"

@@ -81,12 +81,16 @@ pub(crate) fn frames_held() -> bool {
 
 /// Makes the next `resize` calls hold the console slot until `release_resize`.
 pub fn hold_resize() {
-    *HOLD_RESIZE.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    *HOLD_RESIZE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = true;
 }
 
 /// Releases the gate set by `hold_resize`.
 pub fn release_resize() {
-    *HOLD_RESIZE.lock().unwrap_or_else(|error| error.into_inner()) = false;
+    *HOLD_RESIZE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = false;
     RESIZE_RELEASED.notify_all();
 }
 
@@ -94,7 +98,9 @@ pub fn release_resize() {
 /// resize entered within `timeout`.
 pub fn wait_until_resize_holds(timeout: Duration) -> bool {
     let end = Instant::now() + timeout;
-    let mut inside = RESIZE_INSIDE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut inside = RESIZE_INSIDE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     loop {
         if *inside {
             return true;
@@ -113,15 +119,21 @@ pub fn wait_until_resize_holds(timeout: Duration) -> bool {
 /// Called by `resize` after it took the console slot, so a held gate is a held slot.
 pub(crate) fn hold_resize_slot() {
     {
-        let held = HOLD_RESIZE.lock().unwrap_or_else(|error| error.into_inner());
+        let held = HOLD_RESIZE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if !*held {
             return;
         }
     }
-    *RESIZE_INSIDE.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    *RESIZE_INSIDE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = true;
     RESIZE_INSIDE_CHANGED.notify_all();
     let end = Instant::now() + HOLD_LIMIT;
-    let mut held = HOLD_RESIZE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut held = HOLD_RESIZE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     while *held {
         let remaining = end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -133,7 +145,9 @@ pub(crate) fn hold_resize_slot() {
             .unwrap_or_else(|error| error.into_inner().0);
     }
     drop(held);
-    *RESIZE_INSIDE.lock().unwrap_or_else(|error| error.into_inner()) = false;
+    *RESIZE_INSIDE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = false;
     RESIZE_INSIDE_CHANGED.notify_all();
 }
 
@@ -218,7 +232,9 @@ pub fn wait_until_socket_write_held(timeout: Duration) -> bool {
 /// queue". `closing` lets a close request through, or a watchdog close would wait out the gate.
 pub(crate) fn hold_socket_write(mut closing: impl FnMut() -> bool) {
     {
-        let held = HOLD_WRITES.lock().unwrap_or_else(|error| error.into_inner());
+        let held = HOLD_WRITES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if !*held {
             return;
         }
@@ -228,7 +244,9 @@ pub(crate) fn hold_socket_write(mut closing: impl FnMut() -> bool) {
         .unwrap_or_else(|error| error.into_inner()) = true;
     WRITE_INSIDE_CHANGED.notify_all();
     let end = Instant::now() + HOLD_LIMIT;
-    let mut held = HOLD_WRITES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut held = HOLD_WRITES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     while *held && Instant::now() < end && !closing() {
         held = WRITES_RELEASED
             .wait_timeout(held, Duration::from_millis(5))

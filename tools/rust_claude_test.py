@@ -24,7 +24,7 @@ from threading import Lock, Thread
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from subprocess_no_window import hidden_window_kwargs  # noqa: E402
+from tools.subprocess_no_window import hidden_window_kwargs  # noqa: E402
 
 CASES = ["approvals", "parallel", "interrupt", "resume", "options", "modes", "review"]
 TEST = "engines::claude::tests::live"

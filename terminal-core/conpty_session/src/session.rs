@@ -40,9 +40,7 @@ use windows::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 
-use terminal_stream::{
-    trim_history_text, Coalescer, FrameSink, StreamOptions, TerminalStream,
-};
+use terminal_stream::{trim_history_text, Coalescer, FrameSink, StreamOptions, TerminalStream};
 
 use crate::conpty::ConPtyProcess;
 use crate::handles::{OwnedHandle, OwnedPseudoConsole};
@@ -682,7 +680,10 @@ fn close_console_off_thread(
     if spawned.is_err() {
         // No helper exists, so nobody will close the handle: leak it. Closing here would run
         // `ClosePseudoConsole` on this thread, and this thread is the reader on the panic path.
-        let leaked = holder.lock().unwrap_or_else(|error| error.into_inner()).take();
+        let leaked = holder
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         std::mem::forget(leaked);
         return CloseProgress::NoHelper;
     }
@@ -728,6 +729,8 @@ pub struct ScreenReply {
     pub cols: u16,
     pub rows: u16,
     pub rev: u64,
+    /// True when the terminal text lock timed out and a cached frame was returned.
+    pub cached: bool,
 }
 
 /// A rendered text reply with the revision it reflects (`scrollback`, `replay`'s caller).
@@ -981,7 +984,11 @@ impl Session {
         }
         spawn_log.push(format!(
             "session {id}: spawned pid {pid} (job {}) cmdline {command_line}",
-            if job_assigned { "assigned" } else { "not assigned" }
+            if job_assigned {
+                "assigned"
+            } else {
+                "not assigned"
+            }
         ));
 
         let session = Self::new_state(
@@ -1049,7 +1056,10 @@ impl Session {
                     ));
                 }
             }
-            let resources = session.resources.clone().expect("a spawned session has resources");
+            let resources = session
+                .resources
+                .clone()
+                .expect("a spawned session has resources");
             // The same policy-aware termination `kill` runs: under `ClientOnly` a failed thread start
             // must not walk the tree either, or it would take the client's shared children with it.
             let (_method, terminated) = session.terminate_processes(&resources);
@@ -1399,10 +1409,8 @@ impl Session {
         // The frame is taken and fanned out inside `pump`, i.e. under the delivery lock: taking it here
         // would let two readers hand frames to the sinks in the wrong order.
         self.pump(Some(now));
-        self.dropped_bytes.fetch_add(
-            ring_dropped.saturating_sub(ring_before),
-            Ordering::Relaxed,
-        );
+        self.dropped_bytes
+            .fetch_add(ring_dropped.saturating_sub(ring_before), Ordering::Relaxed);
         self.bytes_total.fetch_add(processed, Ordering::Relaxed);
         self.chunks_total.fetch_add(1, Ordering::Relaxed);
         self.last_output_ms.store(now_unix_ms(), Ordering::Relaxed);
@@ -1650,7 +1658,12 @@ impl Session {
     /// Takes the pending resize requests. Called by `drain_record` only once it is sure the record
     /// goes out, so a request is never dropped with a record that was withheld.
     fn take_requests(&self) -> Vec<ResizeRequest> {
-        std::mem::take(&mut *self.resize_requests.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(
+            &mut *self
+                .resize_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// A console socket dropped bytes for itself (§5.4): the drain record reports the count per handle,
@@ -1668,7 +1681,12 @@ impl Session {
     /// slot without a deadline: `close_console` takes it with the close deadline and reports "busy", the
     /// reaper and `kill` publish on their close deadline, and `kill_all`'s joins are bounded by each
     /// `kill`'s budget (`held_console_slot_does_not_stop_the_death_record`).
-    pub fn resize(&self, cols: u16, rows: u16, deadline: Duration) -> Result<(u16, u16), ResizeError> {
+    pub fn resize(
+        &self,
+        cols: u16,
+        rows: u16,
+        deadline: Duration,
+    ) -> Result<(u16, u16), ResizeError> {
         let Some(resources) = self.resources() else {
             // A text-only session has no pseudoconsole; the screen is the whole size story.
             if let Some(mut text) = lock_deadline(&self.text, deadline) {
@@ -1829,11 +1847,11 @@ impl Session {
     /// alone is terminated. With a guard, the session's host is validated and pinned (Q49
     /// corroborated against the spawn-time snapshot), the sweep runs against that pinned host, and
     /// the guard is dropped BEFORE any logging callback runs.
-    fn terminate_conpty_console(&self, resources: &Resources) -> (&'static str, std::io::Result<()>) {
-        let Some(sweep_guard) = resources
-            .console
-            .try_begin_sweep(CONSOLE_SWEEP_BEGIN_WAIT)
-        else {
+    fn terminate_conpty_console(
+        &self,
+        resources: &Resources,
+    ) -> (&'static str, std::io::Result<()>) {
+        let Some(sweep_guard) = resources.console.try_begin_sweep(CONSOLE_SWEEP_BEGIN_WAIT) else {
             self.log(&format!(
                 "session {}: ConPTY console closing, closed, close requested or already being swept; \
                  terminating the root process only",
@@ -1875,7 +1893,8 @@ impl Session {
             }
         };
         let conhost_pid = host.pid();
-        let outcome = job_tree::terminate_console_processes(&host, self.pid, resources.process.get());
+        let outcome =
+            job_tree::terminate_console_processes(&host, self.pid, resources.process.get());
         // The pinned host handle lives until here; the guard is released before any logging callback.
         drop(host);
         drop(sweep_guard);
@@ -2009,10 +2028,7 @@ impl Session {
                     self.set_exit_code(code as i32);
                     announcement = Some(format!(
                         "session {}: killed pid {} ({}), exit code {}",
-                        self.id,
-                        self.pid,
-                        method,
-                        code as i32
+                        self.id, self.pid, method, code as i32
                     ));
                 }
                 Ok(()) => {}
@@ -2072,6 +2088,7 @@ impl Session {
                     cols,
                     rows,
                     rev,
+                    cached: false,
                 }
             }
             None => {
@@ -2084,6 +2101,7 @@ impl Session {
                     cols: self.cols.load(Ordering::Relaxed) as u16,
                     rows: self.rows.load(Ordering::Relaxed) as u16,
                     rev: cached.screen_rev,
+                    cached: true,
                 }
             }
         }
@@ -2154,7 +2172,8 @@ impl Session {
     /// `raw_tail` (`raw_ansi_tail`): the last `max_chars` characters of the ring, cut on a character
     /// boundary so a split CJK character or emoji stays whole (step 1 decoded lossily here).
     pub fn raw_tail(&self, max_chars: usize, deadline: Duration) -> String {
-        let rendered = lock_deadline(&self.text, deadline).map(|text| text.stream.raw_tail(max_chars));
+        let rendered =
+            lock_deadline(&self.text, deadline).map(|text| text.stream.raw_tail(max_chars));
         match rendered {
             Some(text) => {
                 if let Ok(mut cached) = self.cached.lock() {
@@ -2378,9 +2397,7 @@ impl Session {
     /// The screen for this drain, when a watch is set, the revision changed and its interval is due.
     fn watched_screen(&self, now: Instant) -> Option<String> {
         let mut text = lock_deadline(&self.text, Duration::from_millis(5))?;
-        let TextState {
-            stream, watch, ..
-        } = &mut *text;
+        let TextState { stream, watch, .. } = &mut *text;
         let watch = watch.as_mut()?;
         let rev = stream.screen_rev();
         if rev == watch.last_rev {
@@ -2398,7 +2415,12 @@ impl Session {
     }
 
     /// `snapshot_all` (§5.2/§6.6): what `persist_session` archives, taken under the call's deadline.
-    pub fn snapshot(&self, max_lines: usize, max_bytes: usize, deadline: Duration) -> SessionSnapshot {
+    pub fn snapshot(
+        &self,
+        max_lines: usize,
+        max_bytes: usize,
+        deadline: Duration,
+    ) -> SessionSnapshot {
         let mut snapshot = SessionSnapshot {
             session_id: self.id.clone(),
             alive: self.alive(),
@@ -2496,7 +2518,8 @@ impl Session {
         if self.alive() {
             return Some("it is still running; kill it first");
         }
-        if !self.death_reported.load(Ordering::Acquire) || self.code_pending.load(Ordering::Acquire) {
+        if !self.death_reported.load(Ordering::Acquire) || self.code_pending.load(Ordering::Acquire)
+        {
             return Some("its exit record has not been drained yet");
         }
         None
@@ -2670,7 +2693,9 @@ mod tests {
         let closer = thread::spawn(move || {
             let started = Instant::now();
             let result = closer_slot.begin_close(Duration::from_secs(5));
-            let outcome = result.map(|taken| taken.is_some()).map_err(|p| format!("{p:?}"));
+            let outcome = result
+                .map(|taken| taken.is_some())
+                .map_err(|p| format!("{p:?}"));
             let _ = tx.send((outcome, started.elapsed()));
         });
         thread::sleep(Duration::from_millis(80));
@@ -2685,7 +2710,11 @@ mod tests {
         let (outcome, elapsed) = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("the closer finishes once the guard drops");
-        assert_eq!(outcome, Ok(true), "the closer took the handle after the sweep ended");
+        assert_eq!(
+            outcome,
+            Ok(true),
+            "the closer took the handle after the sweep ended"
+        );
         assert!(
             elapsed >= Duration::from_millis(70),
             "begin_close was not blocked by the active sweep: {elapsed:?}"
@@ -2704,7 +2733,9 @@ mod tests {
     #[test]
     fn close_respects_its_deadline_while_a_sweep_is_active_and_stays_requested() {
         let slot = inert_slot();
-        let guard = slot.try_begin_sweep(Duration::from_millis(50)).expect("sweep");
+        let guard = slot
+            .try_begin_sweep(Duration::from_millis(50))
+            .expect("sweep");
         let started = Instant::now();
         let outcome = slot.begin_close(Duration::from_millis(60));
         assert!(
@@ -2734,8 +2765,13 @@ mod tests {
         // The earlier request is latched: a new sweep is refused even though the guard is gone.
         assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
         // A later closer (e.g. the teardown deadline path) can now take the handle.
-        let taken = slot.begin_close(Duration::from_secs(1)).expect("close after sweep");
-        assert!(taken.is_some(), "the later closer takes the handle after the guard dropped");
+        let taken = slot
+            .begin_close(Duration::from_secs(1))
+            .expect("close after sweep");
+        assert!(
+            taken.is_some(),
+            "the later closer takes the handle after the guard dropped"
+        );
         assert!(slot.try_begin_sweep(Duration::from_millis(10)).is_none());
     }
 
@@ -2769,12 +2805,18 @@ mod tests {
         // Spawn-time snapshot says pid 111; the root's live Q49 says pid 222 -> conflict.
         assert_eq!(
             choose_console_host(Some((111, 9)), Some((222, 1))),
-            ConsoleHostChoice::Conflict { cached: 111, q49: 222 }
+            ConsoleHostChoice::Conflict {
+                cached: 111,
+                q49: 222
+            }
         );
         // A different non-zero host pid contradicts even without the attached flag.
         assert_eq!(
             choose_console_host(Some((111, 9)), Some((222, 2))),
-            ConsoleHostChoice::Conflict { cached: 111, q49: 222 }
+            ConsoleHostChoice::Conflict {
+                cached: 111,
+                q49: 222
+            }
         );
         // Agreement (Q49 attaches the root to the cached pid): validate that cached instance.
         assert_eq!(
@@ -2801,8 +2843,14 @@ mod tests {
             ConsoleHostChoice::Cached(111, 9)
         );
         // Nothing to go on: root-only kill.
-        assert_eq!(choose_console_host(None, Some((0, 1))), ConsoleHostChoice::None);
-        assert_eq!(choose_console_host(None, Some((0, 2))), ConsoleHostChoice::None);
+        assert_eq!(
+            choose_console_host(None, Some((0, 1))),
+            ConsoleHostChoice::None
+        );
+        assert_eq!(
+            choose_console_host(None, Some((0, 2))),
+            ConsoleHostChoice::None
+        );
         assert_eq!(choose_console_host(None, None), ConsoleHostChoice::None);
     }
 }
@@ -2903,8 +2951,14 @@ mod death_record_tests {
             .into_iter()
             .find(|record| record.session_id == "late-code")
             .expect("the code is its own record");
-        assert_eq!(carried.exit_code, Some(9), "the second record carries the code");
-        assert!(core.retire("late-code").expect("retire after the code went out"));
+        assert_eq!(
+            carried.exit_code,
+            Some(9),
+            "the second record carries the code"
+        );
+        assert!(core
+            .retire("late-code")
+            .expect("retire after the code went out"));
         core.shutdown();
     }
 }

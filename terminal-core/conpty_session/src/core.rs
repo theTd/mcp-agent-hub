@@ -21,8 +21,8 @@ use terminal_stream::FrameSink;
 
 use crate::conpty::{self, SpawnSpec};
 use crate::session::{
-    DrainRecord, RawReply, ResizeError, ScreenReply, Session, SessionFlags,
-    SessionOptions, SessionSnapshot, TextReply, TickFlags,
+    DrainRecord, RawReply, ResizeError, ScreenReply, Session, SessionFlags, SessionOptions,
+    SessionSnapshot, TextReply, TickFlags,
 };
 use crate::ws::{ticket::Access, WsServer};
 
@@ -367,7 +367,9 @@ impl Core {
             ws_prefix,
         } = request;
         if argv.is_empty() {
-            return Err(CoreError::Invalid("spawn needs at least one argv element".into()));
+            return Err(CoreError::Invalid(
+                "spawn needs at least one argv element".into(),
+            ));
         }
         if cols == 0 || rows == 0 {
             return Err(CoreError::Invalid("spawn needs cols and rows >= 1".into()));
@@ -479,9 +481,9 @@ impl Core {
             // The deadline error carries nothing queued, which is what the binding turns into
             // `TimeoutError`; a closed input pipe is an internal failure (§5.2, SF4).
             .map_err(|error| match error {
-                crate::session::WriteError::Timeout => CoreError::Deadline(format!(
-                    "session {id}: write queue full, nothing queued"
-                )),
+                crate::session::WriteError::Timeout => {
+                    CoreError::Deadline(format!("session {id}: write queue full, nothing queued"))
+                }
                 crate::session::WriteError::Closed => {
                     CoreError::Internal(format!("session {id}: input is closed"))
                 }
@@ -707,17 +709,14 @@ impl Core {
     pub fn feed(&self, id: &str, text: &str, deadline: Duration) -> Result<u64, CoreError> {
         let session = self.session(id)?;
         session.feed(text, deadline).ok_or_else(|| {
-            CoreError::Deadline(format!("session {id}: feed missed its deadline, nothing fed"))
+            CoreError::Deadline(format!(
+                "session {id}: feed missed its deadline, nothing fed"
+            ))
         })
     }
 
     /// §5.2's `watch_screen`: a bounded render per changed revision, carried by `drain`.
-    pub fn watch(
-        &self,
-        id: &str,
-        max_lines: usize,
-        interval: Duration,
-    ) -> Result<(), CoreError> {
+    pub fn watch(&self, id: &str, max_lines: usize, interval: Duration) -> Result<(), CoreError> {
         self.session(id)?.watch(max_lines, interval);
         Ok(())
     }
@@ -805,7 +804,9 @@ impl Core {
         deadline: Duration,
     ) -> Result<(), CoreError> {
         if !access.input {
-            return Err(CoreError::Invalid(format!("session {id}: the socket is read-only")));
+            return Err(CoreError::Invalid(format!(
+                "session {id}: the socket is read-only"
+            )));
         }
         let session = self.socket_session(id, access)?;
         if session.is_text_only() {
@@ -870,7 +871,9 @@ impl Core {
 
     /// Fence old tickets and handshakes, then cut off registered sockets.
     pub fn revoke_viewers(&self, id: &str) -> Result<(), CoreError> {
-        self.session(id)?.viewer_epoch.fetch_add(1, Ordering::AcqRel);
+        self.session(id)?
+            .viewer_epoch
+            .fetch_add(1, Ordering::AcqRel);
         self.ws.revoke_viewers(id);
         Ok(())
     }
@@ -934,8 +937,10 @@ impl Core {
         // that starts after this returns gets a fresh fan-out (review F1).
         let _claim = self.claim(id)?;
         let (session, fanout) = {
-            let mut sessions = write_deadline(&self.sessions, RETIRE_DEADLINE)
-                .ok_or_else(|| CoreError::Deadline(format!("session table busy, {id} not retired")))?;
+            let mut sessions =
+                write_deadline(&self.sessions, RETIRE_DEADLINE).ok_or_else(|| {
+                    CoreError::Deadline(format!("session table busy, {id} not retired"))
+                })?;
             let Some(session) = sessions.get(id).cloned() else {
                 return Ok(false);
             };
@@ -961,7 +966,6 @@ impl Core {
         drop(fanout.close());
         Ok(true)
     }
-
 
     /// §5.2's `snapshot_all`: every session's archive-ready state inside one budget.
     pub fn snapshot_all(

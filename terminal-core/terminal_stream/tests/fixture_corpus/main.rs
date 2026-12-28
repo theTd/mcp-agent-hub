@@ -19,13 +19,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use base64::Engine;
-use terminal_stream::{
-    strip_terminal_replies, trim_history_text, StreamOptions, TerminalStream,
-};
+use terminal_stream::{strip_terminal_replies, trim_history_text, StreamOptions, TerminalStream};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/fixtures/terminal");
-const EXCEPTIONS: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture_corpus/screen_exceptions.jsonl");
+const EXCEPTIONS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixture_corpus/screen_exceptions.jsonl"
+);
 /// `get_clean_screen_text`'s default (design §4: 80 lines).
 const SCREEN_LINES: usize = 80;
 /// `persist_session`/`snapshot_all` read 250 rows.
@@ -160,7 +160,8 @@ impl Case {
 
 fn read_exact(path: &Path) -> String {
     let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    String::from_utf8(bytes).unwrap_or_else(|error| panic!("{}: not UTF-8: {error}", path.display()))
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| panic!("{}: not UTF-8: {error}", path.display()))
 }
 
 fn case_dirs(root: &Path) -> Vec<PathBuf> {
@@ -404,7 +405,11 @@ fn generated_chunks(generator: &json::Value, name: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut pending = String::new();
     for index in first..first + count {
-        let line = format!("{}{}", template.replace("{i:05d}", &format!("{index:05}")), terminator);
+        let line = format!(
+            "{}{}",
+            template.replace("{i:05d}", &format!("{index:05}")),
+            terminator
+        );
         let size = line.len();
         if !pending.is_empty() && pending.len() + size > chunk_bytes {
             chunks.push(std::mem::take(&mut pending));
@@ -431,7 +436,9 @@ fn run_trigger_case(case: &Case, failures: &mut Vec<String>) {
         );
     let seed = format!("{archived}{}", resume_banner(case.resume_count()));
     let generated = generated_chunks(
-        case.meta.get("generator").expect("a trigger case has its generator"),
+        case.meta
+            .get("generator")
+            .expect("a trigger case has its generator"),
         &case.name,
     );
     let recorded: Vec<String> = case
@@ -462,7 +469,10 @@ fn run_trigger_case(case: &Case, failures: &mut Vec<String>) {
         if fired_at.is_none() && stream.raw_entries() < entries_before {
             fired_at = Some(index);
             let mut map = std::collections::BTreeMap::new();
-            map.insert("fired_at_chunk".to_string(), json::Value::Number(index as f64));
+            map.insert(
+                "fired_at_chunk".to_string(),
+                json::Value::Number(index as f64),
+            );
             map.insert(
                 "entries_before".to_string(),
                 json::Value::Number(entries_before as f64),
@@ -487,7 +497,14 @@ fn run_trigger_case(case: &Case, failures: &mut Vec<String>) {
     finish(&mut stream);
     // The trigger case's `raw.txt` is the joined ring (already collapsed), not `_scrollback_blob`'s trim.
     match golden(case, "raw.txt") {
-        Some(expected) => compare(&case.name, "raw.txt", &expected, stream.raw_join(), &mut [], failures),
+        Some(expected) => compare(
+            &case.name,
+            "raw.txt",
+            &expected,
+            stream.raw_join(),
+            &mut [],
+            failures,
+        ),
         None => failures.push(format!("{}/raw.txt: golden missing", case.name)),
     }
     match golden(case, "raw_tail.txt") {
@@ -536,7 +553,9 @@ fn run_trigger_case(case: &Case, failures: &mut Vec<String>) {
             stream.raw_entries()
         ));
     }
-    let final_bytes = expected.get("final_bytes").and_then(|value| value.as_usize());
+    let final_bytes = expected
+        .get("final_bytes")
+        .and_then(|value| value.as_usize());
     if final_bytes != Some(stream.raw_bytes() as usize) {
         failures.push(format!(
             "{}/trigger.json: final_bytes expected {:?}, got {}",
@@ -546,7 +565,10 @@ fn run_trigger_case(case: &Case, failures: &mut Vec<String>) {
         ));
     }
     if fired_at.is_none() {
-        failures.push(format!("{}/trigger.json: the ring never collapsed", case.name));
+        failures.push(format!(
+            "{}/trigger.json: the ring never collapsed",
+            case.name
+        ));
     }
 }
 
@@ -578,9 +600,14 @@ fn main_test() {
                 let max_bytes = case.number("max_bytes", 512 * 1024);
                 let actual = trim_history_text(&joined_text(&case), max_bytes);
                 match golden(&case, "trimmed.txt") {
-                    Some(expected) => {
-                        compare(&case.name, "trimmed.txt", &expected, &actual, &mut [], &mut failures)
-                    }
+                    Some(expected) => compare(
+                        &case.name,
+                        "trimmed.txt",
+                        &expected,
+                        &actual,
+                        &mut [],
+                        &mut failures,
+                    ),
                     None => failures.push(format!("{}/trimmed.txt: golden missing", case.name)),
                 }
             }
@@ -594,9 +621,14 @@ fn main_test() {
                     actual.push_str(&strip_terminal_replies(text));
                 }
                 match golden(&case, "stripped.txt") {
-                    Some(expected) => {
-                        compare(&case.name, "stripped.txt", &expected, &actual, &mut [], &mut failures)
-                    }
+                    Some(expected) => compare(
+                        &case.name,
+                        "stripped.txt",
+                        &expected,
+                        &actual,
+                        &mut [],
+                        &mut failures,
+                    ),
                     None => failures.push(format!("{}/stripped.txt: golden missing", case.name)),
                 }
             }

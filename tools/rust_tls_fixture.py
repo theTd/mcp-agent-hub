@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from subprocess_no_window import hidden_window_kwargs
+from tools.subprocess_no_window import hidden_window_kwargs
 
 
 def localhost_tls(root, openssl, env):

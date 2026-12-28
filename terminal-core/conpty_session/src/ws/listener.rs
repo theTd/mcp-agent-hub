@@ -189,7 +189,11 @@ impl HandshakeSlots {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(HandshakeSlot { slots: Arc::clone(self) }),
+                Ok(_) => {
+                    return Some(HandshakeSlot {
+                        slots: Arc::clone(self),
+                    })
+                }
                 Err(seen) => active = seen,
             }
         }
@@ -278,8 +282,8 @@ impl WsServer {
     ) -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let local = listener.local_addr()?;
-        let tickets = Tickets::new()
-            .map_err(|error| io::Error::other(format!("ticket key: {error}")))?;
+        let tickets =
+            Tickets::new().map_err(|error| io::Error::other(format!("ticket key: {error}")))?;
         Ok(Arc::new(Self {
             local,
             tickets,
@@ -393,10 +397,7 @@ impl WsServer {
         // keeps waiting (in `retired_drops`, or on its live socket) and the next drain carries it.
         let mut drops: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
         {
-            let mut retired = self
-                .retired_drops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut retired = self.retired_drops.lock().unwrap_or_else(|e| e.into_inner());
             for id in sessions {
                 if let Some(counts) = retired.remove(id) {
                     drops.insert(id.clone(), counts);
@@ -496,7 +497,11 @@ impl WsServer {
         // loop sees `stopping` and leaves.
         let _ = TcpStream::connect_timeout(&self.local, Duration::from_millis(100));
         let end = Instant::now() + budget;
-        let accept = self.accept_thread.lock().ok().and_then(|mut slot| slot.take());
+        let accept = self
+            .accept_thread
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
         if let Some(handle) = accept {
             wait_thread(&handle, end);
             // Join only a thread that has ended. One that missed the budget is left to finish on its
@@ -553,10 +558,7 @@ impl WsServer {
         };
         let dropped = connection.dropped_bytes();
         if dropped > connection.reported_drops() {
-            let mut backlog = self
-                .retired_drops
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut backlog = self.retired_drops.lock().unwrap_or_else(|e| e.into_inner());
             // A pane the core no longer has cannot be carried by any record, so its backlog entry waits
             // forever: keep the backlog bounded by the session ids a drain can still answer for.
             if backlog.len() >= RETIRED_DROPS_CAP {
@@ -584,15 +586,16 @@ impl WsServer {
             }
             // A client that drops mid-accept fails the call on Windows (WinError 64, master
             // `4b06139`); the test hook reproduces exactly that by discarding an accepted connection.
-            let accepted = listener
-                .accept()
-                .and_then(|(stream, peer)| match self.injected_accept_failure() {
-                    Some(error) => {
-                        drop(stream);
-                        Err(error)
-                    }
-                    None => Ok((stream, peer)),
-                });
+            let accepted =
+                listener
+                    .accept()
+                    .and_then(|(stream, peer)| match self.injected_accept_failure() {
+                        Some(error) => {
+                            drop(stream);
+                            Err(error)
+                        }
+                        None => Ok((stream, peer)),
+                    });
             match accepted {
                 Ok((stream, _peer)) => {
                     failures = 0;
@@ -699,10 +702,7 @@ impl WsServer {
             },
             Some(config),
         );
-        let timed_out = cutoff
-            .as_ref()
-            .map(HandshakeCutoff::fired)
-            .unwrap_or(false);
+        let timed_out = cutoff.as_ref().map(HandshakeCutoff::fired).unwrap_or(false);
         drop(cutoff);
         let mut ws = handshake.map_err(|error| {
             if timed_out {
@@ -717,7 +717,10 @@ impl WsServer {
         let Some((session_id, access)) = authorized else {
             // `authorize` returns the id whenever the handshake is accepted; this is unreachable and
             // refusing is still better than panicking on the handshake thread.
-            return Err(Refused::new(400, "handshake carried no session id".to_string()));
+            return Err(Refused::new(
+                400,
+                "handshake carried no session id".to_string(),
+            ));
         };
         let Some(core) = core.upgrade() else {
             close_now(&mut ws, TRY_AGAIN_CLOSE);
@@ -851,7 +854,10 @@ impl WsServer {
             return Err(Refused::new(404, format!("no such path: {path}")));
         };
         let Some(session_id) = decode_path_segment(raw_id) else {
-            return Err(Refused::new(400, "the session id is not valid UTF-8".to_string()));
+            return Err(Refused::new(
+                400,
+                "the session id is not valid UTF-8".to_string(),
+            ));
         };
         if session_id.is_empty() {
             return Err(Refused::new(404, "no session id in the path".to_string()));
@@ -990,7 +996,11 @@ mod tests {
         }
         assert_eq!(decode_path_segment("%ZZ"), None);
         assert_eq!(decode_path_segment("%"), None);
-        assert_eq!(decode_path_segment("%E4"), None, "a truncated character is refused");
+        assert_eq!(
+            decode_path_segment("%E4"),
+            None,
+            "a truncated character is refused"
+        );
     }
 
     #[test]

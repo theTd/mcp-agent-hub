@@ -44,22 +44,27 @@ fn q11_every_chunk_reaches_each_sink_exactly_once() {
         core.feed("q11", chunk, FEED_DEADLINE).expect("feed");
         if index % 7 == 3 {
             let sink = Arc::new(QueueSink::new(2 * 1024 * 1024));
-            let (replay, _handle) = core
-                .attach_sink("q11", sink.clone())
-                .expect("attach_sink");
+            let (replay, _handle) = core.attach_sink("q11", sink.clone()).expect("attach_sink");
             sinks.push((index, replay, sink));
         }
         std::thread::sleep(Duration::from_millis(6));
     }
     // The death flushes the batch that is still open, so every sink has all of its bytes.
     core.kill("q11", Duration::from_millis(100)).expect("kill");
-    assert_eq!(sinks.len(), 6, "the storm attached a sink every seventh chunk");
+    assert_eq!(
+        sinks.len(),
+        6,
+        "the storm attached a sink every seventh chunk"
+    );
     // The replay is the whole ring (what a console gets today), so every sink must end up with the whole
     // stream: a chunk in the replay must not arrive again as a frame, and none may be missing.
     let expected = chunks.concat();
     for (index, replay, sink) in &sinks {
         let frames = sink.drain();
-        let received = format!("{replay}{}", String::from_utf8(frames).expect("utf-8 frames"));
+        let received = format!(
+            "{replay}{}",
+            String::from_utf8(frames).expect("utf-8 frames")
+        );
         assert_eq!(received, expected, "sink attached at chunk {index}");
     }
 }
@@ -93,8 +98,10 @@ fn a_slow_sink_drops_whole_frames_and_keeps_the_count_itself() {
 #[test]
 fn a_crashed_session_leaves_the_others_alive() {
     let core = core();
-    core.attach_text(text_request("crashed")).expect("attach_text");
-    core.attach_text(text_request("healthy")).expect("attach_text");
+    core.attach_text(text_request("crashed"))
+        .expect("attach_text");
+    core.attach_text(text_request("healthy"))
+        .expect("attach_text");
     let session = core
         .session_for_test("crashed")
         .expect("the session is in the table");
@@ -112,10 +119,9 @@ fn a_crashed_session_leaves_the_others_alive() {
         "the neighbour must stay alive: {records:?}"
     );
 
-    core.feed("healthy", "still here", FEED_DEADLINE).expect("feed");
-    let screen = core
-        .screen("healthy", 0, FEED_DEADLINE)
-        .expect("screen");
+    core.feed("healthy", "still here", FEED_DEADLINE)
+        .expect("feed");
+    let screen = core.screen("healthy", 0, FEED_DEADLINE).expect("screen");
     assert_eq!(screen.text, "still here");
     assert_eq!(
         core.kill("crashed", Duration::from_millis(100)).ok(),

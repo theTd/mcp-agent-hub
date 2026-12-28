@@ -84,12 +84,12 @@ pub fn quote_application(app: &str) -> String {
 /// (unlike posixpath), and a bare drive (`C:cmd.exe`) is itself the directory part.
 fn split_path(path: &str) -> (&str, &str) {
     let bytes = path.as_bytes();
-    let drive_len = if bytes.len() >= 2 && bytes[1] == b':' && (bytes[0] as char).is_ascii_alphabetic()
-    {
-        2
-    } else {
-        0
-    };
+    let drive_len =
+        if bytes.len() >= 2 && bytes[1] == b':' && (bytes[0] as char).is_ascii_alphabetic() {
+            2
+        } else {
+            0
+        };
     let rest = &path[drive_len..];
     match rest.rfind(['\\', '/']) {
         Some(index) => (&path[..drive_len + index], &path[drive_len + index + 1..]),
@@ -202,7 +202,11 @@ pub fn resolve_application(command: &str, env: &HashMap<String, String>) -> Opti
 
 /// Resolution with its two inputs explicit, so the parity test can pin the rule against a captured
 /// layout without touching this process's environment.
-pub fn resolve_with(command: &str, session_path: Option<&str>, pathext: &[String]) -> Option<String> {
+pub fn resolve_with(
+    command: &str,
+    session_path: Option<&str>,
+    pathext: &[String],
+) -> Option<String> {
     let (dirname, name) = split_path(command);
     let mut dirs: Vec<String> = Vec::new();
     if !dirname.is_empty() {
@@ -314,7 +318,10 @@ mod tests {
         assert_eq!(list2cmdline(&args(&[r"a\b\"])), r"a\b\");
         assert_eq!(list2cmdline(&args(&[r"a b\"])), r#""a b\\""#);
         // Non-ASCII is passed through untouched.
-        assert_eq!(list2cmdline(&args(&["配置 with spaces"])), "\"配置 with spaces\"");
+        assert_eq!(
+            list2cmdline(&args(&["配置 with spaces"])),
+            "\"配置 with spaces\""
+        );
         // The argv shapes test_session_launch_args.py exercises.
         assert_eq!(
             list2cmdline(&args(&[
@@ -330,12 +337,18 @@ mod tests {
 
     #[test]
     fn application_is_quoted_only_for_whitespace() {
-        assert_eq!(quote_application(r"C:\Windows\System32\cmd.exe"), r"C:\Windows\System32\cmd.exe");
+        assert_eq!(
+            quote_application(r"C:\Windows\System32\cmd.exe"),
+            r"C:\Windows\System32\cmd.exe"
+        );
         assert_eq!(
             quote_application(r"C:\Program Files\node\node.exe"),
             r#""C:\Program Files\node\node.exe""#
         );
-        assert_eq!(quote_application(r#""C:\already\quoted.exe""#), r#""C:\already\quoted.exe""#);
+        assert_eq!(
+            quote_application(r#""C:\already\quoted.exe""#),
+            r#""C:\already\quoted.exe""#
+        );
     }
 
     #[test]
@@ -365,8 +378,9 @@ mod tests {
     fn pathext_comes_from_the_process_environment() {
         // `shutil.which` reads PATHEXT from the process env; a session override never reaches it.
         let system32 = r"C:\Windows\System32";
-        let clean: HashMap<String, String> =
-            [("PATH".to_string(), system32.to_string())].into_iter().collect();
+        let clean: HashMap<String, String> = [("PATH".to_string(), system32.to_string())]
+            .into_iter()
+            .collect();
         let with_bogus: HashMap<String, String> = [
             ("PATH".to_string(), system32.to_string()),
             ("PATHEXT".to_string(), ".ZZZ".to_string()),

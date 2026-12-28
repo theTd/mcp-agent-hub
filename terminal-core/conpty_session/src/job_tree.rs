@@ -105,8 +105,8 @@ pub struct ProtectedRoot {
 /// The Codex home whose `app-server-daemon` directory holds the pid files: `CODEX_HOME` when it is set and
 /// not blank (the official client's own rule), `%USERPROFILE%\.codex` otherwise.
 pub fn codex_home() -> Option<PathBuf> {
-    let explicit = std::env::var_os("CODEX_HOME")
-        .filter(|value| !value.to_string_lossy().trim().is_empty());
+    let explicit =
+        std::env::var_os("CODEX_HOME").filter(|value| !value.to_string_lossy().trim().is_empty());
     if let Some(value) = explicit {
         return Some(PathBuf::from(value));
     }
@@ -724,7 +724,11 @@ pub fn terminate_console_processes(
         |pid| {
             // SAFETY: no inheritance; the handle is owned by the wrapper.
             let raw = unsafe {
-                OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
             }
             .ok()?;
             let handle = OwnedHandle::new(raw);
@@ -785,7 +789,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let home = root.join(format!("conpty-codex-{label}-{}-{stamp}", std::process::id()));
+        let home = root.join(format!(
+            "conpty-codex-{label}-{}-{stamp}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(home.join("app-server-daemon"))
             .unwrap_or_else(|error| panic!("scratch codex home {}: {error}", home.display()));
         home
@@ -801,18 +808,32 @@ mod tests {
     #[test]
     fn pid_file_parsing_reads_the_pid_and_the_start_time() {
         // The shape the official client writes (other fields ignored).
-        let text = r#"{"pid": 65532, "processStartTime": "134404353639204337", "listen": "unix://x"}"#;
+        let text =
+            r#"{"pid": 65532, "processStartTime": "134404353639204337", "listen": "unix://x"}"#;
         assert_eq!(parse_pid_file(text), Some((65532, 134404353639204337)));
         // The same value as a JSON number is accepted; anything else is not a daemon.
         assert_eq!(
             parse_pid_file(r#"{"pid": 7, "processStartTime": 134404353639204337}"#),
             Some((7, 134404353639204337))
         );
-        assert_eq!(parse_pid_file(r#"{"pid": 7}"#), None, "a pid without a start time proves nothing");
+        assert_eq!(
+            parse_pid_file(r#"{"pid": 7}"#),
+            None,
+            "a pid without a start time proves nothing"
+        );
         assert_eq!(parse_pid_file(r#"{"processStartTime": "13"}"#), None);
-        assert_eq!(parse_pid_file(r#"{"pid": 0, "processStartTime": "13"}"#), None);
-        assert_eq!(parse_pid_file(r#"{"pid": 7, "processStartTime": "0"}"#), None);
-        assert_eq!(parse_pid_file(r#"{"pid": 7, "processStartTime": "not-a-number"}"#), None);
+        assert_eq!(
+            parse_pid_file(r#"{"pid": 0, "processStartTime": "13"}"#),
+            None
+        );
+        assert_eq!(
+            parse_pid_file(r#"{"pid": 7, "processStartTime": "0"}"#),
+            None
+        );
+        assert_eq!(
+            parse_pid_file(r#"{"pid": 7, "processStartTime": "not-a-number"}"#),
+            None
+        );
         assert_eq!(parse_pid_file("not json at all"), None);
         assert_eq!(parse_pid_file(""), None);
     }
@@ -855,11 +876,17 @@ mod tests {
         let home = scratch_home("broken");
         let created = |_pid: u32| Some(134404353639204337u64);
         assert!(protected_roots_in(Some(home.as_path()), &created).is_empty());
-        std::fs::write(home.join("app-server-daemon").join("daemon.pid"), "{ truncated")
-            .expect("corrupt pid file");
+        std::fs::write(
+            home.join("app-server-daemon").join("daemon.pid"),
+            "{ truncated",
+        )
+        .expect("corrupt pid file");
         assert!(protected_roots_in(Some(home.as_path()), &created).is_empty());
-        std::fs::write(home.join("app-server-daemon").join("daemon-updater.pid"), "")
-            .expect("empty pid file");
+        std::fs::write(
+            home.join("app-server-daemon").join("daemon-updater.pid"),
+            "",
+        )
+        .expect("empty pid file");
         assert!(protected_roots_in(Some(home.as_path()), &created).is_empty());
         // No home at all (neither CODEX_HOME nor USERPROFILE) is not a root either.
         assert!(protected_roots_in(None, &created).is_empty());
@@ -954,15 +981,31 @@ mod tests {
                 501 => Some((501u32, probe(22, host_pid, 1))),
                 _ => None,
             },
-            &|handle: &u32| Some(if *handle == 500 { probe(11, host_pid, 1) } else { probe(22, host_pid, 1) }),
+            &|handle: &u32| {
+                Some(if *handle == 500 {
+                    probe(11, host_pid, 1)
+                } else {
+                    probe(22, host_pid, 1)
+                })
+            },
             |handle| {
                 terminated.borrow_mut().push(*handle);
                 true
             },
         );
-        assert!(killed.is_empty(), "a host that is no longer live must target zero candidates: {killed:?}");
-        assert!(terminated.borrow().is_empty(), "no TerminateProcess may run after the host is lost");
-        assert_eq!(live_checks.get(), 2, "checked at pass start and again right before termination");
+        assert!(
+            killed.is_empty(),
+            "a host that is no longer live must target zero candidates: {killed:?}"
+        );
+        assert!(
+            terminated.borrow().is_empty(),
+            "no TerminateProcess may run after the host is lost"
+        );
+        assert_eq!(
+            live_checks.get(),
+            2,
+            "checked at pass start and again right before termination"
+        );
     }
 
     /// B2: a candidate whose Q49 answer changed between collection and termination — same creation
@@ -1002,8 +1045,16 @@ mod tests {
                 true
             },
         );
-        assert_eq!(killed, vec![502], "only the still-attached candidate may be terminated");
-        assert_eq!(*terminated.borrow(), vec![502], "detached/switched candidates are never passed to TerminateProcess");
+        assert_eq!(
+            killed,
+            vec![502],
+            "only the still-attached candidate may be terminated"
+        );
+        assert_eq!(
+            *terminated.borrow(),
+            vec![502],
+            "detached/switched candidates are never passed to TerminateProcess"
+        );
     }
 
     /// B2: a candidate pid whose creation time changed (the pid was reused or replaced during the
@@ -1056,14 +1107,29 @@ mod tests {
             },
         );
         assert!(killed.is_empty());
-        assert!(!snapshot_called.get(), "a zero host pid must not even enumerate candidates");
+        assert!(
+            !snapshot_called.get(),
+            "a zero host pid must not even enumerate candidates"
+        );
         assert!(!terminated.get());
         let detached = probe(7, 0, 1);
         assert!(!candidate_still_targetable(0, detached, Some(detached)));
-        assert!(!candidate_still_targetable(700, detached, Some(probe(7, 700, 1))));
+        assert!(!candidate_still_targetable(
+            700,
+            detached,
+            Some(probe(7, 700, 1))
+        ));
         assert!(!candidate_still_targetable(700, detached, Some(detached)));
         // A candidate attached to a real host but reporting flags != 1 is not an attachment either.
-        assert!(!candidate_still_targetable(700, probe(7, 700, 2), Some(probe(7, 700, 2))));
-        assert!(candidate_still_targetable(700, probe(7, 700, 1), Some(probe(7, 700, 1))));
+        assert!(!candidate_still_targetable(
+            700,
+            probe(7, 700, 2),
+            Some(probe(7, 700, 2))
+        ));
+        assert!(candidate_still_targetable(
+            700,
+            probe(7, 700, 1),
+            Some(probe(7, 700, 1))
+        ));
     }
 }

@@ -25,7 +25,7 @@ from threading import Thread
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from subprocess_no_window import hidden_window_kwargs  # noqa: E402
+from tools.subprocess_no_window import hidden_window_kwargs  # noqa: E402
 from tools import load_terminal_core as win  # noqa: E402
 
 CASES = ["approvals", "questions", "sessions", "subagents", "options", "restart", "remote", "crash"]

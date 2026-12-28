@@ -1127,9 +1127,16 @@ impl Runtime {
         worker.pending = Some(if worker.retired || worker.exit.is_some() {
             Effect::Stop(true)
         } else {
+            let engine = worker.engine.clone();
+            let active = !s.settled() || s.request.is_some();
             Effect::start(
                 self.wake.clone(),
-                move || Effect::Stop(core.kill(&instance, Duration::from_secs(3)).is_ok()),
+                move || {
+                    if active {
+                        worker::cancel_before_kill(&core, &engine, &instance);
+                    }
+                    Effect::Stop(core.kill(&instance, Duration::from_secs(3)).is_ok())
+                },
                 Effect::Stop(false),
             )
         });
@@ -1851,8 +1858,8 @@ impl Runtime {
         self.restarting = true;
         for w in self.workers.values_mut() {
             if let Some(Effect::Running(rx)) = &w.pending {
-                // Leave a disconnected receiver for the normal pump failure path.
-                if let Ok(effect) = rx.recv() {
+                // Bounded wait so a stalled effect cannot block collective kill_all.
+                if let Ok(effect) = rx.recv_timeout(Duration::from_secs(10)) {
                     w.pending = Some(effect);
                 }
             }
@@ -1905,7 +1912,7 @@ impl Drop for Runtime {
         // A start that is under way must not outlive the runtime.
         for w in self.workers.values().filter(|w| !w.retired) {
             if let Some(Effect::Running(rx)) = &w.pending {
-                let _ = rx.recv();
+                let _ = rx.recv_timeout(Duration::from_secs(5));
             }
         }
         let _ = self.core.kill_all(Duration::from_secs(2));

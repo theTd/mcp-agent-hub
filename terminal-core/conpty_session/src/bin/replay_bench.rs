@@ -49,12 +49,12 @@ fn main() {
     for _ in 0..RUNS {
         let sink = Arc::new(QueueSink::new(4096));
         let started = Instant::now();
-        let (replay, handle) = core
-            .attach_sink("replay-bench", sink)
-            .expect("attach_sink");
+        let (replay, handle) = core.attach_sink("replay-bench", sink).expect("attach_sink");
         samples.push(started.elapsed().as_micros());
         replay_bytes = replay.len();
-        assert!(core.detach_sink("replay-bench", handle).expect("detach_sink"));
+        assert!(core
+            .detach_sink("replay-bench", handle)
+            .expect("detach_sink"));
     }
     samples.sort_unstable();
     let median = samples[RUNS / 2];

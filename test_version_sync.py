@@ -26,10 +26,9 @@ class VersionSyncTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        crates = ("conpty_session", "hub_runtime", "hub_terminal_core", "terminal_stream")
+        crates = ("conpty_session", "hub_runtime", "terminal_stream")
         self.files = {
             "VERSION": "@VERSION@\n",
-            "server.py": 'DESCRIPTION = "山"; HUB_VERSION: str = \'@VERSION@\'  # keep this\r\n',
             "desktop/package.json": '{"nested":{"version":"9.8.7"}, "version" : "@VERSION@"}\n',
             "desktop/src-tauri/tauri.conf.json": '{\r\n  "version": "@VERSION@",\r\n  "bundle": {}\r\n}\r\n',
             "desktop/src-tauri/Cargo.toml": cargo_package(),
@@ -94,20 +93,18 @@ class VersionSyncTests(unittest.TestCase):
     def test_missing_and_ambiguous_mirrors_are_reported_together(self):
         (self.root / "desktop/src-tauri/tauri.conf.json").unlink()
         self.write("desktop/package.json", '{"version":"1.0.0","v\\u0065rsion":"1.0.0"}\n')
-        self.write("server.py", 'HUB_VERSION="1.0.0"\nHUB_VERSION="1.0.0"\n')
         self.write(
             "terminal-core/Cargo.lock",
             lock_entry("conpty_session", "1.0.0") * 2
-            + lock_entry("hub_terminal_core", "1.0.0", registry=True)
+            + lock_entry("hub_runtime", "1.0.0", registry=True)
             + lock_entry("terminal_stream", "0.1.0"),
         )
         status, errors = self.run_cli("--check")
         self.assertEqual(status, 1)
         self.assertIn("desktop/src-tauri/tauri.conf.json [version]", errors)
         self.assertIn("desktop/package.json [version]: ambiguous", errors)
-        self.assertIn("server.py [HUB_VERSION]: ambiguous", errors)
         self.assertIn("terminal-core/Cargo.lock [conpty_session]: ambiguous", errors)
-        self.assertIn("terminal-core/Cargo.lock [hub_terminal_core]: missing", errors)
+        self.assertIn("terminal-core/Cargo.lock [hub_runtime]: missing", errors)
         self.assertIn("terminal-core/Cargo.lock [terminal_stream]: expected", errors)
 
     def test_set_rewrites_only_the_target_versions(self):

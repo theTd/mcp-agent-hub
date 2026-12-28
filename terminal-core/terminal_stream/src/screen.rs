@@ -327,7 +327,10 @@ impl Screen {
 
     fn scroll_bounds(&self) -> (usize, usize) {
         let (top, bottom) = self.margins.unwrap_or((0, self.rows.saturating_sub(1)));
-        (top.min(self.rows.saturating_sub(1)), bottom.min(self.rows.saturating_sub(1)))
+        (
+            top.min(self.rows.saturating_sub(1)),
+            bottom.min(self.rows.saturating_sub(1)),
+        )
     }
 
     fn carriage_return(&mut self) {
@@ -922,7 +925,9 @@ mod tests {
 
     #[test]
     fn history_is_bounded_by_the_requested_rows() {
-        let text = (0..5).map(|index| format!("r{index}\r\n")).collect::<String>();
+        let text = (0..5)
+            .map(|index| format!("r{index}\r\n"))
+            .collect::<String>();
         let screen = screen(3, 1, 2, &text);
         assert_eq!(screen.scrollback_text(10), "r3\nr4");
     }

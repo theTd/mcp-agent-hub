@@ -21,7 +21,7 @@ from pathlib import Path
 sys.path[:0] = [str(p) for p in Path(__file__).resolve().parents[:2]]
 import bench_fixture as fixture
 from bench_fixture import request, require
-from subprocess_no_window import hidden_window_kwargs
+from tools.subprocess_no_window import hidden_window_kwargs
 
 ROOT = fixture.ROOT.with_name("paired-rust")
 CREATE_SUSPENDED = 4

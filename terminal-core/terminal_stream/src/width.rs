@@ -18,7 +18,7 @@
 
 /// `wcwidth(chr(cp))` for a code point whose width is not 1: 0 (zero width), 2 (wide) or -1 (control).
 const WIDTH_RANGES: &[(u32, u32, i8)] = &[
-// (first, last, width) for every code point whose display width is not 1.
+    // (first, last, width) for every code point whose display width is not 1.
     (0x0000, 0x0000, 0),
     (0x0001, 0x001F, -1),
     (0x007F, 0x009F, -1),
@@ -496,7 +496,7 @@ const WIDTH_RANGES: &[(u32, u32, i8)] = &[
 
 /// `unicodedata.combining(chr(cp)) != 0`: the marks pyte folds into the previous cell.
 const COMBINING_RANGES: &[(u32, u32)] = &[
-// (first, last) for every code point with a non-zero canonical combining class.
+    // (first, last) for every code point with a non-zero canonical combining class.
     (0x0300, 0x034E),
     (0x0350, 0x036F),
     (0x0483, 0x0487),

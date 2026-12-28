@@ -344,11 +344,26 @@ mod tests {
                 }),
             ),
             // `data` of another type: Python wrote `str(data)`, the core drops the frame.
-            (r#"{"type":"input","data":0}"#, Interpretation::NonStringData),
-            (r#"{"type":"input","data":false}"#, Interpretation::NonStringData),
-            (r#"{"type":"input","data":7}"#, Interpretation::NonStringData),
-            (r#"{"type":"input","data":{}}"#, Interpretation::NonStringData),
-            (r#"{"type":"input","data":[]}"#, Interpretation::NonStringData),
+            (
+                r#"{"type":"input","data":0}"#,
+                Interpretation::NonStringData,
+            ),
+            (
+                r#"{"type":"input","data":false}"#,
+                Interpretation::NonStringData,
+            ),
+            (
+                r#"{"type":"input","data":7}"#,
+                Interpretation::NonStringData,
+            ),
+            (
+                r#"{"type":"input","data":{}}"#,
+                Interpretation::NonStringData,
+            ),
+            (
+                r#"{"type":"input","data":[]}"#,
+                Interpretation::NonStringData,
+            ),
             // Lone surrogates: `json.loads` accepts them, a Rust `String` cannot, so U+FFFD.
             (
                 r#"{"type":"input","data":"a\udc00b"}"#,
@@ -379,10 +394,7 @@ mod tests {
                 )),
             ),
             // Another type or no `type`: nothing, and either way not bare text.
-            (
-                r#"{"type":"resize","cols":null}"#,
-                Interpretation::Nothing,
-            ),
+            (r#"{"type":"resize","cols":null}"#, Interpretation::Nothing),
             // A JSON value that is not an object is typed raw, quotes included.
             (
                 r#""quoted""#,
@@ -469,7 +481,9 @@ mod tests {
         // A literal that is not one of JSON's three is not a value.
         assert_eq!(
             input(r#"{"type":"input","data":tru}"#),
-            Some(BrowserMessage::Input(r#"{"type":"input","data":tru}"#.into()))
+            Some(BrowserMessage::Input(
+                r#"{"type":"input","data":tru}"#.into()
+            ))
         );
     }
 
@@ -489,6 +503,9 @@ mod tests {
             "[".repeat(depth),
             "]".repeat(depth)
         );
-        assert!(matches!(interpret(&frame), Interpretation::Message(BrowserMessage::Input(_))));
+        assert!(matches!(
+            interpret(&frame),
+            Interpretation::Message(BrowserMessage::Input(_))
+        ));
     }
 }

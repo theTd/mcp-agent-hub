@@ -94,7 +94,10 @@ impl SinkFanout {
     pub fn lock_delivery(&self) -> DeliveryGuard<'_> {
         DELIVERY_HELD_HERE.with(|depth| depth.set(depth.get() + 1));
         DeliveryGuard {
-            _guard: self.delivery.lock().unwrap_or_else(|error| error.into_inner()),
+            _guard: self
+                .delivery
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
         }
     }
 
@@ -118,15 +121,11 @@ impl SinkFanout {
     pub fn close(&self) -> Vec<Arc<dyn FrameSink>> {
         let _delivery = self.lock_delivery();
         self.closed.store(true, Ordering::Release);
-        let sinks = std::mem::take(
-            &mut *self
-                .sinks
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        )
-        .into_iter()
-        .map(|entry| entry.sink)
-        .collect();
+        let sinks =
+            std::mem::take(&mut *self.sinks.lock().unwrap_or_else(|error| error.into_inner()))
+                .into_iter()
+                .map(|entry| entry.sink)
+                .collect();
         self.owner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -151,10 +150,7 @@ impl SinkFanout {
     /// Makes `owner` the incarnation whose ring a new sink's replay is taken from. Called by a handover
     /// under the delivery lock, after the predecessor was retired and before the separator goes out.
     pub fn set_owner(&self, owner: Weak<Session>) {
-        *self
-            .owner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = owner;
+        *self.owner.lock().unwrap_or_else(|error| error.into_inner()) = owner;
     }
 
     /// `(pending batch, replay text)` of the owning incarnation. The caller holds the delivery lock, so
@@ -257,9 +253,15 @@ mod tests {
     #[test]
     fn one_panicking_sink_is_removed_and_the_rest_still_get_the_frame() {
         let fanout = SinkFanout::default();
-        let before = fanout.register(Arc::new(Fixed)).expect("a live fan-out registers");
-        let bad = fanout.register(Arc::new(Exploding)).expect("a live fan-out registers");
-        let after = fanout.register(Arc::new(Fixed)).expect("a live fan-out registers");
+        let before = fanout
+            .register(Arc::new(Fixed))
+            .expect("a live fan-out registers");
+        let bad = fanout
+            .register(Arc::new(Exploding))
+            .expect("a live fan-out registers");
+        let after = fanout
+            .register(Arc::new(Fixed))
+            .expect("a live fan-out registers");
 
         let delivery = catch_unwind(AssertUnwindSafe(|| fanout.fan_out("s", b"x", None)))
             .expect("a panicking sink must not unwind into the caller");
@@ -295,11 +297,18 @@ mod tests {
     #[test]
     fn handles_are_unique_across_takeovers() {
         let first = SinkFanout::default();
-        let a = first.register(Arc::new(Fixed)).expect("a live fan-out registers");
+        let a = first
+            .register(Arc::new(Fixed))
+            .expect("a live fan-out registers");
         let second = first; // a resume carries the same structure: same counter, same sinks
-        let b = second.register(Arc::new(Fixed)).expect("a live fan-out registers");
+        let b = second
+            .register(Arc::new(Fixed))
+            .expect("a live fan-out registers");
         assert!(a < b);
-        assert!(second.detach(a), "a handle registered before the takeover detaches after it");
+        assert!(
+            second.detach(a),
+            "a handle registered before the takeover detaches after it"
+        );
     }
 
     /// `retire`'s half of the fan-out: the sinks are handed back for a lock-free drop, the list is
@@ -309,8 +318,12 @@ mod tests {
         let fanout = SinkFanout::default();
         let first = Arc::new(Fixed);
         let second = Arc::new(Fixed);
-        let first_handle = fanout.register(first.clone()).expect("a live fan-out registers");
-        fanout.register(second.clone()).expect("a live fan-out registers");
+        let first_handle = fanout
+            .register(first.clone())
+            .expect("a live fan-out registers");
+        fanout
+            .register(second.clone())
+            .expect("a live fan-out registers");
 
         let released = fanout.close();
         assert_eq!(released.len(), 2, "every attached sink is handed back");
@@ -324,7 +337,10 @@ mod tests {
             "a closed fan-out never takes a sink: every frame and no close would reach it"
         );
         let delivery = fanout.fan_out("s", b"xyz", None);
-        assert_eq!(delivery.dropped, 3, "a retired id's frame is dropped and counted");
+        assert_eq!(
+            delivery.dropped, 3,
+            "a retired id's frame is dropped and counted"
+        );
         assert!(delivery.panicked.is_empty());
         assert!(!delivery.superseded);
     }

@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # test_rust_import.py reads 01e4e76 legacy storage blobs
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -118,7 +120,6 @@ jobs:
         shell: pwsh
         working-directory: desktop
         env:
-          PYO3_PYTHON: ${{ env.pythonLocation }}\python.exe
           CARGO_BUILD_JOBS: ${{ inputs.cargo_build_jobs || '4' }}
         run: |
           $ErrorActionPreference = "Stop"

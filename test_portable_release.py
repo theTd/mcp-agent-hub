@@ -11,7 +11,7 @@ from urllib.parse import unquote
 import zipfile
 
 from tools import portable_release as release
-from subprocess_no_window import hidden_window_kwargs
+from tools.subprocess_no_window import hidden_window_kwargs
 
 
 REPO = "theTd/mcp-agent-hub"

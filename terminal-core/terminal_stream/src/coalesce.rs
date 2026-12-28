@@ -83,7 +83,10 @@ impl Coalescer {
     }
 
     pub fn pending_bytes(&self) -> usize {
-        self.batch.as_ref().map(|batch| batch.data.len()).unwrap_or(0)
+        self.batch
+            .as_ref()
+            .map(|batch| batch.data.len())
+            .unwrap_or(0)
     }
 }
 
@@ -230,7 +233,10 @@ mod tests {
         let mut coalescer = Coalescer::new();
         coalescer.push(b"one", at(base, 0));
         assert!(!coalescer.due(at(base, 4)));
-        assert!(coalescer.due(at(base, 5)), "5 ms of silence with a byte queued");
+        assert!(
+            coalescer.due(at(base, 5)),
+            "5 ms of silence with a byte queued"
+        );
         assert_eq!(coalescer.take_due(at(base, 5)).unwrap(), b"one");
 
         coalescer.push(b"two", at(base, 10));

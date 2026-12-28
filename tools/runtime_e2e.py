@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 sys.path[:0] = [str(p) for p in Path(__file__).resolve().parents[:2]]
 from omp_fixture import COMMAND, FEEDBACK, MODEL, ROOT, TASK, omp_fixture
-from subprocess_no_window import hidden_window_kwargs
+from tools.subprocess_no_window import hidden_window_kwargs
 
 HUB = ROOT / "terminal-core/target/debug/hub.exe"
 PROTOCOL = "2025-06-18"

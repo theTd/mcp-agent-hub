@@ -91,7 +91,10 @@ fn resolves_commands_like_pywinpty_on_a_controlled_layout() {
         .filter(|ext| !ext.is_empty())
         .map(|ext| ext.trim_end_matches('.').to_string())
         .collect();
-    let tools = ToolDir::new("parity tools", &["probe.exe", "probe.cmd", "probe.bat", "bare"]);
+    let tools = ToolDir::new(
+        "parity tools",
+        &["probe.exe", "probe.cmd", "probe.bat", "bare"],
+    );
     let tools_text = tools.text();
 
     let mut checked = 0;
@@ -151,7 +154,11 @@ fn command_line_matches_pywinpty_capture() {
             // The plain variant only proves the no-quote case, which needs a path without whitespace.
             continue;
         }
-        let dir = if uses_spaced { spaced.text() } else { plain.text() };
+        let dir = if uses_spaced {
+            spaced.text()
+        } else {
+            plain.text()
+        };
         let substitute = |field: &str| field.replace("<SPACED>", &dir).replace("<PLAIN>", &dir);
 
         let argv0 = substitute(&raw_argv0);
