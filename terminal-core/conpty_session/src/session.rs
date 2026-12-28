@@ -806,6 +806,7 @@ pub struct Session {
     /// Set once the output pipe stopped being read, so a later exit does not wait for a reader that is
     /// already gone before publishing the death record.
     output_ended: AtomicBool,
+    pub(crate) viewer_epoch: AtomicU64,
     bytes_total: AtomicU64,
     chunks_total: AtomicU64,
     /// The stream's `screen_rev`, mirrored so `drain` reads atomics only (§5.3).
@@ -906,6 +907,7 @@ impl Session {
             alive: AtomicBool::new(true),
             exit_code: AtomicI32::new(-1),
             output_ended: AtomicBool::new(false),
+            viewer_epoch: AtomicU64::new(0),
             bytes_total: AtomicU64::new(0),
             screen_rev: AtomicU64::new(screen_rev),
             raw_rev: AtomicU64::new(raw_rev),

@@ -13,7 +13,6 @@ import type {
   ProfileSavePayload,
   ReviewerConfig,
   RoutingCriticPayload,
-  RoutingCriticRecentPayload,
   ReviewerPayload,
   RoutingGuideState,
   SettingsPageBridge,
@@ -47,18 +46,11 @@ export function profileRecipe(patch: Partial<ProfileRecipe> = {}): ProfileRecipe
     id: 'code-reviewer',
     name: '代码审查员',
     engine: 'claude',
-    kind: 'tui',
-    command: 'claude.exe',
-    args: [],
-    env: {},
     default_model: '',
     default_thinking_level: '',
     enabled: true,
     when_to_use: '审查 PR 与重构方案',
     description: '',
-    task_mode: 'pty_input',
-    startup_delay_sec: 2.5,
-    submit_key: '\r',
     bypass_approvals: false,
     ...patch,
   };
@@ -72,7 +64,6 @@ export function baseSnapshot(patch: Partial<SettingsSnapshot> = {}): SettingsSna
         id: 'omp-runner',
         name: 'OMP 执行器',
         engine: 'omp',
-        command: 'omp.exe',
         default_model: 'kimi-code/k3.1-pro',
         enabled: false,
         when_to_use: '跑长任务',
@@ -107,6 +98,7 @@ export function baseSnapshot(patch: Partial<SettingsSnapshot> = {}): SettingsSna
       }),
       pwsh: engineInfo({ name: 'PowerShell', binary: 'pwsh.exe', installed: false, models: [] }),
     },
+    canDeriveProfiles: true,
     concurrency: {
       config: {
         default: 4,
@@ -149,17 +141,8 @@ export function baseSnapshot(patch: Partial<SettingsSnapshot> = {}): SettingsSna
 export function reviewerConfig(patch: Partial<ReviewerConfig> = {}): ReviewerConfig {
   return {
     enabled: true,
-    default_enabled: false,
+    agent: 'review',
     engines: { claude: true, omp: false },
-    backend: {
-      protocol: 'chat_completions',
-      base_url: 'https://api.example.com/v1',
-      model: 'gpt-5.1',
-      api_key_env: 'REVIEW_API_KEY',
-      extra_headers: { 'x-tenant': 'hub' },
-      reasoning_effort: 'medium',
-      use_env_proxy: false,
-    },
     review_timeout_sec: 45,
     queue_wait_sec: 20,
     max_inflight_total: 4,
@@ -172,64 +155,23 @@ export function reviewerConfig(patch: Partial<ReviewerConfig> = {}): ReviewerCon
   };
 }
 
-export function routingCriticRecentPayload(): RoutingCriticRecentPayload {
+export function routingCriticPayload(patch: Partial<RoutingCriticPayload> = {}): RoutingCriticPayload {
   return {
-    summary: {
-      window_hours: 168, total: 40, complete: 38, unreviewed: 2, coverage_rate: 0.95,
-      timeout_count: 1, timeout_rate: 0.025,
-      verdicts: { MATCH: 30, OVERRIDE: 2, UNCERTAIN: 3, WARNING: 2, HIGH_RISK: 1 },
-      intercepted_count: 3, overridden_count: 1, unoverridden_count: 2,
-    },
-    items: [
-      {
-        review_id: 'prelaunch-aaaaaaaaaaaa', turn_id: 'gate', created_at: 1766130000, finished_at: 1766130002,
-        agent_type: 'codex', engine: 'codex', effective_model: 'gpt-5.1', effective_thinking_level: 'high',
-        verdict: 'HIGH_RISK', reason: '任务需要图形实机验证', recommendation: '改派 claude',
-        disposition: 'kept_with_reason', disposition_reason: '用户指定 codex', disposition_at: 1766130060,
-        launched_session_id: 'codex-1234abcd', overridden: true,
-      },
-      {
-        review_id: 'prelaunch-bbbbbbbbbbbb', turn_id: 'gate', created_at: 1766120000, finished_at: 1766120001,
-        agent_type: 'kimi', engine: 'kimi', effective_model: 'kimi-k3', effective_thinking_level: null,
-        verdict: 'WARNING', reason: '模型偏弱', recommendation: '换 pro 档',
-        disposition: null, disposition_reason: null, disposition_at: null,
-        launched_session_id: null, overridden: false,
-      },
-    ],
-  };
-}
-
-export function routingCriticPayload(): RoutingCriticPayload {
-  return {
-    routing_critic: {
-      enabled: true, protocol: 'chat_completions', base_url: 'https://api.example.com/v1', model: 'gpt-5.1',
-      api_key_env: 'HUB_ROUTING_CRITIC_API_KEY', extra_headers: { 'X-Org': { env: 'ORG_ID' } },
-      reasoning_effort: null, use_env_proxy: false, timeout_sec: 8, max_concurrency: 2,
-      max_input_chars: 24000, max_output_tokens: 2048,
-    },
-    configured: true,
-    credential_available: true,
-    secret_status: reviewerPayload().secret_status,
+    configured: true, enabled: true, protocol: 'chat_completions', model: 'gpt-5.1', reasoning_effort: null,
+    timeout_sec: 8, max_concurrency: 2, max_input_chars: 24000, max_output_tokens: 2048, has_key: true,
+    ...patch,
   };
 }
 
 export function reviewerPayload(patch: Partial<ReviewerPayload> = {}): ReviewerPayload {
   return {
     config: reviewerConfig(),
-    secret_status: {
-      storage_supported: true,
-      has_saved_key: true,
-      saved_key_unreadable: false,
-      saved_key_endpoint_mismatch: false,
-      saved_key_hint: 'sk-…9f2',
-      env_key_set: false,
-      active_key_source: 'saved',
-    },
     engines_meta: [
       { engine: 'claude', supported: true, enabled: true },
       { engine: 'omp', supported: true, enabled: false },
       { engine: 'pwsh', supported: false, reason: '没有可评审的审批入口' },
     ],
+    agents: [{ id: 'review', name: '审批评审', model: 'gpt-5.1' }, { id: 'omp-runner', name: 'omp-runner', model: null }],
     ...patch,
   };
 }
@@ -250,7 +192,7 @@ export function updateSnapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnaps
       desktop_app: {
         schema_version: 1,
         bridge_id: 'bridge-1',
-        mode: 'installed',
+        mode: 'portable',
         shell_version: '1.0.3',
         can_open_logs: true,
         update_preferences: {
@@ -279,6 +221,7 @@ export function updateSnapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnaps
       detail: '有新版本可用',
       canCheck: true,
       canClear: true,
+      canChooseLocal: true,
       skippedVersions: [],
       currentVersion: '1.0.3',
       checkedAt: '2026-12-13T02:00:00Z',
@@ -288,6 +231,7 @@ export function updateSnapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnaps
       resumeFailedCount: null,
       secondaryAvailable: null,
     },
+    answered: true,
     ...patch,
   };
 }
@@ -309,11 +253,7 @@ export interface Harness {
     saveRoutingGuide: ReturnType<typeof vi.fn>;
     saveRoutingCriticConfig: ReturnType<typeof vi.fn>;
     saveReviewerConfig: ReturnType<typeof vi.fn>;
-    clearRoutingCriticKey: ReturnType<typeof vi.fn>;
-    clearReviewerKey: ReturnType<typeof vi.fn>;
     testRoutingCriticConfig: ReturnType<typeof vi.fn>;
-    readRoutingCriticRecent: ReturnType<typeof vi.fn>;
-    testReviewerConfig: ReturnType<typeof vi.fn>;
     readUpdate: ReturnType<typeof vi.fn>;
     runUpdateAction: ReturnType<typeof vi.fn>;
     saveUpdatePreferences: ReturnType<typeof vi.fn>;
@@ -357,13 +297,9 @@ export function harness(
     saveGlobalConcurrency: vi.fn(async (): Promise<void> => undefined),
     saveEngineConcurrency: vi.fn(async (_engine: string, _payload: unknown): Promise<void> => undefined),
     saveRoutingGuide: vi.fn(async (): Promise<void> => undefined),
-    saveRoutingCriticConfig: vi.fn(async (): Promise<RoutingCriticPayload> => current.routingCritic),
+    saveRoutingCriticConfig: vi.fn(async (): Promise<RoutingCriticPayload | null> => current.routingCritic),
     saveReviewerConfig: vi.fn(async (): Promise<ReviewerPayload> => current.reviewer),
-    clearRoutingCriticKey: vi.fn(async (): Promise<RoutingCriticPayload> => current.routingCritic),
-    clearReviewerKey: vi.fn(async (): Promise<ReviewerPayload> => current.reviewer),
-    testRoutingCriticConfig: vi.fn(async () => ({ ok: true, latency_ms: 412, model: 'gpt-5.1' })),
-    readRoutingCriticRecent: vi.fn(async (): Promise<RoutingCriticRecentPayload> => routingCriticRecentPayload()),
-    testReviewerConfig: vi.fn(async () => ({ ok: true, latency_ms: 412, model: 'gpt-5.1' })),
+    testRoutingCriticConfig: vi.fn(async () => ({ ok: true })),
     readUpdate: vi.fn(async (): Promise<UpdateSnapshot> => updateSnapshot()),
     runUpdateAction: vi.fn(async () => ({ ok: true, requestId: 'req-2' })),
     saveUpdatePreferences: vi.fn(async () => ({ request_id: 'req-abcdef123456' })),
@@ -387,12 +323,9 @@ export function harness(
     saveRoutingGuide: calls.saveRoutingGuide,
     saveRoutingCriticConfig: calls.saveRoutingCriticConfig,
     saveReviewerConfig: calls.saveReviewerConfig,
-    clearRoutingCriticKey: calls.clearRoutingCriticKey,
-    clearReviewerKey: calls.clearReviewerKey,
     testRoutingCriticConfig: calls.testRoutingCriticConfig,
-    readRoutingCriticRecent: calls.readRoutingCriticRecent,
-    testReviewerConfig: calls.testReviewerConfig,
     readUpdate: calls.readUpdate,
+    watchUpdate: () => () => undefined,
     runUpdateAction: calls.runUpdateAction,
     saveUpdatePreferences: calls.saveUpdatePreferences,
     openLogDir: calls.openLogDir,

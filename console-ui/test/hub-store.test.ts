@@ -916,6 +916,17 @@ describe('hub store R2 regressions', () => {
     expect(store.getSnapshot().archiveItems).toEqual([]);
   });
 
+  it('says so when the archive sweep has nothing it may archive', async () => {
+    const notify = { snackbar: vi.fn(), banner: vi.fn() };
+    const { store, api } = build({ notify });
+    store.start();
+    api.resolveSessions(envelope([row({ session_id: 'idle', status: 'completed', process_alive: true })]));
+    await flush();
+    await store.batchArchiveCompleted();
+    expect(api.deleteCalls).toEqual([]);
+    expect(notify.snackbar).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('没有可归档的会话') }));
+  });
+
   it('archives only ended rows on the live list, never an already archived persisted row', async () => {
     const { store, api } = build();
     store.start();

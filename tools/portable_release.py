@@ -120,6 +120,10 @@ def inspect_binaries(dist: Path, version: str) -> tuple[int, str]:
     return size, digest
 
 
+# The Rust edition. The Python edition boots with protocol 1 and refuses to install this one.
+UPDATE_BOOT_PROTOCOL = 2
+
+
 def probe_build(exe: Path, version: str, digest: str, *, runner=subprocess.run) -> None:
     result = runner([str(exe.resolve()), "--print-build-info"], capture_output=True, timeout=30, check=True,
                     **hidden_window_kwargs())
@@ -138,7 +142,7 @@ def probe_build(exe: Path, version: str, digest: str, *, runner=subprocess.run) 
         or not isinstance(plans, list)
         or not any(type(plan) is int and plan == 2 for plan in plans)
         or type(boot) is not int
-        or boot != 1
+        or boot != UPDATE_BOOT_PROTOCOL
     ):
         raise ValueError("--print-build-info disagrees with the portable version, hash or update protocol")
 

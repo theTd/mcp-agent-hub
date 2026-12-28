@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use conpty_session::{
     Core, CoreError, CoreOptions, ResizeRequest, SessionFlags, SpawnRequest, TextRequest,
 };
+use tungstenite::client::IntoClientRequest;
 use tungstenite::error::Error as WsError;
+use tungstenite::http::HeaderValue;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
 
@@ -377,6 +379,88 @@ fn input_reaches_the_pty_and_osc_replies_do_not() {
     ws.send(Message::text("echo bare-ok\r\n")).expect("send bare text");
     wait_for_text(&core, "pty", "bare-ok", Duration::from_secs(10));
     // No process of ours outlives the case.
+    core.kill_all(Duration::from_millis(2000)).expect("kill_all");
+    core.shutdown();
+}
+
+/// A ticket the Rust hub issues names its page, its rights and its incarnation, and the core enforces all
+/// three: nothing the page does can type into a read-only pane or into a session that took over the id.
+#[test]
+fn a_restricted_ticket_cannot_type_move_origin_or_outlive_its_incarnation() {
+    const ORIGIN: &str = "http://127.0.0.1:9";
+    let core = core();
+    let spawn = || {
+        core.spawn(SpawnRequest {
+            session_id: "bound".to_string(),
+            argv: vec!["cmd.exe".to_string()],
+            cwd: None,
+            env: std::env::vars().collect(),
+            cols: 100,
+            rows: 30,
+            flags: SessionFlags::default(),
+            seed_history: None,
+            ws_prefix: None,
+        })
+        .expect("spawn");
+        wait_for_text(&core, "bound", ">", Duration::from_secs(15));
+    };
+    let ticket = |input| {
+        core.ws_ticket_for("bound", Duration::from_secs(30), ORIGIN, input)
+            .expect("ticket")
+            .0
+    };
+    let open = |url: &str, origins: &[&'static str]| {
+        let mut request = url.into_client_request().expect("request");
+        for origin in origins {
+            request.headers_mut().append("origin", HeaderValue::from_static(origin));
+        }
+        tungstenite::connect(request).map(|(ws, _)| {
+            set_client_timeouts(&ws);
+            ws
+        })
+    };
+    spawn();
+    for origins in [&[][..], &["http://evil.example"], &[ORIGIN, ORIGIN], &["null"]] {
+        let url = ticket(true);
+        for attempt in [origins, &[ORIGIN]] {
+            // The first refusal spends the ticket, so the right page cannot use it afterwards.
+            let expected = if attempt == origins { 403 } else { 401 };
+            match open(&url, attempt).expect_err("refused") {
+                WsError::Http(response) => assert_eq!(response.status().as_u16(), expected),
+                other => panic!("expected an HTTP refusal, got {other}"),
+            }
+        }
+    }
+
+    let mut viewer = open(&ticket(false), &[ORIGIN]).expect("viewer");
+    let mut typist = open(&ticket(true), &[ORIGIN]).expect("typist");
+    read_until(&mut viewer, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    read_until(&mut typist, "{\"type\":\"replay_end\"}", Duration::from_secs(2));
+    viewer
+        .send(Message::text(r#"{"type":"input","data":"echo refused-json\r\n"}"#))
+        .expect("json");
+    viewer.send(Message::text("echo refused-bare\r\n")).expect("bare");
+    // Its size request still reaches the hub, and it sees what the other socket caused.
+    viewer
+        .send(Message::text(r#"{"type":"resize","cols":90,"rows":25}"#))
+        .expect("resize");
+    assert!(drain_until(&core, |record| !record.resize_requests.is_empty()).is_some());
+    typist.send(Message::text("echo typed-ok\r\n")).expect("typed");
+    let screen = wait_for_text(&core, "bound", "typed-ok", Duration::from_secs(10));
+    assert!(!screen.contains("refused-"), "a read-only socket typed: {screen:?}");
+    read_until(&mut viewer, "typed-ok", Duration::from_secs(5));
+
+    let stale = ticket(true);
+    core.kill("bound", Duration::from_secs(3)).expect("kill");
+    assert!(drain_until(&core, |record| !record.alive).is_some());
+    spawn();
+    // The pane follows its id for output. Its input must not reach the successor.
+    typist.send(Message::text("echo late-input\r\n")).expect("late");
+    let (code, _) = read_to_close(&mut open(&stale, &[ORIGIN]).expect("handshake"), Duration::from_secs(3));
+    assert_eq!(code, 1000);
+    core.write("bound", b"echo hub-owned\r\n", IO_TIMEOUT).expect("the hub's own input");
+    let screen = wait_for_text(&core, "bound", "hub-owned", Duration::from_secs(10));
+    assert!(!screen.contains("late-input"), "{screen:?}");
     core.kill_all(Duration::from_millis(2000)).expect("kill_all");
     core.shutdown();
 }

@@ -1,126 +1,41 @@
-//! The few hub REST calls the shell needs. Always 127.0.0.1, never through a proxy.
+//! The hub's v1 HTTP API as the shell uses it, over connections that are proven to end in the hub
+//! process this app started. The desktop's Bearer token goes nowhere else.
+//!
+//! Each request opens its own loopback connection. Before the first byte is written, the system's
+//! TCP table must name our hub as the owner of the other end. Its PID cannot be reused meanwhile,
+//! because `ProcessRef` holds the process, and an established connection keeps its owner. There is
+//! no pool, no proxy and no redirect, so nothing is ever sent over a connection that was not checked.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
-pub const SERVICE_NAME: &str = "mcp-agent-hub";
+use crate::hub_profile::Token;
+use crate::hub_wire::{self, Summary};
+use crate::windows_process::{connection_owner, loopback, ProcessRef};
 
-#[derive(Debug, Clone, Deserialize)]
+const TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the hub may hold a summary request that is waiting for a change.
+const LONG_POLL_SECS: u64 = 25;
+const MAX_HEAD: usize = 64 * 1024;
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
+/// The hub that answered, by the process this app started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubInfo {
-    pub service: String,
-    pub version: Option<String>,
-    #[serde(default)]
     pub pid: u32,
-    #[serde(default)]
     pub port: u16,
-    #[serde(default)]
-    pub repo: String,
-    #[serde(default)]
-    pub started_at: String,
-    #[serde(default)]
-    pub shutdown_enabled: bool,
-}
-
-impl HubInfo {
-    pub fn is_agent_hub(&self) -> bool {
-        self.service == SERVICE_NAME
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SessionSummary {
-    #[serde(default)]
-    pub status: String,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(from = "LiveCounts")]
-pub struct SessionCounts {
-    pub live: usize,
-    pub waiting: usize,
-    pub running: usize,
-    pub starting: usize,
-}
-
-#[derive(Default, Deserialize)]
-struct LiveCounts {
-    #[serde(alias = "waiting_parent")]
-    waiting: usize,
-    running: usize,
-    starting: usize,
-}
-
-impl From<LiveCounts> for SessionCounts {
-    fn from(counts: LiveCounts) -> Self {
-        Self {
-            live: counts.waiting.saturating_add(counts.running).saturating_add(counts.starting),
-            waiting: counts.waiting,
-            running: counts.running,
-            starting: counts.starting,
-        }
-    }
-}
-
-pub fn count_sessions(sessions: &[SessionSummary]) -> SessionCounts {
-    let mut counts = LiveCounts::default();
-    for session in sessions {
-        match session.status.as_str() {
-            "waiting_parent" => counts.waiting += 1,
-            "running" => counts.running += 1,
-            "starting" => counts.starting += 1,
-            _ => {}
-        }
-    }
-    counts.into()
-}
-
-#[derive(Debug, Deserialize)]
-struct SessionsReply {
-    #[serde(default)]
-    sessions: Vec<SessionSummary>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RestartPreview {
-    pub live_session_count: usize,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RestartRequest<'a> {
-    pub mode: &'a str,
-    pub restart_id: Option<&'a str>,
-    pub continue_unfinished_turns: bool,
-    pub resume_crashed: bool,
-    pub session_ids: Option<&'a [String]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected_live_session_count: Option<usize>,
-}
-
-impl<'a> RestartRequest<'a> {
-    pub fn new(mode: &'a str, restart_id: Option<&'a str>) -> Self {
-        Self {
-            mode,
-            restart_id,
-            continue_unfinished_turns: true,
-            resume_crashed: false,
-            session_ids: None,
-            expected_live_session_count: None,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RestartAccepted {
-    #[serde(default)]
-    pub session_count: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RestartError {
     SessionCountChanged,
     Refused(String),
+    /// The hub may have accepted. Nothing may be done twice, and nothing may be reported as done.
     Unconfirmed,
 }
 
@@ -134,367 +49,475 @@ impl std::fmt::Display for RestartError {
     }
 }
 
-fn restart_error(code: u16, body: &str) -> RestartError {
-    if code == 409
-        && serde_json::from_str::<Value>(body)
-            .is_ok_and(|body| body["code"] == "live_session_count_changed")
-    {
-        RestartError::SessionCountChanged
-    } else if (400..500).contains(&code) {
-        RestartError::Refused(http_error_text("graceful-restart", code, body))
-    } else {
-        RestartError::Unconfirmed
+pub const BUSY: &str = "仍有未结束的轮次，请等待完成或先中断";
+
+/// Only an explicit answer from the hub is a refusal. Anything else leaves the outcome open.
+fn restart_error(status: u16, body: &[u8]) -> RestartError {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    if !(400..500).contains(&status) {
+        return RestartError::Unconfirmed;
+    }
+    RestartError::Refused(match body["code"].as_str() {
+        Some("busy") => BUSY.into(),
+        Some("restart_unsupervised") => "当前 Hub 不是由桌面应用启动的".into(),
+        _ => format!(
+            "HTTP {status} {}",
+            body["message"].as_str().unwrap_or_default()
+        )
+        .trim()
+        .to_owned(),
+    })
+}
+
+/// Why a request has no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// Whoever holds the port is not the hub this app started. Nothing was sent.
+    Unverified,
+    /// No connection. Nothing was sent.
+    Unreachable(String),
+    /// The connection failed after the request went out.
+    Broken(String),
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unverified => f.write_str("端口另一端不是本应用启动的 Hub，未发送任何内容"),
+            Self::Unreachable(why) => write!(f, "无法连接 Hub：{why}"),
+            Self::Broken(why) => write!(f, "Hub 没有给出完整响应：{why}"),
+        }
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct TelemetryEvents {
-    pub global_seq: u64,
-    pub events: Vec<Value>,
-    #[serde(default, alias = "session_counts")]
-    pub counts: Option<SessionCounts>,
+pub struct Answer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
-pub struct RestartConsoleResult {
-    pub restart_id: String,
-    pub finished_at: String,
-    pub target_count: u32,
-    pub restored_count: u32,
-    pub failed_count: u32,
-    pub skipped_count: u32,
-    pub failed_sessions: Vec<RestartFailedSession>,
-}
-
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
-pub struct RestartFailedSession {
-    pub session_id: String,
-    pub code: String,
-}
-
-/// The hub's restart progress: `idle` → `stopping` → `resuming` → `ready` (or `failed`).
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
-pub struct RestartStatus {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub phase: String,
-    #[serde(default)]
-    pub restart_id: Option<String>,
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub target_count: u32,
-    #[serde(default)]
-    pub resumed_count: u32,
-    #[serde(default)]
-    pub skipped_count: u32,
-    #[serde(default)]
-    pub failed_count: u32,
-    #[serde(default)]
-    pub console_result: Option<RestartConsoleResult>,
-}
-
-impl RestartStatus {
-    /// The shell stops polling here: nothing more will change until the next request.
-    pub fn is_terminal(&self) -> bool {
-        matches!(self.phase.as_str(), "ready" | "failed" | "idle")
-    }
-}
-
-/// One `HTTP <code> …` line with the hub's own `detail`, so the error view says why the hub refused
-/// instead of only naming a status code.
-fn http_error_text(what: &str, code: u16, body: &str) -> String {
-    let detail = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("detail")
-                .or_else(|| value.get("error"))
-                .or_else(|| value.get("message"))
-                .map(|d| match d {
-                    Value::String(s) => s.trim().to_string(),
-                    other => other.to_string(),
-                })
-        })
-        .unwrap_or_else(|| body.trim().to_string());
-    let hint = match code {
-        404 => "（Hub 可能是旧版本，不支持优雅重启）",
-        403 => "（Hub 拒绝了关闭令牌）",
-        409 => "（Hub 当前状态不允许重启）",
-        _ => "",
-    };
-    if detail.is_empty() {
-        format!("HTTP {code} {what}{hint}")
-    } else {
-        format!("HTTP {code} {what}: {detail}{hint}")
-    }
+/// A request to forward. `authorized` adds the desktop's token.
+pub struct Outgoing<'a> {
+    pub method: &'a str,
+    /// Path and query.
+    pub target: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body: &'a [u8],
+    pub authorized: bool,
 }
 
 #[derive(Clone)]
 pub struct HubApi {
-    client: reqwest::Client,
-    base: String,
+    port: u16,
+    token: Token,
+    process: ProcessRef,
 }
 
 impl HubApi {
-    pub fn new(port: u16) -> Self {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(2))
-            .build()
-            .expect("build direct loopback Hub client");
+    pub fn new(port: u16, token: &Token, process: ProcessRef) -> Self {
         HubApi {
-            client,
-            base: format!("http://127.0.0.1:{port}"),
+            port,
+            token: token.clone(),
+            process,
         }
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        timeout: Duration,
-    ) -> Result<T, String> {
-        let resp = self
-            .client
-            .get(format!("{}{}", self.base, path))
-            .timeout(timeout)
-            .send()
+    async fn connect(&self) -> Result<TcpStream, LinkError> {
+        let server = loopback(self.port);
+        let unreachable = |why: String| LinkError::Unreachable(why);
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(server))
             .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        resp.json::<T>().await.map_err(|e| e.to_string())
-    }
-
-    pub async fn info(&self, timeout: Duration) -> Result<HubInfo, String> {
-        self.get_json("/api/hub/info", timeout).await
-    }
-
-    pub async fn sessions(&self) -> Result<Vec<SessionSummary>, String> {
-        let reply: SessionsReply = self
-            .get_json("/api/sessions", Duration::from_secs(5))
-            .await?;
-        Ok(reply.sessions)
-    }
-
-    /// Ask an owned hub to stop the way Ctrl+C does. The token goes only into the header.
-    pub async fn shutdown(&self, token: &str) -> Result<(), String> {
-        let resp = self
-            .client
-            .post(format!("{}/api/hub/shutdown", self.base))
-            .header("X-Hub-Shutdown-Token", token)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(format!("HTTP {}", resp.status()))
-        }
-    }
-
-    /// Ask an owned hub to stop *and plan a restart*: it archives the live sessions, remembers them
-    /// in `resume_on_start.json`, and stops. `202 Accepted` (and a plain `200`) both mean accepted;
-    /// a `404` means the running hub predates this endpoint.
-    pub async fn graceful_restart(
-        &self,
-        token: &str,
-        request: &RestartRequest<'_>,
-    ) -> Result<RestartAccepted, RestartError> {
-        let resp = self
-            .client
-            .post(format!("{}/api/hub/graceful-restart", self.base))
-            .header("X-Hub-Shutdown-Token", token)
-            .json(request)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .map_err(|_| RestartError::Unconfirmed)?;
-        let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        if (200..300).contains(&code) {
-            return Ok(serde_json::from_str(&text).unwrap_or(RestartAccepted { session_count: 0 }));
-        }
-        Err(restart_error(code, &text))
-    }
-
-    pub async fn restart_preview(&self, token: &str) -> Result<RestartPreview, String> {
-        self.client
-            .get(format!(
-                "{}/api/hub/desktop-update/restart-preview",
-                self.base
-            ))
-            .header("X-Hub-Shutdown-Token", token)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// `GET /api/hub/restart-status`: how far the hub got with resuming after a planned restart.
-    pub async fn restart_status(&self, timeout: Duration) -> Result<RestartStatus, String> {
-        let resp = self
-            .client
-            .get(format!("{}/api/hub/restart-status", self.base))
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        if !(200..300).contains(&code) {
-            return Err(http_error_text("restart-status", code, &text));
-        }
-        serde_json::from_str(&text).map_err(|e| format!("restart-status 不是 JSON：{e}"))
-    }
-
-    /// The desktop projection shares a cursor with legacy telemetry. An older Hub may
-    /// ignore the view query and return its legacy events, in which case only counts need a fallback.
-    pub async fn desktop_telemetry(&self, after_seq: u64) -> Result<TelemetryEvents, String> {
-        let desktop = self.get_json(
-            &format!("/api/telemetry/events?after_seq={after_seq}&view=desktop"),
-            Duration::from_secs(5),
-        ).await;
-        let mut reply: TelemetryEvents = match desktop {
-            Ok(reply) => reply,
-            Err(error) if error.starts_with("HTTP 400")
-                || error.starts_with("HTTP 404")
-                || error.starts_with("HTTP 422")
-                || !error.starts_with("HTTP ") && error.contains("decod") =>
-            {
-                self.get_json(
-                    &format!("/api/telemetry/events?session_id=all&after_seq={after_seq}"),
-                    Duration::from_secs(5),
-                ).await?
-            }
-            Err(error) => return Err(error),
+            .map_err(|_| unreachable("连接超时".into()))?
+            .map_err(|error| unreachable(error.to_string()))?;
+        let Ok(SocketAddr::V4(client)) = stream.local_addr() else {
+            return Err(unreachable("连接没有本机地址".into()));
         };
-        if reply.counts.is_none() {
-            reply.counts = self.sessions().await.ok().map(|rows| count_sessions(&rows));
+        // The row is there as soon as the handshake is; a few tries cover a table read in between.
+        for _ in 0..20 {
+            match connection_owner(server, client) {
+                Some(pid) if pid == self.process.pid() => return Ok(stream),
+                Some(_) => break,
+                None => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
         }
-        Ok(reply)
+        Err(LinkError::Unverified)
     }
+
+    /// One request on one verified connection.
+    pub async fn send(
+        &self,
+        request: Outgoing<'_>,
+        timeout: Duration,
+    ) -> Result<Answer, LinkError> {
+        let bytes = self
+            .encode(&request)
+            .ok_or_else(|| LinkError::Unreachable("请求无效".into()))?;
+        let mut stream = self.connect().await?;
+        let exchange = async {
+            stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
+            read_answer(&mut stream, request.method == "HEAD").await
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .unwrap_or_else(|_| Err("超时".into()))
+            .map_err(LinkError::Broken)
+    }
+
+    /// `None` for anything that could end a line early and smuggle in a second request.
+    fn encode(&self, request: &Outgoing<'_>) -> Option<Vec<u8>> {
+        let plain = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic());
+        let value = |text: &str| !text.contains(|c: char| c.is_control());
+        if !plain(request.method)
+            || !plain(request.target)
+            || !request.target.starts_with('/')
+            || request.headers.iter().any(|(n, v)| !plain(n) || !value(v))
+        {
+            return None;
+        }
+        let mut head = format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            request.method,
+            request.target,
+            self.port,
+            request.body.len()
+        );
+        if request.authorized {
+            head += &format!("Authorization: Bearer {}\r\n", self.token.as_str());
+        }
+        for (name, value) in request.headers {
+            head += &format!("{name}: {value}\r\n");
+        }
+        Some([head.as_bytes(), b"\r\n", request.body].concat())
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Answer, LinkError> {
+        let body = body.map(Value::to_string).unwrap_or_default();
+        let headers = [("Content-Type".to_owned(), "application/json".to_owned())];
+        self.send(
+            Outgoing {
+                method,
+                target,
+                headers: if body.is_empty() { &[] } else { &headers },
+                body: body.as_bytes(),
+                authorized: true,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    async fn get(&self, target: &str, timeout: Duration) -> Result<Value, String> {
+        let answer = self
+            .call("GET", target, None, timeout)
+            .await
+            .map_err(|error| error.to_string())?;
+        if answer.status != 200 {
+            return Err(format!("HTTP {}", answer.status));
+        }
+        serde_json::from_slice(&answer.body).map_err(|_| "Hub 返回的不是 JSON".into())
+    }
+
+    /// The hub this app started answers and accepts this desktop's token.
+    pub async fn health(&self, timeout: Duration) -> Result<HubInfo, String> {
+        let body = self.get("/health", timeout).await?;
+        if body["ok"] == true && body["v"] == 1 {
+            Ok(HubInfo {
+                pid: self.process.pid(),
+                port: self.port,
+            })
+        } else {
+            Err("/health 返回的内容不是 Hub v1".into())
+        }
+    }
+
+    /// Counts of every unarchived session, and what the console's own sessions wait for. With
+    /// `after`, the hub answers only once something changed after that point or time is up.
+    pub async fn summary(&self, after: Option<i64>) -> Result<Summary, String> {
+        let path = "/api/desktop/summary";
+        let body = match after {
+            None => self.get(path, TIMEOUT).await?,
+            Some(seq) => {
+                self.get(
+                    &format!("{path}?after={seq}&timeout={LONG_POLL_SECS}"),
+                    Duration::from_secs(LONG_POLL_SECS) + TIMEOUT,
+                )
+                .await?
+            }
+        };
+        serde_json::from_value(body)
+            .ok()
+            .filter(|summary: &Summary| summary.v == 1)
+            .ok_or_else(|| "会话摘要格式无效".into())
+    }
+
+    /// Ask the hub to exit with the supervised-restart code. `id` names the durable receipt.
+    pub async fn restart(&self, id: &str) -> Result<(), RestartError> {
+        let command = json!({"v": 1, "command_id": id, "action": "restart", "payload": {}});
+        let answer = match self
+            .call("POST", "/api/commands", Some(&command), TIMEOUT)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(LinkError::Broken(_)) => return Err(RestartError::Unconfirmed),
+            // Not a byte reached the hub.
+            Err(error) => return Err(RestartError::Refused(error.to_string())),
+        };
+        if !(200..300).contains(&answer.status) {
+            return Err(restart_error(answer.status, &answer.body));
+        }
+        match serde_json::from_slice::<Value>(&answer.body) {
+            Ok(receipt) if receipt["state"] == "restarting" => Ok(()),
+            _ => Err(RestartError::Unconfirmed),
+        }
+    }
+
+    pub async fn receipt(&self, id: &str) -> Result<Value, String> {
+        if !hub_wire::receipt_id(id) {
+            return Err("命令号无效".into());
+        }
+        self.get(&format!("/api/commands/{id}"), TIMEOUT).await
+    }
+}
+
+async fn read_answer(stream: &mut TcpStream, head_only: bool) -> Result<Answer, String> {
+    let mut buffer = Vec::with_capacity(16 * 1024);
+    let head = loop {
+        if let Some(end) = find(&buffer, b"\r\n\r\n") {
+            break end;
+        }
+        if buffer.len() > MAX_HEAD {
+            return Err("响应头过大".into());
+        }
+        fill(stream, &mut buffer).await?;
+    };
+    let mut body = buffer.split_off(head + 4);
+    let text = std::str::from_utf8(&buffer[..head]).map_err(|_| "响应头不是文本")?;
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/1.1 "))
+        .and_then(|line| line.get(..3)?.parse::<u16>().ok())
+        .filter(|status| *status >= 200)
+        .ok_or("状态行无效")?;
+    let headers: Vec<(String, String)> = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').ok_or("响应头无效")?;
+            Ok((name.to_owned(), value.trim().to_owned()))
+        })
+        .collect::<Result<_, &str>>()?;
+    let header = |wanted: &str| {
+        let found = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(wanted));
+        found.map(|(_, value)| value.as_str())
+    };
+    if head_only || matches!(status, 204 | 304) {
+        body.clear();
+    } else if header("Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        body = read_chunks(stream, body).await?;
+    } else {
+        let length = header("Content-Length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|length| *length <= MAX_BODY)
+            .ok_or("响应长度无效")?;
+        while body.len() < length {
+            fill(stream, &mut body).await?;
+        }
+        body.truncate(length);
+    }
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn read_chunks(stream: &mut TcpStream, mut raw: Vec<u8>) -> Result<Vec<u8>, String> {
+    let (mut body, mut at) = (Vec::new(), 0);
+    loop {
+        let line = loop {
+            if let Some(end) = find(&raw[at..], b"\r\n") {
+                break at + end;
+            }
+            fill(stream, &mut raw).await?;
+        };
+        let size = std::str::from_utf8(&raw[at..line])
+            .ok()
+            .and_then(|text| usize::from_str_radix(text.split(';').next()?.trim(), 16).ok())
+            .filter(|size| body.len() + size <= MAX_BODY)
+            .ok_or("分块长度无效")?;
+        if size == 0 {
+            return Ok(body);
+        }
+        let (start, end) = (line + 2, line + 2 + size);
+        while raw.len() < end + 2 {
+            fill(stream, &mut raw).await?;
+        }
+        body.extend_from_slice(&raw[start..end]);
+        // What is decoded is not needed again.
+        raw.drain(..end + 2);
+        at = 0;
+    }
+}
+
+async fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Result<(), String> {
+    match stream.read_buf(buffer).await {
+        Ok(0) => Err("连接提前关闭".into()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// This process stands for the hub: its own listeners are the "hub" of a test.
+#[cfg(test)]
+pub fn api_for_test(port: u16, token: &str) -> HubApi {
+    let own = crate::windows_process::process_identity(std::process::id()).unwrap();
+    HubApi::new(
+        port,
+        &Token::for_test(token),
+        ProcessRef::open(own).unwrap(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
 
-    fn session(status: &str) -> SessionSummary {
-        SessionSummary {
-            status: status.into(),
+    const TOKEN: &str = "synthetic-token-0001";
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tauri::async_runtime::block_on(f)
+    }
+
+    /// Accept one connection, answer it with `reply` and return everything it sent.
+    fn once(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .unwrap();
+            let mut seen = Vec::new();
+            let mut buffer = [0; 4096];
+            while let Ok(n @ 1..) = stream.read(&mut buffer) {
+                seen.extend_from_slice(&buffer[..n]);
+                if find(&seen, b"\r\n\r\n").is_some() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(&reply);
+            seen
+        });
+        (port, served)
+    }
+
+    #[test]
+    fn a_listener_that_is_not_the_hub_never_receives_a_byte() {
+        // The "hub" is another live process; the listener on its port reports itself healthy.
+        let mut other = Command::new("cmd.exe")
+            .args(["/d", "/c", "more >nul"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let healthy = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"ok\":true,\"v\":1}";
+        let (port, served) = once(healthy.to_vec());
+        let api = HubApi::new(
+            port,
+            &Token::for_test(TOKEN),
+            ProcessRef::of_child(&other).unwrap(),
+        );
+        let error = block_on(api.health(TIMEOUT)).unwrap_err();
+        assert_eq!(error, LinkError::Unverified.to_string());
+        assert_eq!(served.join().unwrap(), b"", "no request, no Authorization");
+        // Nor does a restart that was never delivered count as possibly accepted.
+        let (port, served) = once(healthy.to_vec());
+        let api = HubApi { port, ..api };
+        assert!(matches!(
+            block_on(api.restart("r")),
+            Err(RestartError::Refused(_))
+        ));
+        assert_eq!(served.join().unwrap(), b"");
+        drop(other.stdin.take());
+        other.wait().unwrap();
+    }
+
+    #[test]
+    fn the_verified_hub_gets_the_token_and_its_answer_is_read_whole() {
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+            6;x=1\r\n{\"ok\":\r\nb\r\ntrue,\"v\":1}\r\n0\r\n\r\n";
+        let (port, served) = once(chunked.to_vec());
+        let info = block_on(api_for_test(port, TOKEN).health(TIMEOUT)).unwrap();
+        assert_eq!((info.pid, info.port), (std::process::id(), port));
+        let seen = String::from_utf8(served.join().unwrap()).unwrap();
+        assert!(seen.starts_with("GET /health HTTP/1.1\r\n"), "{seen}");
+        assert!(seen.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")));
+        assert!(seen.contains(&format!("\r\nAuthorization: Bearer {TOKEN}\r\n")));
+
+        for broken in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"ok\":true,\"v\":1}",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"ok\"",
+            "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"v\":1}",
+            "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "",
+        ] {
+            let (port, served) = once(broken.into());
+            let error = block_on(api_for_test(port, TOKEN).health(TIMEOUT)).unwrap_err();
+            assert!(error.contains("没有给出完整响应"), "{broken:?}: {error}");
+            served.join().unwrap();
         }
     }
 
     #[test]
-    fn counts_live_and_waiting() {
-        let list: Vec<SessionSummary> = [
-            "starting",
-            "running",
-            "waiting_parent",
-            "completed",
-            "exited",
-            "terminated",
-        ]
-        .iter()
-        .map(|s| session(s))
-        .collect();
-        let c = count_sessions(&list);
-        assert_eq!(c.live, 3);
-        assert_eq!(c.waiting, 1);
+    fn a_request_cannot_carry_a_second_one() {
+        let api = api_for_test(1, TOKEN);
+        let encode = |method, target, header: (&str, &str)| {
+            api.encode(&Outgoing {
+                method,
+                target,
+                headers: &[(header.0.into(), header.1.into())],
+                body: b"",
+                authorized: false,
+            })
+        };
+        let plain = encode("GET", "/a?b=%20", ("Accept", "text/html, */*")).unwrap();
+        assert!(!String::from_utf8(plain).unwrap().contains("Authorization"));
+        assert_eq!(encode("GET", "/a b", ("Accept", "x")), None);
+        assert_eq!(encode("GET", "a", ("Accept", "x")), None);
+        assert_eq!(encode("GET /x", "/a", ("Accept", "x")), None);
+        assert_eq!(encode("GET", "/a", ("Accept", "x\r\nA: b")), None);
+        assert_eq!(encode("GET", "/a", ("Acc ept", "x")), None);
+        for id in ["", "../sessions", "a?b", "a/b", "a b"] {
+            assert_eq!(block_on(api.receipt(id)).unwrap_err(), "命令号无效");
+        }
     }
 
     #[test]
-    fn desktop_projection_uses_only_live_statuses() {
-        let reply: TelemetryEvents = serde_json::from_str(
-            r#"{"global_seq":24,"events":[],"counts":{"live":100,"waiting":2,"running":3,"starting":4,"queued":91}}"#,
-        ).unwrap();
-        assert_eq!(reply.counts.unwrap(), SessionCounts { live: 9, waiting: 2, running: 3, starting: 4 });
-    }
-
-    #[test]
-    fn info_parses_the_hub_answer() {
-        let info: HubInfo = serde_json::from_str(
-            r#"{"service":"mcp-agent-hub","pid":12,"port":4465,"repo":"E:\\r","started_at":"x","shutdown_enabled":true}"#,
-        )
-        .unwrap();
-        assert!(info.is_agent_hub());
+    fn only_an_explicit_refusal_is_a_refusal() {
+        let refused = |status, body: &str| match restart_error(status, body.as_bytes()) {
+            RestartError::Refused(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(refused(409, r#"{"v":1,"code":"busy","message":"x"}"#).contains("未结束"));
+        assert!(refused(409, r#"{"v":1,"code":"restart_unsupervised"}"#).contains("桌面应用"));
         assert_eq!(
-            (info.pid, info.port, info.shutdown_enabled),
-            (12, 4465, true)
-        );
-        let other: HubInfo = serde_json::from_str(r#"{"service":"something-else"}"#).unwrap();
-        assert!(!other.is_agent_hub());
-    }
-
-    #[test]
-    fn restart_status_parses_a_full_and_a_sparse_answer() {
-        let full: RestartStatus = serde_json::from_str(
-            r#"{"ok":true,"phase":"resuming","restart_id":"r-1","mode":"hub","target_count":3,"resumed_count":1,"skipped_count":1,"failed_count":1}"#,
-        )
-        .unwrap();
-        assert_eq!(full.phase, "resuming");
-        assert_eq!(full.restart_id.as_deref(), Some("r-1"));
-        assert_eq!(
-            (
-                full.target_count,
-                full.resumed_count,
-                full.skipped_count,
-                full.failed_count
-            ),
-            (3, 1, 1, 1)
-        );
-        assert!(!full.is_terminal());
-
-        // A hub that has no restart in mind answers with idle and nulls instead of omitting keys.
-        let idle: RestartStatus = serde_json::from_str(
-            r#"{"ok":true,"phase":"idle","restart_id":null,"mode":null,"target_count":0,"resumed_count":0,"skipped_count":0,"failed_count":0}"#,
-        )
-        .unwrap();
-        assert!(idle.is_terminal());
-        assert_eq!(idle.restart_id, None);
-    }
-
-    #[test]
-    fn error_text_keeps_the_hub_detail_and_names_the_code() {
-        assert_eq!(
-            http_error_text("graceful-restart", 404, r#"{"detail":"Not Found"}"#),
-            "HTTP 404 graceful-restart: Not Found（Hub 可能是旧版本，不支持优雅重启）"
+            refused(403, r#"{"code":"forbidden","message":"owner only"}"#),
+            "HTTP 403 owner only"
         );
         assert_eq!(
-            http_error_text("graceful-restart", 409, r#"{"detail":"Hub 正在恢复会话"}"#),
-            "HTTP 409 graceful-restart: Hub 正在恢复会话（Hub 当前状态不允许重启）"
+            restart_error(503, br#"{"code":"busy"}"#),
+            RestartError::Unconfirmed
         );
-        assert_eq!(
-            http_error_text("restart-status", 500, ""),
-            "HTTP 500 restart-status"
-        );
-    }
-
-    #[test]
-    fn restart_count_conflict_is_distinct_and_zero_is_sent() {
-        let mut request = RestartRequest::new("replace-exe", Some("example"));
-        request.expected_live_session_count = Some(0);
-        assert_eq!(
-            serde_json::to_value(request).unwrap()["expected_live_session_count"],
-            0
-        );
-        assert_eq!(
-            restart_error(
-                409,
-                r#"{"code":"live_session_count_changed","actual_live_session_count":1}"#
-            ),
-            RestartError::SessionCountChanged
-        );
-        assert!(matches!(restart_error(409, "{}"), RestartError::Refused(_)));
-        assert_eq!(restart_error(500, "{}"), RestartError::Unconfirmed);
     }
 }

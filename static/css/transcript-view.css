@@ -268,6 +268,9 @@
 .tx-ask-state { flex: none; max-width: 40%; overflow: hidden; color: var(--text-3); text-overflow: ellipsis; white-space: nowrap; }
 .tx-ask[data-state="answered"] .tx-row-icon { color: var(--success); }
 .tx-ask[data-state="auto"] .tx-row-icon { color: var(--accent-text); }
+.tx-ask[data-state="denied"] .tx-row-icon { color: var(--danger-text); }
+.tx-ask[data-state="denied"] .tx-ask-state { color: var(--danger-text); }
+.tx-ask[data-state="denied"] .tx-ask-answer { color: var(--danger-text); }
 .tx-ask[data-state="pending"] { border-color: var(--warning-line); background: var(--bg-1); }
 .tx-ask[data-state="pending"] .tx-ask-head { height: 34px; padding: 0 10px; }
 .tx-ask[data-state="pending"] .tx-row-icon,
@@ -352,12 +355,9 @@
 .tx-jump-note[hidden] { display: none; }
 .tx-jump.has-new .tx-jump-note { display: none; }
 
-/* The message box lives in console-ui/src/SteerComposer.tsx now (see steer-composer.css); the dock
-   keeps only the jump button and the reply card for a pending question. */
-.tx-dock:has(.tx-pending) { background: linear-gradient(to bottom, transparent, var(--bg-term) 22px); padding-top: 14px; }
 
 /* ------------------------------------------------------------ context window gauge */
-/* A 26px instrument chip beside 发送 (transcript-view.js renderContextWindowHtml): a 16px ring
+/* A 26px instrument chip beside 发送 (console-ui/src/ContextWindowChip.tsx): a 16px ring
    (full circle = the model's window, clockwise from 12 o'clock, a hairline tick at the
    auto-compaction threshold) and the used share. Neutral until it matters: colour is the signal. */
 .tx-ctx {
@@ -367,7 +367,6 @@
   flex: none;
 }
 .tx-ctx[hidden] { display: none; }
-.tx-pending .tx-ctx { --tx-ctx-surface: var(--bg-2); }
 
 .tx-ctx-wrap {
   --tx-ctx-tone: var(--text-2);
@@ -460,6 +459,8 @@
   transition: opacity 0.14s var(--ease-out) 0.06s, transform 0.14s var(--ease-out) 0.06s, visibility 0s 0.06s;
 }
 .tx-ctx-wrap:focus-within .tx-ctx-pop { transition-delay: 0s; }
+/* Only the used count is known: there is no ring to draw, just the number. */
+.tx-ctx-wrap[data-partial] { align-items: center; color: var(--text-3); font-size: var(--fs-meta); }
 /* Hover bridge over the 8px gap: the pointer travels from the chip into the card without the card
    closing. It exists only while the card is open, so it never catches a passing pointer. */
 .tx-ctx-wrap::before {
@@ -586,5 +587,5 @@
   .tx-ask-head > time { display: none; }
   /* The gauge folds to a 26×26 ring; the share stays in the card and the label. */
   .tx-ctx-trigger { justify-content: center; width: 26px; padding: 0; }
-  .tx-ctx-pct { display: none; }
+  .tx-ctx-trigger .tx-ctx-pct { display: none; }
 }

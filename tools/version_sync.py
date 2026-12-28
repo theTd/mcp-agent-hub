@@ -28,9 +28,10 @@ MIRRORS = {
     "desktop/src-tauri/Cargo.toml": ("package.version",),
     "desktop/src-tauri/Cargo.lock": ("mcp-agent-hub-desktop",),
     "terminal-core/conpty_session/Cargo.toml": ("package.version",),
+    "terminal-core/hub_runtime/Cargo.toml": ("package.version",),
     "terminal-core/hub_terminal_core/Cargo.toml": ("package.version",),
     "terminal-core/terminal_stream/Cargo.toml": ("package.version",),
-    "terminal-core/Cargo.lock": ("conpty_session", "hub_terminal_core", "terminal_stream"),
+    "terminal-core/Cargo.lock": ("conpty_session", "hub_runtime", "hub_terminal_core", "terminal_stream"),
 }
 
 

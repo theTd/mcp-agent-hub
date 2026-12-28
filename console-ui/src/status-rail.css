@@ -70,15 +70,3 @@
   letter-spacing: 0.02em;
   text-transform: lowercase;
 }
-
-/* Tone words, used beside the rail on cards and in the pinned zone. */
-.status-word {
-  font-weight: var(--fw-strong);
-  white-space: nowrap;
-}
-
-.status-word[data-tone="run"] { color: var(--run-text); }
-.status-word[data-tone="warning"] { color: var(--warning-text); }
-.status-word[data-tone="danger"] { color: var(--danger-text); }
-.status-word[data-tone="done"] { color: var(--done-text); }
-.status-word[data-tone="muted"] { color: var(--text-3); }

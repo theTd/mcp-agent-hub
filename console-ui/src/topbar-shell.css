@@ -2,8 +2,7 @@
    The pill is hidden at zero, names its reason in words, and its entrance animation runs exactly
    once (data-enter is cleared on animationend); reduced motion drops the animation entirely. */
 
-.topbar-attn,
-.topbar-actions {
+.topbar-attn {
   display: inline-flex;
   align-items: center;
   gap: var(--sp-2);

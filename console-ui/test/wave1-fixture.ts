@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 import { createGetBudget, mountWave1 } from '../src/wave1';
 import { createHubTransport } from '../src/wave0';
 import { createUpdateController } from '../src/update-controller';
+import { scriptedHub } from './scripted-hub';
 import { baseSnapshot } from './settings/fixtures';
 import type { Wave1Options } from '../src/wave1';
 import html from '../../static/index.html?raw';
@@ -12,6 +13,9 @@ import { hubApi } from '../../static/js/hub-api.js';
 import * as workspace from '../../static/js/session-workspace.js';
 // @ts-expect-error The legacy modal stack is a browser ES module.
 import * as modal from '../../static/js/ui-kit.js';
+
+// The page's modules share this object, so the whole composition talks to the scripted Hub.
+Object.assign(hubApi, scriptedHub);
 
 export interface RecordedRequest {
   url: URL;

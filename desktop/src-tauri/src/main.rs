@@ -5,12 +5,19 @@
 // Release builds have no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod console_access;
+mod console_desktop_api;
 mod desktop_app_bridge;
 mod desktop_toast;
 mod hub_api;
 mod hub_config;
 mod hub_log;
+mod hub_profile;
 mod hub_supervisor;
+/// The types both ends of the pipe between this app and its hub agree on. One file, compiled twice.
+#[path = "../../../terminal-core/hub_runtime/src/desktop.rs"]
+#[allow(dead_code)]
+mod hub_wire;
 mod owned_hub;
 #[cfg(feature = "portable")]
 mod portable_runtime;
@@ -22,6 +29,8 @@ mod update_helper;
 mod update_store;
 mod waiting_notifier;
 mod webview_recovery;
+#[cfg(all(feature = "portable", target_arch = "x86_64"))]
+mod webview_runtime;
 mod windows_process;
 
 use std::sync::Arc;
@@ -80,10 +89,68 @@ fn retry_hub(app: AppHandle, shell: State<'_, Arc<HubShell>>) {
     shell.retry(&app);
 }
 
-/// The error view's verified stale-process recovery action.
-#[tauri::command]
-fn recover_hub(app: AppHandle, shell: State<'_, Arc<HubShell>>) {
-    shell.recover_stale(&app);
+/// The configuration compiled into this app. It creates no window by itself: the startup window needs
+/// a document-start script, and recovery reads the same entry again.
+fn app_context() -> tauri::Context {
+    let mut context = tauri::generate_context!();
+    if let Some(window) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|w| w.label == webview_recovery::MAIN_LABEL)
+    {
+        window.create = false;
+    }
+    context
+}
+
+/// Everything that has to work before the app can show anything. Each step is logged first, so the
+/// last line of desktop.log names the one that never came back.
+fn set_up(
+    app: &tauri::App,
+    shell: &Arc<HubShell>,
+    #[cfg(feature = "portable")] boot: &update_controller::Boot,
+    start_hidden: bool,
+    initial_click: Option<ToastClick>,
+) -> Result<(), String> {
+    if app.config().identifier != desktop_toast::APP_USER_MODEL_ID {
+        return Err("built with the configuration of the other edition".into());
+    }
+    let handle = app.handle().clone();
+    #[cfg(feature = "portable")]
+    let updater = {
+        if update_controller::handoff_in_progress(boot) {
+            shell.log("update handoff in progress; leaving the singleton for the trial boot");
+            std::process::exit(0);
+        }
+        let updater = update_controller::UpdateController::new(shell, boot)?;
+        // Runs in the winning instance before the payload is unpacked or a hub is launched.
+        updater.apply_at_cold_launch(shell, boot);
+        app.manage(updater.clone());
+        updater
+    };
+    desktop_toast::init(&handle);
+    shell.log("startup: window");
+    let generation = webview_recovery::begin_window_generation();
+    shell.begin_surface(generation, false, !start_hidden);
+    webview_recovery::build_main_window(&handle, generation)?;
+    shell.log("startup: tray");
+    tray_menu::create(&handle).map_err(|error| format!("无法创建托盘图标：{error}"))?;
+    #[cfg(feature = "portable")]
+    updater.start(&handle, shell);
+    shell.log("startup: hub");
+    let s = shell.clone();
+    let h = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        s.start(&h).await;
+        if let Some(click) = initial_click {
+            desktop_toast::dispatch_click(&h, click, "startup");
+        }
+    });
+    tauri::async_runtime::spawn(waiting_notifier::run(handle.clone(), shell.clone()));
+    tauri::async_runtime::spawn(shell.clone().watch(handle));
+    Ok(())
 }
 
 fn main() {
@@ -110,16 +177,9 @@ fn main() {
     }
     #[cfg(feature = "portable")]
     if std::env::args().any(|arg| arg == "--portable-prepare-only") {
-        // Non-GUI diagnostics can verify bootstrap without touching a live Hub.
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let result = tauri::async_runtime::block_on(portable_runtime::prepare(
-            |message, detail| {
-                hub_log::desktop_log(&hub_config::log_dir(), &format!("{message} {detail}"))
-            },
-            &cancel,
-        ));
-        if let Err(error) = result {
-            hub_log::desktop_log(&hub_config::log_dir(), &error);
+        // Non-GUI diagnostics can verify the package without touching a live Hub.
+        if let Err(error) = tauri::async_runtime::block_on(portable_runtime::prepare_only()) {
+            hub_log::desktop_log(&hub_config::log_dir(), &error.to_string());
             std::process::exit(1);
         }
         return;
@@ -143,6 +203,7 @@ fn main() {
     let start_hidden = std::env::args().skip(1).any(|a| a == "--hidden");
     let log_dir = hub_config::log_dir();
     hub_log::rotate_desktop_log(&log_dir);
+    hub_log::log_panics(log_dir.clone());
     let shell = HubShell::new(log_dir);
     shell.log(&format!(
         "app start: pid {}, hidden={start_hidden}",
@@ -152,17 +213,9 @@ fn main() {
     let setup_shell = shell.clone();
     let window_shell = shell.clone();
     let instance_shell = shell.clone();
-    let mut context = tauri::generate_context!();
-    // Keep the config for recovery, but build the startup window with a document-start script.
-    if let Some(window) = context
-        .config_mut()
-        .app
-        .windows
-        .iter_mut()
-        .find(|w| w.label == "main")
-    {
-        window.create = false;
-    }
+    let context = app_context();
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    let version_check = webview_runtime::Runtime::for_version_check(&context, |line| shell.log(line));
     let app = tauri::Builder::default()
         // Must be first: a second launch hands over to this one and exits.
         .plugin(tauri_plugin_single_instance::init(
@@ -185,7 +238,7 @@ fn main() {
         ))
         .plugin(
             tauri_plugin_autostart::Builder::new()
-                .app_name(desktop_toast::APP_DISPLAY_NAME)
+                .app_name(hub_config::AUTOSTART_NAME)
                 .args(["--hidden"])
                 .build(),
         )
@@ -194,57 +247,24 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             splash_state,
             retry_hub,
-            recover_hub,
             splash_surface_ready,
             retry_webview,
             open_logs,
         ])
         .setup(move |app| {
-            #[cfg(feature = "portable")]
-            assert_eq!(
-                app.config().identifier,
-                desktop_toast::APP_USER_MODEL_ID,
-                "portable build requires tauri.portable.conf.json"
+            let done = set_up(
+                app,
+                &setup_shell,
+                #[cfg(feature = "portable")]
+                &boot,
+                start_hidden,
+                initial_click,
             );
-            let handle = app.handle().clone();
-            #[cfg(feature = "portable")]
-            let updater = {
-                if update_controller::handoff_in_progress(&boot) {
-                    setup_shell.log(
-                        "update handoff in progress; leaving the singleton for the trial boot",
-                    );
-                    std::process::exit(0);
-                }
-                let updater = update_controller::UpdateController::new(&setup_shell, &boot)
-                    .map_err(std::io::Error::other)?;
-                // Runs in the winning instance before payload preparation or Python launch.
-                updater.apply_at_cold_launch(&setup_shell, &boot);
-                app.manage(updater.clone());
-                updater
-            };
-            desktop_toast::init(&handle);
-            let generation = webview_recovery::begin_window_generation();
-            setup_shell.begin_surface(generation, false, !start_hidden);
-            webview_recovery::build_main_window(&handle, generation)
-                .map_err(std::io::Error::other)?;
-            tray_menu::create(&handle)?;
-            #[cfg(feature = "portable")]
-            updater.start(&handle, &setup_shell);
-            // Best effort: a helper copy left behind by an interrupted upgrade is never needed again.
-            let _ = std::thread::Builder::new()
-                .name("hub-update-cleanup".into())
-                .spawn(update_helper::cleanup_stale_helpers);
-            let s = setup_shell.clone();
-            let h = handle.clone();
-            tauri::async_runtime::spawn(async move {
-                s.start(&h).await;
-                if let Some(click) = initial_click {
-                    desktop_toast::dispatch_click(&h, click, "startup");
-                }
-            });
-            tauri::async_runtime::spawn(desktop_app_bridge::watch(setup_shell.clone()));
-            tauri::async_runtime::spawn(waiting_notifier::run(handle.clone(), setup_shell.clone()));
-            tauri::async_runtime::spawn(setup_shell.clone().watch(handle));
+            if let Err(error) = done {
+                // Returned to Tauri, it would become a panic inside the event loop, without a reader.
+                setup_shell.log(&format!("startup failed: {error}"));
+                std::process::exit(1);
+            }
             Ok(())
         })
         .on_window_event(move |window, event| {
@@ -272,8 +292,16 @@ fn main() {
             }
         })
         .build(context)
-        .expect("failed to build the MCP Agent Hub app");
+        .unwrap_or_else(|error| {
+            shell.log(&format!("startup failed: {error}"));
+            std::process::exit(1);
+        });
 
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    if let Some(guard) = version_check {
+        // Restore the process environment before Ready, including updater handoff and all windows.
+        app.manage(guard.finish());
+    }
     app.run(move |_app, event| match event {
         RunEvent::ExitRequested {
             code: None, api, ..
@@ -281,4 +309,30 @@ fn main() {
         RunEvent::Exit => shell.terminate_on_exit(),
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build with one edition's code and the other's configuration ended right after its start.
+    #[test]
+    fn the_app_carries_the_configuration_of_its_own_edition() {
+        let context = app_context();
+        let config = context.config();
+        assert_eq!(config.identifier, desktop_toast::APP_USER_MODEL_ID);
+        let [window] = config.app.windows.as_slice() else {
+            panic!("there is one window");
+        };
+        assert_eq!(window.label, webview_recovery::MAIN_LABEL);
+        assert_eq!(window.title, desktop_toast::APP_DISPLAY_NAME);
+        assert!(!window.create && !window.visible);
+        #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+        {
+            // The explicit recovery environment mirrors Wry's default options and data path.
+            assert!(window.additional_browser_args.is_none() && window.proxy_url.is_none());
+            assert!(window.data_directory.is_none() && !window.browser_extensions_enabled);
+            assert!(matches!(window.scroll_bar_style, tauri::utils::config::ScrollBarStyle::Default));
+        }
+    }
 }

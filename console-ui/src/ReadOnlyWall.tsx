@@ -91,9 +91,9 @@ function previewText(session: HubSession): string {
   return flat || '（暂无输出）';
 }
 
-function durationSeconds(session: HubSession, clockMs: number): number {
+function durationSeconds(session: HubSession, clockMs: number): number | null {
   const created = session.created_at;
-  if (typeof created !== 'number' || !Number.isFinite(created) || created <= 0) return 0;
+  if (typeof created !== 'number' || !Number.isFinite(created) || created <= 0) return null;
   const nowSeconds = clockMs / 1000;
   if (session.process_alive) return Math.max(0, nowSeconds - created);
   const ended = session.ended_at ?? session.last_output_at ?? nowSeconds;
@@ -155,6 +155,7 @@ export function ReadOnlyWall({ snapshot, sections, actions, now }: ReadOnlyWallP
     const rawId = session.effective_model || session.model;
     const modelTitle = session.effective_model_label && rawId && session.effective_model_label !== rawId
       ? `${model} (${rawId})` : model;
+    const duration = durationSeconds(session, clock);
     return (
       <button
         key={session.session_id}
@@ -173,7 +174,7 @@ export function ReadOnlyWall({ snapshot, sections, actions, now }: ReadOnlyWallP
             {engineCode(session.engine) || '—'}
           </span>
           <span class="wc-title">{label}</span>
-          <span class="wc-dur">{formatDuration(durationSeconds(session, clock))}</span>
+          <span class="wc-dur">{duration === null ? '' : formatDuration(duration)}</span>
         </span>
         {model ? <span class="wc-model" title={modelTitle}>{model}</span> : null}
         {callout ? (

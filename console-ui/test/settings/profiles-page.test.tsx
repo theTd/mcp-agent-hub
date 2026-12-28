@@ -40,8 +40,7 @@ function mountProfiles(options: {
       data={{
         profiles: snapshot.profiles,
         engines: snapshot.engines,
-        defaultCwd: snapshot.defaultCwd,
-        hubPort: snapshot.hubPort,
+        canDerive: snapshot.canDeriveProfiles,
       }}
       loading={false}
       error={null}
@@ -72,8 +71,7 @@ function mountProfilesLive(options: { snapshot?: Partial<SettingsSnapshot> } = {
         data={{
           profiles: snapshot.profiles,
           engines: snapshot.engines,
-          defaultCwd: snapshot.defaultCwd,
-          hubPort: snapshot.hubPort,
+          canDerive: snapshot.canDeriveProfiles,
         }}
         loading={false}
         error={null}
@@ -124,7 +122,8 @@ describe('ProfilesPage · master and detail', () => {
 
     expect(h.calls.saveProfile).toHaveBeenCalledTimes(1);
     const [payload, options] = h.calls.saveProfile.mock.calls[0] as [Record<string, unknown>, { createOnly?: boolean }];
-    expect(payload).toMatchObject({ id: 'code-reviewer', name: '代码审查 v2', engine: 'claude', kind: 'tui' });
+    expect(payload).toMatchObject({ id: 'code-reviewer', name: '代码审查 v2' });
+    for (const locked of ['engine', 'command', 'args', 'env', 'template']) expect(payload).not.toHaveProperty(locked);
     expect(options).toEqual({ createOnly: false });
     expect(h.bridge.announce).toHaveBeenCalledWith('Profile「代码审查 v2」已保存');
     expect(h.bridge.refresh).toHaveBeenCalled();
@@ -133,7 +132,7 @@ describe('ProfilesPage · master and detail', () => {
 
   it('surfaces a 409 as an ID error instead of a generic banner', async () => {
     const saveProfile = vi.fn(async () => {
-      throw Object.assign(new Error('profile_exists'), { status: 409 });
+      throw Object.assign(new Error('这个 ID 已经用过，请换一个'), { status: 409, code: 'profile_exists' });
     });
     const h = mountProfiles({ overrides: { saveProfile: saveProfile as never } });
     await flush();
@@ -147,8 +146,8 @@ describe('ProfilesPage · master and detail', () => {
     await flush();
 
     expect(saveProfile).toHaveBeenCalledTimes(1);
-    expect(bodyText(host)).toContain('ID「taken-elsewhere」已存在，请换一个');
-    expect(h.bridge.fail).toHaveBeenCalledWith('ID「taken-elsewhere」已存在，请换一个');
+    expect(text(host, '.field-error')).toBe('这个 ID 已经用过，请换一个');
+    expect(h.bridge.fail).toHaveBeenCalledWith('这个 ID 已经用过，请换一个');
   });
 });
 
@@ -195,7 +194,14 @@ describe('ProfilesPage · draft safety', () => {
   });
 
   it('deletes only on the second click of the armed button', async () => {
-    const h = mountProfiles();
+    const h = mountProfiles({ snapshot: { profiles: {
+      'code-reviewer': profileRecipe(),
+      quick: profileRecipe({ id: 'quick', name: '快速', template: 'code-reviewer' }),
+    } } });
+    await flush();
+    // The trusted file's own profiles are not this page's to delete.
+    expect(host.querySelector('[data-action="delete-profile"]')).toBeNull();
+    click(all(host, '.swb-master-row').find((row) => row.textContent?.includes('快速'))!);
     await flush();
 
     click(action(host, 'delete-profile'));
@@ -205,8 +211,8 @@ describe('ProfilesPage · draft safety', () => {
 
     click(action(host, 'delete-profile'));
     await flush();
-    expect(h.calls.deleteProfile).toHaveBeenCalledWith('code-reviewer');
-    expect(h.bridge.announce).toHaveBeenCalledWith('已删除 代码审查员');
+    expect(h.calls.deleteProfile).toHaveBeenCalledWith('quick');
+    expect(h.bridge.announce).toHaveBeenCalledWith('已删除 快速');
   });
 });
 
@@ -225,7 +231,7 @@ describe('ProfilesPage · master tools', () => {
     setValue(search, 'nothing-matches');
     await flush();
     expect(all(host, '.swb-master-row')).toHaveLength(0);
-    expect(bodyText(host)).toContain('还没有 Profile。');
+    expect(bodyText(host)).toContain('没有匹配的 Profile。');
   });
 
   it('reports how many models a rescan found', async () => {
@@ -248,7 +254,7 @@ describe('ProfilesPage · master tools', () => {
   });
 });
 
-describe('ProfilesPage · drafts vs. snapshots and inherited defaults', () => {
+describe('ProfilesPage · drafts and snapshots', () => {
   it('keeps a dirty draft when a fresh snapshot arrives', async () => {
     const h = mountProfilesLive();
     await flush();
@@ -263,63 +269,76 @@ describe('ProfilesPage · drafts vs. snapshots and inherited defaults', () => {
     expect(text(host, '.swb-detail-name')).toBe('改了一半');
   });
 
-  it('seeds an inherited model and thinking level as empty, and a rename never pins them', async () => {
-    const engines = baseSnapshot().engines;
-    const h = mountProfiles({
-      snapshot: {
-        engines,
-        profiles: {
-          inherited: profileRecipe({
-            id: 'inherited',
-            name: '继承者',
-            engine: 'claude',
-            default_model: 'claude/sonnet-4.6',
-            default_thinking_level: 'high',
-            default_model_source: 'engine',
-            default_thinking_source: 'engine',
-          }),
-        },
-      },
-    });
-    await flush();
-
-    // The stored values came from the catalog, not from the profile: the editor shows 继承.
-    expect((fieldControl(host, '默认模型') as HTMLSelectElement).value).toBe('');
-    expect((fieldControl(host, '默认思考等级') as HTMLSelectElement).value).toBe('');
-
-    setValue(fieldControl(host, '显示名称'), '继承者 v2');
-    await flush();
-    click(action(host, 'save'));
-    await flush();
-
-    const payload = h.calls.saveProfile.mock.calls[0][0] as Record<string, unknown>;
-    expect(payload.name).toBe('继承者 v2');
-    expect(payload.default_model).toBeNull();
-    expect(payload.default_thinking_level).toBeNull();
-  });
-
-  it('keeps an explicit model override that the profile really stores', async () => {
-    const engines = baseSnapshot().engines;
-    mountProfiles({
-      snapshot: {
-        engines,
-        profiles: {
-          pinned: profileRecipe({
-            id: 'pinned',
-            name: '固定模型',
-            engine: 'claude',
-            default_model: 'claude/haiku-4',
-            default_model_source: 'profile',
-          }),
-        },
-      },
-    });
+  it('shows the stored model, and says when it is switched off', async () => {
+    mountProfiles({ snapshot: { profiles: {
+      pinned: profileRecipe({ id: 'pinned', name: '固定模型', default_model: 'claude/haiku-4' }),
+    } } });
     await flush();
 
     const select = fieldControl(host, '默认模型') as HTMLSelectElement;
     expect(select.value).toBe('claude/haiku-4');
     expect(select.options[0].textContent).toBe('引擎默认（Sonnet 4.6）');
     expect(select.selectedOptions[0].textContent).toBe('Haiku 4 (claude/haiku-4)（已停用）');
-    expect((fieldControl(host, '默认思考等级') as HTMLSelectElement).value).toBe('');
+    expect((fieldControl(host, '默认思考等级') as HTMLInputElement).value).toBe('');
+  });
+});
+
+describe('ProfilesPage · derived profiles', () => {
+  it('makes a profile from a trusted template and sends nothing the web may not set', async () => {
+    const h = mountProfiles();
+    await flush();
+
+    click(action(host, 'new-profile'));
+    await flush();
+    const template = fieldControl(host, '模板') as HTMLSelectElement;
+    // A switched-off profile is no template.
+    expect([...template.options].map((option) => option.value)).toEqual(['', 'code-reviewer']);
+    expect(template.value).toBe('code-reviewer');
+    setValue(fieldControl(host, 'Profile ID'), 'quick');
+    setValue(fieldControl(host, '显示名称'), '快速');
+    await flush();
+    click(action(host, 'save'));
+    await flush();
+
+    expect(h.calls.saveProfile).toHaveBeenCalledWith({
+      id: 'quick', template: 'code-reviewer', enabled: true, name: '快速', when_to_use: '', description: '',
+      default_model: '', default_thinking_level: '',
+    }, { createOnly: true });
+  });
+
+  it('checks the id and the template before it asks the Hub', async () => {
+    const h = mountProfiles();
+    await flush();
+    click(action(host, 'new-profile'));
+    await flush();
+    for (const [id, message] of [
+      ['', '请填写 Profile ID'], ['有中文', 'ID 只能用英文字母'], ['code-reviewer', '已存在，请换一个'],
+    ]) {
+      setValue(fieldControl(host, 'Profile ID'), id);
+      setValue(fieldControl(host, '显示名称'), `试 ${id}`);
+      await flush();
+      click(action(host, 'save'));
+      await flush();
+      expect(bodyText(host)).toContain(message);
+    }
+    expect(h.calls.saveProfile).not.toHaveBeenCalled();
+  });
+
+  it('offers no way to make or delete one where the Hub cannot', async () => {
+    mountProfiles({ snapshot: { canDeriveProfiles: false } });
+    await flush();
+    expect(action(host, 'new-profile').disabled).toBe(true);
+    expect(action(host, 'duplicate-profile').disabled).toBe(true);
+    expect(action(host, 'new-profile').title).toContain('还不支持');
+    expect(host.querySelector('[data-action="delete-profile"]')).toBeNull();
+  });
+
+  it('keeps launch settings and secrets out of the form', async () => {
+    mountProfiles();
+    await flush();
+    const labels = [...host.querySelectorAll('.swb-detail code')].map((node) => node.textContent);
+    for (const code of ['command', 'args', 'env', 'submit_key', 'bypass_approvals']) expect(labels).not.toContain(code);
+    expect(bodyText(host)).toContain('写在受信配置文件里');
+    expect((fieldControl(host, '引擎') as HTMLInputElement).readOnly).toBe(true);
   });
 });

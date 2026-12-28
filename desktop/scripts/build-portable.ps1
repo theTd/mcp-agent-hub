@@ -1,4 +1,7 @@
-# Build a single Windows x64 EXE with Hub resources, but no Python distribution or installer.
+# Build the single portable EXE: the Tauri shell with the Rust hub.exe and the console embedded.
+# Python runs repository tools here; none of it is packaged.
+# $env:HUB_DESKTOP_HUB_EXE = <absolute path> packages an already built, trusted hub.exe instead of
+# compiling terminal-core.
 [CmdletBinding()]
 param()
 
@@ -14,6 +17,7 @@ $target = "x86_64-pc-windows-msvc"
 $previousTargetDir = $env:CARGO_TARGET_DIR
 $previousBuildJobs = $env:CARGO_BUILD_JOBS
 $previousRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$previousHubExe = $env:HUB_DESKTOP_HUB_EXE
 $previousReleaseDebug = $env:CARGO_PROFILE_RELEASE_DEBUG
 $stagingDir = $null
 $pendingZip = $null
@@ -44,14 +48,25 @@ try {
     $sysroot = (& rustc --print sysroot).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Cannot locate compiler sysroot.' }
     $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-    $flags = @('-Cdebuginfo=0','-Clink-arg=/PDBALTPATH:%_PDB%',
+    # A clean machine has no Visual C++ runtime, so both programs carry theirs. Cargo gives these flags
+    # to the named --target only: build scripts and procedural macros stay as they are.
+    $flags = @('-Ctarget-feature=+crt-static','-Cdebuginfo=0','-Clink-arg=/PDBALTPATH:%_PDB%',
         "--remap-path-prefix=$repoDir=/src", "--remap-path-prefix=$cargoRoot=/cargo",
         "--remap-path-prefix=$sysroot=/toolchain", "--remap-path-prefix=$env:USERPROFILE=/build-user")
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
     $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
-    & cargo build --release --manifest-path (Join-Path $repoDir 'terminal-core/Cargo.toml') --target-dir (Join-Path $repoDir 'terminal-core/target') --locked
-    if ($LASTEXITCODE -ne 0) { throw 'Terminal core build failed.' }
-    Copy-Item -LiteralPath (Join-Path $repoDir 'terminal-core/target/release/hub_terminal_core.dll') -Destination 'portable/hub_terminal_core.pyd' -Force
+    if ($env:HUB_DESKTOP_HUB_EXE) {
+        if (-not [IO.Path]::IsPathRooted($env:HUB_DESKTOP_HUB_EXE)) { throw 'HUB_DESKTOP_HUB_EXE must be an absolute path.' }
+        $hubExe = $env:HUB_DESKTOP_HUB_EXE
+    } else {
+        & cargo build --release -p hub_runtime --bin hub --target $target --manifest-path (Join-Path $repoDir 'terminal-core/Cargo.toml') --target-dir (Join-Path $repoDir 'terminal-core/target') --locked
+        if ($LASTEXITCODE -ne 0) { throw 'Hub build failed.' }
+        $hubExe = Join-Path $repoDir "terminal-core/target/$target/release/hub.exe"
+        $env:HUB_DESKTOP_HUB_EXE = $hubExe
+    }
+    if (-not (Test-Path -LiteralPath $hubExe -PathType Leaf)) { throw "No hub.exe at $hubExe." }
+    $hubHash = (Get-FileHash -LiteralPath $hubExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Packaging hub.exe $hubHash from $hubExe"
     # Wave 0 console bundle: rebuild the deterministic static/dist pair that ships in the payload
     # instead of trusting whatever a previous local build left behind.
     $consoleUiDir = Join-Path $repoDir 'console-ui'
@@ -79,6 +94,10 @@ try {
     $exe = Join-Path $env:CARGO_TARGET_DIR "$target/release/mcp-agent-hub-desktop.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "The build did not produce $exe."
+    }
+    # The privacy gate scanned this file and build.rs embedded it: both must have seen the same bytes.
+    if ((Get-FileHash -LiteralPath $hubExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hubHash) {
+        throw 'hub.exe changed during the build. No release was published.'
     }
 
     $outputDir = Join-Path $desktopDir "dist"
@@ -128,5 +147,6 @@ finally {
     $env:CARGO_BUILD_JOBS = $previousBuildJobs
     $env:CARGO_ENCODED_RUSTFLAGS = $previousRustFlags
     $env:CARGO_PROFILE_RELEASE_DEBUG = $previousReleaseDebug
+    $env:HUB_DESKTOP_HUB_EXE = $previousHubExe
     Pop-Location
 }

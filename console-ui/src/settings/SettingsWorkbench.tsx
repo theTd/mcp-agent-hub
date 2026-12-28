@@ -34,8 +34,7 @@ import {
   type SettingsPageId,
   type SettingsPorts,
   type SettingsSaveHandler,
-  type SettingsSnapshot,
-  type RoutingCriticPayload,
+  type LoadedSettings,
   type ReviewerPayload,
   type UpdateSnapshot,
 } from './types';
@@ -105,21 +104,24 @@ function later(work: () => void, delay: number): number {
   return setTimeout(work, delay) as unknown as number;
 }
 
+/** A page none of whose settings exist on this Hub: it keeps its place in the list and says why. */
+function BlockedPage({ id, ports }: { id: SettingsPageId; ports: SettingsPorts }): JSX.Element {
+  return (
+    <>
+      <header class="swb-page-head">
+        <h2 class="swb-page-title">{SETTINGS_PAGES.find((page) => page.id === id)?.label}</h2>
+      </header>
+      <div class="swb-scroll"><p class="swb-inline-note">{ports.limits?.[id]?.note}</p></div>
+    </>
+  );
+}
+
 /** Defensive stand-in so the reviewer page always receives a shaped payload. */
 const EMPTY_REVIEWER: ReviewerPayload = {
   config: {
     enabled: false,
-    default_enabled: false,
+    agent: '',
     engines: {},
-    backend: {
-      protocol: 'chat_completions',
-      base_url: '',
-      model: '',
-      api_key_env: '',
-      extra_headers: {},
-      reasoning_effort: null,
-      use_env_proxy: false,
-    },
     review_timeout_sec: 45,
     queue_wait_sec: 20,
     max_inflight_total: 4,
@@ -129,27 +131,8 @@ const EMPTY_REVIEWER: ReviewerPayload = {
     require_parent_principle: false,
     max_low_risk_auto_per_session: 0,
   },
-  secret_status: {
-    storage_supported: false,
-    has_saved_key: false,
-    saved_key_unreadable: false,
-    saved_key_endpoint_mismatch: false,
-    saved_key_hint: null,
-    env_key_set: false,
-    active_key_source: 'none',
-  },
   engines_meta: [],
-};
-
-const EMPTY_ROUTING_CRITIC: RoutingCriticPayload = {
-  routing_critic: {
-    enabled: false, protocol: 'chat_completions', base_url: '', model: '',
-    api_key_env: 'HUB_ROUTING_CRITIC_API_KEY', extra_headers: {}, reasoning_effort: null,
-    use_env_proxy: false, timeout_sec: 15, max_concurrency: 6, max_input_chars: 24000, max_output_tokens: 2048,
-  },
-  configured: false,
-  credential_available: false,
-  secret_status: { ...EMPTY_REVIEWER.secret_status },
+  agents: [],
 };
 
 // ------------------------------------------------------------------------ shared atoms
@@ -241,29 +224,6 @@ export function Switch({ checked, onChange, label, disabled, indeterminate, titl
       {label !== undefined && <span>{label}</span>}
     </label>
   );
-}
-
-export function Pill({
-  tone = 'muted',
-  children,
-  title,
-}: {
-  tone?: 'muted' | 'model' | 'effort' | 'accent' | 'warn' | 'danger';
-  children: ComponentChildren;
-  title?: string;
-}): JSX.Element {
-  const variant = tone === 'model'
-    ? 'pill pill-model'
-    : tone === 'effort'
-      ? 'pill pill-effort'
-      : tone === 'warn'
-        ? 'swb-badge is-warn'
-        : tone === 'danger'
-          ? 'swb-badge is-danger'
-          : tone === 'accent'
-            ? 'swb-badge is-accent'
-            : 'pill pill-muted';
-  return <span class={variant} title={title}>{children}</span>;
 }
 
 let tipSequence = 0;
@@ -485,7 +445,7 @@ export function SettingsWorkbench({
     }
   }
   const accounts = useAccounts(ports.accounts, open && (active === 'accounts' || active === 'engines'));
-  const [snapshot, setSnapshot] = useState<SettingsSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<LoadedSettings | null>(null);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -495,7 +455,7 @@ export function SettingsWorkbench({
   const [announcement, setAnnouncement] = useState('');
   const [discardSignal, setDiscardSignal] = useState(0);
   const [saving, setSaving] = useState<SettingsPageId | null>(null);
-  const [update, setUpdate] = useState<UpdateSnapshot>({ status: null, descriptor: null });
+  const [update, setUpdate] = useState<UpdateSnapshot>({ status: null, descriptor: null, answered: false });
 
   const savesRef = useRef<Partial<Record<SettingsPageId, SettingsSaveHandler | null>>>({});
   const revertsRef = useRef<Partial<Record<SettingsPageId, (() => void) | null>>>({});
@@ -519,7 +479,7 @@ export function SettingsWorkbench({
   const returnFocus = useRef<Element | null>(null);
   const announcementTimer = useRef<number | null>(null);
 
-  const load = useCallback(async (options?: { rescan?: boolean }): Promise<SettingsSnapshot | null> => {
+  const load = useCallback(async (options?: { rescan?: boolean }): Promise<LoadedSettings | null> => {
     const seq = ++loadSeq.current;
     setLoading(true);
     setLoadError(null);
@@ -619,24 +579,17 @@ export function SettingsWorkbench({
     };
   }, [announcement]);
 
-  // The update page reads a polled snapshot; one loop here keeps every page render pure. It only
-  // runs while that page is the active one: opening the workbench elsewhere must not fetch updates.
+  // The top bar's controller owns the poll (its pace, its pauses, whether there is anything to ask).
+  // Opening the page reads once and then follows it; other pages never fetch updates.
   useEffect(() => {
     if (!open || active !== 'update') return undefined;
     let cancelled = false;
-    const tick = async (): Promise<void> => {
-      try {
-        const next = await portsRef.current.readUpdate();
-        if (!cancelled) setUpdate(next);
-      } catch {
-        /* keep the last known state: a failed poll is not a settings error */
-      }
-    };
-    void tick();
-    const timer = setInterval(() => { void tick(); }, 2500);
+    const show = (next: UpdateSnapshot): void => { if (!cancelled) setUpdate(next); };
+    const unwatch = portsRef.current.watchUpdate(show);
+    portsRef.current.readUpdate().then(show, () => { /* keep the last known state */ });
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      unwatch();
     };
   }, [open, active]);
 
@@ -827,8 +780,7 @@ export function SettingsWorkbench({
   const profilesData = useMemo(() => ({
     profiles: snapshot?.profiles ?? {},
     engines: snapshot?.engines ?? {},
-    defaultCwd: snapshot?.defaultCwd ?? null,
-    hubPort: snapshot?.hubPort ?? null,
+    canDerive: snapshot?.canDeriveProfiles === true,
   }), [snapshot]);
   const enginesData = useMemo(() => ({
     engines: snapshot?.engines ?? {},
@@ -843,9 +795,6 @@ export function SettingsWorkbench({
   const routingData = useMemo(() => ({
     engines: snapshot?.engines,
     routing: snapshot?.routing ?? { global_routing_instructions: '', subagent_idle_timeout_minutes: 0, routing_guide_markdown: '' },
-  }), [snapshot]);
-  const routingCriticData = useMemo(() => ({
-    routingCritic: snapshot?.routingCritic ?? EMPTY_ROUTING_CRITIC,
   }), [snapshot]);
   const reviewerData = useMemo(() => ({
     reviewer: snapshot?.reviewer ?? EMPTY_REVIEWER,
@@ -1074,6 +1023,7 @@ export function SettingsWorkbench({
               aria-labelledby="swb-tab-routing"
               hidden={active !== 'routing'}
             >
+              {ports.limits?.routing && snapshot && !snapshot.routing.presets ? <BlockedPage id="routing" ports={ports} /> : (
               <RoutingPage
                 data={routingData}
                 loading={loading}
@@ -1085,6 +1035,7 @@ export function SettingsWorkbench({
                 bridge={bridges.routing}
                 errorMessage={pageError}
               />
+              )}
             </section>
 
             <section
@@ -1096,15 +1047,12 @@ export function SettingsWorkbench({
               hidden={active !== 'routing-critic'}
             >
               <RoutingCriticPage
-                data={routingCriticData}
+                config={snapshot?.routingCritic}
                 loading={loading}
                 error={loadError}
                 onRetry={() => { void load(); }}
-                active={active === 'routing-critic'}
-                anchor={anchor}
                 ports={ports}
                 bridge={bridges['routing-critic']}
-                errorMessage={pageError}
               />
             </section>
 
@@ -1116,6 +1064,7 @@ export function SettingsWorkbench({
               aria-labelledby="swb-tab-reviewer"
               hidden={active !== 'reviewer'}
             >
+              {ports.limits?.reviewer && snapshot && !snapshot.reviewer ? <BlockedPage id="reviewer" ports={ports} /> : (
               <ReviewerPage
                 data={reviewerData}
                 loading={loading}
@@ -1127,6 +1076,7 @@ export function SettingsWorkbench({
                 bridge={bridges.reviewer}
                 errorMessage={pageError}
               />
+              )}
             </section>
 
             <section

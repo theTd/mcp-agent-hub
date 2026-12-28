@@ -28,6 +28,8 @@ export interface LaunchProfile {
   default_thinking_level?: string | null;
   /** A profile may say "bypass approvals" itself; the override bar still shows 继承. */
   bypass_approvals?: boolean;
+  /** A shell of the owner: it starts without a task. */
+  interactive?: boolean;
   description?: string | null;
   when_to_use?: string | null;
 }
@@ -58,12 +60,8 @@ export interface ReviewerConfig {
   enabled: boolean;
   default_enabled?: boolean;
   engines?: Readonly<Record<string, boolean>>;
-  secret_status?: {
-    active_key_source?: string | null;
-    env_key_set?: boolean;
-    saved_key_unreadable?: boolean;
-    saved_key_endpoint_mismatch?: boolean;
-  } | null;
+  /** The profile that reviews on a v1 Hub; empty while none is chosen. */
+  agent?: string;
 }
 
 /** Every editable field of the Quick Launch form, in one draft. */
@@ -93,6 +91,9 @@ export interface LaunchDraft {
   /** Raw JSON text; only names ever reach a preview summary. */
   mcpServers: string;
   disabledMcpServers: string;
+  /** One absolute folder, and one command prefix, per line. Only the v1 Hub takes them. */
+  extraRoots: string;
+  autoPrefixes: string;
   strictMcpConfig: boolean;
 }
 
@@ -152,6 +153,8 @@ export interface LaunchRequest {
   disabled_mcp_servers: readonly string[];
   strict_mcp_config: boolean;
   approval_reviewer: LaunchReviewerRequest | null;
+  extra_roots: readonly string[];
+  auto_approve_once_prefixes: readonly string[];
 }
 
 /**
@@ -171,6 +174,8 @@ export interface LaunchPreviewRequest {
   disabled_mcp_servers: readonly string[];
   strict_mcp_config: boolean;
   approval_reviewer: LaunchReviewerRequest | null;
+  extra_roots: readonly string[];
+  auto_approve_once_prefixes: readonly string[];
 }
 
 /** The capacity snapshot the Hub attaches to a 409 and to a preview answer. */
@@ -270,6 +275,8 @@ export interface QuickLaunchModalProps {
   recentCwds?: readonly string[];
   defaultCwd?: string | null;
   reviewerConfig?: ReviewerConfig | null;
+  /** The v1 Hub: `note` names the fields that stay locked, and what differs per engine follows its table. */
+  limit?: { note: string; taskRequired?: boolean };
   /** e.g. the command palette's empty state `新建会话并以此为任务…`. */
   seed?: LaunchSeed | null;
   initialFocus?: 'profile' | 'task';
@@ -287,6 +294,11 @@ export const REVIEWER_ENGINES: readonly string[] = ['omp', 'agy', 'doubao', 'cla
 
 /** Engines with a session-level approval mode. */
 export const APPROVAL_ENGINES: readonly string[] = ['codex', 'omp', 'kimi', 'claude', 'agy', 'doubao'];
+
+/** The v1 Hub's own table: how each engine states its compaction threshold, and who takes more. */
+export const V1_COMPACTION: Readonly<Record<string, string>> = { claude: '70%', codex: '200000' };
+export const EXTRA_ROOT_ENGINES: readonly string[] = ['claude', 'codex'];
+export const PREFIX_ENGINES: readonly string[] = ['omp', 'agy'];
 
 /** Engines that accept the session MCP override block. */
 export const MCP_ENGINES: readonly string[] = ['codex', 'claude', 'doubao'];
@@ -429,7 +441,7 @@ export function defaultThinkingLevel(
   if (profileLevel && levels.includes(profileLevel)) return profileLevel;
   const modelDefault = entry.default_thinking_level ?? '';
   if (modelDefault && levels.includes(modelDefault)) return modelDefault;
-  return levels.length ? levels[Math.floor(levels.length / 2)] : '';
+  return levels.length ? levels[Math.floor(levels.length / 2)] : profileLevel;
 }
 
 /** Mirrors `session_manager.resolve_launch`: is the reviewer opt-in on by default? */
@@ -476,14 +488,7 @@ export function reviewerAvailability(
   const reasons: string[] = [];
   if (!config.enabled) reasons.push('全局审批代理未开启');
   if (config.engines?.[profile.engine] !== true) reasons.push(`引擎 ${profile.engine.toUpperCase()} 未获许可`);
-  const secret = config.secret_status;
-  if (secret?.active_key_source === 'none') reasons.push('缺少 API Key');
-  if (secret?.env_key_set === false && secret.saved_key_unreadable === true) {
-    reasons.push('已保存密钥无法解密');
-  }
-  if (secret?.env_key_set === false && secret.saved_key_endpoint_mismatch === true) {
-    reasons.push('已保存密钥与端点不匹配');
-  }
+  if (config.agent === '') reasons.push('没有选择评审用的 Profile');
   return { reasons, nativeAuto: false };
 }
 
@@ -505,6 +510,8 @@ export function emptyDraft(): LaunchDraft {
     mcpServers: '',
     disabledMcpServers: '',
     strictMcpConfig: false,
+    extraRoots: '',
+    autoPrefixes: '',
   };
 }
 
@@ -560,6 +567,8 @@ export function draftForProfile(draft: LaunchDraft, profileId: string): LaunchDr
     disabledMcpServers: '',
     strictMcpConfig: false,
     compactionThreshold: '',
+    extraRoots: '',
+    autoPrefixes: '',
   };
 }
 
@@ -771,6 +780,8 @@ export function reviewerRequest(draft: LaunchDraft, rules: EngineRules): LaunchR
   };
 }
 
+const lines = (text: string): string[] => text.split('\n').map((line) => line.trim()).filter(Boolean);
+
 /** Draft → the two wire bodies, with every legacy validation the launcher performs. */
 export function buildLaunch(
   draft: LaunchDraft,
@@ -779,6 +790,7 @@ export function buildLaunch(
   reviewerConfig: ReviewerConfig | null | undefined,
 ): BuiltLaunch {
   const rules = engineRules(profile, engines);
+  const engine = String(profile?.engine ?? '').toLowerCase();
   const errors: LaunchFieldErrors = {};
   if (!profile) errors.profile = '请先在设置中启用至少一个 Profile';
 
@@ -833,6 +845,8 @@ export function buildLaunch(
     disabled_mcp_servers: mcp.disabled_mcp_servers,
     strict_mcp_config: mcp.strict_mcp_config,
     approval_reviewer: reviewerRequest(draft, rules),
+    extra_roots: EXTRA_ROOT_ENGINES.includes(engine) ? lines(draft.extraRoots) : [],
+    auto_approve_once_prefixes: PREFIX_ENGINES.includes(engine) ? lines(draft.autoPrefixes) : [],
   };
   const preview: LaunchPreviewRequest = {
     profile_id: request.profile_id,
@@ -847,6 +861,8 @@ export function buildLaunch(
     disabled_mcp_servers: request.disabled_mcp_servers,
     strict_mcp_config: request.strict_mcp_config,
     approval_reviewer: request.approval_reviewer,
+    extra_roots: request.extra_roots,
+    auto_approve_once_prefixes: request.auto_approve_once_prefixes,
   };
   return { request, preview, errors };
 }
@@ -900,7 +916,7 @@ export function canJoinQueue(failure: LaunchFailure | null | undefined): boolean
   return capacity.queue_depth < capacity.max_queue;
 }
 
-/** A 409 is a capacity refusal even when only the status came back. */
+/** A bare 409 is a capacity refusal. One that names another reason is a conflict. */
 export function failureFromStatus(status: number, payload: unknown): LaunchFailure {
   const body = plainObject(payload) ? payload : {};
   const capacityRaw = plainObject(body.capacity) ? body.capacity : null;
@@ -923,7 +939,7 @@ export function failureFromStatus(status: number, payload: unknown): LaunchFailu
   const failureCode: LaunchFailureCode = code === 'capacity_full' || code === 'queue_full'
     ? code
     : status === 409
-      ? 'capacity_full'
+      ? (code ? 'conflict' : 'capacity_full')
       : status === 400 || status === 422
         ? 'validation'
         : status === 403

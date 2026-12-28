@@ -22,6 +22,8 @@ const states = {
 };
 const executedStates = {
   decided: '已作出决定', sent: '已发送', confirmed: '已确认', unknown: '执行结果未知', abandoned: '已中止',
+  claimed: '等待引擎确认', unconfirmed: '引擎未确认', failed: '引擎没有照做', refused: '没有送达终端',
+  reviewing: '评审中', superseded: '已被取代', noted: '仅记录',
 };
 const reasons = {
   approved: '已批准', unclear_intent: '意图不明确', unsafe: '操作不安全',
@@ -40,14 +42,34 @@ const reasons = {
   evidence_screen_only: '仅有终端画面证据', subject_unknown: '无法识别审批对象',
   engine_scratch_write: '写入引擎临时目录', mcp_call: 'MCP 工具调用', eval_code: '代码求值',
   missing_credentials: '缺少评审服务凭据', engine_code_write: '写入引擎代码需要原则',
+  answered: '由人或父 Agent 答复', rule_matched: '符合会话规则', rule_denied: '会话规则禁止',
+  prefix_matched: '符合放行前缀', budget_unknown: '无法确认剩余额度', permitted_read: '原则允许的读取',
+  read_only_tool: '只读工具', workspace_write: '工作区内写入', needs_review: '需要评审',
+  reviewer_unavailable: '审批代理不可用', shadow: '影子模式，只记录不放行', disabled: '审批代理未启用',
+  native_auto: '引擎自行审批',
 };
 const reviewerStatuses = {
   active: '已生效', native_auto: '引擎自行审批', not_opted_in: '本会话未启用',
   engine_unsupported: '引擎或会话类型不支持', global_disabled: '全局审批代理已关闭',
   engine_disabled: '此引擎的审批代理已关闭', session_inactive: '会话已结束',
   bypass_mode: '会话使用跳过审批模式', missing_credentials: '缺少评审服务凭据',
+  requested: '先由规则、原则和审批代理处理，答不了的仍会问人。Hub 没有指定评审 Profile 时，需要评审的请求都会问人。',
+};
+const routingVerdicts = {
+  MATCH: '合适', OVERRIDE: '按你的指定派发', UNCERTAIN: '无法判断', WARNING: '建议改派', HIGH_RISK: '不合适',
+};
+const routingReasons = {
+  timeout: '审查超时', network_error: '连不上审查服务', http_error: '审查服务返回错误', auth_error: '密钥无效或没有权限',
+  quota_exhausted: '额度不足或请求过多', missing_key: '没有可用的密钥', invalid_config: '配置无效',
+  invalid_json: '回答不是有效的 JSON', invalid_schema: '回答不符合要求的格式', refusal: '模型拒绝作答',
+  truncated: '回答被截断', response_too_large: '回答过长', input_too_large: '任务内容过长',
+  unsafe_input: '任务内容含疑似密钥，没有发送', unsafe_output: '回答含不安全内容，没有采用',
+  tool_calls: '模型没有直接作答', unavailable: '审查服务不可用', internal_error: '审查内部出错',
+  disabled: '路由审查已停用', not_configured: '没有配置路由审查', owner_launch: '你自己新建的会话不审查',
 };
 
+export const routingVerdictLabel = (raw?: string | null) => label(routingVerdicts, raw);
+export const routingCriticReason = (raw?: string | null) => label(routingReasons, raw);
 export const decisionLabel = (raw?: string | null) => label(decisions, raw);
 export const gateStageLabel = (raw?: string | null) => label(stages, raw);
 export const laneLabel = (raw?: string | null) => label(lanes, raw);

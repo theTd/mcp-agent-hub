@@ -193,12 +193,12 @@ describe('Wave 2 pane chrome', () => {
   }
 
   it('moves the tab to the other pane from the ⋯ menu, and disables the item once it is there', async () => {
-    await openOne('a');
+    await openOne('a', { can_clear_draft: true });
     const menu = await openMenu();
     expect(menu.getAttribute('role')).toBe('menu');
     expect(element('[data-pane-slot="1"] .ws-more-btn').getAttribute('aria-expanded')).toBe('true');
     const labels = Array.from(menu.querySelectorAll('.ws-menu-label')).map((node) => node.textContent);
-    // Codex and live: the 清空终端草稿 repair is offered too.
+    // The Hub says that it holds a draft it can clear, so the repair is offered too.
     expect(labels).toEqual(['在另一栏打开', '打开检查器', '审批记录', '清空终端草稿']);
 
     (menu.querySelector('.ws-menu-item') as HTMLButtonElement).click();
@@ -233,7 +233,7 @@ describe('Wave 2 pane chrome', () => {
   });
 
   it('asks the pane to clear a Codex TUI draft from the menu, without resending anything', async () => {
-    await openOne('a');
+    await openOne('a', { can_clear_draft: true });
     const menu = await openMenu();
     const clear = Array.from(menu.querySelectorAll<HTMLButtonElement>('.ws-menu-item'))
       .find((item) => item.textContent?.includes('清空终端草稿'));
@@ -345,7 +345,7 @@ describe('Wave 2 post-review', () => {
     return createWorkspaceRuntime({
       createTranscriptUiState: () => ({}),
       mountTranscript: () => ({
-        update() {}, setPendingInteraction() {}, reveal() {}, dispose() {},
+        update() {}, reveal() {}, dispose() {},
       }),
       mountTerminal: () => undefined,
       openArchive: () => undefined,
@@ -414,7 +414,7 @@ describe('Wave 2 post-review', () => {
   });
 
   it('still runs 清空终端草稿 from a terminal pane that mounts no composer', async () => {
-    app = harness([row('live')]);
+    app = harness([row('live', { can_clear_draft: true })]);
     await frames();
     app.openTab('live');
     element<HTMLButtonElement>('[data-pane-slot="1"] .ws-pane-views button:last-child').click();

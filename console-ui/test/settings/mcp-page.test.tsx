@@ -81,14 +81,15 @@ describe('McpPage · snippets', () => {
     mountMcp();
     await flush();
 
-    expect(text(host, '.swb-snippet-head')).toContain('config.toml');
-    expect(text(host, '.swb-snippet pre')).toContain(ENDPOINT);
+    const client = '.swb-tabs + .swb-snippet';
+    expect(text(host, `${client} .swb-snippet-head`)).toContain('config.toml');
+    expect(text(host, `${client} pre`)).toContain(ENDPOINT);
 
     click(button(host, '通用 JSON'));
     await flush();
 
-    const pre = text(host, '.swb-snippet pre');
-    expect(text(host, '.swb-snippet-head')).toContain('mcp.json');
+    const pre = text(host, `${client} pre`);
+    expect(text(host, `${client} .swb-snippet-head`)).toContain('mcp.json');
     expect(pre).toContain(ENDPOINT);
     expect(pre).toContain('mcpServers');
   });
@@ -98,13 +99,25 @@ describe('McpPage · snippets', () => {
     const h = mountMcp();
     await flush();
 
-    const snippet = within(host, '.swb-snippet pre').textContent ?? '';
+    const snippet = within(host, '.swb-tabs + .swb-snippet pre').textContent ?? '';
     click(action(host, 'copy-snippet'));
     await flush();
 
     expect(writeText).toHaveBeenCalledWith(snippet);
     expect(text(host, '[data-action="copy-snippet"]')).toBe('已复制');
     expect(h.bridge.announce).toHaveBeenCalledWith('Codex 配置 已复制');
+  });
+
+  it('names the variable that holds the credential and asks for it without showing it', async () => {
+    mountMcp();
+    await flush();
+    expect(within(host, '.code-block pre').textContent).toBe(
+      `$env:HUB_API_URL = "${ENDPOINT.replace(/\/mcp$/, '')}"\n$env:HUB_TOKEN = Read-Host "Hub 访问凭据" -MaskInput`);
+    for (const [client, reference] of [['Codex', 'bearer_token_env_var = "HUB_TOKEN"'], ['Claude', 'Bearer ${HUB_TOKEN}'], ['Cursor', 'Bearer ${env:HUB_TOKEN}']]) {
+      click(button(host, client));
+      await flush();
+      expect(text(host, '.swb-tabs + .swb-snippet pre')).toContain(reference);
+    }
   });
 
   it('fails loudly when the browser denies the clipboard', async () => {
@@ -124,10 +137,10 @@ describe('McpPage · reference', () => {
     mountMcp();
     await flush();
 
-    expect(all(host, '.swb-tool')).toHaveLength(15);
+    expect(all(host, '.swb-tool')).toHaveLength(17);
     expect(text(host, '#tool-spawn_subagent .swb-tool-name')).toBe('spawn_subagent');
-    expect(text(host, '#tool-spawn_subagent .swb-tool-desc')).toContain('Sub-Agent');
-    expect(bodyText(host)).toContain('Hub 对外暴露 15 个工具');
+    expect(text(host, '#tool-spawn_subagent .swb-tool-desc')).toContain('按 Profile 启动');
+    expect(bodyText(host)).toContain('共 17 个');
   });
 
   it('shows the spawn_subagent call sample', async () => {
@@ -136,6 +149,6 @@ describe('McpPage · reference', () => {
 
     const blocks = all<HTMLElement>(host, '.code-block pre').map((node) => node.textContent ?? '');
     expect(blocks.some((block) => block.includes('spawn_subagent('))).toBe(true);
-    expect(bodyText(host)).toContain('模型名用');
+    expect(bodyText(host)).toContain('hub guide');
   });
 });

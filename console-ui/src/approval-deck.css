@@ -29,7 +29,11 @@
 .ad-title, .ad-wait { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ad-wait { color: var(--text-2); font-size: var(--fs-dense); }
 .ad-collapse { margin-inline-start: auto; }
-.ad-content { display: grid; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); overflow: auto; }
+/* minmax(0, 1fr): the deck must shrink with the pane. An `auto` track takes the widest child's
+   min-content (the template chips, ~450px at 480px viewport), which pushed .ad-content into a
+   horizontal scrollbar instead of wrapping. */
+.ad-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); overflow: auto; }
+.ad-content > * { min-width: 0; }
 .ad-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px var(--sp-3); margin: 0; }
 .ad-grid dt, .ad-gate, .ad-caveat { color: var(--text-3); font-size: var(--fs-dense); }
 .ad-grid dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -43,6 +47,7 @@
 .ad-raw-body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
 .ad-principle { padding: var(--sp-2); background: var(--bg-2); border-radius: var(--r-2); }
 .ad-principle label { font-weight: var(--fw-strong); }
+.ad-notice { margin: 0; color: var(--ad-tone-text); font-size: var(--fs-dense); }
 .ad-hint { padding-inline-start: var(--sp-2); color: var(--ad-tone-text); font-size: var(--fs-dense); }
 .ad-principle-row { display: flex; align-items: center; gap: var(--sp-2); margin-top: 5px; flex-wrap: wrap; }
 .ad-principle-input { flex: 1 1 150px; }

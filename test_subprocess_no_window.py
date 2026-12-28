@@ -21,6 +21,7 @@ import subprocess_no_window as no_window
 from claude_trust import resolve_git_common_root
 from codex_daemon_client import _run_daemon_cli
 from doubao_session_record import export_doubao_session
+from legacy_payload import legacy_payload_entries
 import cwd_git_status
 from mcp_session_pool import _windows_command_lines, kill_pid_tree, query_command_lines
 from model_discovery import AgentModelDiscovery
@@ -360,8 +361,7 @@ class ProcessSpawnGuardTests(unittest.TestCase):
             self.assertIn(name, scanned)
 
     def test_payload_manifest_lists_the_shared_helper(self):
-        payload = (ROOT / "desktop/portable/payload.txt").read_text(encoding="utf-8").splitlines()
-        self.assertIn("subprocess_no_window.py", payload)
+        self.assertIn("subprocess_no_window.py", legacy_payload_entries())
 
 
 if __name__ == "__main__":

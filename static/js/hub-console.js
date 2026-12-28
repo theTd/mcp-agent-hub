@@ -1,26 +1,34 @@
 // Console entry point and the bridge between the Wave 1 shell and the legacy controls.
-import { hubApi } from './hub-api.js';
+import { consoleLimits, desktopFetch, hubApi, needsHubToken, setHubToken, watchSessions } from './hub-api.js';
 import {
   state, prefs, savePrefs, on, setHubConnected, getActiveSessionCount,
   bindSessionStore, syncLegacySessions, emit,
 } from './console-state.js';
 import { $, $$, initModalSystem } from './ui-kit.js';
-import { createGetBudget, createHttpThemeMirror, createThemeController, hubConnectionState, mountWave0, mountWave1, setConsoleTheme } from '../dist/wave0.mjs';
+import {
+  createGetBudget, createHttpThemeMirror, createThemeController, hubConnectionState, mountWave0, mountWave1, setConsoleTheme,
+} from '../dist/wave0.mjs';
 import {
   initSessionWorkspace, createTranscriptUiState, mountTranscript, openArchive, closeArchive,
   sendSteerMessage, clearSessionDraft,
 } from './session-workspace.js';
 
 let wave;
+let updateController;
+let linkedId = null;
+let tokenNeeded = false;
+let tokenReason = '';
 let pendingOpenSessionId = new URL(location.href).searchParams.get('session');
 const fleet = $('#fleetRailMount');
 const fleetToggle = $('.tb-fleet-toggle');
 const endpoint = hubApi.mcpEndpointUrl();
 
+/** On a narrow window the rail lies over the session, so it starts closed there. */
+const railCovers = window.matchMedia?.('(max-width: 560px)');
+
 function setFleetCollapsed(collapsed) {
   fleet.hidden = collapsed;
   fleetToggle.setAttribute('aria-expanded', String(!collapsed));
-  if (prefs.fleetCollapsed !== collapsed) savePrefs({ fleetCollapsed: collapsed });
   emit('layout:resized');
 }
 
@@ -35,18 +43,81 @@ function spriteIcon(name) {
   return svg;
 }
 
+/** Shown in the connection banner while the Hub refuses this page. The token stays in memory. */
+function tokenForm() {
+  const form = document.createElement('form');
+  form.className = 'conn-token';
+  const input = document.createElement('input');
+  Object.assign(input, {
+    type: 'password', required: true, autocomplete: 'off', spellcheck: false, placeholder: '访问凭据',
+  });
+  input.setAttribute('aria-label', '访问凭据');
+  const button = document.createElement('button');
+  button.className = 'btn btn-sm';
+  button.textContent = '连接';
+  form.append(input, button);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    setHubToken(input.value);
+    input.value = '';
+    void wave.store.refreshSessions();
+  });
+  return form;
+}
+
+/** Left to the person, who may have unsent text to copy first. */
+function reloadButton() {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'btn btn-sm conn-reload';
+  button.textContent = '重新载入';
+  button.addEventListener('click', () => location.reload());
+  return button;
+}
+
+/** Follows the outcome of every list read, which is the one request this page always makes. */
+function setAuthorized(ok, { message: reason = '', code } = {}) {
+  if (ok === !tokenNeeded && reason === tokenReason) return;
+  tokenNeeded = !ok;
+  tokenReason = reason;
+  const notice = $('#connBanner');
+  if (ok) {
+    state.hubConnected = undefined;
+    setConnected(null);
+    void wave?.primeCatalog();
+    void updateController?.refresh();
+    return;
+  }
+  notice.hidden = false;
+  notice.dataset.tone = 'pending';
+  notice.replaceChildren(spriteIcon('info'), ...(code === 'window_expired' ? [`${reason}。`, reloadButton()]
+    : [`${reason}，输入后只在本页使用，刷新页面需要重新输入。`, tokenForm()]));
+}
+
+async function listSessions() {
+  try {
+    const snapshot = await hubApi.listSessions();
+    setAuthorized(true);
+    return snapshot;
+  } catch (error) {
+    if (needsHubToken(error)) setAuthorized(false, error);
+    throw error;
+  }
+}
+
 function setConnected(ok) {
   if (state.hubConnected === ok && ok !== null) return;
   $('#connDot').dataset.state = ok === null ? 'pending' : ok ? 'ok' : 'error';
   const label = ok === null ? '正在连接 MCP' : ok ? 'MCP 已连接' : 'MCP 连接已断开';
   $('.tb-conn').title = `${label} · ${endpoint}`;
+  setHubConnected(ok);
+  if (tokenNeeded) return;
   const notice = $('#connBanner');
   notice.hidden = ok === true;
   notice.dataset.tone = ok === false ? 'danger' : 'pending';
   if (ok === true) notice.replaceChildren();
   else notice.replaceChildren(spriteIcon(ok === false ? 'alert' : 'info'),
     ok === false ? '与 Hub 的连接已断开，正在重试…' : '正在连接 Hub…');
-  setHubConnected(ok);
 }
 
 function syncShell(snapshot) {
@@ -69,7 +140,19 @@ function openDeepLink() {
   if (!wave || !pendingOpenSessionId || !state.sessionsLoaded) return;
   const id = pendingOpenSessionId;
   pendingOpenSessionId = null;
-  wave.openTab(id);
+  void openLinked(id);
+}
+
+/** A link may name any session: an open one gets its tab, a filed one its record, as from the list. */
+async function openLinked(id) {
+  linkedId = id;
+  let row;
+  try {
+    row = await hubApi.getSessionDetail(id);
+  } catch { /* the tab says that there is no such session */ }
+  if (linkedId !== id) return;
+  if (row?.archived) wave.openArchive(id);
+  else wave.openTab(id);
 }
 
 window.openHubSession = (id) => {
@@ -86,37 +169,41 @@ window.openHubSession = (id) => {
 };
 
 const commands = {
-  'toggle-fleet': () => setFleetCollapsed(!fleet.hidden),
+  'toggle-fleet': () => {
+    setFleetCollapsed(!fleet.hidden);
+    if (!railCovers?.matches) savePrefs({ fleetCollapsed: fleet.hidden });
+  },
   'open-settings': () => wave.openSettings(),
   'open-mcp': () => wave.openSettings('mcp'),
   'open-search': () => wave.openPalette(),
 };
 
 function init() {
-  setFleetCollapsed(prefs.fleetCollapsed);
+  const syncFleet = () => setFleetCollapsed(railCovers?.matches || prefs.fleetCollapsed);
+  syncFleet();
+  railCovers?.addEventListener?.('change', syncFleet);
   setConnected(null);
   initSessionWorkspace((record) => wave?.setArchiveRecord(record),
     (signal, start) => wave.startArchiveGet(signal, start));
   const getBudget = createGetBudget();
-  const fetchImpl = (url, init) => init?.method === 'GET'
-    ? getBudget(init.signal ?? new AbortController().signal, () => fetch(url, init))
-    : fetch(url, init);
-  const theme = createThemeController({ mirror: createHttpThemeMirror({ fetchImpl }) });
+  // The desktop shell answers these in its own window. In a browser they are 404: the theme stays
+  // local to this page and there is no update control.
+  const theme = createThemeController({ mirror: createHttpThemeMirror({ fetchImpl: desktopFetch }) });
   setConsoleTheme(theme);
-  const { updateController } = mountWave0({
-    client: { kind: 'desktop' }, getActiveSessionCount, fetchImpl, theme,
+  ({ updateController } = mountWave0({
+    getActiveSessionCount, theme, fetchImpl: desktopFetch,
     onOpenUpdateSettings: () => wave.openSettings('update'),
-  });
+  }));
 
   wave = mountWave1({
-    api: { ...hubApi, deleteSession: hubApi.terminateSession },
+    api: { ...hubApi, listSessions, deleteSession: hubApi.terminateSession },
     adapters: {
       createTranscriptUiState, mountTranscript, openArchive, closeArchive,
       cancelSession: hubApi.terminateSession,
     },
     onSendMessage: sendSteerMessage,
     onClearDraft: clearSessionDraft,
-    getBudget, updateController, theme,
+    getBudget, theme, updateController, limits: consoleLimits,
     storage: window.localStorage,
     syncLegacy(snapshot) {
       syncLegacySessions(snapshot);
@@ -129,6 +216,7 @@ function init() {
   openDeepLink();
   initModalSystem();
 
+  watchSessions(() => { void wave.store.refreshSessions(); });
   on('sessions:refresh-request', wave.store.refreshSessions);
   document.addEventListener('click', (event) => {
     const command = event.target.closest('[data-cmd]');

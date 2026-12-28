@@ -17,9 +17,13 @@ const policyNames: Record<AccountRoutingPolicy, string> = {
 
 const names = { agy: 'Antigravity', codex: 'Codex' };
 const labels = {
-  new: '待登录', ready: '已登录', missing: '登录文件缺失', disabled: '已停用',
-  pending: '等待登录', failed: '登录未完成',
+  new: '待登录', ready: '可用', missing: '账号目录不存在', disabled: '已停用',
+  undeclared: '未配置账号目录', unsafe: '账号目录不安全',
 };
+/** Without usage readings the Hub balances by the sessions that are still open. */
+const balanceRule = (state?: LoadedAccountState) => state?.manageable
+  ? '优先分配近期用量最少的账号，读数缺失或过期时按轮询' : '优先分配未结束会话最少的账号';
+const CANNOT_MANAGE = '当前 Hub 还不支持在这里添加账号和解除冷却';
 
 /**
  * An older Hub sends no pools, policies, weights or usage; every engine reads as empty instead of
@@ -33,6 +37,7 @@ export function loadedAccounts(state: AccountState): LoadedAccountState {
     pools[e].map(m => [m, state.weights?.[e]?.[m] ?? DEFAULT_ACCOUNT_WEIGHT]))])) as Record<AccountEngine, Record<string, number>>;
   return {
     accounts: state.accounts,
+    manageable: state.manageable === true,
     bindings: per(state.bindings, () => ({})),
     pools,
     policies: per(state.policies, () => ({})),
@@ -127,11 +132,6 @@ export function useAccounts(port: SettingsPorts['accounts'], active: boolean) {
     }
   }, [port]);
   useEffect(() => { if (active) void apply(); }, [active, apply]);
-  useEffect(() => {
-    if (!active || busy || error || !state?.accounts.some(a => a.status === 'pending')) return;
-    const timer = window.setTimeout(() => { void apply(); }, 1800);
-    return () => window.clearTimeout(timer);
-  }, [state, active, apply, busy, error]);
   return { state, busy, error, apply };
 }
 
@@ -214,8 +214,7 @@ function UsageTelemetry({ engine, usage }: { engine: AccountEngine; usage?: Acco
   if (!usage) return null;
   const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
   const pct = (v: unknown) => num(v) ? Math.round(v) + '%' : '—';
-  const stale = usage.fresh ? '' : '读数' + (usage.stale_reason === 'no_data' || usage.stale_reason === 'no_rate_limits'
-    ? '缺失' : '已过期') + '，用量均衡将按轮询分配';
+  const stale = usage.fresh ? '' : '读数' + (num(usage.observed_at) ? '已过期' : '缺失') + '，用量均衡将按轮询分配';
   let text = '';
   let title = '';
   if (engine === 'codex' || num(usage.primary_used_pct) || num(usage.secondary_used_pct)) {
@@ -227,10 +226,10 @@ function UsageTelemetry({ engine, usage }: { engine: AccountEngine; usage?: Acco
     }).join('；');
   } else {
     const tokens = num(usage.window_tokens) ? usage.window_tokens : 0;
-    const sessions = num(usage.window_sessions) ? usage.window_sessions : 0;
+
     if (!tokens && !num(usage.observed_at)) return null;
     text = '5h ' + compactTokens(tokens) + ' tokens';
-    title = '最近 5 小时 ' + sessions + ' 个会话共用 ' + tokens.toLocaleString('en-US') + ' tokens';
+    title = '最近 5 小时共用 ' + tokens.toLocaleString('en-US') + ' tokens';
   }
   return <span class={'swb-account-usage' + (usage.fresh ? '' : ' is-stale')}
     title={[title, stale].filter(Boolean).join('；') || undefined}>{text}</span>;
@@ -263,6 +262,7 @@ function PoolToggle({ engine, id, name, ready, accounts }: {
 function PoolBlock({ engine, accounts }: { engine: AccountEngine; accounts: Accounts }) {
   const { state, busy, apply } = accounts;
   if (!state) return null;
+  const locked = !state.manageable;
   const pool = state.pools[engine];
   const models = poolModels(state, engine);
   if (!pool.length && !models.length) return null;
@@ -278,19 +278,19 @@ function PoolBlock({ engine, accounts }: { engine: AccountEngine; accounts: Acco
     <div class="swb-account-pool" role="group" aria-label={names[engine] + ' 账号池'}>
       <div class="swb-account-line">
         <span class="swb-account-name">账号池</span>
-        <span class="swb-card-sub">轮询按此顺序轮流分配新会话；权重随机按权重比例抽取，权重 0 不参与抽取；用量均衡优先分配近期用量最低的账号，读数缺失或过期时按轮询分配。停用、不可用或额度用尽冷却中的账号自动跳过。</span>
+        <span class="swb-card-sub">轮询按此顺序轮流分配新会话；权重随机按权重比例抽取，权重 0 不参与抽取；用量均衡{balanceRule(state)}。停用、不可用或额度用尽冷却中的账号自动跳过。</span>
       </div>
       {!ready && <div class="swb-inline-note is-warn" role="status">
         {pool.length ? '账号池中没有可用账号，' : '账号池为空，'}使用账号池的模型暂时无法新建会话。
       </div>}
       {!!ready && !usable && !!models.length && <div class="swb-inline-note is-warn" role="status">
-        账号池中的可用账号均因额度用尽处于冷却中{recovers !== null ? '，最早 ' + clockTime(recovers) + ' 恢复' : ''}，使用账号池的模型暂时无法新建会话。可稍后重试，或点「解除冷却」。
+        账号池中的可用账号均因额度用尽处于冷却中{recovers !== null ? '，最早 ' + clockTime(recovers) + ' 恢复' : ''}，使用账号池的模型暂时无法新建会话。可稍后重试{locked ? '' : '，或点「解除冷却」'}。
       </div>}
       {!!usable && drawing && !weighted && <div class="swb-inline-note is-warn" role="status">
         {weightedReady > 0
           ? '账号池中权重大于 0 的可用账号均因额度用尽处于冷却中'
             + (weightedRecovers !== null ? '，最早 ' + clockTime(weightedRecovers) + ' 恢复' : '')
-            + '，使用权重随机的模型暂时无法新建会话。可稍后重试，或点「解除冷却」。'
+            + '，使用权重随机的模型暂时无法新建会话。可稍后重试' + (locked ? '。' : '，或点「解除冷却」。')
           : '账号池中没有权重大于 0 的可用账号，使用权重随机的模型暂时无法新建会话。'}
       </div>}
       {!!members.length && <ol class="swb-account-pool-list">
@@ -307,8 +307,8 @@ function PoolBlock({ engine, accounts }: { engine: AccountEngine; accounts: Acco
               title={'额度用尽，' + clockTime(m.until) + ' 前账号池不再分配到此账号；已有会话不受影响'}>
               冷却至 {clockTime(m.until)}
             </span>
-            <button type="button" class="btn btn-sm btn-ghost swb-account-cooldown-clear" disabled={busy}
-              aria-label={'解除 ' + m.name + ' 的冷却'} title="立即恢复分配到此账号"
+            <button type="button" class="btn btn-sm btn-ghost swb-account-cooldown-clear" disabled={busy || locked}
+              aria-label={'解除 ' + m.name + ' 的冷却'} title={locked ? CANNOT_MANAGE : '立即恢复分配到此账号'}
               onClick={() => { void apply(clearCooldownRequest(engine, m.id)); }}>解除冷却</button>
           </>}
           <WeightInput engine={engine} id={m.id} name={m.name} weight={m.weight} accounts={accounts} />
@@ -336,7 +336,7 @@ function PoolBlock({ engine, accounts }: { engine: AccountEngine; accounts: Acco
 function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: Accounts }) {
   const { busy, state, apply } = accounts;
   const [editing, setEditing] = useState('');
-  const [renew, setRenew] = useState('');
+  const [help, setHelp] = useState('');
   const rows = state?.accounts.filter(a => a.engine === engine) ?? [];
   const bound = Object.entries(state?.bindings[engine] ?? {});
   const pooled = state?.pools[engine].length ?? 0;
@@ -345,21 +345,22 @@ function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: A
       <header class="swb-card-head">
         <h3 class="swb-card-title">{names[engine]}</h3>
         <span class="swb-meta">
-          {rows.filter(r => r.status === 'ready').length} 个已登录 · {bound.length} 个模型已绑定
+          {rows.filter(r => r.status === 'ready').length} 个可用 · {bound.length} 个模型已绑定
           {pooled ? ' · 账号池 ' + pooled + ' 个' : ''}
         </span>
         <div class="swb-card-actions">
-          <button class="btn btn-sm" type="button" disabled={busy || !!editing} onClick={() => setEditing('add')}>
+          <button class="btn btn-sm" type="button" disabled={busy || !!editing || !state?.manageable}
+            title={state && !state.manageable ? CANNOT_MANAGE : undefined} onClick={() => setEditing('add')}>
             ＋ 添加账号
           </button>
         </div>
       </header>
       {engine === 'agy' && <div class="swb-card-sub swb-agy-info">
-        额外账号使用独立的 Windows 用户目录。常用工具沿用系统配置，依赖用户目录的其他工具可能需要另行设置。agy 更新后会自动验证独立凭据隔离能力。
+        额外账号使用独立的 Windows 用户目录。常用工具沿用系统配置，依赖用户目录的其他工具可能需要另行设置。
       </div>}
       <div class="swb-account-line">
         <span class="swb-account-name">系统默认</span>
-        <span class="swb-card-sub">跟随当前系统登录，适用于未绑定的模型</span>
+        <span class="swb-card-sub">使用 Profile 自带的登录，适用于未绑定的模型</span>
         <div class="swb-card-actions">
           <PoolToggle engine={engine} id={DEFAULT_POOL_MEMBER} name="系统默认" ready accounts={accounts} />
         </div>
@@ -367,7 +368,7 @@ function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: A
       {rows.map(row => {
         const models = bound.filter(([, id]) => id === row.id).map(([model]) => model);
         const paused = row.status === 'disabled';
-        const pending = row.status === 'pending';
+        const login = row.managed && !paused;
         const change = (action: AccountRequest['action']) => { void apply({ engine, account: row.id, action }); };
         return (
           <div key={row.id} class="swb-account-entry">
@@ -381,27 +382,21 @@ function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: A
                   <div class="swb-card-actions">
                     <PoolToggle engine={engine} id={row.id} name={row.name} ready={row.status === 'ready'}
                       accounts={accounts} />
-                    {row.status === 'ready' &&
-                      <button type="button" class="btn btn-sm btn-ghost" disabled={busy}
-                        onClick={() => setRenew(renew === row.id ? '' : row.id)}>重新登录</button>}
-                    {!paused && row.status !== 'ready' && !pending &&
-                      <button type="button" class="btn btn-sm btn-primary" disabled={busy} onClick={() => change('login')}>
-                        打开登录终端
-                      </button>}
+                    {login && row.status === 'ready' &&
+                      <button type="button" class="btn btn-sm btn-ghost" aria-expanded={help === row.id}
+                        onClick={() => setHelp(help === row.id ? '' : row.id)}>重新登录</button>}
                     <button type="button" class="btn btn-sm btn-ghost" disabled={busy || !!editing}
                       onClick={() => setEditing(row.id)}>重命名</button>
-                    <button type="button" class="btn btn-sm btn-ghost" disabled={busy || pending || !!models.length}
+                    <button type="button" class="btn btn-sm btn-ghost" disabled={busy || !!models.length}
                       title={models.length ? '请先解除下方的模型绑定' : paused ? '恢复使用此账号' : '保留本机登录，暂停新建和恢复会话'}
                       onClick={() => change(paused ? 'enable' : 'disable')}>{paused ? '启用' : '停用'}</button>
                   </div>
                 </div>}
-            {renew === row.id && row.status === 'ready' && <div class="swb-account-renew">
-              <span>重新授权将更新此账号的本机登录，绑定不变。要换用另一个身份，请添加新账号。</span>
-              <button type="button" class="btn btn-sm btn-primary" disabled={busy}
-                onClick={() => { setRenew(''); change('login'); }}>确认重新登录</button>
-              <button type="button" class="btn btn-sm" onClick={() => setRenew('')}>取消</button>
+            {login && (row.status === 'new' || help === row.id) && <div class="swb-account-login">
+              <span>登录要在本机完成：先退出 Hub，再在终端运行下面的命令，并把两处路径换成这个 Hub 实际使用的配置文件和数据目录。
+                请在官方授权页核对账号身份。完成后启动 Hub，回到这里刷新状态。</span>
+              <code>hub account login --profile "配置文件" --data-dir "数据目录" --account {row.id}</code>
             </div>}
-            {pending && <div class="swb-card-sub">请在官方授权页核对当前浏览器账号，选对身份后完成登录。此处会自动更新。</div>}
             {!!models.length && <div class="swb-account-bindings">
               <span class="swb-card-sub">停用前请先解绑</span>
               {models.map(model => <button class="btn btn-sm" type="button" key={model} disabled={busy}
@@ -432,13 +427,12 @@ export function AccountsPage({ accounts, models }: { accounts: Accounts; models:
     <div class="swb-scroll">
       <div class="swb-account-list">
         {accounts.error && <div class="swb-inline-note is-danger" role="alert">{accounts.error}</div>}
-        <p class="swb-inline-note">添加账号后，在官方终端完成登录。到「引擎与模型」选择账号，新建会话将使用这个账号。已有会话继续使用原账号。
-          把多个账号加入账号池后，模型可选「轮询」（按顺序轮流使用池中的可用账号）、「权重随机」（按各账号的权重比例抽取）或「用量均衡」（优先使用近期用量最低的账号）。
-          额度用尽的账号会冷却到额度恢复，期间账号池跳过它，已有会话不会改用其他账号。</p>
+        <p class="swb-inline-note">到「引擎与模型」选择账号，新建会话将使用这个账号。已有会话继续使用原账号。
+          把多个账号加入账号池后，模型可选「轮询」（按顺序轮流使用池中的可用账号）、「权重随机」（按各账号的权重比例抽取）或「用量均衡」（{balanceRule(accounts.state)}）。
+          额度用尽的账号会冷却一段时间，期间账号池跳过它，已有会话不会改用其他账号。</p>
         {accounts.state && ENGINES.map(engine =>
           <AccountGroup key={engine} engine={engine} accounts={accounts} />)}
-        <div class="swb-card-sub">新建或恢复会话时，从系统复制设置和 MCP 配置，覆盖账号目录中的副本。Skills 目录共享。
-          登录状态只检查本地记录。停用后保留登录文件，暂停新建和恢复会话。</div>
+        <div class="swb-card-sub">「可用」只表示账号目录存在，Hub 不检查登录是否有效。停用后保留登录文件，暂停新建和恢复会话。</div>
       </div>
     </div>
   </>;

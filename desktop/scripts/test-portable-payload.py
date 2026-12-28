@@ -1,16 +1,30 @@
-"""Exercise the delivered EXE and extracted backend without stopping an installed desktop."""
+"""Headless check of a built portable EXE: what it unpacks, and how its hub.exe serves, restarts and stops.
+
+    python -B desktop/scripts/test-portable-payload.py --exe <portable.exe> [--package-only]
+
+Starts no window, no engine and nothing outside its own temporary directory. Python is only the test
+driver here: the EXE and the hub run with a PATH that has none. `--package-only` skips the service
+half, for a package whose hub.exe does not have the desktop interface yet.
+"""
 import argparse
+import ctypes
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
-import secrets
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
 
-import httpx
+REPO = Path(__file__).resolve().parents[2]
+HUB = "terminal-core/target/release/hub.exe"
+OTHER_EDITION = b"local.mcp-agent-hub.rust-desktop"
+NO_WINDOW = subprocess.CREATE_NO_WINDOW
+PORTABLE = Path("Local/mah-r/portable")
+APP = Path("Local/mcp-agent-hub-rust-portable")
 
 
 def check(condition, message):
@@ -19,205 +33,248 @@ def check(condition, message):
     print("PASS:", message, flush=True)
 
 
-def check_console_payload(client, base, source):
-    """Verify the offline console, mirrored theme tokens and bare-Python bridge endpoints."""
-    for route in ("/", "/ui"):
-        response = client.get(base + route)
-        check(response.status_code == 200, f"{route} serves the console")
-        html = response.text
-        check("wave0.css" in html and "tokens.css" in html,
-              f"{route} loads the Wave 0 stylesheet and the design tokens")
-        check("cdn.jsdelivr.net" not in html, f"{route} keeps the console fully offline")
-        for root in ("attnPillMount", "fleetRailMount", "workspaceMount", "inspectorDrawerMount",
-                     "quickLaunchMount", "settingsWorkbenchMount", "commandPaletteMount", "shortcutSheetMount",
-                     "historyModal", "confirmDialog", "bannerSlot", "snackbarSlot"):
-            check(f'id="{root}"' in html, f"{route} declares the {root} mount")
-        for root in ("profileModal", "mcpModal", "launchModal", "updateSettingsIsland"):
-            check(f'id="{root}"' not in html, f"{route} omits the retired {root} mount")
-
-    assets = (
-        ("/static/css/tokens.css", "text/css", source / "static/css/tokens.css"),
-        ("/static/dist/wave0.mjs", "javascript", source / "static/dist/wave0.mjs"),
-        ("/static/dist/wave0.css", "text/css", source / "static/dist/wave0.css"),
+def isolated_env(root):
+    """A bare machine: system tools only, no network, and leftovers of the Python edition."""
+    keep = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+    env = {name: os.environ[name] for name in keep if name in os.environ}
+    temp = root / "Temp"
+    temp.mkdir()
+    env.update(
+        PATH=str(Path(os.environ["SystemRoot"]) / "System32"), TEMP=str(temp), TMP=str(temp),
+        USERPROFILE=str(root), APPDATA=str(root / "Roaming"), LOCALAPPDATA=str(root / "Local"),
+        HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+        AGENT_HUB_REPO="Q:\\old-repository", AGENT_HUB_PYTHON="Q:\\missing.exe", AGENT_HUB_PORT="invalid",
+        HUB_TOKEN="foreign-credential-0001", PYTHONHOME="Q:\\missing",
     )
-    for url, mime, path in assets:
-        if not path.is_file():
-            check(False, f"{path.relative_to(source)} is packaged for {url}")
-            continue
-        response = client.get(base + url)
-        content_type = response.headers.get("content-type", "").lower()
-        cache_control = response.headers.get("cache-control", "").lower()
-        check(response.status_code == 200, f"{url} is served from the extracted payload")
-        check(mime in content_type,
-              f"{url} is served as {mime} (got {content_type or 'no content type'})")
-        check("no-cache" in cache_control, f"{url} asks the browser to revalidate")
-        check(response.content == path.read_bytes(), f"{url} matches the packaged bytes")
-        if url.endswith("/wave0.mjs"):
-            check(b"mountWave1" in response.content, "the packaged module exports the Wave 1 mount")
+    return env
 
-    for name in ("desktop-update.js", "session-board.js", "event-feed.js", "profile-manager.js",
-                 "engine-catalog.js", "routing-guide.js", "reviewer-settings.js", "session-launcher.js"):
-        check(not (source / "static/js" / name).exists(), f"retired {name} is not packaged")
-        check(client.get(base + "/static/js/" + name).status_code == 404, f"retired {name} is not served")
 
-    status = client.get(base + "/api/hub/desktop-update/status")
-    check(status.status_code == 200, "bare-Python Hub answers the desktop update probe")
-    payload = status.json()
-    check(payload.get("supported") is False and payload.get("activity") == "unsupported",
-          "bare-Python Hub reports the desktop update surface as unsupported")
-    check(client.get(base + "/api/hub/ui-theme").status_code == 404,
-          "desktop theme mirror is disabled without HUB_DESKTOP_THEME_FILE")
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def descendants(pid):
+    """{pid: (name, command line)} of everything below `pid`."""
+    query = "Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress"
+    listed = subprocess.run(["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + query],
+                            capture_output=True, check=True, timeout=60, creationflags=NO_WINDOW)
+    rows, found, parents = json.loads(listed.stdout), {}, {pid}
+    while parents:
+        level = {r["ProcessId"]: (r["Name"].lower(), r["CommandLine"] or "") for r in rows if r["ParentProcessId"] in parents and r["ProcessId"] not in found}
+        found.update(level)
+        parents = set(level)
+    return found
+
+
+def alive(pid):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+def tree(root):
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
+
+
+def check_package(source_exe, root, env):
+    # The identifier in the configuration compiled in. The wrong one ended the app right after its start.
+    check(OTHER_EDITION not in source_exe.read_bytes(), "the EXE carries the portable configuration, not the other edition's")
+    old = root / "Local/mcp-agent-hub-portable/portable/data/hub_state.db"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"live data of the Python edition")
+    exe = root / "中文 空格" / "Agent Hub.exe"
+    exe.parent.mkdir()
+    shutil.copy2(source_exe, exe)
+
+    def run(*args, environment=env):
+        return subprocess.run([str(exe), *args], env=environment, cwd=root, timeout=60, capture_output=True, creationflags=NO_WINDOW)
+
+    info = json.loads(run("--print-build-info").stdout)
+    check(info["portable"] is True and info["update_boot_protocol"] == 2, "the EXE is a portable build of the Rust edition")
+    check(info["exe_sha256"] == hashlib.sha256(exe.read_bytes()).hexdigest(), "the EXE reports its own hash")
+
+    # A different synthetic LocalAppData already has an unrelated short directory.
+    other = root / "occupied"
+    foreign = other / PORTABLE
+    foreign.mkdir(parents=True)
+    (foreign / "keep.txt").write_bytes(b"foreign")
+    before = tree(foreign.parent)
+    refused = run("--portable-prepare-only", environment={**env, "LOCALAPPDATA": str(other / "Local")})
+    check(refused.returncode == 1 and tree(foreign.parent) == before and not (foreign / "resources").exists(),
+          "an unowned directory is neither adopted nor cleaned")
+    check((other / APP / "logs/desktop.log").is_file(), "a failed prepare logs outside the occupied directory")
+
+    prepared = run("--portable-prepare-only")
+    check(prepared.returncode == 0, "the EXE unpacks offline, without Python, below a non-ASCII path")
+    portable = root / PORTABLE
+    check((portable / ".mcp-agent-hub-rust-v1").is_file() and not (root / APP / "portable").exists(),
+          "the marked portable root is separate from the original logs directory")
+    resources = portable / "resources" / info["payload_id"]
+    listed = (REPO / "desktop/portable/payload.txt").read_text(encoding="utf-8").split()
+    files = tree(resources)
+    names = {name.removeprefix("desktop/portable/") if name != HUB else "hub.exe" for name in listed}
+    check(set(files) == names, f"exactly the {len(listed)} listed files are unpacked, hub.exe the only program")
+    stale = [n for n in listed if n.startswith("static/") and files[n] != hashlib.sha256((REPO / n).read_bytes()).hexdigest()]
+    check(not stale, "the console files match the sources" + (f", except {stale}: rebuild the EXE" if stale else ""))
+    check(not (portable / "launch.json").exists(), "preparing claims no port and records no hub")
+
+    (resources / "static/index.html").write_bytes(b"damaged")
+    check(run("--portable-prepare-only").returncode == 0 and tree(resources) == files, "a damaged file is restored")
+    check(old.read_bytes() == b"live data of the Python edition" and [p for p in old.parents[2].rglob("*") if p.is_file()] == [old],
+          "the Python edition's directory is untouched")
+    return resources
+
+
+class Service:
+    """hub.exe with the desktop's arguments and an isolated synthetic profile."""
+
+    def __init__(self, resources, root, env):
+        self.token = "synthetic-token-" + os.urandom(16).hex()
+        self.client = "synthetic-client-" + os.urandom(16).hex()
+        self.port = free_port()
+        self.root = root / PORTABLE
+        self.log = root / APP / "logs/hub.log"
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.env = {name: value for name, value in env.items() if not name.startswith(("HUB_", "AGENT_HUB_", "PYTHON"))}
+        for name in ("workspace", "engine-home/pwsh", "private", "data"):
+            (self.root / name).mkdir(parents=True)
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        self.profile = self.root / "private/hub-profile.json"
+        self.profile.write_text(json.dumps({
+            "v": 1, "actor": "desktop", "token": self.token, "clients": [{"actor": "parent", "token": self.client}],
+            "concurrency": {"default": 4, "max_queue": 100},
+            "profiles": {"pwsh": {"engine": "pwsh", "enabled": True, "executable": str(shell),
+                                  "cwd": str(self.root / "workspace"), "home": str(self.root / "engine-home/pwsh")}}}), encoding="utf-8")
+        self.command = [str(resources / "hub.exe"), "serve", "--listen", f"127.0.0.1:{self.port}",
+                        "--profile", str(self.profile), "--data-dir", str(self.root / "data"),
+                        "--assets", str(resources / "static"), "--supervised", "--shutdown-on-stdin-close", "--desktop"]
+        self.process = None
+
+    def start(self):
+        with self.log.open("ab") as log:
+            self.process = subprocess.Popen(self.command, env=self.env, cwd=self.root / "data", creationflags=NO_WINDOW,
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+        line = self.process.stdout.readline()
+        check(line and json.loads(line) == {"v": 1, "base_url": f"http://127.0.0.1:{self.port}"},
+              "the first output line names exactly the requested endpoint")
+
+    def ask(self, path, *, token=None, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            headers = dict(headers or {})
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            connection.request("GET" if body is None else "POST", path, body and json.dumps(body), headers)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def json(self, path, **kwargs):
+        status, body = self.ask(path, token=self.token, **kwargs)
+        return status, json.loads(body)
+
+    def preview(self, token):
+        """`hub restart --dry-run`, the program's own command line, as a process."""
+        env = {**self.env, "HUB_API_URL": f"http://127.0.0.1:{self.port}", "HUB_TOKEN": token}
+        return subprocess.Popen([self.command[0], "restart", "--command-id", "payload-cli-0001", "--dry-run", "--timeout-seconds", "20"],
+                                env=env, creationflags=NO_WINDOW, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def wait(self, timeout=20):
+        return self.process.wait(timeout)
+
+
+def check_service(resources, root, env):
+    hub = Service(resources, root, env)
+    try:
+        hub.start()
+        check((hub.root / "data/runtime.db").is_file(), "the service opens the portable data directory")
+        check(hub.json("/health") == (200, {"ok": True, "v": 1, "desktop": True}), "the hub answers our token and names its desktop")
+        for path in ("/health", "/api/sessions", "/api/profiles", "/api/commands/none"):
+            check(hub.ask(path)[0] == 401 and hub.ask(path, token="synthetic-token-wrong")[0] == 401, f"{path} refuses other callers")
+        check(hub.ask("/health", token=hub.token, headers={"Origin": "https://example.invalid"})[0] in (401, 403), "a foreign origin is refused")
+        for name in ("index.html", "dist/wave0.mjs", "css/tokens.css"):
+            route = "/" if name == "index.html" else f"/static/{name}"
+            status, body = hub.ask(route)
+            check(status == 200 and body == (resources / "static" / name).read_bytes(), f"{route} serves the packaged file")
+            check(hub.token.encode() not in body, f"{route} carries no credential")
+        check(hub.json("/api/sessions")[1]["sessions"] == [], "a new hub has no sessions")
+        check([p["id"] for p in hub.json("/api/profiles")[1]["profiles"]] == ["pwsh"], "only the configured profile is offered")
+
+        refused = hub.preview(hub.client)
+        check(refused.communicate(timeout=30) and refused.returncode == 3, "an ordinary client cannot ask the desktop")
+        asked = hub.preview(hub.token)
+        line = json.loads(hub.process.stdout.readline())
+        check((line["type"], line["id"], line["payload"]["op"]) == ("desktop", "payload-cli-0001", "preview"),
+              "the command line reaches the desktop through the pipe, and nothing before it did")
+        report = {"v": 1, "type": "desktop", "id": line["id"], "state": "previewed", "result": {"would": "restart"}}
+        hub.process.stdin.write(json.dumps(report).encode() + b"\n")
+        hub.process.stdin.flush()
+        answer = json.loads(asked.communicate(timeout=30)[0])
+        check(asked.returncode == 0 and answer["state"] == "previewed" and answer["result"] == report["result"],
+              "the desktop's report is what the command line prints")
+
+        restart = {"v": 1, "command_id": "payload-restart-0001", "action": "restart", "payload": {}}
+        status, receipt = hub.json("/api/commands", body=restart)
+        check(status == 200 and receipt["state"] == "restarting", "an idle supervised hub accepts a restart")
+        check(hub.wait() == 75, "it asks its supervisor for a new process with exit code 75")
+        hub.start()
+        deadline = time.monotonic() + 20
+        while (state := hub.json("/api/commands/payload-restart-0001")[1]["state"]) != "restarted" and time.monotonic() < deadline:
+            time.sleep(0.2)
+        check(state == "restarted", "the new process settles the same receipt")
+
+        spawn = {"agent_type": "pwsh", "task": "Write-Output HUB_OK", "leaf_worker": True, "approval_mode": "ask", "approval_reviewer": False}
+        status, created = hub.json("/api/commands", body={"v": 1, "command_id": "payload-spawn-0001", "action": "spawn_subagent", "payload": spawn})
+        check(status == 200 and created["state"] == "accepted", "a terminal session starts")
+        ticket = f"/api/sessions/{created['session_id']}/terminal-ticket"
+        check(hub.ask(ticket, body={})[0] == 401, "a terminal ticket needs the token")
+        status, issued = hub.json(ticket, body={})
+        check(status == 200 and issued["session_instance"] == created["session_instance"] and hub.token not in issued["url"],
+              "a terminal ticket is bound to its session and is not the token")
+        children = descendants(hub.process.pid)
+        names = sorted(name for name, _ in children.values())
+        check("powershell.exe" in names and not any("python" in name for name in names), f"the hub runs {names}")
+        check(not any(hub.token in line for _, line in children.values()), "no child's command line carries the token")
+
+        hub.process.stdin.close()
+        check(hub.wait() == 0, "closing its stdin stops the hub cleanly")
+        deadline = time.monotonic() + 10
+        while (left := [pid for pid in children if alive(pid)]) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        check(not left, "no child process outlives the hub")
+        with socket.socket() as probe:
+            check(probe.connect_ex(("127.0.0.1", hub.port)) != 0, "the port is released")
+        check(hub.token.encode() not in hub.log.read_bytes(), "the log carries no credential")
+    finally:
+        if hub.process and hub.process.poll() is None:
+            hub.process.kill()
+            hub.process.wait(10)
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exe", required=True, type=Path)
-    parser.add_argument("--seed-state", required=True, type=Path)
+    parser.add_argument("--package-only", action="store_true")
     args = parser.parse_args()
-    root = Path(tempfile.mkdtemp(prefix="hub-exe-"))
-    print("Artifacts:", root, flush=True)
-    location = root / "中文 空格"
-    location.mkdir()
-    exe = location / "Agent Hub.exe"
-    shutil.copy2(args.exe, exe)
-    env = dict(os.environ)
-    for key in ("AGENT_HUB_REPO", "AGENT_HUB_PYTHON", "AGENT_HUB_PORT", "PYTHONHOME", "PYTHONPATH", "HUB_DATA_DIR", "HUB_PROFILES_PATH", "HUB_DESKTOP_THEME_FILE", "HUB_UPDATE_DIR", "HUB_UPDATE_BRIDGE_ID"):
-        env.pop(key, None)
-    env.update(APPDATA=str(root / "Roaming"), LOCALAPPDATA=str(root / "Local"), PIP_INDEX_URL="https://127.0.0.1:1/simple", HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
-    runtime = root / "Local" / "mcp-agent-hub-portable" / "portable"
-    runtime.mkdir(parents=True)
-    old_config = root / "Roaming/mcp-agent-hub-desktop/config.json"
-    old_config.parent.mkdir(parents=True)
-    old_config.write_text(json.dumps({"repo_dir": "E:\\old-repository", "python": "E:\\missing.exe", "port": 4444}), encoding="utf-8")
-    old_bytes = old_config.read_bytes()
-    env.update(AGENT_HUB_REPO="E:\\old-environment", AGENT_HUB_PYTHON="E:\\missing.exe", AGENT_HUB_PORT="invalid")
-    config = root / "Roaming/mcp-agent-hub-portable/config.json"
-    config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"python": str(root / "missing.exe")}), encoding="utf-8")
-    failed = subprocess.run([str(exe), "--portable-prepare-only"], env=env, cwd=root, timeout=60)
-    check(failed.returncode != 0 and not (runtime / "prepared.json").exists(), "invalid explicit interpreter fails without publishing readiness")
-    check(not (runtime / "downloads").exists(), "explicit interpreter failure does not download Python")
-    config.write_text(json.dumps({"repo_dir": "E:\\ignored-portable-override"}), encoding="utf-8")
-    shutil.copy2(args.seed_state, runtime / "environment.json")
-    busy = socket.socket()
-    try:
-        busy.bind(("127.0.0.1", 4444))
-        busy.listen()
-    except OSError:
-        busy.close()  # An existing desktop already occupies the default port.
-    try:
-        ready = subprocess.run([str(exe), "--portable-prepare-only"], env=env, cwd=root, timeout=60)
-        check(ready.returncode != 0, "occupied default port fails closed instead of selecting a second Hub port")
-        config.write_text(json.dumps({"port": 4444}), encoding="utf-8")
-        conflict = subprocess.run([str(exe), "--portable-prepare-only"], env=env, cwd=root, timeout=60)
-        check(conflict.returncode != 0, "explicit occupied port fails instead of attaching to another Hub")
-        config.write_text("{}", encoding="utf-8")
-    finally:
-        busy.close()
-    # The first probe intentionally failed while 4444 was held; prepare succeeds after the holder
-    # is released and keeps the configured endpoint.
-    ready = subprocess.run([str(exe), "--portable-prepare-only"], env=env, cwd=root, timeout=60)
-    launch = json.loads((runtime / "launch.json").read_text(encoding="utf-8"))
-    check(ready.returncode == 0, "single EXE unpacks and prepares with network unavailable")
-    check(launch["port"] == 4444, "portable startup keeps the configured default port")
-    check(old_config.read_bytes() == old_bytes, "installed configuration and legacy environment are isolated")
-    python = Path(json.loads((runtime / "prepared.json").read_text(encoding="utf-8"))["python"])
-    moved = root / "moved.exe"
-    shutil.move(exe, moved)
-    check(subprocess.run([str(moved), "--portable-prepare-only"], env=env, cwd=root, timeout=60).returncode == 0, "moving and renaming the EXE preserves cached startup")
-    source = next((runtime / "resources").iterdir())
-    check(Path(launch["repo_dir"]).resolve() == source.resolve(), "repository overrides cannot redirect the portable payload")
-    check(not any(p.suffix in (".exe", ".db") or p.name == "agent_profiles.json" for p in source.rglob("*")), "embedded payload has no Python, installers, database or personal profiles")
-    check(not (runtime / "downloads").exists(), "cached EXE startup makes zero Python downloads")
-    check(not (source / "hub_worker.py").exists() and not (source / "worker_bridge_mcp.py").exists(), "retired worker bridge is absent")
-    check((source / "native_session_launch.py").is_file(), "native launch configuration helper is packaged")
-    check((source / "doubao_session_record.py").is_file(),
-          "Doubao CLI session record helper is packaged")
-    check((source / "compaction_threshold.py").is_file(), "per-session compaction threshold helper is packaged")
-    check((source / "concurrency_policy.py").is_file(),
-          "engine/model-group concurrency policy module is packaged")
-    check((source / "agent_guidance.py").is_file(), "English agent guidance is packaged")
-    check((source / "parent_waiting.py").is_file(), "bounded parent waiting contract is packaged")
-    check((source / "retired_engine_purge.py").is_file(),
-          "retired-engine purge at start is packaged")
-    check("async def _submit_codex_text" in (source / "session_manager.py").read_text(encoding="utf-8")
-          and "clear_input: bool = False" in (source / "server.py").read_text(encoding="utf-8"),
-          "native-confirmed Codex submission and explicit draft recovery are packaged")
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    token = secrets.token_hex(16)
-    data = runtime / "data"
-    api_env = dict(env, HUB_PORT=str(port), HUB_SHUTDOWN_TOKEN=token, HUB_DATA_DIR=str(data), HUB_PROFILES_PATH=str(data / "profiles.json"), HUB_API_URL=f"http://127.0.0.1:{port}")
-    base = f"http://127.0.0.1:{port}"
-    with (root / "hub.log").open("wb") as log, httpx.Client(trust_env=False, timeout=3) as client:
-        process = subprocess.Popen([str(python), str(source / "server.py")], cwd=root, env=api_env, stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
-        try:
-            deadline = time.monotonic() + 60
-            while True:
-                if process.poll() is not None:
-                    raise RuntimeError((root / "hub.log").read_text(encoding="utf-8", errors="replace"))
-                try:
-                    info = client.get(base + "/api/hub/info").json()
-                    if info.get("service") == "mcp-agent-hub":
-                        break
-                except (httpx.HTTPError, ValueError):
-                    pass
-                if time.monotonic() > deadline:
-                    raise TimeoutError("extracted Hub did not become ready")
-                time.sleep(0.2)
-            check(Path(info["repo"]).resolve() == source.resolve(), "Hub serves directly from embedded resources, without a checkout")
-            index = client.get(base + "/").text
-            check("cdn.jsdelivr.net" not in index, "console does not depend on CDN resources")
-            for asset in ("xterm.js", "xterm.css", "addon-fit.js"):
-                check(client.get(base + "/static/vendor/" + asset).status_code == 200, f"offline terminal resource {asset} is served")
-            check_console_payload(client, base, source)
-            check((data / "hub_state.db").is_file() and not (source / "hub_state.db").exists(), "database is stored separately from extracted code")
-            check(client.get(base + "/api/sessions").json()["sessions"] == [], "isolated test Hub has no personal live sessions")
-            empty = client.post(base + "/api/sessions/payload-empty-check/respond", json={"text": ""})
-            check(empty.status_code == 404, "delivered EXE rejects responses for unknown sessions")
-            profile = {"id": "approval-payload-check", "name": "Approval payload check", "engine": "codex",
-                       "command": str(python), "args": [], "kind": "tui", "task_mode": "codex_positional",
-                       "enabled": True, "bypass_approvals": True}
-            check(client.post(base + "/api/profiles", json=profile, timeout=30).status_code == 200,
-                  "extracted Hub accepts an isolated test profile")
-            preview = client.post(base + "/api/launch-preview", json={"profile_id": profile["id"],
-                                  "cwd": str(root), "bypass_approvals": False}, timeout=30).json()
-            check(preview.get("high_risk_approval") is True and preview.get("approval_source") == "session"
-                  and preview.get("bypass_approvals_override") is False
-                  and preview.get("approval_mode") == "auto",
-                  "delivered EXE supports per-session approval overriding a bypassed profile")
-            check(client.delete(base + "/api/profiles/" + profile["id"]).status_code == 200,
-                  "isolated test profile is removed")
-
-            import sys
-            sys.path.insert(0, str(source))
-            from hub_terminal_core import Core
-            core = Core(log=lambda line: None)
-            session_id = "portable-core-check"
-            core.spawn(session_id, [str(python), "-I", "-c", "print('portable-core-ok')"], cwd=str(root), env=api_env)
-            try:
-                output = ""
-                deadline = time.monotonic() + 15
-                while "portable-core-ok" not in output and time.monotonic() < deadline:
-                    output = core.raw_tail(session_id, 64 * 1024)
-                    time.sleep(0.05)
-                check("portable-core-ok" in output, "prepared Python can spawn and read a ConPTY session through hub_terminal_core")
-            finally:
-                core.kill(session_id, 2000)
-                core.shutdown()
-            hook = subprocess.run([str(python), str(source / "engine_policies/claude_pre_tool_hook.py")], input=json.dumps({"hook_event_name": "PermissionRequest", "session_id": "portable-smoke", "tool_name": "Bash", "tool_input": {"command": "echo test"}}), text=True, env=api_env, cwd=root, capture_output=True, timeout=15)
-            check(hook.returncode == 0 and (data / ".runtime_mcp_configs/claude_hooks_portable-smoke.jsonl").is_file(), "extracted Claude hook writes to the same data directory")
-        finally:
-            if process.poll() is None:
-                try:
-                    client.post(base + "/api/hub/shutdown", headers={"x-hub-shutdown-token": token})
-                    process.wait(timeout=20)
-                except (httpx.HTTPError, subprocess.TimeoutExpired):
-                    process.kill()
-                    process.wait(timeout=10)
-    check(process.returncode == 0, "isolated Hub shuts down cleanly")
+    with tempfile.TemporaryDirectory(prefix="hub-exe-") as temporary:
+        root = Path(temporary).resolve()
+        env = isolated_env(root)
+        resources = check_package(args.exe.resolve(strict=True), root, env)
+        if args.package_only:
+            print("SKIPPED: the service half was not run", flush=True)
+        else:
+            check_service(resources, root, env)
 
 
 if __name__ == "__main__":

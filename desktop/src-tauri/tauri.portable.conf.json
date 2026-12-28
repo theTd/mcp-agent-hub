@@ -1,13 +1,13 @@
 {
   "productName": "MCP Agent Hub Portable",
-  "identifier": "local.mcp-agent-hub.portable",
+  "identifier": "local.mcp-agent-hub.rust-portable",
   "app": {
     "windows": [{
       "label": "main",
       "title": "MCP Agent Hub Portable",
       "url": "index.html",
       "width": 1400,
-      "height": 900,
+      "height": 820,
       "minWidth": 900,
       "minHeight": 600,
       "center": true,

@@ -13,14 +13,42 @@ from pathlib import Path
 # One synthetic ANSI record. Repeat this exact byte stream on an absolute clock.
 RECORD = b"".join(b"\x1b[36mstep\x1b[0m %02d " % i + b"1234567890" * 8 + b"\r\n" for i in range(8))
 SCENARIOS = {"idle": (0, 30), "silent": (80, 30), "stream": (50, 300), "burst": (80, 30)}
+# What each side can run. The plain burst is the old Hub's: it was told of its approvals and turns.
+# burst-output has none on either side. burst-agent takes them through a simulated native engine.
+# Only rounds of the same name are the same work.
+NAMES = {"old": ["idle", "silent", "stream", "burst", "burst-output"],
+         "rust": ["idle", "silent", "stream", "burst-output", "burst-agent"]}
 ROOT = Path(__file__).resolve().parents[1] / ".local-build" / "paired-old"
 CORE_SHA256 = "cc72a5d1e742a1f9a7114708243349146253b22a563f36023ebe1fe4b4e87a2e"
 MAX_HOST_CPU = 25
+# A round made with anything else is refused, and rounds of two Pythons are never compared.
+PYTHONS = ("3.12.13", "3.14.7")
+CLIENT = {"httpx": "0.28.1", "websockets": "17.4", "psutil": "7.2.2"}
+FLAGS = ["-I", "-B", "-S", "-X", "utf8"]  # of every child
+
+
+def runtime():
+    """What a child reads back about its own interpreter."""
+    flags = sys.flags
+    return dict(python=sys.version.split()[0], flags=[int(f) for f in (
+        flags.isolated, flags.dont_write_bytecode, flags.no_site, flags.utf8_mode)])
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+async def request(client, path, method="GET", **kwargs):
+    response = await client.request(method, path, **kwargs)
+    require(response.status_code == 200, f"{method} {path.split('/')[1]} HTTP {response.status_code}")
+    return response.json()
 
 
 def plan(name, smoke):
     from load_terminal_core import HUB_COLS, HUB_ROWS
 
+    name = name.partition("-")[0]
     size, seconds = SCENARIOS[name]
     if smoke:
         size, seconds = min(2, size), 6
@@ -31,12 +59,14 @@ def plan(name, smoke):
                 cycles=2 if name == "burst" else 1, sha256=hashlib.sha256(RECORD).hexdigest())
 
 
-def engine(index):
+def engine(index, begin=None):
     from fake_tui_engine import write_all
 
+    if begin:
+        begin()
     config = json.loads(Path("schedule.json").read_text())
     write_all(b"history\r\n" * config["history"] + b"LOADMARK 0.\r\n")
-    observed = dict(pid=os.getpid(), screen=list(os.get_terminal_size(1)),
+    observed = dict(pid=os.getpid(), **runtime(), screen=list(os.get_terminal_size(1)),
                     history=config["history"], sha256=hashlib.sha256(RECORD).hexdigest())
     ready = Path(f"ready-{index}.tmp")
     ready.write_text(json.dumps(observed))
@@ -55,6 +85,7 @@ def engine(index):
 
 
 async def serve(core, packages):
+    """`core` lies in the staged copy of the old package, which also holds server.py."""
     # The driver must have put us in its kill-on-close Job before any child can start.
     if sys.stdin.readline() != "start\n":
         return
@@ -64,7 +95,7 @@ async def serve(core, packages):
             or os.environ.get("HUB_PROFILES_PATH") != str(work / "profiles.json")
             or Path.home() != work):
         raise RuntimeError("incorrect benchmark paths")
-    sys.path.extend([packages, str(Path(__file__).resolve().parents[1])])
+    sys.path.extend([packages, str(Path(core).parent)])
     sys.path.extend(str(Path(packages) / sub) for sub in ("win32", "win32/lib"))
     import pywin32_bootstrap  # equivalent of pywin32.pth under -S
     spec = importlib.util.spec_from_file_location("hub_terminal_core", core)
@@ -74,8 +105,6 @@ async def serve(core, packages):
     import uvicorn
     from model_discovery import AgentModelDiscovery
 
-    if Path(hub_terminal_core.__file__).resolve() != Path(core):
-        raise RuntimeError("wrong terminal extension")
     AgentModelDiscovery.discover_all = lambda *a, **kw: {"engines": {}}
     AgentModelDiscovery.peek_cache = lambda self: {"engines": {}}
     listener = socket.socket()
@@ -86,6 +115,9 @@ async def serve(core, packages):
     os.environ.update(HUB_PORT=str(port), HUB_API_URL=f"http://127.0.0.1:{port}")
     import server
 
+    if (Path(server.__file__) != Path(core).with_name("server.py") or Path(core).parent != work / "legacy"
+            or Path(hub_terminal_core.__file__) != Path(core)):
+        raise RuntimeError("not the staged package")
     hub = server.hub
     if (hub.data_dir != Path.cwd() or hub.profiles_path != Path.cwd() / "profiles.json"
             or Path.home() != Path.cwd() or server.hub_port() != port):
@@ -144,13 +176,13 @@ async def serve(core, packages):
     while not runner.started and not task.done():
         await asyncio.sleep(.05)
     if runner.started:
-        print(port, flush=True)
+        print(json.dumps(dict(port=port, **runtime())), flush=True)
     await task
 
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     if sys.argv[1] == "engine":
-        engine(int(sys.argv[2]))
+        engine(int(sys.argv[-1]))  # The last one, because a Hub may put its own in front.
     elif sys.argv[1] == "serve":
         asyncio.run(serve(*sys.argv[2:]))

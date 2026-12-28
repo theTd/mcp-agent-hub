@@ -617,18 +617,237 @@ pub fn on_screen(window: PhysicalRect, monitors: &[PhysicalRect]) -> bool {
     })
 }
 
+/// Physical pixels kept clear between the outer window and each edge of the monitor's work area.
+/// The taskbar lives outside the work area, so a window fitted inside the work area can never
+/// have its bottom edge (the sidebar footer: 新建 / 归档) behind the Windows taskbar.
+const WORK_AREA_MARGIN: u32 = 16;
+
+/// Where the main window should sit: `x` / `y` are the **outer** top-left and `width` / `height`
+/// are the **inner** (client) size that `set_size` takes. The native frame is tracked separately
+/// because a work area describes the whole window, not just its client area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+impl WindowPlacement {
+    /// The whole window as Windows shows it: outer top-left and outer size.
+    pub fn outer_rect(&self) -> PhysicalRect {
+        PhysicalRect::new(
+            self.x,
+            self.y,
+            self.width.saturating_add(self.frame_width),
+            self.height.saturating_add(self.frame_height),
+        )
+    }
+
+    /// The physical pair `set_size` / `set_position` take, in that order.
+    pub fn apply(&self, window: &WebviewWindow) {
+        let _ = window.set_size(Size::Physical(PhysicalSize::new(self.width, self.height)));
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(self.x, self.y)));
+    }
+}
+
+fn saturate_i32(value: i64) -> i32 {
+    value.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// A logical length from tauri.conf.json in physical pixels of a monitor with `scale`.
+fn scaled_pixels(logical: f64, scale: f64) -> u32 {
+    if logical.is_finite() && logical > 0.0 && scale.is_finite() && scale > 0.0 {
+        (logical * scale).round().clamp(1.0, u32::MAX as f64) as u32
+    } else {
+        0
+    }
+}
+
+/// One side of the window (inner pixels): the wanted size, raised to `min` when the work area
+/// allows it, and always clamped so the outer window (inner size + `frame`) leaves
+/// [`WORK_AREA_MARGIN`] free on both sides of `work`. A work area too small even for the margin
+/// yields 1 px: nothing can fit there, so the window stays valid and Windows clips it.
+fn fit_dimension(desired: u32, min: u32, work: u32, frame: u32) -> u32 {
+    let budget = work as i64 - 2 * WORK_AREA_MARGIN as i64 - frame as i64;
+    if budget < 1 {
+        return 1;
+    }
+    let budget = budget.min(u32::MAX as i64) as u32;
+    desired.max(min).min(budget).max(1)
+}
+
+/// Fit the configured main window into a monitor's work area (all in physical pixels).
+///
+/// `desired_logical` / `min_logical` are tauri.conf.json's logical `width`/`height` and
+/// `minWidth`/`minHeight`. They are converted through the monitor's own `scale_factor`, clamped
+/// so the outer window (inner size plus `frame`) fits inside `work_area` with [`WORK_AREA_MARGIN`]
+/// to spare on every side, and centered inside the work area. The result always satisfies
+/// `x + outer_width <= work_area.right()` and `y + outer_height <= work_area.bottom()` — at any
+/// DPI, and never behind the taskbar (which is outside the work area).
+pub fn fit_window_to_work_area(
+    work_area: PhysicalRect,
+    scale_factor: f64,
+    desired_logical: (f64, f64),
+    min_logical: (f64, f64),
+    frame: (u32, u32),
+) -> WindowPlacement {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let width = fit_dimension(
+        scaled_pixels(desired_logical.0, scale),
+        scaled_pixels(min_logical.0, scale),
+        work_area.width,
+        frame.0,
+    );
+    let height = fit_dimension(
+        scaled_pixels(desired_logical.1, scale),
+        scaled_pixels(min_logical.1, scale),
+        work_area.height,
+        frame.1,
+    );
+    let outer_width = width.saturating_add(frame.0) as i64;
+    let outer_height = height.saturating_add(frame.1) as i64;
+    let spare_x = (work_area.width as i64 - outer_width).max(0) / 2;
+    let spare_y = (work_area.height as i64 - outer_height).max(0) / 2;
+    WindowPlacement {
+        x: saturate_i32(work_area.x as i64 + spare_x),
+        y: saturate_i32(work_area.y as i64 + spare_y),
+        width,
+        height,
+        frame_width: frame.0,
+        frame_height: frame.1,
+    }
+}
+
+/// Bring an existing outer window rectangle (the geometry remembered across a rebuild) back inside
+/// `work_area`: it keeps its place when it already fits, shrinks when it is larger than the work
+/// area, and slides back in when any edge — including the bottom behind the taskbar — would
+/// leave the work area.
+pub fn clamp_outer_rect_to_work_area(
+    rect: PhysicalRect,
+    work_area: PhysicalRect,
+    frame: (u32, u32),
+) -> WindowPlacement {
+    let inner_width = rect.width.saturating_sub(frame.0).max(1);
+    let inner_height = rect.height.saturating_sub(frame.1).max(1);
+    let width = fit_dimension(inner_width, 1, work_area.width, frame.0);
+    let height = fit_dimension(inner_height, 1, work_area.height, frame.1);
+    let outer_width = width.saturating_add(frame.0) as i64;
+    let outer_height = height.saturating_add(frame.1) as i64;
+    let max_x = work_area.x as i64 + work_area.width as i64 - outer_width;
+    let max_y = work_area.y as i64 + work_area.height as i64 - outer_height;
+    let x = (rect.x as i64).clamp(work_area.x as i64, max_x.max(work_area.x as i64));
+    let y = (rect.y as i64).clamp(work_area.y as i64, max_y.max(work_area.y as i64));
+    WindowPlacement {
+        x: saturate_i32(x),
+        y: saturate_i32(y),
+        width,
+        height,
+        frame_width: frame.0,
+        frame_height: frame.1,
+    }
+}
+
+/// The work area (screen minus taskbars and docked bars) of the monitor the window is on, in
+/// physical pixels, with that monitor's scale factor.
+fn monitor_work_area(window: &WebviewWindow) -> Option<(PhysicalRect, f64)> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())?;
+    let work = monitor.work_area();
+    Some((
+        PhysicalRect::new(
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+        ),
+        monitor.scale_factor(),
+    ))
+}
+
+/// The native frame around the client area (title bar + borders), in physical pixels.
+fn frame_thickness(window: &WebviewWindow) -> (u32, u32) {
+    match (window.outer_size(), window.inner_size()) {
+        (Ok(outer), Ok(inner)) => (
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        ),
+        _ => (0, 0),
+    }
+}
+
+/// Size and center a freshly built (still hidden) main window inside its monitor's work area: the
+/// configured default when there is no remembered geometry, or the remembered geometry clamped to
+/// the work area.
+fn place_main_window(
+    window: &WebviewWindow,
+    config: &tauri::utils::config::WindowConfig,
+    remembered: Option<PhysicalRect>,
+) {
+    let Some((work_area, scale_factor)) = monitor_work_area(window) else {
+        return;
+    };
+    let frame = frame_thickness(window);
+    let placement = match remembered {
+        Some(rect) => clamp_outer_rect_to_work_area(rect, work_area, frame),
+        None => fit_window_to_work_area(
+            work_area,
+            scale_factor,
+            (config.width, config.height),
+            (
+                config.min_width.unwrap_or(0.0),
+                config.min_height.unwrap_or(0.0),
+            ),
+            frame,
+        ),
+    };
+    placement.apply(window);
+}
+
+/// Clamp an already-created main window back inside its monitor's work area, e.g. when Windows
+/// placed its bottom edge behind the taskbar or the work area changed while it was hidden. A
+/// maximized or minimized window is left alone (`outer_position` of a minimized window is
+/// off-screen, and a maximized window intentionally fills the whole work area).
+pub fn fit_existing_window_to_work_area(window: &WebviewWindow) {
+    if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(position), Ok(outer), Ok(inner)) = (
+        window.outer_position(),
+        window.outer_size(),
+        window.inner_size(),
+    ) else {
+        return;
+    };
+    let Some((work_area, _)) = monitor_work_area(window) else {
+        return;
+    };
+    let frame = (
+        outer.width.saturating_sub(inner.width),
+        outer.height.saturating_sub(inner.height),
+    );
+    let current = PhysicalRect::new(position.x, position.y, outer.width, outer.height);
+    let placement = clamp_outer_rect_to_work_area(current, work_area, frame);
+    if placement.outer_rect() != current
+        || placement.width != inner.width
+        || placement.height != inner.height
+    {
+        placement.apply(window);
+    }
+}
+
 /// The geometry a rebuild reads from a window, kept exactly as Windows reported it.
 fn window_geometry(position: PhysicalPosition<i32>, size: PhysicalSize<u32>) -> PhysicalRect {
     PhysicalRect::new(position.x, position.y, size.width, size.height)
-}
-
-/// The physical pair a builder gets back for a remembered geometry — never a logical
-/// re-interpretation of it, and never a centred one.
-fn restore_geometry(rect: PhysicalRect) -> (PhysicalSize<u32>, PhysicalPosition<i32>) {
-    (
-        PhysicalSize::new(rect.width.max(1), rect.height.max(1)),
-        PhysicalPosition::new(rect.x, rect.y),
-    )
 }
 
 fn geometry_slot() -> &'static Mutex<Option<PhysicalRect>> {
@@ -810,6 +1029,42 @@ fn monitor_rects(window: &WebviewWindow) -> Vec<PhysicalRect> {
 /// the window being replaced is destroyed, and clear the old plan before that. The window is left
 /// hidden and un-navigated: the caller resolves the target once the window exists.
 pub fn build_main_window(app: &AppHandle, generation: u64) -> Result<WebviewWindow, String> {
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    if let Some(selection) = app.try_state::<crate::webview_runtime::Selection>() {
+        // Wry dispatches the first call inline on Ready and queues both worker attempts on
+        // the UI thread. Only the Tauri window handle goes back to the rebuild worker.
+        let selection = selection.inner().clone();
+        let handle = app.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let result = handle
+                .path()
+                .app_local_data_dir()
+                .map_err(|_| "webview2: data directory unavailable".to_string())
+                .and_then(|data| {
+                    selection.with_environment(&data, |environment| {
+                        build_window(&handle, generation, Some(environment))
+                    })
+                });
+            let _ = send.send(result);
+        })
+        .map_err(|_| "webview2: UI dispatch failed")?;
+        return receive.recv().map_err(|_| "webview2: UI dispatch interrupted")?;
+    }
+    build_window(
+        app,
+        generation,
+        #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+        None,
+    )
+}
+
+fn build_window(
+    app: &AppHandle,
+    generation: u64,
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    environment: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+) -> Result<WebviewWindow, String> {
     let config = app
         .config()
         .app
@@ -825,6 +1080,19 @@ pub fn build_main_window(app: &AppHandle, generation: u64) -> Result<WebviewWind
         .visible(false)
         .background_color(tauri::window::Color(r, g, b, 255))
         .initialization_script(theme_bootstrap(generation, &preference))
+        .on_navigation({
+            let app = app.clone();
+            move |url| {
+                let allowed =
+                    app.state::<Arc<crate::hub_supervisor::HubShell>>().allows_navigation(url);
+                if !allowed {
+                    // The origin only: a path or a query may name a session.
+                    let origin = url.origin().ascii_serialization();
+                    log_from(&app, &format!("webview2: blocked a navigation to {origin}"));
+                }
+                allowed
+            }
+        })
         .on_page_load(move |window, payload| {
             if !generation_is_current(generation) {
                 return;
@@ -844,24 +1112,53 @@ pub fn build_main_window(app: &AppHandle, generation: u64) -> Result<WebviewWind
                 }
             }
         });
-    // The window is created exactly as configured — including its `center: true` — and the
-    // remembered geometry is then restored in physical pixels below, while it is still hidden. The
-    // builder only takes logical sizes, and converting a physical rectangle through one scale
-    // factor is what broke mixed-DPI restores, so the authoritative placement never goes through it.
+    #[cfg(all(feature = "portable", target_arch = "x86_64"))]
+    let builder = match environment {
+        Some(environment) => builder.with_environment(environment),
+        None => builder,
+    };
+    // The window is created exactly as configured — including its `center: true` and its logical
+    // size, which at 125 % / 150 % scaling is wider and taller than the screen's work area. Both
+    // the configured default and the remembered geometry are then placed in physical pixels while
+    // the window is still hidden, strictly inside the monitor's work area (which already excludes
+    // the Windows taskbar), so the bottom controls (新建 / 归档) are never clipped behind it.
     let remembered = remembered_geometry();
-    let window = builder.build().map_err(|e| format!("无法创建 main 窗口：{e}"))?;
-    if let Some(rect) = remembered {
-        // `center: true` from tauri.conf.json is applied while the window is created — on whatever
-        // monitor Windows picks, with that monitor's DPI. Put the remembered geometry back in
-        // physical pixels once the window exists, still hidden and before it is ever shown.
-        let (size, position) = restore_geometry(rect);
-        let _ = window.set_size(Size::Physical(size));
-        let _ = window.set_position(Position::Physical(position));
-    }
+    let window = builder.build().map_err(|error| {
+        let message = format!("无法创建 main 窗口：{error}");
+        if matches!(error, tauri::Error::Runtime(_)) {
+            let status = version_status(webview2_version(None).map(|_| ()));
+            format!("{message}（WebView2 版本复查：{status}）")
+        } else {
+            message
+        }
+    })?;
+    place_main_window(&window, &config, remembered);
     attach_process_failed_hook(app, &window, generation);
     let shell = app.state::<Arc<crate::hub_supervisor::HubShell>>();
     shell.arm_startup_reveal_watchdog(app, generation);
     Ok(window)
+}
+
+/// Same SDK call as Wry. Tauri caches only its success bit, so distinguish a later recheck
+/// from the original error. Never log paths or override values.
+pub(crate) fn webview2_version(folder: Option<&std::path::Path>) -> windows::core::Result<String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+    use windows::core::{PCWSTR, PWSTR};
+
+    let path = folder.map(crate::update_store::wide_path);
+    let input = path.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr()));
+    let mut version = PWSTR::null();
+    // SAFETY: the optional path is nul-terminated and alive for the call. Free the COM result.
+    let result = unsafe { GetAvailableCoreWebView2BrowserVersionString(input, &mut version) };
+    let version = webview2_com::CoTaskMemPWSTR::from(version);
+    result.map(|()| version.to_string())
+}
+
+fn version_status(result: windows::core::Result<()>) -> String {
+    match result {
+        Ok(()) => "成功".into(),
+        Err(error) => format!("HRESULT 0x{:08X}", error.code().0),
+    }
 }
 
 const SPLASH_TOKENS: &str = include_str!("../../splash/tokens.css");
@@ -1467,6 +1764,15 @@ fn log_from(app: &AppHandle, line: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn version_recheck_reports_the_code_without_system_error_text() {
+        use windows::core::{Error, HRESULT};
+
+        let error = Error::new(HRESULT(0x80070002u32 as i32), "private path");
+        assert_eq!(version_status(Err(error)), "HRESULT 0x80070002");
+        assert_eq!(version_status(Ok(())), "成功");
+    }
+
     /// The primary monitor: 2560x1440 physical pixels, scaled at 150 %.
     const PHYSICAL_PRIMARY_150: PhysicalRect = PhysicalRect { x: 0, y: 0, width: 2560, height: 1440 };
     /// A second monitor to the left of it: 1920x1080 physical pixels, scaled at 100 %.
@@ -1777,14 +2083,155 @@ mod tests {
             PhysicalSize::new(2800, 1700),
         );
         assert_eq!(read, PhysicalRect::new(-1700, 240, 2800, 1700));
-        let (size, position) = restore_geometry(read);
-        assert_eq!(size, PhysicalSize::new(2800, 1700));
-        assert_eq!(position, PhysicalPosition::new(-1700, 240));
-        // The restored window is still on the 100 % monitor it came from.
-        assert!(on_screen(read, &[PHYSICAL_PRIMARY_150, PHYSICAL_SECONDARY_100]));
+        // The monitor it came from (1920x1040 work area at 100 %): the remembered 2800x1700 outer
+        // window is larger than that whole screen, so the restore shrinks it to the work area
+        // (16 px margins and the frame kept clear) and slides it fully on-screen instead of leaving
+        // it hanging off the left edge.
+        let work = PhysicalRect::new(-1920, 0, 1920, 1040);
+        let restored = clamp_outer_rect_to_work_area(read, work, (16, 40));
+        assert_eq!(restored.width, 1920 - 32 - 16);
+        assert_eq!(restored.height, 1040 - 32 - 40);
+        let outer = restored.outer_rect();
+        assert_eq!(outer, PhysicalRect::new(-1888, 32, 1888, 1008));
+        assert!(outer.x >= work.x && outer.right() <= 0);
+        assert!(outer.y >= 0 && outer.bottom() <= 1040);
+        // A remembered window that fits keeps its exact physical place: nothing is divided by a
+        // scale factor, so a 150 % monitor cannot shrink it to two thirds of its place.
+        let fitting = window_geometry(
+            PhysicalPosition::new(-1700, 120),
+            PhysicalSize::new(1280, 820),
+        );
+        let kept = clamp_outer_rect_to_work_area(fitting, work, (16, 40));
+        assert_eq!(kept.outer_rect(), fitting);
+        assert_eq!((kept.width, kept.height), (1280 - 16, 820 - 40));
+        assert_eq!((kept.x, kept.y), (-1700, 120));
         // A degenerate size is never passed through as zero.
-        let zero = restore_geometry(PhysicalRect::new(10, 20, 0, 0));
-        assert_eq!(zero.0, PhysicalSize::new(1, 1));
+        let zero = clamp_outer_rect_to_work_area(
+            PhysicalRect::new(10, 20, 0, 0),
+            PhysicalRect::new(0, 0, 1920, 1040),
+            (16, 40),
+        );
+        assert_eq!(zero.width, 1);
+        assert_eq!(zero.height, 1);
+    }
+
+    /// The configured main window: 1400x820 logical with a 900x600 minimum, inside a work area
+    /// measured in physical pixels (taskbar already excluded) at the given DPI scaling.
+    fn fitted(work_area: PhysicalRect, scale: f64, frame: (u32, u32)) -> WindowPlacement {
+        fit_window_to_work_area(work_area, scale, (1400.0, 820.0), (900.0, 600.0), frame)
+    }
+
+    #[test]
+    fn the_main_window_always_fits_inside_the_work_area_at_every_dpi() {
+        // Work areas as Windows reports them (physical pixels, taskbar excluded): 1080p with a
+        // 48/60/72 px taskbar strip at 100/125/150 %, and a 3046x1650 work area at 150 % / 175 %.
+        let cases = [
+            (PhysicalRect::new(0, 0, 1920, 1040), 1.0),
+            (PhysicalRect::new(0, 0, 1920, 1020), 1.25),
+            (PhysicalRect::new(0, 0, 1920, 1008), 1.5),
+            (PhysicalRect::new(0, 0, 3046, 1600), 1.5),
+            (PhysicalRect::new(0, 0, 3046, 1580), 1.75),
+            // A monitor left of the primary one has negative coordinates.
+            (PhysicalRect::new(-1920, 48, 1920, 1000), 1.25),
+        ];
+        for (work_area, scale) in cases {
+            // 1 px borders around an invisible title bar / frame: the real frame is ~40 px tall.
+            let placement = fitted(work_area, scale, (1, 40));
+            let outer = placement.outer_rect();
+            assert!(
+                outer.x >= work_area.x && outer.y >= work_area.y,
+                "{scale}: {placement:?} starts left/above the work area {work_area:?}"
+            );
+            assert!(
+                outer.right() <= work_area.right(),
+                "{scale}: {placement:?} (outer {outer:?}) overflows the right edge of {work_area:?}"
+            );
+            assert!(
+                outer.bottom() <= work_area.bottom(),
+                "{scale}: {placement:?} (outer {outer:?}) sits behind the taskbar below {work_area:?}"
+            );
+            // Fit strictly inside with the margin to spare, never larger than the configured size.
+            assert!(
+                outer.width <= work_area.width - 32 && outer.height <= work_area.height - 32,
+                "{scale}: {placement:?} leaves no margin in {work_area:?}"
+            );
+            let logical_w = (placement.width as f64) / scale;
+            let logical_h = (placement.height as f64) / scale;
+            assert!(
+                logical_w <= 1400.0 + 1.0 && logical_h <= 820.0 + 1.0,
+                "{scale}: {placement:?}"
+            );
+            // The work area permits the configured minimum, so it is respected.
+            assert!(
+                logical_w >= 900.0 - 1.0 && logical_h >= 600.0 - 1.0,
+                "{scale}: {placement:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_work_area_clamp_keeps_the_minimum_when_it_can_and_never_overflows() {
+        // 1920x1080 at 150 %: 1400x820 logical is 2100x1230 physical, wider and taller than the
+        // work area; it is clamped to the work area minus margin and frame.
+        let work = PhysicalRect::new(0, 0, 1920, 1032);
+        let at_150 = fitted(work, 1.5, (8, 40));
+        assert_eq!(at_150.width, 1920 - 32 - 8);
+        assert_eq!(at_150.height, 1032 - 32 - 40);
+        let outer = at_150.outer_rect();
+        assert_eq!(outer.right(), 1920 - 16);
+        assert_eq!(outer.bottom(), 1032 - 16);
+        assert_eq!(outer.x, 16);
+        assert_eq!(outer.y, 16);
+        // 1920x1080 at 100 %: the configured 1400x820 fits untouched and is centered.
+        let at_100 = fitted(work, 1.0, (8, 40));
+        assert_eq!((at_100.width, at_100.height), (1400, 820));
+        let outer = at_100.outer_rect();
+        assert_eq!(outer.width, 1408);
+        assert_eq!(outer.height, 860);
+        assert_eq!(outer.x, (1920 - 1408) / 2);
+        assert_eq!(outer.y, (1032 - 860) / 2);
+        assert_eq!(outer.right(), 1920 - (1920 - 1408) / 2);
+        // 3046x1650 work area at 175 %: 1400x820 logical is 2450x1435 physical and still fits.
+        let scaled = fitted(PhysicalRect::new(0, 0, 3046, 1650), 1.75, (8, 48));
+        assert_eq!((scaled.width, scaled.height), (2450, 1435));
+        assert!(scaled.outer_rect().bottom() <= 1650 - 16);
+        // A work area too small for minWidth/minHeight: the window still fits, the minimum yields.
+        let tiny = PhysicalRect::new(0, 0, 800, 500);
+        let placement = fitted(tiny, 1.0, (8, 40));
+        let outer = placement.outer_rect();
+        assert!(
+            outer.right() <= 800 && outer.bottom() <= 500,
+            "{placement:?}"
+        );
+        assert_eq!(placement.width, 800 - 32 - 8);
+        assert_eq!(placement.height, 500 - 32 - 40);
+    }
+
+    #[test]
+    fn a_remembered_geometry_is_pulled_back_above_the_taskbar_and_inside_the_work_area() {
+        let work = PhysicalRect::new(0, 0, 1920, 1032);
+        let frame = (8, 40);
+        // Was 1400x900 logical at 150 % (2100x1350 + frame): too big and hanging below the work area.
+        let oversized = PhysicalRect::new(-90, -75, 2116, 1398);
+        let pulled = clamp_outer_rect_to_work_area(oversized, work, frame);
+        let outer = pulled.outer_rect();
+        assert!(outer.x >= 0 && outer.y >= 0, "{pulled:?}");
+        assert!(outer.right() <= 1920, "{outer:?}");
+        assert!(
+            outer.bottom() <= 1032,
+            "the bottom edge must stay above the taskbar: {outer:?}"
+        );
+        // Already inside: kept exactly where the user left it.
+        let inside = PhysicalRect::new(240, 120, 1408, 860);
+        let kept = clamp_outer_rect_to_work_area(inside, work, frame);
+        assert_eq!(kept.outer_rect(), inside);
+        assert_eq!((kept.width, kept.height), (1400, 820));
+        // Sliding up when only the bottom edge is behind the taskbar.
+        let low = PhysicalRect::new(240, 300, 1408, 860);
+        let slid = clamp_outer_rect_to_work_area(low, work, frame);
+        assert_eq!(slid.x, 240);
+        assert_eq!(slid.outer_rect().bottom(), 1032);
+        assert_eq!(slid.outer_rect().right(), 240 + 1408);
     }
 
     #[test]

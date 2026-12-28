@@ -66,6 +66,37 @@ export function checkPe(bytes) {
   }
 }
 
+const C_RUNTIME = /^(?:vcruntime|vccorlib|msvcp|msvcr|concrt|vcomp|ucrtbase|api-ms-win-crt-)/i;
+
+/** The DLLs a program names in its import and delay-import tables. */
+export function peImports(bytes) {
+  const directories = bytes.readUInt32LE(0x3c) + 24 + 112;
+  const sections = peSections(bytes);
+  const toOffset = rva => {
+    const section = sections.find(s => rva >= s.address && rva < s.address + s.size);
+    if (!section) throw new Error('Invalid PE import directory');
+    return section.offset + rva - section.address;
+  };
+  const names = [];
+  for (const [index, entry, name] of [[1, 20, 12], [13, 32, 4]]) {
+    const table = bytes.readUInt32LE(directories + index * 8);
+    if (!table) continue;
+    for (let at = toOffset(table); bytes.readUInt32LE(at + name); at += entry) {
+      const start = toOffset(bytes.readUInt32LE(at + name));
+      names.push(bytes.toString('latin1', start, bytes.indexOf(0, start)));
+    }
+  }
+  return names;
+}
+
+/** A clean Windows has no Visual C++ runtime, so the package carries its whole C runtime. */
+export function assertStaticRuntime(bytes) {
+  const names = peImports(bytes);
+  if (!names.length) throw new Error('The program names no DLL at all, so its imports were not read');
+  const found = names.filter(name => C_RUNTIME.test(name));
+  if (found.length) throw new Error(`The program needs an external C runtime (${found.join(', ')}). Build it with -Ctarget-feature=+crt-static`);
+}
+
 const IMAGE_SCN_MEM_EXECUTE = 0x20000000;
 const BINARY_ONLY_SECTIONS = new Set(['.pdata', '.reloc']);
 
@@ -78,6 +109,7 @@ function peSections(bytes) {
     const header = table + i * 40;
     sections.push({
       name: bytes.toString('latin1', header, header + 8).split('\0', 1)[0],
+      address: bytes.readUInt32LE(header + 12),
       size: bytes.readUInt32LE(header + 16),
       offset: bytes.readUInt32LE(header + 20),
       characteristics: bytes.readUInt32LE(header + 36),
@@ -120,8 +152,20 @@ function complementRanges(ranges, length) {
   return result;
 }
 
-export function scanPeContent(bytes, markers) {
+export function scanPeContent(bytes, markers, embeddedHub) {
   checkPe(bytes);
+  const binary = binaryOnlyRanges(bytes);
+  if (embeddedHub) {
+    // include_bytes! puts hub.exe in the launcher's read-only data. Only the
+    // exact program already scanned on its own can contribute code ranges.
+    checkPe(embeddedHub);
+    const at = bytes.indexOf(embeddedHub);
+    if (at < 0 || bytes.indexOf(embeddedHub, at + 1) !== -1 ||
+        !peSections(bytes).some(s => s.name === '.rdata' && at >= s.offset && at + embeddedHub.length <= s.offset + s.size)) {
+      throw new Error('Expected one byte-identical embedded hub.exe in .rdata');
+    }
+    for (const [start, end] of binaryOnlyRanges(embeddedHub)) binary.push([at + start, at + end]);
+  }
   const everywhere = [];
   const shortWords = [];
   for (const marker of markers) {
@@ -134,7 +178,7 @@ export function scanPeContent(bytes, markers) {
   scanCredentials(allTexts);
   if (!shortWords.length) return;
   // Short words are only meaningful in headers, data/resources and overlay.
-  for (const [start, end] of complementRanges(binaryOnlyRanges(bytes), bytes.length)) {
+  for (const [start, end] of complementRanges(mergeRanges(binary), bytes.length)) {
     scanMarkers(decodedTexts(bytes.subarray(start, end), shortWords), shortWords);
   }
 }
@@ -151,7 +195,37 @@ function hostMarkers() {
   ];
 }
 
+// The one program in the package. Its file may come from an explicit absolute path, like in build.rs.
+export const HUB_MEMBER = 'terminal-core/target/release/hub.exe';
+
+export function payloadFile(name, baseDir = root, override = process.env.HUB_DESKTOP_HUB_EXE) {
+  if (name !== HUB_MEMBER || !override) return path.join(baseDir, name);
+  if (!path.isAbsolute(override)) throw new Error('HUB_DESKTOP_HUB_EXE must be an absolute path');
+  return override;
+}
+
+// Nothing in the package may be Python, install Python or start it.
+const PYTHON_MEMBER = /\.(?:py[a-z]?|whl|lock|ps1|cmd|bat|dll)$|(?:^|\/)(?:\.?venv|site-packages|__pycache__|runtime\.json|requirements[^/]*)(?:\/|$)/i;
+// Programs, extension modules, installers, and a command line that runs a script.
+const PYTHON_ENTRY = /python[\d.]*w?\.exe|\bpyw?\.exe|\.pyd\b|\bensurepip\b|\bget-pip\b|\bpip install\b|hub_terminal_core|bootstrap\.ps1|\bpy(?:thon[\d.]*)?w?["']?\s+(?:-\S{1,40}\s+){0,8}["']?[^\s"']{1,200}\.pyw?\b/i;
+
+export function assertNoPythonEntry(bytes) {
+  if (decodedTexts(bytes, []).some(text => PYTHON_ENTRY.test(text))) throw new Error('The package must not install or start Python');
+}
+
+/** A console module that is imported but not packaged would leave the whole page dead. */
+export function assertModuleImportsListed(names, read = name => fs.readFileSync(path.join(root, name), 'utf8')) {
+  for (const name of names.filter(n => /^static\/js\/.*\.js$/.test(n))) {
+    for (const [, target] of read(name).matchAll(/(?:from|import)\s*\(?\s*['"](\.{1,2}\/[^'"]+)['"]/g)) {
+      const wanted = path.posix.join(path.posix.dirname(name), target);
+      if (!names.includes(wanted)) throw new Error(`${name} imports ${wanted}, which payload.txt does not list`);
+    }
+  }
+}
+
 export function assertPayloadMemberAllowed(name) {
+  if (name === HUB_MEMBER) return;
+  if (PYTHON_MEMBER.test(name)) throw new Error('Forbidden payload member');
   if (name.includes('..') || name.includes(':') || name.includes('\\') || /(?:^|\/)(?:config\.json|agent_profiles\.json)|\.(?:db|sqlite|log|exe|pdb|map)$/i.test(name)) throw new Error('Forbidden payload member');
   if (/(?:^|\/)\.?app-(?:status|request)\.(?:json|tmp|temp|atomic|claimed)\b[^/]*(?:\/|$)/i.test(name)) {
     throw new Error('Forbidden payload member');
@@ -212,29 +286,37 @@ export function checkRelease(exe, report) {
   const markers = hostMarkers();
   const names = readPayloadNames();
   const sources = [...names, 'desktop/splash/index.html', 'desktop/splash/splash.css', 'desktop/splash/splash.js', 'desktop/splash/hub-icon.svg'];
-  const checks = ['UTF-8/ASCII/UTF-16', 'host identifiers and paths', 'credentials', 'PE section-aware short identifier scan', 'explicit resource manifest', 'x64 PE and CodeView/PDB for .pyd payloads'];
+  const checks = ['UTF-8/ASCII/UTF-16', 'host identifiers and paths', 'credentials', 'PE section-aware short identifier scan', 'explicit resource manifest', 'x64 PE and CodeView/PDB for hub.exe', 'no Python files, installer or launcher', 'no external C runtime'];
   const tokensMirror = assertSplashTokensMirror();
   if (tokensMirror) sources.push(SOURCE_TOKENS, tokensMirror);
   checks.push(tokensMirror ? 'splash design tokens mirror the console tokens' : 'no splash design tokens to mirror');
+  if (!names.includes(HUB_MEMBER)) throw new Error(`payload.txt must list ${HUB_MEMBER}`);
   assertWave0BundleListed(names);
+  assertModuleImportsListed(names);
   checks.push('wave0 bundle is exactly wave0.mjs and wave0.css');
   const hashes = {};
+  let hub;
   for (const name of new Set(sources)) {
     if (process.env.PRIVACY_DEBUG) console.error(`Scanning ${name}`);
     assertPayloadMemberAllowed(name);
-    const full = path.join(root, name);
+    const full = payloadFile(name);
     if (fs.lstatSync(full).isSymbolicLink()) throw new Error('Symbolic payload member');
     const bytes = fs.readFileSync(full);
     try {
-      if (name.toLowerCase().endsWith('.pyd')) scanPeContent(bytes, markers);
+      if (name === HUB_MEMBER) { scanPeContent(bytes, markers); assertStaticRuntime(bytes); hub = bytes; }
       else scanContent(bytes, markers);
+      // The package's own documentation may say that Python is not needed.
+      if (!name.endsWith('.md')) assertNoPythonEntry(bytes);
     } catch (error) { throw new Error(`${name}: ${error.message}`); }
     hashes[name] = crypto.createHash('sha256').update(bytes).digest('hex');
   }
   let exeHash;
   if (exe) {
     const bytes = fs.readFileSync(exe);
-    scanPeContent(bytes, markers);
+    scanPeContent(bytes, markers, hub);
+    checks.push('one byte-identical embedded hub.exe');
+    assertStaticRuntime(bytes);
+    assertNoPythonEntry(bytes);
     exeHash = crypto.createHash('sha256').update(bytes).digest('hex');
   }
   const result = { passed: true, exe_sha256: exeHash, source_files: hashes, checks: [...checks, ...(exe ? ['x64 PE and CodeView/PDB'] : [])] };

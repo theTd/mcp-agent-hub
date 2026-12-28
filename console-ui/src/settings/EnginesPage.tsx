@@ -36,7 +36,7 @@ import {
   type ModelGroupView,
   type ProfileRecipe,
   type SettingsPageProps,
-  type SettingsSnapshot,
+  type LoadedSettings,
 } from './types';
 
 export interface EnginesPageData {
@@ -48,7 +48,7 @@ export interface EnginesPageData {
 export interface EnginesPageProps extends SettingsPageProps<EnginesPageData> {
   accounts?: Accounts;
   manageAccounts?: () => void;
-  rescan: () => Promise<SettingsSnapshot | null>;
+  rescan: () => Promise<LoadedSettings | null>;
 }
 
 /**
@@ -524,7 +524,7 @@ export function EnginesPage({
         )}
 
         <p class="swb-inline-note">
-          这里的开关立即生效：停用引擎或模型后，新建的派发不会再选到它，已在运行的会话不受影响。
+          这里的开关立即生效：停用后不能再用它新建、恢复或追问，排队中的会话会取消，正在进行的一轮不受影响。
           {loading && ' 正在刷新目录…'}
         </p>
 
@@ -669,7 +669,7 @@ export function EnginesPage({
                   <code class="swb-mono">{engine}</code>
                 </div>
                 <span class="swb-engine-meta">
-                  {String(info.binary || '未配置可执行文件')}
+                  {String(info.binary || (info.installed === false ? '找不到引擎程序' : '可用'))}
                   {models.length ? ` · ${enabled}/${models.length} 个模型` : ' · 未探测到模型'}
                 </span>
                 <span class="swb-spacer" />

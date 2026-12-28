@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW, MoveFileExW,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH,
 };
 
 use crate::{
@@ -409,7 +410,7 @@ struct IdentityDef {
     creation_time: u64,
 }
 
-mod optional_identity {
+pub(crate) mod optional_identity {
     use super::{IdentityDef, ProcessIdentity};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -547,18 +548,6 @@ impl UpdateStore {
             }),
             ..UpdateState::default()
         })
-    }
-
-    pub fn write_status(&self, status: &serde_json::Value) -> Result<(), String> {
-        if !status["bridge_id"].as_str().is_some_and(is_id)
-            || !status["current_version"]
-                .as_str()
-                .is_some_and(|version| Version::parse(version).is_ok())
-        {
-            return Err("invalid_status_identity".into());
-        }
-        let _lock = lock_exclusive(&self.root.join("state.lock"), Duration::from_secs(2))?;
-        write_json(&self.root.join("status.json"), status)
     }
 
     fn cache_path(&self, key: &str) -> PathBuf {
@@ -795,25 +784,6 @@ impl UpdateStore {
                 }
             }
         }
-        // CLI receipts use a separate directory from the attempt journal.
-        for (path, meta) in directory_entries(&self.root.join("cli"))? {
-            let id = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".result.json"));
-            if meta.is_file()
-                && id.is_some_and(|id| {
-                    (8..=64).contains(&id.len())
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                })
-                && id != state.active_attempt.as_deref()
-                && older_than(&meta, WEEK)
-            {
-                fs::remove_file(path).map_err(io_error)?;
-            }
-        }
         let _cache = lock_exclusive(&self.root.join("cache.lock"), Duration::from_secs(2))?;
         self.prune_cache()
     }
@@ -1031,12 +1001,20 @@ pub fn file_identity(path: &Path) -> Result<(u32, u32, u32), String> {
 }
 
 pub fn open_regular(path: &Path, write: bool) -> Result<File, String> {
+    open_checked(path, OpenOptions::new().read(true).write(write))
+}
+
+/// While the result is open, no program can write, rename or delete the file. Fails when one
+/// already has it open for writing.
+pub fn open_unchanging(path: &Path) -> Result<File, String> {
+    open_checked(path, OpenOptions::new().read(true).share_mode(FILE_SHARE_READ))
+}
+
+fn open_checked(path: &Path, options: &mut OpenOptions) -> Result<File, String> {
     if !safe_metadata(path)?.is_some_and(|meta| meta.is_file()) {
         return Err("missing_update_file".into());
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(write)
+    let file = options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(io_error)?;
@@ -1609,24 +1587,15 @@ mod tests {
             .unwrap();
         let status = || {
             let state = store.status_state();
-            store
-                .write_status(&state.status_fields(
-                    STAGE_ID,
-                    "1.0.0",
-                    state.discovered.as_ref().map(|m| m.version.as_str()),
-                    state.staged.as_ref(),
-                    true,
-                ))
-                .unwrap();
+            state.status_fields(
+                STAGE_ID,
+                "1.0.0",
+                state.discovered.as_ref().map(|m| m.version.as_str()),
+                state.staged.as_ref(),
+                true,
+            )
         };
-        status();
-        let path = store.updates_dir().join("status.json");
-        let read = || {
-            read_json::<serde_json::Value>(&path, 16384)
-                .unwrap()
-                .unwrap()
-        };
-        let value = read();
+        let value = status();
         assert_eq!(value["skipped_versions"], serde_json::json!([]));
         assert_eq!(value["available_version"], "2.0.0");
         assert_eq!(value["stage_id"], STAGE_ID);
@@ -1640,8 +1609,7 @@ mod tests {
         .unwrap();
         assert!(store.load_state().is_err());
         assert!(store.modify_state(|_| Ok(())).is_err());
-        status();
-        let value = read();
+        let value = status();
         assert_eq!(value["activity"], "recovery_required");
         assert_eq!(value["auto_apply_eligible"], false);
         assert!(store.startup_hygiene().is_err());

@@ -288,7 +288,7 @@ class PortableReleaseTests(unittest.TestCase):
         self.set_version("1.0.0")
         info = {
             "portable": True, "version": "1.0.0", "exe_sha256": digest(PAYLOAD),
-            "update_plan_versions": [1, 2], "update_boot_protocol": 1,
+            "update_plan_versions": [1, 2], "update_boot_protocol": 2,
         }
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(info).encode()))
         release.probe_build(exe, "1.0.0", digest(PAYLOAD), runner=runner)
@@ -298,7 +298,7 @@ class PortableReleaseTests(unittest.TestCase):
                                        **hidden_window_kwargs())
         for key, value in (
             ("portable", False), ("version", "1.0.0+different"), ("exe_sha256", "0" * 64),
-            ("update_plan_versions", [1, 2.0]), ("update_boot_protocol", True),
+            ("update_plan_versions", [1, 2.0]), ("update_boot_protocol", True), ("update_boot_protocol", 1),
         ):
             with self.subTest(key=key):
                 runner.return_value.stdout = json.dumps({**info, key: value}).encode()

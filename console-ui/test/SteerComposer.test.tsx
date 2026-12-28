@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   SteerComposer,
-  defaultClearDraft,
+  clearTerminalDraft,
   lastSteerSubmission,
   resetSteerComposerState,
   resolveSteerMode,
@@ -159,13 +159,13 @@ describe('resolveSteerMode precedence', () => {
 });
 
 describe('mode copy and controls', () => {
-  it('offers 插话 as the primary action while a turn is open', async () => {
+  it('offers 追加 as the primary action while a turn is open', async () => {
     const modes: string[] = [];
     await mount({ session: row({ turn_open: true }), onModeChange: (mode) => modes.push(mode) });
-    expect(host.querySelector('.sc-pill')?.textContent).toBe('插话');
-    expect(textarea()?.getAttribute('aria-label')).toBe('插话给正在进行的这一轮');
+    expect(host.querySelector('.sc-pill')?.textContent).toBe('追加');
+    expect(textarea()?.getAttribute('aria-label')).toBe('追加一条消息，这一轮结束后发送');
     expect(textarea()?.disabled).toBe(false);
-    expect(sendButton()?.textContent).toBe('插话');
+    expect(sendButton()?.textContent).toBe('追加');
     expect(sendButton()?.disabled).toBe(false);
     expect(sendButton()?.classList.contains('btn-primary')).toBe(true);
     expect(modes).toEqual(['interject']);
@@ -364,21 +364,12 @@ describe('delivery strip', () => {
   });
 });
 
-describe('clear transport', () => {
-  it('reads a clear response`s ok flag and nested delivery reason, never mistaking 未确认 for 已清空', async () => {
-    const respond = (body: unknown) => vi.fn(async () => new Response(JSON.stringify(body), {
-      status: 200, headers: { 'Content-Type': 'application/json' },
-    }));
-    vi.stubGlobal('fetch', respond({ ok: false, delivery: { reason: 'clear_unconfirmed' } }));
-    await expect(defaultClearDraft('s-a')).resolves.toMatchObject({ ok: false, code: 'clear_unconfirmed' });
-
-    vi.stubGlobal('fetch', respond({ ok: true, delivery: { reason: 'input_already_empty' } }));
-    await expect(defaultClearDraft('s-a')).resolves.toMatchObject({ ok: true, code: 'input_already_empty' });
-
-    vi.stubGlobal('fetch', respond({ ok: false, delivery: { reason: 'input_already_empty', note: '没有输入' } }));
-    await expect(defaultClearDraft('s-a')).resolves.toMatchObject({
-      ok: false, code: 'input_already_empty', error: '没有输入',
-    });
+describe('without a transport', () => {
+  it('says so and sends nothing to a guessed endpoint', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(clearTerminalDraft('s-none', 1)).resolves.toMatchObject({ ok: false, code: 'no_transport' });
+    expect(fetchSpy).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
   });
 });
@@ -655,21 +646,6 @@ describe('Codex 清空终端草稿', () => {
     await flush();
     expect(host.querySelector('.sc-error')?.textContent).toBe('清空未确认，请查看终端');
     expect(host.querySelector('.sc-draft-clear')?.textContent).toBe('清空草稿');
-  });
-
-  it('says the same thing through the default transport, which reads ok and delivery.reason', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-      ok: false, delivery: { reason: 'clear_unconfirmed' },
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } })));
-    try {
-      await mount({ session: codex });
-      click(host.querySelector('.sc-draft-clear'));
-      await flush();
-      expect(host.querySelector('.sc-draft-clear')?.textContent).toBe('清空草稿');
-      expect(host.querySelector('.sc-error')?.textContent).toBe('清空未确认，请查看终端');
-    } finally {
-      vi.unstubAllGlobals();
-    }
   });
 });
 

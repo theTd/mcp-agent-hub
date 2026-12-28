@@ -41,6 +41,7 @@ function viewFor(status: DesktopUpdateStatus, patch: Partial<UpdateViewState> = 
     receipt: null,
     checking: false,
     checkOutcome: null,
+    answered: true,
     ...patch,
   };
 }
@@ -114,6 +115,35 @@ async function mount(view: UpdateViewState): Promise<{ controller: FakeControlle
   if (!button) throw new Error('update button missing');
   return { controller, button };
 }
+
+describe('a local file', () => {
+  const offered = (id: string) => statusOf(id, { enabled_actions: ['check', 'download', 'choose_local'] });
+
+  it('is offered only when the shell offers it, and is asked for with nothing else', async () => {
+    const { controller, button } = await mount(viewFor(statusOf('available', { enabled_actions: ['check', 'download'] })));
+    button.click();
+    await flush();
+    expect(document.querySelector('[data-action="choose-local"]')).toBeNull();
+
+    controller.actMock.mockResolvedValue({ ok: true, requestId: 'r' });
+    controller.emit(viewFor(offered('available')));
+    await flush();
+    document.querySelector<HTMLButtonElement>('[data-action="choose-local"]')!.click();
+    await flush();
+    expect(controller.actMock.mock.calls).toEqual([['choose_local', undefined]]);
+  });
+
+  it('says that a system window waits, and takes no second click', async () => {
+    const { controller, button } = await mount(viewFor(offered('idle')));
+    controller.emit({ pending: { action: 'choose_local', requestId: 'r', since: NOW } });
+    await flush();
+    expect(button.textContent).toContain('等待选择文件…');
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    button.click();
+    await flush();
+    expect(controller.actMock).not.toHaveBeenCalled();
+  });
+});
 
 describe('idle click', () => {
   it('shows 检查中… before the bridge answers anything', async () => {

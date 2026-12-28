@@ -29,6 +29,9 @@ import {
   firstErrorField,
   hasLaunchErrors,
   isAdvancedLaunchField,
+  EXTRA_ROOT_ENGINES,
+  PREFIX_ENGINES,
+  V1_COMPACTION,
   reviewerAvailability,
   reviewerDefaultEnabled,
   shortenCwd,
@@ -108,10 +111,18 @@ function reviewHint(
   profile: LaunchProfile | null,
   config: ReviewerConfig | null | undefined,
   mode: ApprovalMode | null,
+  v1: boolean,
 ): { text: string; blocked: boolean } {
-  const availability = reviewerAvailability(profile, config, mode);
+  // The v1 Hub asks unless told otherwise, and does not say which reviewer it was given.
+  const availability = reviewerAvailability(profile, config, v1 ? mode ?? 'ask' : mode);
   if (availability.nativeAuto) {
     return { text: '当前为原生自动审批（native_auto），升级请求交回主 Agent。请选择「高风险需审批」以使用 Hub 审批代理。', blocked: true };
+  }
+  if (v1) {
+    if (mode === 'bypass') return { text: '绕过审批时没有需要处理的请求。', blocked: true };
+    return config && availability.reasons.length
+      ? { text: `现在只有会话规则和原则会生效，审批代理不会：${availability.reasons.join('；')}。`, blocked: true }
+      : { text: '开启后先由会话规则、原则和审批代理处理，答不了的仍会问人。', blocked: false };
   }
   if (availability.reasons.length) {
     return { text: `当前不会生效：${availability.reasons.join('；')}。可在「Profile 与模型 → 审批代理」中检查。`, blocked: true };
@@ -168,6 +179,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     recentCwds,
     defaultCwd,
     reviewerConfig,
+    limit,
     seed,
     initialFocus = 'profile',
     ports,
@@ -220,7 +232,8 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
   const defaultModel = defaultModelEntry(profile, engines);
   const modelLabel = (id: string) => models.find((model) => model.id === id)?.label || id;
   const chips = useMemo(() => cwdChips(recentCwds), [recentCwds]);
-  const reviewerHint = reviewHint(profile, reviewerConfig, draft.approvalMode);
+  const reviewerHint = reviewHint(profile, reviewerConfig, draft.approvalMode, Boolean(limit));
+  const engine = String(profile?.engine ?? '').toLowerCase();
 
   const recentRows = useMemo<ProfileRow[]>(() => {
     if (query.trim()) return [];
@@ -367,7 +380,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
       ports.previewLaunch(built.preview, controller.signal)
         .then((reply) => {
           if (previewSeq.current !== seq) return;
-          if (reply.ok === false) setPreview({ status: 'error', reply, note: previewDiagnostic(reply.error) });
+          if (reply.ok === false) setPreview({ status: 'error', reply, note: (limit && reply.error) || previewDiagnostic(reply.error) });
           else setPreview({ status: 'ok', reply, note: '' });
         })
         .catch(() => {
@@ -398,6 +411,8 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     draft.mcpServers,
     draft.disabledMcpServers,
     draft.strictMcpConfig,
+    draft.extraRoots,
+    draft.autoPrefixes,
     profile,
     engines,
     reviewerConfig,
@@ -488,9 +503,13 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     }, 0);
   };
 
+  // The owner's own shell starts without a task.
+  const taskRequired = Boolean(limit?.taskRequired) && !profile?.interactive;
+  const noBypass = Boolean(limit) && !profile?.bypass_approvals;
   const submit = async (queueIfFull = false): Promise<void> => {
     if (submitOwner.current !== null) return;
     const built = buildLaunch(draft, profile, engines, reviewerConfig);
+    if (taskRequired && !draft.task.trim()) built.errors.task = '请填写任务';
     if (hasLaunchErrors(built.errors)) {
       setErrors(built.errors);
       const first = firstErrorField(built.errors);
@@ -761,7 +780,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     if (previewReply.approval_mode) {
       previewBits.push(`${approvalLabel(previewReply.approval_mode)} · ${previewReply.approval_source === 'session' ? '本次会话' : 'Profile'}`);
     }
-    if (!previewBits.length) previewBits.push('该 Profile 不使用模型与思考等级');
+    if (!previewBits.length) previewBits.push(limit && preview.status === 'error' ? '暂时不能启动' : '该 Profile 不使用模型与思考等级');
     const capacity = capacitySummary(previewReply.concurrency);
     if (capacity) previewBits.push(capacity);
   }
@@ -772,7 +791,8 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     : '';
   const previewCapacity = previewReply?.concurrency;
   const capacityNotice = previewCapacity?.at_capacity && draft.task.trim()
-    ? '当前引擎 / 分组并发已满，带任务的启动会被拒绝；可清空任务先打开空交互终端，或等已有轮次完成。'
+    ? limit ? '当前引擎并发已满，启动时可以选择加入队列。'
+      : '当前引擎 / 分组并发已满，带任务的启动会被拒绝；可清空任务先打开空交互终端，或等已有轮次完成。'
     : '';
   const previewVisible = preview.status === 'ok' || preview.status === 'error' || preview.status === 'failed'
     ? Boolean(previewReply || preview.note)
@@ -904,12 +924,12 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
           </div>
 
           <label class="field" data-ql-field="task">
-            <span class="field-label">初始任务 <span class="opt">可选</span></span>
+            <span class="field-label">初始任务 {!taskRequired && <span class="opt">可选</span>}</span>
             <textarea
               ref={taskRef}
               rows={4}
               value={draft.task}
-              placeholder="留空则直接进入交互界面 · Ctrl+Enter 启动"
+              placeholder={taskRequired ? 'Ctrl+Enter 启动' : '留空则直接进入交互界面 · Ctrl+Enter 启动'}
               spellcheck={false}
               aria-invalid={errors.task ? 'true' : undefined}
               onInput={(event) => patch({ task: event.currentTarget.value })}
@@ -925,7 +945,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
               type="text"
               class="mono-input"
               value={draft.cwd}
-              placeholder={defaultCwd ? `默认：${defaultCwd}` : '默认：Hub 当前目录'}
+              placeholder={defaultCwd ? `默认：${defaultCwd}` : limit ? '默认：Profile 的工作目录' : '默认：Hub 当前目录'}
               spellcheck={false}
               aria-invalid={errors.cwd ? 'true' : undefined}
               onInput={(event) => patch({ cwd: event.currentTarget.value })}
@@ -1046,6 +1066,14 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                         </button>
                       ))}
                     </div>
+                    {limit && !levels.length && <input
+                      type="text"
+                      aria-label="指定思考等级"
+                      value={draft.thinkingLevel}
+                      placeholder="小写英文，例如 high。Hub 不检查模型是否支持"
+                      spellcheck={false}
+                      onInput={(event) => patch({ thinkingLevel: event.currentTarget.value.trim() })}
+                    />}
                   </div>
                 </>
               ) : null}
@@ -1060,7 +1088,9 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                         type="button"
                         class="ql-seg-btn"
                         aria-pressed={draft.approvalMode === option.value}
-                        title={option.hint}
+                        title={noBypass && option.value === 'bypass' ? '这个 Profile 不允许绕过审批'
+                          : limit && option.value === null ? '跟随 Profile（默认逐项审批）' : option.hint}
+                        disabled={noBypass && option.value === 'bypass'}
                         onClick={() => patch({ approvalMode: option.value })}
                       >
                         {option.label}
@@ -1097,7 +1127,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
             onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
           >
             <summary>高级：标题 / 环境变量 / 启动参数 / 压缩 / MCP</summary>
-            <div class="lm-advanced-fields">
+            {limit && <p class="field-help">{limit.note}</p>}
               <label class="field" data-ql-field="title">
                 <span class="field-label">会话标题 <span class="opt">可选</span></span>
                 <input
@@ -1116,6 +1146,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                   class="mono-input"
                   spellcheck={false}
                   value={draft.env}
+                  disabled={Boolean(limit)}
                   placeholder="每行一个 KEY=VALUE（可覆盖 Profile 内置环境变量）"
                   onInput={(event) => patch({ env: event.currentTarget.value })}
                 />
@@ -1130,6 +1161,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                     class="mono-input"
                     spellcheck={false}
                     value={draft.extraArgs}
+                    disabled={Boolean(limit)}
                     placeholder={'["-c", "mcp_servers.unused.enabled=false"]'}
                     onInput={(event) => patch({ extraArgs: event.currentTarget.value })}
                   />
@@ -1138,19 +1170,50 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                 </label>
               ) : null}
 
-              <label class="field" data-ql-field="compaction_threshold">
+              {limit && EXTRA_ROOT_ENGINES.includes(engine) ? (
+                <label class="field" data-ql-field="extra_roots">
+                  <span class="field-label">额外可访问目录 <span class="opt">可选 · 每行一个</span></span>
+                  <textarea
+                    rows={2}
+                    class="mono-input"
+                    spellcheck={false}
+                    value={draft.extraRoots}
+                    onInput={(event) => patch({ extraRoots: event.currentTarget.value })}
+                  />
+                  <span class="field-help">只能选受信配置已经允许的目录。</span>
+                </label>
+              ) : null}
+
+              {limit && PREFIX_ENGINES.includes(engine) ? (
+                <label class="field" data-ql-field="auto_approve_once_prefixes">
+                  <span class="field-label">放行前缀 <span class="opt">可选 · 每行一个</span></span>
+                  <textarea
+                    rows={2}
+                    class="mono-input"
+                    spellcheck={false}
+                    value={draft.autoPrefixes}
+                    placeholder="<程序的绝对路径> status"
+                    onInput={(event) => patch({ autoPrefixes: event.currentTarget.value })}
+                  />
+                  <span class="field-help">以程序的绝对路径开头。符合的命令会直接批准一次，不再问人。</span>
+                </label>
+              ) : null}
+
+              {!limit || V1_COMPACTION[engine] ? <label class="field" data-ql-field="compaction_threshold">
                 <span class="field-label">自动压缩阈值 <span class="opt">可选</span></span>
                 <input
                   type="text"
                   class="mono-input"
                   value={draft.compactionThreshold}
-                  placeholder="70% 或 200000"
+                  placeholder={limit ? V1_COMPACTION[engine] : '70% 或 200000'}
                   spellcheck={false}
                   onInput={(event) => patch({ compactionThreshold: event.currentTarget.value })}
                 />
-                <span class="field-help">百分比（1–99%）或 token 数（≥1000）；留空使用引擎默认。</span>
+                <span class="field-help">{!limit ? '百分比（1–99%）或 token 数（≥1000）；留空使用引擎默认。'
+                  : engine === 'claude' ? 'Claude 只接受百分比（1–99%）；留空使用引擎默认。'
+                    : 'Codex 只接受 token 数（≥1000）；留空使用引擎默认。'}</span>
                 {errors.compaction_threshold ? <span class="field-error">{errors.compaction_threshold}</span> : null}
-              </label>
+              </label> : null}
 
               {rules.mcp ? (
                 <div class="ql-mcp">
@@ -1164,7 +1227,8 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                       placeholder={'{"docs":{"url":"https://example.com/mcp"}}'}
                       onInput={(event) => patch({ mcpServers: event.currentTarget.value })}
                     />
-                    <span class="field-help">HTTP：url、headers；stdio：command、args、env。同名配置遵循 Agent 的原生合并规则。</span>
+                    <span class="field-help">{limit ? '只能填 url 和 headers。要用启动命令的服务器，请写在受信配置里。'
+                      : 'HTTP：url、headers；stdio：command、args、env。同名配置遵循 Agent 的原生合并规则。'}</span>
                     {errors.mcp_servers ? <span class="field-error">{errors.mcp_servers}</span> : null}
                   </div>
 
@@ -1201,11 +1265,11 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                   {rules.doubaoMcpHint ? (
                     <span class="field-help">豆包 CLI 通过 Hub 会话级连接池代理 MCP，无继承来源，仅加载本次配置的服务器；不支持禁用列表。</span>
                   ) : null}
-                  <span class="field-help">仅用于本次会话及恢复；连接与认证由 Agent 完成。高级选项可改用启动参数，不可同时重复配置 MCP。</span>
+                  <span class="field-help">仅用于本次会话及恢复；连接与认证由 Agent 完成。{!limit && '高级选项可改用启动参数，不可同时重复配置 MCP。'}</span>
                 </div>
               ) : null}
 
-              {rules.reviewer ? (
+              {rules.reviewer && !limit ? (
                 <>
                   <label class="field" data-ql-field="reviewer">
                     <span class="field-label">审批备注 <span class="opt">可选</span></span>
@@ -1235,7 +1299,6 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                   </label>
                 </>
               ) : null}
-            </div>
           </details>
 
           {previewVisible ? (
@@ -1289,7 +1352,8 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
             {failure && !capacityFailure ? (
               <div class="ql-error-line">
                 <Icon href="#i-x-circle" className="icon icon-xs" />
-                <span>{hubDiagnostic(failure.message, '启动失败')}</span>
+                {/* This Hub reports fixed codes, so its sentence cannot echo what was typed. */}
+                <span>{(limit && failure.message) || hubDiagnostic(failure.message, '启动失败')}</span>
               </div>
             ) : null}
             {!failure && Object.keys(errors).length ? (

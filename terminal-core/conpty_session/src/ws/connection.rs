@@ -27,6 +27,7 @@ use tungstenite::{Message, WebSocket};
 
 use super::input::{interpret, BrowserMessage, Interpretation};
 use super::listener::WsServer;
+use super::ticket::Access;
 use crate::frame_queue::FrameQueue;
 use crate::sink_fanout::SinkFanout;
 use crate::Core;
@@ -156,6 +157,7 @@ pub struct SocketConnection {
     /// The registry key and the thread name.
     pub(super) seq: u64,
     pub(super) session_id: String,
+    access: Access,
     /// The id's delivery state, so a socket can detach itself without the session table.
     fanout: Arc<SinkFanout>,
     sink_handle: u64,
@@ -193,6 +195,7 @@ impl SocketConnection {
     pub(super) fn new(
         seq: u64,
         session_id: String,
+        access: Access,
         fanout: Arc<SinkFanout>,
         sink_handle: u64,
         queue: Arc<FrameQueue>,
@@ -208,6 +211,7 @@ impl SocketConnection {
         Self {
             seq,
             session_id,
+            access,
             fanout,
             sink_handle,
             queue,
@@ -506,7 +510,9 @@ impl SocketConnection {
                 };
                 // A PTY session gets the bytes; a text-only one gets an ordered drain request, because
                 // the hub owns its echo and line callback and nothing may write it anywhere.
-                if let Err(error) = core.socket_input(&self.session_id, &cleaned, INPUT_DEADLINE) {
+                if let Err(error) =
+                    core.socket_input(&self.session_id, &self.access, &cleaned, INPUT_DEADLINE)
+                {
                     self.log_once(format!(
                         "session {}: console input was not delivered ({error})",
                         self.session_id
@@ -522,7 +528,10 @@ impl SocketConnection {
                 let Some(core) = self.core.upgrade() else {
                     return;
                 };
-                if let Err(error) = core.request_resize(&self.session_id, cols, rows, propagate) {
+                if let Err(error) = core
+                    .socket_session(&self.session_id, &self.access)
+                    .map(|session| session.request_resize(cols, rows, propagate))
+                {
                     self.log_once(format!(
                         "session {}: console resize request ignored ({error})",
                         self.session_id

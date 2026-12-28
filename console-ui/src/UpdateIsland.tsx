@@ -9,7 +9,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preac
 
 import { announce, banner } from './feedback';
 import type { UpdateController, UpdateViewState } from './update-controller';
-import { formatMiBPair, versionLabel, type UpdateActionName, type UpdateControl } from './update-state';
+import { errorHintText, formatMiBPair, versionLabel, type UpdateActionName, type UpdateControl } from './update-state';
 
 export interface UpdateIslandProps {
   onOpenSettings?: () => void;
@@ -154,6 +154,10 @@ export function UpdateIsland({ controller, getActiveSessionCount, onOpenSettings
       const failed = receipt.phase === 'failed' || receipt.phase === 'rejected';
       if (failed) {
         startFlash('更新未完成', 'error', UNSETTLED_MS);
+        // A refusal changes no state, so nothing else on the page would say why.
+        if (receipt.phase === 'rejected') {
+          banner({ id: 'update-action-failed', tone: 'danger', message: errorHintText(receipt.errorCode), autoClearMs: 6_000 });
+        }
       } else if (receipt.phase === 'completed') {
         if (receipt.action === 'check') {
           const outcome = view.status?.last_check_result;
@@ -311,10 +315,12 @@ export function UpdateIsland({ controller, getActiveSessionCount, onOpenSettings
   // repaint it green on top of the fill.
   const activeFlash = progressState ? null : flash;
   const checkingNow = localCheck && (button.state === 'idle' || button.state === 'up_to_date');
-  const displayState = checkingNow ? 'checking' : button.state;
+  /** The shell's file dialog, then its confirmation: the bridge itself only says that it is busy. */
+  const choosing = view.pending?.action === 'choose_local' && button.state !== 'applying';
+  const displayState = checkingNow ? 'checking' : choosing ? 'busy' : button.state;
   const verifying = button.state === 'verifying';
   const displayLabel = activeFlash?.text
-    ?? (checkingNow ? '检查中…' : verifying ? '校验中…' : button.label ?? '');
+    ?? (checkingNow ? '检查中…' : choosing ? '等待选择文件…' : verifying ? '校验中…' : button.label ?? '');
   // Only a true idle cross-fades version → `检查更新`; `up_to_date` states its own label, which is
   // the only place `已是最新` can sit next to its one green check.
   const showIdleFaces = displayState === 'idle' && !activeFlash;
@@ -670,6 +676,21 @@ export function UpdateIsland({ controller, getActiveSessionCount, onOpenSettings
                   </button>
                 </div>
               ) : null}
+            </div>
+          ) : null}
+
+          {button.canChooseLocal && !showApplyWait ? (
+            <div class="upd-secondary">
+              <span>已有更新文件</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-action="choose-local"
+                disabled={busy}
+                onClick={() => void run('choose_local')}
+              >
+                选择本地文件升级…
+              </button>
             </div>
           ) : null}
 

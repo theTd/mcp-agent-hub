@@ -7,20 +7,6 @@
  * Everything else (`visible`, progress, hints, skipped versions) is presentation the console adds.
  */
 
-export type UpdateActivity =
-  | 'idle'
-  | 'checking'
-  | 'available'
-  | 'downloading'
-  | 'verifying'
-  | 'staged'
-  | 'applying'
-  | 'backoff'
-  | 'failed'
-  | 'rolled_back'
-  | 'recovery_required'
-  | 'unsupported';
-
 /**
  * The console state names. The shared fixture calls the staged state `ready`; the blueprint calls
  * the same condition `ready_to_restart`. The fixture is authoritative for the machine name, the
@@ -46,6 +32,7 @@ export type UpdateActionName =
   | 'check'
   | 'download'
   | 'apply'
+  | 'choose_local'
   | 'skip_version'
   | 'clear_skipped_versions';
 
@@ -68,7 +55,7 @@ export interface UpdateLastResult {
   at: string;
 }
 
-/** One `GET /api/hub/desktop-update/status` payload, as `desktop_update_bridge.py` answers it. */
+/** One `GET /api/hub/desktop-update/status` payload, as the desktop's `console_desktop_api.rs` answers it. */
 export interface DesktopUpdateStatus {
   schema_version?: number;
   bridge_id?: string | null;
@@ -128,6 +115,8 @@ export interface UpdateButtonDescriptor {
   detail: string;
   canCheck: boolean;
   canClear: boolean;
+  /** The shell offers to pick a local EXE in its own file dialog. Only ever true when it says so. */
+  canChooseLocal: boolean;
   skippedVersions: string[];
   currentVersion: string | null;
   checkedAt: string | null;
@@ -208,6 +197,17 @@ const ERROR_HINTS: Readonly<Record<string, string>> = {
   old_process_exit_timeout: '旧进程未按时退出，已停止更新',
   expired_update_plan: '更新计划已过期，请重新检查更新',
   staged_exe_mismatch: '已下载的更新包与记录不符，已停止安装',
+  // A console request the shell refused before it began, or could not finish.
+  update_unavailable: '当前不能执行这个更新操作',
+  update_busy: '正在处理另一个更新操作，请稍后再试',
+  stale_bridge: 'Hub 已经重启，请重新操作',
+  stale_candidate: '可用版本已变化，请重新检查更新',
+  update_state_unavailable: '无法读取本地更新状态，请重启应用后重试',
+  update_state_write_failed: '无法保存本地更新状态，请检查磁盘空间',
+  update_feed_unavailable: '没有可用的更新源，请检查更新设置',
+  update_backoff: '更新服务暂时不可用，请稍后再试',
+  update_prepare_failed: '无法准备更新，已保留当前版本',
+  restart_preview_failed: '无法读取正在运行的会话，已停止更新',
 };
 
 export const GENERIC_UPDATE_ERROR = '更新失败，请稍后重试';
@@ -384,6 +384,7 @@ function hiddenDescriptor(): UpdateButtonDescriptor {
     detail: '',
     canCheck: false,
     canClear: false,
+    canChooseLocal: false,
     skippedVersions: [],
     currentVersion: null,
     checkedAt: null,
@@ -605,7 +606,7 @@ export function deriveUpdateButton(
       detail = '更新需要手动恢复，请重新启动桌面应用';
       break;
     default:
-      detail = '点击检查更新';
+      detail = status.busy === true ? '正在处理上一个更新操作' : '点击检查更新';
       break;
   }
 
@@ -640,6 +641,7 @@ export function deriveUpdateButton(
     detail,
     canCheck: can('check') && state !== 'checking' && status.busy !== true,
     canClear: can('clear_skipped_versions'),
+    canChooseLocal: actions !== null && actions.includes('choose_local'),
     skippedVersions: skippedList(status.skipped_versions),
     currentVersion,
     checkedAt: typeof status.checked_at === 'string' ? status.checked_at : null,
@@ -671,4 +673,10 @@ export function findReceipt(
     if (entry && entry.request_id === requestId && terminal.includes(entry.phase)) return entry;
   }
   return null;
+}
+
+/** Whether the shell says it began `requestId`: from here a system dialog may take minutes. */
+export function requestStarted(status: DesktopUpdateStatus | null, requestId: string | null): boolean {
+  return Boolean(requestId) && Array.isArray(status?.console_results)
+    && status.console_results.some((entry) => entry?.request_id === requestId && entry.phase === 'started');
 }

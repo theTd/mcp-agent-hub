@@ -1,6 +1,6 @@
 """Isolated Windows integration. Requires built hub.exe, omp.exe and no account.
 
-python -I -B -X utf8 tools/runtime_e2e.py
+python -I -B -X utf8 tools/runtime_e2e.py [--hub path/to/hub.exe]
 Optionally use a matching Python interpreter and --sdk [trusted-site-packages].
 """
 import asyncio
@@ -18,12 +18,12 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
 from queue import Queue
-from threading import Barrier, Thread
+from threading import Barrier, Thread, current_thread
 from urllib.parse import urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from omp_fixture import COMMAND, MODEL, ROOT, TASK, omp_fixture
-
+sys.path[:0] = [str(p) for p in Path(__file__).resolve().parents[:2]]
+from omp_fixture import COMMAND, FEEDBACK, MODEL, ROOT, TASK, omp_fixture
+from subprocess_no_window import hidden_window_kwargs
 
 HUB = ROOT / "terminal-core/target/debug/hub.exe"
 PROTOCOL = "2025-06-18"
@@ -32,8 +32,11 @@ PROTOCOL = "2025-06-18"
 async def sdk_spawn():
     """Run only in a fresh process with the fixture's allowlisted environment."""
     if len(sys.argv) == 3:
-        import site
-        site.addsitedir(sys.argv[2])
+        # Load the selected SDK without processing site-packages startup hooks.
+        packages = Path(sys.argv[2]).resolve(strict=True)
+        sys.path.append(str(packages))
+        if sys.platform == "win32":
+            sys.path.extend(str(packages / p) for p in ("win32", "win32/lib"))
     from httpx2 import AsyncClient
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
@@ -53,15 +56,19 @@ async def sdk_spawn():
 
 
 class Service:
-    def __init__(self, fx):
+    owner = None  # The cutover client supplies only its default desktop token.
+
+    def __init__(self, fx, *, as_agent=False):
         self.fx = fx
         parent = fx.cwd.parent
         self.data = parent / "runtime"
         self.profile = parent / "profile.json"
-        self.token, self.other = secrets.token_hex(24), secrets.token_hex(24)
+        self.owner, agent, self.other = (secrets.token_hex(24) for _ in range(3))
+        self.token = agent if as_agent else self.owner
         self.env = {**fx.env, "ProgramFiles": os.environ["ProgramFiles"]}
-        config = {"v": 1, "actor": "parent", "token": self.token,
-                  "clients": [{"actor": "other", "token": self.other}],
+        config = {"v": 1, "actor": "desktop", "token": self.owner,
+                  "clients": [{"actor": "parent", "token": agent}, {"actor": "other", "token": self.other}],
+                  "limits": {"waiters": 64},
                   "omp": {"executable": fx.base_argv[0], "cwd": str(fx.cwd), "home": fx.env["HOME"],
                           "model": "fixture/" + MODEL, "loopback_proxy": fx.env["HTTP_PROXY"]}}
         self.profile.write_text(json.dumps(config), encoding="utf-8")
@@ -76,7 +83,7 @@ class Service:
         command = [HUB, "serve", "--listen", "127.0.0.1:0", "--profile", self.profile, "--data-dir", self.data]
         command.append("--shutdown-on-stdin-close")
         with subprocess.Popen(command, env=self.env, cwd=self.fx.cwd, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+                              stdout=subprocess.PIPE, **hidden_window_kwargs()) as proc:
             try:
                 ready = Queue()
                 Thread(target=lambda: ready.put(proc.stdout.readline()), daemon=True).start()
@@ -84,8 +91,14 @@ class Service:
                 self.base = status["base_url"]
                 self.port = urlsplit(self.base).port
                 assert self.port and self.base == f"http://127.0.0.1:{self.port}" and status["v"] == 1
-                assert self.http("/health") == {"ok": True, "v": 1}
-                yield proc
+                self.thread = current_thread()
+                self.conn = HTTPConnection("127.0.0.1", self.port, timeout=15)
+                try:
+                    health = self.http("/health", actor=self.owner)
+                    assert health == {"ok": True, "v": 1, "socket_dropped_bytes": 0}, health
+                    yield proc
+                finally:
+                    self.conn.close()
             finally:
                 proc.stdin.close()
                 try:
@@ -99,7 +112,9 @@ class Service:
         headers = {"Authorization": "Bearer " + (actor or self.token), "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": PROTOCOL}
         headers.update(extra or {})
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=15)
+        # Concurrent contenders and malformed body probes need independent sockets.
+        reuse = current_thread() is self.thread and not isinstance(body, bytes)
+        conn = self.conn if reuse else HTTPConnection("127.0.0.1", self.port, timeout=15)
         try:
             if body is None:
                 conn.request("GET", path, headers=headers)
@@ -112,7 +127,8 @@ class Service:
             assert response.status in expected, (path, response.status, expected)
             return json.loads(data) if data else None
         finally:
-            conn.close()
+            if not reuse:
+                conn.close()
 
     def rpc(self, method, params):
         self.serial += 1
@@ -134,19 +150,20 @@ class Service:
         if "--sdk" not in sys.argv:
             return self.tool("spawn_subagent", **args)
         body = json.dumps({"base": self.base, "token": self.token, "args": args}).encode()
-        res = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", Path(__file__).resolve(), "--client",
-                              *sys.argv[2:]],
+        res = subprocess.run([sys.executable, "-I", "-B", *(["-S"] if sys.argv[2:] else []), "-X", "utf8",
+                              Path(__file__).resolve(), "--client", *sys.argv[2:]],
                              cwd=self.fx.cwd, env=self.env, timeout=20, input=body, stdout=subprocess.PIPE,
-                             check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                             check=True, **hidden_window_kwargs())
         return json.loads(res.stdout)
 
-    def cli(self, *args, stdin=None):
-        env = {**self.env, "HUB_TOKEN": self.token, "HUB_API_URL": self.base}
-        assert env["HUB_API_URL"] == self.base and env["HUB_TOKEN"] == self.token
+    def cli(self, *args, stdin=None, actor=None):
+        token = actor or self.token
+        env = {**self.env, "HUB_TOKEN": token, "HUB_API_URL": self.base}
+        assert env["HUB_API_URL"] == self.base and env["HUB_TOKEN"] == token
         res = subprocess.run([HUB, *args], cwd=self.fx.cwd, env=env, timeout=25, capture_output=True,
-                             input=json.dumps(stdin).encode(), creationflags=subprocess.CREATE_NO_WINDOW)
+                             input=json.dumps(stdin).encode(), **hidden_window_kwargs())
         if res.returncode:
-            raise RuntimeError(res.stderr.decode("utf-8").replace(self.token, "<redacted>"))
+            raise RuntimeError(res.stderr.decode("utf-8").replace(token, "<redacted>"))
         return json.loads(res.stdout)
 
 
@@ -206,6 +223,7 @@ def race(hub, answer):
         results = list(pool.map(submit, ("approve", "deny")))
     winner, = [cmd for cmd, body in results if body.get("delivery") == "confirmed"]
     loser, = [cmd for cmd, body in results if body.get("code") in ("already_resolved", "stale")]
+    assert winner != loser
     hub.http("/api/commands/" + loser["command_id"], expected=404)
     return winner
 
@@ -225,8 +243,10 @@ def lose_response(hub, answer):
 
 def exercise(hub, decision):
     case = decision
+    responder = hub.owner if case == "human" else hub.token
     fx = hub.fx
     with hub.running():
+        assert hub.http("/health") == {"ok": True, "v": 1}
         hub.http("/health", actor="wrong", expected=401)
         hub.http("/health", extra={"Origin": "http://invalid.localhost"}, expected=403)
         hello = hub.rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
@@ -270,15 +290,20 @@ def exercise(hub, decision):
             target = {"session_id": sid, "request_id": rid}
             answer = {"v": 1, "command_id": "C2", "action": "respond_to_subagent",
                       "target": target, "payload": {"decision": "deny"}}
-            hub.http("/api/commands", answer, expected=403)
+            assert hub.http("/api/commands", answer, expected=403)["code"] == "deny_reason_required"
+            hub.http("/api/commands", {**answer, "actor": "desktop"}, expected=400)
             hub.http("/api/commands", answer, actor=hub.other, expected=404)
+            hub.http("/api/commands", {**answer, "payload": {"decision": "approve"}}, actor=hub.other, expected=404)
             hub.http("/api/commands/C2", expected=404)
+            assert hub.cli("wait", handle) == ask and ask["input_count"] == 0
             if case == "disconnect":
                 decision = "approve"
+            elif case == "human":
+                decision = "deny"
             args = ["wait", handle, "--respond-session", sid, "--request-id", rid,
                     "--command-id", "C2", "--decision", decision]
             answer["payload"]["decision"] = decision
-            if decision == "deny":
+            if case == "deny":
                 reason = "Do not run this command in this workspace"
                 args.extend(["--deny-reason", reason])
                 answer["payload"]["deny_reason"] = reason
@@ -291,21 +316,31 @@ def exercise(hub, decision):
                 done = hub.cli("wait", handle)
             else:
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    first, second = [pool.submit(hub.cli, *args) for _ in range(2)]
+                    first, second = [pool.submit(hub.cli, *args, actor=responder) for _ in range(2)]
                     done = first.result()
                     assert done == second.result()
+            reason = answer["payload"].get("deny_reason")
             expected = "HUB_OK" if decision == "approve" else "HUB_DENIED"
             assert done["state"] == "done" and done["final_response"] == expected, done
             assert hub.cli("wait", handle) == done
-            receipt = hub.cli("command", stdin=answer)
-            assert receipt["delivery"] == "confirmed" and hub.cli("receipt", answer["command_id"]) == receipt
-            assert receipt["revision"] == 5 and receipt["input_count"] == done["input_count"] == 1
+            receipt = hub.cli("command", stdin=answer, actor=responder)
+            assert receipt["delivery"] == "confirmed"
+            assert hub.cli("receipt", answer["command_id"], actor=responder) == receipt
+            assert receipt["revision"] == 5 and receipt["input_count"] == 1
+            # OMP pastes the reason and submits it with a separate Enter.
+            assert done["input_count"] == (3 if reason else 1)
+            if reason:
+                assert receipt["feedback"] == "delivered"
+            else:
+                assert "feedback" not in receipt
             assert receipt["status"] == "running" and done["status"] == "done"
+            if case == "human":
+                hub.http("/api/commands/C2", expected=404)
             payload = {**answer["payload"], "approval_principle": None}
-            assert hub.http("/api/commands", {**answer, "payload": payload}) == receipt
-            hub.http("/api/commands", {**answer, "payload": {}}, expected=409)
-            hub.http("/api/commands", {**answer, "command_id": "new"}, expected=409)
-            assert fx.verify() == expected and list(root.parent.iterdir()) == [root]
+            assert hub.http("/api/commands", {**answer, "payload": payload}, actor=responder) == receipt
+            hub.http("/api/commands", {**answer, "payload": {}}, actor=responder, expected=409)
+            hub.http("/api/commands", {**answer, "command_id": "new"}, actor=responder, expected=409)
+            assert fx.verify(reason) == expected and list(root.parent.iterdir()) == [root]
             closed = hub.tool("collect_and_terminate", command_id="C3", session_id=sid)
             assert closed["archived"] and closed["final_response"] == expected
         except Exception:
@@ -316,23 +351,37 @@ def exercise(hub, decision):
             raise
     with hub.running():
         archive = hub.cli("archive", sid)
-        assert archive["final_response"] == fx.verify() == expected and archive["archived"]
+        assert archive["final_response"] == fx.verify(reason) == expected and archive["archived"]
         assert hub.cli("wait", handle)["final_response"] == expected
-        assert hub.cli("command", stdin=answer)["delivery"] == "confirmed"
+        replay = hub.cli("command", stdin=answer, actor=responder)
+        assert replay["delivery"] == "confirmed" and replay.get("feedback") == receipt.get("feedback")
         hub.http("/api/archive/" + sid, actor=hub.other, expected=404)
         events = archive["events"]
         assert [e["revision"] for e in events] == list(range(1, len(events) + 1))
         assert [e["seq"] for e in events] == sorted(set(e["seq"] for e in events))
         binding = {k: spawn[k] for k in ("session_id", "session_instance", "task_id", "turn_id")}
-        assert all(e["binding"] == binding for e in events)
+        follow_up = ["feedback_started", "started", "engine_input", "engine_input", "turn_ended"]
         assert [e["kind"] for e in events] == [
             "spawn_accepted", "started", "approval_requested", "answer_claimed",
-            "approval_resolved", "turn_ended", "close_requested", "archived"]
+            "approval_resolved", "turn_ended", *(follow_up if reason else []), "close_requested", "archived"]
+        assert all(e["binding"] == binding for e in events[:6])
+        if reason:
+            assert done["turn_id"] != binding["turn_id"]
+            binding["turn_id"] = done["turn_id"]
+            assert events[6]["payload"]["text"] == FEEDBACK + reason
+            paste = f"\x1b[200~{FEEDBACK}{reason}\x1b[201~"
+            assert events[8]["payload"]["bytes"] == len(paste.encode())
+            assert events[9]["payload"]["bytes"] == 1
+            for index, state in ((4, "pending"), (6, "unconfirmed"), (10, "delivered")):
+                assert events[index]["payload"]["feedback"] == [{"command_id": answer["command_id"], "state": state}]
+        assert all(e["binding"] == binding for e in events[6:])
         assert all(e["object_id"] == sid and e["source_instance"] == archive["source_instance"] for e in events)
-        assert events[4]["payload"]["input_count"] == archive["input_count"] == 1
+        assert events[4]["payload"]["input_count"] == 1 and archive["input_count"] == done["input_count"]
         assert events[1]["payload"]["pid"] == request["root_pid"]
         claim = events[3]["payload"]["claim"]
-        assert claim["decision"] == decision and claim["deny_reason"] == answer["payload"].get("deny_reason")
+        assert claim["actor"] == ("desktop" if case == "human" else "parent")
+        assert claim["command_id"] == answer["command_id"] and events[4]["payload"]["request_id"] == rid
+        assert claim["decision"] == decision and claim["deny_reason"] == reason
         assert events[4]["payload"]["approved"] is (decision == "approve")
         print(f"PASS {case} MCP → CLI {decision} → OMP {expected} → restart → archive ({len(events)} events)")
 
@@ -361,7 +410,8 @@ def control(hub, shutdown):
             assert len(ready) == 1
             overloaded = next(c for c in connections if c.sock == ready[0])
             response = overloaded.getresponse()
-            assert response.status == 503 and json.loads(response.read())["retryable"]
+            failure = json.loads(response.read())
+            assert response.status == 503 and failure["code"] == "unavailable" and failure["retryable"] is True
             connections.remove(overloaded)
             overloaded.close()
             start = time.monotonic()
@@ -392,14 +442,17 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--client"]:
         asyncio.run(sdk_spawn())
         sys.exit(0)
+    if sys.argv[1:2] == ["--hub"] and len(sys.argv) >= 3:
+        HUB = Path(sys.argv[2]).resolve(strict=True)
+        del sys.argv[1:3]
     if len(sys.argv) > 3 or sys.argv[1:2] not in ([], ["--sdk"]):
-        raise SystemExit("Expected no arguments or --sdk [trusted-site-packages]")
+        raise SystemExit("Expected [--hub path] [--sdk [trusted-site-packages]]")
     cases = ("approve", "deny")
     if "--sdk" not in sys.argv:
         for shutdown in (False, True):
             with omp_fixture() as fixture:
                 control(Service(fixture), shutdown)
-        cases += ("race", "disconnect")
+        cases += ("human", "race", "disconnect")
     for choice in cases:
         with omp_fixture() as fixture:
-            exercise(Service(fixture), choice)
+            exercise(Service(fixture, as_agent=True), choice)

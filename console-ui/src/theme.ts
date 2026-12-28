@@ -112,11 +112,11 @@ function mirrorError(status: number, message: string): Error {
 }
 
 /**
- * The real desktop mirror (`desktop_theme_bridge.py`): `GET` seeds a page that has no local choice,
- * `POST` keeps the splash and the next window on the same theme.
+ * The desktop shell's own mirror (`console_desktop_api.rs`): `GET` seeds a page that has no local
+ * choice, `POST` keeps the splash and the next window on the same theme.
  *
- * A source-mode hub answers `404` (the bridge is only mounted for a desktop-owned run); the caller
- * treats that as "no mirror here" and stays silent. `read()` never throws: a failed seed simply
+ * In a browser the path is the Hub's `404`; the caller treats that as "no mirror here" and stays
+ * silent. `read()` never throws: a failed seed simply
  * leaves the local preference in charge.
  */
 export function createHttpThemeMirror(options: ThemeMirrorOptions = {}): ThemeMirror {
@@ -278,10 +278,12 @@ export function createThemeController(options: ThemeControllerOptions = {}): The
         } catch (failure) {
           const status = (failure as { status?: unknown })?.status;
           if (status === 404) {
-            // No desktop bridge on this hub (source mode): the local choice is the whole story.
+            // No desktop shell answers here (a browser): the local choice is the whole story.
             mirrorGone = true;
             break;
           }
+          // The page itself asks for the token; the local choice stands either way.
+          if (status === 401) break;
           error = '主题已在本机切换，但未能同步到桌面端';
           publish();
           // A newer preference queued during this POST is not the failure's collateral: send it now,
@@ -374,9 +376,7 @@ let singleton: ThemeController | null = null;
 
 /** The console-wide controller; created on first use so importing the bundle mounts nothing. */
 export function consoleTheme(): ThemeController {
-  // The production controller carries the real mirror: it seeds from the desktop on first run and
-  // keeps the splash/next window on the same theme afterwards. A source-mode hub 404s, which the
-  // mirror treats as "nothing to sync" instead of an error.
+  // The page replaces this one with a controller whose mirror carries the token (`hub-console.js`).
   if (!singleton) singleton = createThemeController({ mirror: createHttpThemeMirror() });
   return singleton;
 }

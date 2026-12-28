@@ -172,6 +172,18 @@ describe('theme mirror writes', () => {
     expect(writes).toEqual(['light']);
   });
 
+  it('leaves a refused token to the page, which asks for it itself', async () => {
+    const write = vi.fn(async () => { throw Object.assign(new Error('refused'), { status: 401 }); });
+    const controller = createThemeController({
+      root: makeRoot(), storage: memoryStorage(), media: null, mirror: { read: async () => null, write },
+    });
+    await controller.init();
+    await controller.setPreference('light');
+    expect(controller.getError()).toBeFalsy();
+    await controller.setPreference('dark');
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
   it('reports a real mirror failure without touching the local theme', async () => {
     const controller = createThemeController({
       root: makeRoot(),

@@ -38,6 +38,11 @@ class FakeTerminal implements TerminalLike {
     callback?.();
   }
   reset(): void { this.resetCalls += 1; }
+  resize(cols: number, rows: number): void {
+    this.cols = cols;
+    this.rows = rows;
+    this.resizeHandler?.();
+  }
   dispose(): void { this.disposed += 1; }
   onData(handler: (data: string) => void): void { this.dataHandler = handler; }
   onResize(handler: () => void): void { this.resizeHandler = handler; }
@@ -128,13 +133,14 @@ function setup(init: { live?: boolean; screenThrows?: boolean } = {}) {
     },
   });
 
-  function mount(sessionId = 's-a'): PaneTerminalHandle {
+  function mount(sessionId = 's-a', replayGrid?: { cols: number; rows: number }): PaneTerminalHandle {
     const container = document.createElement('div');
     document.body.append(container);
     containers.push(container);
     return registry.mount({
       container,
       sessionId,
+      replayGrid,
       ticket: (id, signal) => new Promise<Ticket | null>((resolve, reject) => {
         tickets.push({ sessionId: id, signal, resolve, reject });
       }),
@@ -147,9 +153,9 @@ function setup(init: { live?: boolean; screenThrows?: boolean } = {}) {
   }
 
   /** Resolve the newest pending ticket with a URL, then let the socket exist. */
-  async function handTicket(url = 'ws://hub/term'): Promise<FakeSocket> {
+  async function handTicket(url = 'ws://hub/term', input?: boolean): Promise<FakeSocket> {
     const pending = tickets[tickets.length - 1];
-    pending.resolve({ url });
+    pending.resolve({ url, input });
     await settle();
     return sockets[sockets.length - 1];
   }
@@ -260,6 +266,51 @@ describe('connect and replay', () => {
     h.terminals[0].dataHandler?.('ls\r');
     expect(h.onInput).toHaveBeenCalledWith('ls\r');
     expect(socket.sent.filter((frame) => frame.type === 'input')).toEqual([{ type: 'input', data: 'ls\r' }]);
+  });
+
+  it('uses the source grid for read-only replay, across refits and reconnects', async () => {
+    const h = setup();
+    const grid = { cols: 160, rows: 48 };
+    const handle = h.mount('omp', grid);
+    const terminal = h.terminals[0];
+    for (const attempt of [0, 1]) {
+      const socket = await h.handTicket('ws://hub/term', false);
+      socket.open();
+      const fits = h.fits[0].fits;
+      terminal.onParse = () => expect(terminal).toMatchObject(grid);
+      socket.message('prompt');
+      socket.message('{"type":"replay_end"}');
+      terminal.dataHandler?.('x');
+      handle.fit();
+      await settle();
+      expect(h.fits[0].fits).toBe(fits);
+      expect(socket.sent).toEqual([{ type: 'resize', ...grid, propagate: true }]);
+      expect(terminal.resetCalls).toBe(attempt);
+      if (!attempt) {
+        socket.drop();
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+    }
+    expect(h.onInput).not.toHaveBeenCalled();
+    handle.dispose();
+  });
+
+  it('keeps an interactive ticket fitted to the pane and forwards typing', async () => {
+    const h = setup();
+    const handle = h.mount('shell', { cols: 160, rows: 48 });
+    const socket = await h.handTicket('ws://hub/shell', true);
+    socket.open();
+    socket.message('{"type":"replay_end"}');
+    await settle();
+    const fits = h.fits[0].fits;
+    handle.fit();
+    expect(h.fits[0].fits).toBeGreaterThan(fits);
+    h.terminals[0].dataHandler?.('ls\r');
+    expect(socket.sent).toEqual([
+      { type: 'resize', cols: 120, rows: 30, propagate: true },
+      { type: 'input', data: 'ls\r' },
+    ]);
+    handle.dispose();
   });
 
   it('sends geometry once per change and honours the propagate decision', async () => {

@@ -11,6 +11,7 @@ from unittest.mock import patch
 import httpx
 from fastmcp import Client
 from approval_subject import subject_from_interaction
+from legacy_payload import legacy_payload_entries
 from session_manager import (AgentSession, HubSessionManager, APPROVAL_ENGINES, ScreenRead,
                              classify_approval_label, parse_codex_approval_prompt, resolve_session_approval,
                              bypass_launch_flags, normalize_auto_approval_rules,
@@ -1187,8 +1188,7 @@ class OmpApprovalExtensionTests(unittest.TestCase):
         self.assertIn(OMP_APPROVAL_LOG_ENV, text)
 
     def test_the_portable_build_ships_the_extension(self):
-        payload = (Path(__file__).parent / "desktop/portable/payload.txt").read_text(encoding="utf-8").splitlines()
-        self.assertIn(f"engine_policies/{OMP_APPROVAL_EXTENSION_NAME}", payload)
+        self.assertIn(f"engine_policies/{OMP_APPROVAL_EXTENSION_NAME}", legacy_payload_entries())
 
 
 class ApprovalBoxMatchingTests(unittest.TestCase):

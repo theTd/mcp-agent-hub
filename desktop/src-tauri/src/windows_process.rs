@@ -1,19 +1,22 @@
 //! Win32 process plumbing for the owned hub: a kill-on-close Job Object, a suspended start so the
-//! hub (and the venv launcher's real python child) is inside the job before it runs a single
-//! instruction, a process-tree kill for taking over an external hub, process identity and
-//! command-line queries for telling an orphan from a reused PID or an unrelated program, the PID
-//! that listens on a port, and a random per-launch token.
+//! hub is inside the job before it runs a single instruction, a handle that pins one process
+//! instance, the process at the other end of a loopback connection, the PID that listens on a port,
+//! and random tokens. Nothing here ends a process that is only known by a name, a path or a port.
 
-use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "portable")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
+    TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::Cryptography::{
@@ -24,16 +27,20 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicLimitInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+#[cfg(test)]
+use windows_sys::Win32::System::JobObjects::{
+    JobObjectBasicLimitInformation, QueryInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW,
-    ResumeThread, TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    THREAD_SUSPEND_RESUME,
 };
 
 /// A Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when the last handle closes (this app
@@ -55,24 +62,6 @@ unsafe impl Send for HubJob {}
 unsafe impl Sync for HubJob {}
 
 impl HubJob {
-    #[cfg(feature = "portable")]
-    pub fn contains_pid(&self, pid: u32) -> bool {
-        // SAFETY: query-only process handle and valid job handle; always close our handle.
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() { return false; }
-            // An exited process whose handle is still open is not part of anything any more.
-            if live_creation_time(process).is_none() {
-                CloseHandle(process);
-                return false;
-            }
-            let mut inside = 0;
-            let ok = windows_sys::Win32::System::JobObjects::IsProcessInJob(process, self.handle, &mut inside);
-            CloseHandle(process);
-            ok != 0 && inside != 0
-        }
-    }
-
     pub fn new_kill_on_close() -> io::Result<Self> {
         // SAFETY: an anonymous job with default security; the handle is owned by the returned value.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -225,7 +214,6 @@ fn resume_process_threads(pid: u32) -> io::Result<usize> {
 #[derive(Debug, Clone)]
 pub struct ProcessEntry {
     pub pid: u32,
-    pub parent_pid: u32,
     pub exe: String,
 }
 
@@ -245,7 +233,6 @@ pub fn list_processes() -> io::Result<Vec<ProcessEntry>> {
             .unwrap_or(entry.szExeFile.len());
         out.push(ProcessEntry {
             pid: entry.th32ProcessID,
-            parent_pid: entry.th32ParentProcessID,
             exe: String::from_utf16_lossy(&entry.szExeFile[..len]),
         });
         // SAFETY: as above.
@@ -329,97 +316,62 @@ pub fn process_is_alive(identity: ProcessIdentity) -> bool {
     creation_time(identity.pid) == Some(identity.creation_time)
 }
 
-// ---- the official Codex daemon and updater, protected from any tree kill ---------------------------
-//
-// The hub shares this machine's global Codex daemon (`codex.exe app-server --listen unix://
-// --managed-daemon`) across sessions, so no cleanup path may end it or anything it started
-// (`pid-update-loop`, `codex-code-mode-host.exe`). The daemon and its updater name themselves in
-// `<codex_home>\app-server-daemon\daemon.pid` / `daemon-updater.pid` as `{"pid": N, "processStartTime":
-// "<FILETIME>"}`; a live process counts as that root only while its creation time is exactly the recorded
-// one, since Windows reuses pids. The match is never a command-line substring: a sibling `codex.exe` the
-// user started by hand is not this instance and stays killable.
-
-/// A protected root: the official Codex daemon or updater, as the process instance the pid file describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProtectedRoot {
-    pub pid: u32,
-    pub creation_time: u64,
+/// One process instance, held by a handle. As long as the handle is open, Windows gives its PID to no
+/// other process, so a PID that equals this one means this instance.
+#[derive(Clone)]
+pub struct ProcessRef {
+    handle: Arc<OwnedHandle>,
+    pid: u32,
 }
 
-/// `<codex_home>`: `CODEX_HOME` when it is set and not blank (the official client's own rule), else
-/// `%USERPROFILE%\.codex`.
-pub fn codex_home() -> Option<PathBuf> {
-    let explicit = std::env::var_os("CODEX_HOME")
-        .filter(|value| !value.to_string_lossy().trim().is_empty());
-    if let Some(value) = explicit {
-        return Some(PathBuf::from(value));
+impl ProcessRef {
+    pub fn of_child(child: &Child) -> io::Result<Self> {
+        Ok(Self {
+            handle: Arc::new(child.as_handle().try_clone_to_owned()?),
+            pid: child.id(),
+        })
     }
-    let profile = std::env::var_os("USERPROFILE")
-        .filter(|value| !value.to_string_lossy().trim().is_empty())?;
-    Some(PathBuf::from(profile).join(".codex"))
-}
 
-/// `(pid, process start time)` out of a pid file's JSON. The start time is the 64-bit decimal Windows
-/// `FILETIME` `GetProcessTimes` reports for `lpCreationTime`, written as a string (the official client's
-/// form) or as a JSON number. A missing, malformed or zero value is `None`: a broken file must never widen
-/// a kill or protect an unrelated process.
-pub fn parse_codex_pid_file(text: &str) -> Option<(u32, u64)> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let pid = value.get("pid").and_then(serde_json::Value::as_u64)?;
-    if pid == 0 || pid > u32::MAX as u64 {
-        return None;
-    }
-    let creation_time = match value.get("processStartTime")? {
-        serde_json::Value::String(text) => text.trim().parse::<u64>().ok()?,
-        serde_json::Value::Number(number) => number.as_u64()?,
-        _ => return None,
-    };
-    (creation_time != 0).then_some((pid as u32, creation_time))
-}
-
-/// The verified protected roots under `home`: a pid file counts only while the process it names is alive
-/// and its creation time is exactly the recorded one. Missing, unreadable or corrupt files contribute
-/// nothing, so a broken file can only ever make the daemon killable, never an unrelated process spared.
-pub fn protected_roots_in(home: Option<&Path>, created: &dyn Fn(u32) -> Option<u64>) -> Vec<ProtectedRoot> {
-    let Some(home) = home else {
-        return Vec::new();
-    };
-    let directory = home.join("app-server-daemon");
-    let mut roots = Vec::new();
-    for name in ["daemon.pid", "daemon-updater.pid"] {
-        let Ok(text) = std::fs::read_to_string(directory.join(name)) else {
-            continue;
+    /// `None` unless exactly this instance still runs and may be ended by this user.
+    #[cfg(any(feature = "portable", test))]
+    pub fn open(identity: ProcessIdentity) -> Option<Self> {
+        let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        // SAFETY: a new handle, owned by the returned value from here on.
+        let handle = unsafe {
+            let handle = OpenProcess(access, 0, identity.pid);
+            if handle.is_null() {
+                return None;
+            }
+            OwnedHandle::from_raw_handle(handle)
         };
-        let Some((pid, expected)) = parse_codex_pid_file(&text) else {
-            continue;
-        };
-        if created(pid) == Some(expected) {
-            roots.push(ProtectedRoot {
-                pid,
-                creation_time: expected,
-            });
-        }
+        // Read from this very handle: the PID may have changed hands since it was recorded.
+        (live_creation_time(handle.as_raw_handle()) == Some(identity.creation_time)).then(|| Self {
+            handle: Arc::new(handle),
+            pid: identity.pid,
+        })
     }
-    roots
-}
 
-/// The protected roots of this machine's Codex installation, re-read live for every kill.
-pub fn codex_daemon_roots() -> Vec<ProtectedRoot> {
-    protected_roots_in(codex_home().as_deref(), &creation_time)
-}
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
 
-/// Whether `identity` is one of `protected` as the same instance.
-pub fn is_protected_identity(identity: ProcessIdentity, protected: &[ProtectedRoot]) -> bool {
-    protected
-        .iter()
-        .any(|root| root.pid == identity.pid && root.creation_time == identity.creation_time)
-}
+    /// Until Windows has torn the process down. Its exit code is there a little earlier, while its
+    /// files and locks are still open.
+    pub fn is_running(&self) -> bool {
+        // SAFETY: our own handle, opened with SYNCHRONIZE; a zero timeout only asks.
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) != WAIT_OBJECT_0 }
+    }
 
-/// Whether `pid` is one of `protected` as the process instance that exists now.
-fn is_protected_pid(pid: u32, protected: &[ProtectedRoot], created: &dyn Fn(u32) -> Option<u64>) -> bool {
-    protected
-        .iter()
-        .any(|root| root.pid == pid && created(pid) == Some(root.creation_time))
+    #[cfg(any(feature = "portable", test))]
+    pub fn image(&self) -> Option<PathBuf> {
+        image_path(self.handle.as_raw_handle())
+    }
+
+    #[cfg(any(feature = "portable", test))]
+    pub fn terminate(&self) {
+        // SAFETY: our own handle; a failure shows in `is_running`.
+        unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) };
+    }
 }
 
 #[repr(C)]
@@ -567,41 +519,84 @@ pub fn process_exists(pid: u32) -> bool {
 }
 
 /// The full image path of `pid`, or `None` when the process is gone or inaccessible.
+#[cfg(any(feature = "portable", test))]
 pub fn process_image_path(pid: u32) -> Option<PathBuf> {
-    // SAFETY: query-only handle; the wide buffer is sized by the API's required-length protocol.
-    unsafe {
+    // SAFETY: a query-only handle, owned from here on.
+    let handle = unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return None;
         }
-        if live_creation_time(handle).is_none() {
-            CloseHandle(handle);
+        OwnedHandle::from_raw_handle(handle)
+    };
+    image_path(handle.as_raw_handle())
+}
+
+#[cfg(any(feature = "portable", test))]
+fn image_path(handle: HANDLE) -> Option<PathBuf> {
+    live_creation_time(handle)?;
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    // SAFETY: the pointer and length describe `buffer`, which holds the longest possible path.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len)
+    };
+    (ok != 0).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize])))
+}
+
+/// What the version resource of an EXE says about it, read without running it.
+#[cfg(feature = "portable")]
+pub struct VersionInfo {
+    pub product: String,
+    pub file_version: String,
+}
+
+#[cfg(feature = "portable")]
+pub fn version_info(exe: &Path) -> Option<VersionInfo> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+
+    fn query<'a, T>(block: &'a [u32], key: &str) -> Option<&'a [T]> {
+        let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+        let (mut value, mut length) = (std::ptr::null_mut(), 0u32);
+        // SAFETY: the block is a whole version resource; the result points into it.
+        let found =
+            unsafe { VerQueryValueW(block.as_ptr().cast(), key.as_ptr(), &mut value, &mut length) };
+        if found == 0 || value.is_null() || length == 0 {
             return None;
         }
-        let mut size = 512u32;
-        loop {
-            let mut buffer = vec![0u16; size as usize];
-            let mut len = size;
-            if QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len)
-                != 0
-            {
-                CloseHandle(handle);
-                return Some(PathBuf::from(String::from_utf16_lossy(
-                    &buffer[..len as usize],
-                )));
-            }
-            // ERROR_INSUFFICIENT_BUFFER: double the buffer within a sane bound.
-            if io::Error::last_os_error().raw_os_error() != Some(122) || size >= 32_768 {
-                CloseHandle(handle);
-                return None;
-            }
-            size *= 2;
-        }
+        // The length counts characters for strings and bytes for the translation table.
+        Some(unsafe { std::slice::from_raw_parts(value.cast(), length as usize) })
     }
+
+    let path = crate::update_store::wide_path(exe);
+    let mut ignored = 0;
+    // SAFETY: `path` ends with a zero and the buffer has the size Windows asked for, 4-byte aligned.
+    let block = unsafe {
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), &mut ignored);
+        let mut block = vec![0u32; (size as usize).div_ceil(4)];
+        if size == 0 || GetFileVersionInfoW(path.as_ptr(), 0, size, block.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        block
+    };
+    let translation: &[u8] = query(&block, r"\VarFileInfo\Translation")?;
+    let word = |at: usize| Some(u16::from_le_bytes([*translation.get(at)?, *translation.get(at + 1)?]));
+    let table = format!(r"\StringFileInfo\{:04x}{:04x}", word(0)?, word(2)?);
+    let text = |name: &str| {
+        let value: &[u16] = query(&block, &format!(r"{table}\{name}"))?;
+        Some(String::from_utf16_lossy(value).trim_end_matches('\0').trim().to_owned())
+    };
+    Some(VersionInfo {
+        product: text("ProductName")?,
+        file_version: text("FileVersion").unwrap_or_default(),
+    })
 }
 
 /// Case-insensitive, verbatim-prefix-free form of an image path, so a path from `current_exe()`
 /// and one from `QueryFullProcessImageNameW` compare equal.
+#[cfg(feature = "portable")]
 fn normalize_image(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
     text.strip_prefix("\\\\?\\")
@@ -612,6 +607,7 @@ fn normalize_image(path: &Path) -> String {
 /// The first running process whose image path is exactly `exe`. Used by the upgrade helper to tell
 /// whether the app it just launched is alive; the desktop shell's own process therefore never
 /// matches an app it did not start.
+#[cfg(feature = "portable")]
 pub fn find_process_by_image(exe: &Path) -> Option<u32> {
     let wanted = normalize_image(exe);
     let name = exe.file_name()?.to_string_lossy().to_lowercase();
@@ -628,144 +624,12 @@ pub fn find_process_by_image(exe: &Path) -> Option<u32> {
     None
 }
 
-/// `root` and every descendant, root first. A process only counts as a child if it was created
-/// after its parent, so a reused parent PID never pulls in an unrelated process.
-pub fn process_tree(
-    root: u32,
-    procs: &[ProcessEntry],
-    created: &dyn Fn(u32) -> Option<u64>,
-) -> Vec<u32> {
-    process_tree_excluding(root, procs, created, &[])
-}
-
-/// [`process_tree`] with each protected root and its whole subtree cut out: a protected instance is
-/// neither collected nor expanded, so everything the Codex daemon started (`pid-update-loop`,
-/// `codex-code-mode-host.exe`) survives with it. A protected `root` yields nothing at all.
-pub fn process_tree_excluding(
-    root: u32,
-    procs: &[ProcessEntry],
-    created: &dyn Fn(u32) -> Option<u64>,
-    protected: &[ProtectedRoot],
-) -> Vec<u32> {
-    let mut out = Vec::new();
-    if root == 0 || is_protected_pid(root, protected, created) {
-        return out;
-    }
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for p in procs {
-        if p.pid != p.parent_pid {
-            children.entry(p.parent_pid).or_default().push(p.pid);
-        }
-    }
-    out.push(root);
-    let mut seen: HashSet<u32> = HashSet::from([root]);
-    let mut i = 0;
-    while i < out.len() {
-        let parent = out[i];
-        let parent_created = created(parent);
-        for &child in children.get(&parent).map(Vec::as_slice).unwrap_or(&[]) {
-            if seen.contains(&child) {
-                continue;
-            }
-            let newer = match (parent_created, created(child)) {
-                (Some(p), Some(c)) => c >= p,
-                _ => false,
-            };
-            if !newer {
-                continue;
-            }
-            // The cut: a protected child and everything under it stay out of the set entirely.
-            if is_protected_pid(child, protected, created) {
-                continue;
-            }
-            seen.insert(child);
-            out.push(child);
-        }
-        i += 1;
-    }
-    out
-}
-
-/// `root` and its live descendants right now (root first). Test/lived evidence only; runtime kills
-/// use identities so a reused PID between the snapshot and the kill is skipped.
-#[cfg(test)]
-pub fn live_process_tree(root: u32) -> io::Result<Vec<ProcessEntry>> {
-    let procs = list_processes()?;
-    let tree = process_tree(root, &procs, &creation_time);
-    Ok(tree
-        .into_iter()
-        .filter_map(|pid| procs.iter().find(|p| p.pid == pid).cloned())
-        .collect())
-}
-
-/// Identities of `root` and its live descendants. Capture this before a graceful stop: a child the
-/// hub spawned can outlive (and be reparented after) its parent, so PID ancestry is no longer
-/// enough once the root has exited.
-///
-/// The official Codex daemon/updater and their subtrees are not part of the set: this app shares that
-/// daemon with every session, and a portable upgrade must not end it.
-pub fn live_process_identities(root: u32) -> io::Result<Vec<ProcessIdentity>> {
-    let procs = list_processes()?;
-    let protected = codex_daemon_roots();
-    let tree = process_tree_excluding(root, &procs, &creation_time, &protected);
-    Ok(tree
-        .into_iter()
-        .filter_map(process_identity)
-        .filter(|identity| !is_protected_identity(*identity, &protected))
-        .collect())
-}
-
-/// Terminate exactly the process instances in `identities` that still exist. A PID that was
-/// reused by an unrelated process is skipped, not killed.
-///
-/// The check runs on the handle the termination uses, not on a second `OpenProcess`: the creation time
-/// read from that very handle decides whether this is still the instance the caller captured.
-pub fn kill_identities(identities: &[ProcessIdentity]) -> usize {
-    let mut killed = 0;
-    for identity in identities {
-        if !process_is_alive(*identity) {
-            continue;
-        }
-        // SAFETY: terminate-and-query handle, closed right after use.
-        unsafe {
-            let mut h = OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                identity.pid,
-            );
-            if h.is_null() {
-                // A process that refuses the query cannot be identity-checked; the alive check above is
-                // then the only guard, which is the behaviour this function had before.
-                h = OpenProcess(PROCESS_TERMINATE, 0, identity.pid);
-                if h.is_null() {
-                    continue;
-                }
-                if TerminateProcess(h, 1) != 0 {
-                    killed += 1;
-                }
-                CloseHandle(h);
-                continue;
-            }
-            if live_creation_time(h) == Some(identity.creation_time) && TerminateProcess(h, 1) != 0 {
-                killed += 1;
-            }
-            CloseHandle(h);
-        }
-    }
-    killed
-}
-
-/// Kill `root` and its process tree. Returns how many processes were terminated.
-pub fn kill_process_tree(root: u32) -> io::Result<usize> {
-    Ok(kill_identities(&live_process_identities(root)?))
-}
-
 fn port_from_table(dw_local_port: u32) -> u16 {
     // The low 16 bits hold the port in network byte order.
     u16::from_be((dw_local_port & 0xFFFF) as u16)
 }
 
-fn tcp_table(family: u16) -> Option<Vec<u8>> {
+fn tcp_table(family: u16, class: TCP_TABLE_CLASS) -> Option<Vec<u8>> {
     let mut size: u32 = 0;
     // SAFETY: first call with a null buffer only reports the size needed.
     unsafe {
@@ -774,7 +638,7 @@ fn tcp_table(family: u16) -> Option<Vec<u8>> {
             &mut size,
             0,
             family as u32,
-            TCP_TABLE_OWNER_PID_LISTENER,
+            class,
             0,
         );
     }
@@ -788,7 +652,7 @@ fn tcp_table(family: u16) -> Option<Vec<u8>> {
                 &mut len,
                 0,
                 family as u32,
-                TCP_TABLE_OWNER_PID_LISTENER,
+                class,
                 0,
             )
         };
@@ -801,39 +665,63 @@ fn tcp_table(family: u16) -> Option<Vec<u8>> {
     None
 }
 
-fn listeners<Row>(family: u16, port_of: impl Fn(&Row) -> (u32, u32)) -> Vec<(u16, u32)> {
-    let Some(buf) = tcp_table(family) else {
+fn rows<Row: Copy>(family: u16, class: TCP_TABLE_CLASS) -> Vec<Row> {
+    let Some(buf) = tcp_table(family, class) else {
         return Vec::new();
     };
-    if buf.len() < 4 {
+    let Some(count) = buf.first_chunk().map(|n| u32::from_ne_bytes(*n) as usize) else {
         return Vec::new();
-    }
-    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    };
     // The rows follow dwNumEntries, aligned to the row type (both row types are 4-byte aligned).
-    let rows_offset = 4;
-    let row_size = std::mem::size_of::<Row>();
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = rows_offset + i * row_size;
-        if off + row_size > buf.len() {
-            break;
-        }
-        // SAFETY: bounds checked above; read_unaligned tolerates the Vec<u8> alignment.
-        let row: Row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const Row) };
-        let (local_port, pid) = port_of(&row);
-        out.push((port_from_table(local_port), pid));
-    }
-    out
+    buf[4..]
+        .chunks_exact(std::mem::size_of::<Row>())
+        .take(count)
+        // SAFETY: the chunk is exactly one plain-data row; read_unaligned tolerates its alignment.
+        .map(|row| unsafe { std::ptr::read_unaligned(row.as_ptr().cast()) })
+        .collect()
 }
 
-/// The PID of the process listening on TCP `port` (IPv4 or IPv6), if any.
+/// The PID of a process listening on TCP `port` at any address, IPv4 first. It says who is in the
+/// way; that this process is the hub is what `ProcessRef` and `connection_owner` are for.
 pub fn listening_pid(port: u16) -> Option<u32> {
-    let v4 = listeners::<MIB_TCPROW_OWNER_PID>(AF_INET, |r| (r.dwLocalPort, r.dwOwningPid));
-    if let Some((_, pid)) = v4.into_iter().find(|(p, _)| *p == port) {
-        return Some(pid);
-    }
-    let v6 = listeners::<MIB_TCP6ROW_OWNER_PID>(AF_INET6, |r| (r.dwLocalPort, r.dwOwningPid));
-    v6.into_iter().find(|(p, _)| *p == port).map(|(_, pid)| pid)
+    let v4 = rows::<MIB_TCPROW_OWNER_PID>(AF_INET, TCP_TABLE_OWNER_PID_LISTENER).into_iter();
+    let v6 = rows::<MIB_TCP6ROW_OWNER_PID>(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER).into_iter();
+    v4.map(|row| (row.dwLocalPort, row.dwOwningPid))
+        .chain(v6.map(|row| (row.dwLocalPort, row.dwOwningPid)))
+        .find(|(local, _)| port_from_table(*local) == port)
+        .map(|(_, pid)| pid)
+}
+
+/// Whether `pid` listens on exactly `127.0.0.1:port`. Another process on another address of the same
+/// port is neither a yes nor a no.
+pub fn listens_on_loopback(pid: u32, port: u16) -> bool {
+    rows::<MIB_TCPROW_OWNER_PID>(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)
+        .iter()
+        .any(|row| {
+            row.dwOwningPid == pid && socket(row.dwLocalAddr, row.dwLocalPort) == loopback(port)
+        })
+}
+
+/// The process that holds the `server` end of the established connection from `client`. A connection
+/// that nobody accepted yet belongs to the listener that will.
+pub fn connection_owner(server: SocketAddrV4, client: SocketAddrV4) -> Option<u32> {
+    rows::<MIB_TCPROW_OWNER_PID>(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)
+        .iter()
+        .find(|row| {
+            row.dwState == MIB_TCP_STATE_ESTAB as u32
+                && socket(row.dwLocalAddr, row.dwLocalPort) == server
+                && socket(row.dwRemoteAddr, row.dwRemotePort) == client
+        })
+        .map(|row| row.dwOwningPid)
+}
+
+pub fn loopback(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+}
+
+fn socket(address: u32, port: u32) -> SocketAddrV4 {
+    // The table keeps addresses in network byte order.
+    SocketAddrV4::new(address.to_ne_bytes().into(), port_from_table(port))
 }
 
 /// 32 random bytes from the system RNG, hex encoded.
@@ -861,41 +749,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn entry(pid: u32, parent_pid: u32) -> ProcessEntry {
-        ProcessEntry {
-            pid,
-            parent_pid,
-            exe: format!("p{pid}.exe"),
-        }
-    }
-
-    #[test]
-    fn tree_walks_descendants_root_first() {
-        let procs = vec![
-            entry(10, 1),
-            entry(11, 10),
-            entry(12, 11),
-            entry(13, 10),
-            entry(20, 1),
-        ];
-        let created = |pid: u32| Some(pid as u64);
-        assert_eq!(process_tree(10, &procs, &created), vec![10, 11, 13, 12]);
-    }
-
-    #[test]
-    fn tree_skips_children_older_than_their_parent() {
-        // 11 names 10 as parent but was created before 10 existed: PID reuse, not a child.
-        let procs = vec![entry(10, 1), entry(11, 10), entry(12, 10)];
-        let created = |pid: u32| {
-            Some(match pid {
-                10 => 100,
-                11 => 50,
-                _ => 150,
-            })
-        };
-        assert_eq!(process_tree(10, &procs, &created), vec![10, 12]);
-    }
-
     #[test]
     fn port_byte_order() {
         // 4465 = 0x1171, stored big-endian in the low word.
@@ -908,8 +761,42 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         assert_eq!(listening_pid(port), Some(std::process::id()));
+        assert!(listens_on_loopback(std::process::id(), port));
+        assert!(!listens_on_loopback(std::process::id() + 1, port));
         drop(listener);
         assert_eq!(listening_pid(port), None);
+        assert!(!listens_on_loopback(std::process::id(), port));
+    }
+
+    #[test]
+    fn a_connection_names_the_process_at_its_other_end_before_it_is_accepted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(server) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let stream = std::net::TcpStream::connect(server).unwrap();
+        let std::net::SocketAddr::V4(client) = stream.local_addr().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(connection_owner(server, client), Some(std::process::id()));
+        assert_eq!(connection_owner(loopback(server.port() ^ 1), client), None);
+        drop(stream);
+        assert_eq!(connection_owner(server, client), None, "a closed connection has no owner");
+    }
+
+    #[test]
+    fn a_process_ref_is_one_instance_and_only_that_one_is_ended() {
+        let mut child = spawn_stdin_blocked_child();
+        let identity = process_identity(child.id()).unwrap();
+        let reused = ProcessIdentity { creation_time: identity.creation_time + 1, ..identity };
+        assert!(ProcessRef::open(reused).is_none(), "another instance under the same PID");
+        let (own, opened) = (ProcessRef::of_child(&child).unwrap(), ProcessRef::open(identity).unwrap());
+        assert!(own.pid() == identity.pid && own.is_running() && opened.is_running());
+        assert_eq!(own.image(), process_image_path(identity.pid));
+        opened.terminate();
+        wait_keeping_handle(&mut child);
+        assert!(!own.is_running() && !opened.is_running());
+        assert!(ProcessRef::open(identity).is_none());
     }
 
     #[test]
@@ -1011,8 +898,6 @@ mod tests {
         drop(child);
     }
 
-    // ---- the outer job's flags, and the Codex daemon subtree protection --------------------------
-
     /// The outer layer of the Codex job chain. A nested session job may only let a
     /// `CREATE_BREAKAWAY_FROM_JOB` child out when every layer above it also sets
     /// `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, and the kill-on-close guarantee must survive the change.
@@ -1035,146 +920,5 @@ mod tests {
             "the silent flag would let every child of a job member leave, the hub's own sessions \
              included: flags {flags:#x}"
         );
-    }
-
-    /// A scratch `<codex_home>` of this case's own, inside `desktop/src-tauri/target` (gitignored): the pid
-    /// files are real files, but no directory of the machine's Codex installation is touched.
-    fn scratch_codex_home(label: &str) -> PathBuf {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let home = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-scratch")
-            .join(format!("codex-{label}-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(home.join("app-server-daemon"))
-            .unwrap_or_else(|error| panic!("scratch codex home {}: {error}", home.display()));
-        home
-    }
-
-    fn write_pid_file(home: &Path, name: &str, pid: u32, creation_time: u64) {
-        let text = format!(
-            "{{\"pid\": {pid}, \"processStartTime\": \"{creation_time}\", \"startedAt\": \"2026-11-30T09:12:16Z\"}}"
-        );
-        std::fs::write(home.join("app-server-daemon").join(name), text).expect("pid file");
-    }
-
-    #[test]
-    fn codex_pid_file_parsing_reads_the_pid_and_the_start_time() {
-        assert_eq!(
-            parse_codex_pid_file(
-                r#"{"pid": 65532, "processStartTime": "134404353639204337", "listen": "unix://x"}"#
-            ),
-            Some((65532, 134404353639204337))
-        );
-        assert_eq!(
-            parse_codex_pid_file(r#"{"pid": 7, "processStartTime": 134404353639204337}"#),
-            Some((7, 134404353639204337))
-        );
-        assert_eq!(parse_codex_pid_file(r#"{"pid": 7}"#), None, "a pid without a start time proves nothing");
-        assert_eq!(parse_codex_pid_file(r#"{"pid": 0, "processStartTime": "13"}"#), None);
-        assert_eq!(parse_codex_pid_file(r#"{"pid": 7, "processStartTime": "0"}"#), None);
-        assert_eq!(parse_codex_pid_file(r#"{"pid": 7, "processStartTime": "x"}"#), None);
-        assert_eq!(parse_codex_pid_file("{ truncated"), None);
-    }
-
-    #[test]
-    fn protected_roots_match_only_the_recorded_instance() {
-        let home = scratch_codex_home("match");
-        write_pid_file(&home, "daemon.pid", 65532, 134404353639204337);
-        write_pid_file(&home, "daemon-updater.pid", 65600, 134404353639204400);
-        let created = |pid: u32| match pid {
-            65532 => Some(134404353639204337),
-            65600 => Some(134404353639204400),
-            _ => None,
-        };
-        assert_eq!(
-            protected_roots_in(Some(home.as_path()), &created),
-            vec![
-                ProtectedRoot {
-                    pid: 65532,
-                    creation_time: 134404353639204337,
-                },
-                ProtectedRoot {
-                    pid: 65600,
-                    creation_time: 134404353639204400,
-                },
-            ]
-        );
-        // A reused pid is another process: the file then names nothing on this machine.
-        let reused = |pid: u32| match pid {
-            65532 => Some(134404353639204338),
-            65600 => None,
-            _ => None,
-        };
-        assert!(protected_roots_in(Some(home.as_path()), &reused).is_empty());
-    }
-
-    #[test]
-    fn missing_or_corrupt_pid_files_protect_nothing() {
-        let home = scratch_codex_home("broken");
-        let created = |_pid: u32| Some(134404353639204337u64);
-        assert!(protected_roots_in(Some(home.as_path()), &created).is_empty());
-        std::fs::write(home.join("app-server-daemon").join("daemon.pid"), "{ truncated")
-            .expect("corrupt pid file");
-        std::fs::write(home.join("app-server-daemon").join("daemon-updater.pid"), "")
-            .expect("empty pid file");
-        assert!(protected_roots_in(Some(home.as_path()), &created).is_empty());
-        // No home at all (neither CODEX_HOME nor USERPROFILE) is not a root either.
-        assert!(protected_roots_in(None, &created).is_empty());
-    }
-
-    #[test]
-    fn the_tree_walk_cuts_the_daemon_out_with_its_whole_subtree() {
-        // 100 (hub) -> 200 (a session's client) -> 300 -> 400 (daemon) -> 500, 600 (what it started);
-        // 700 is an ordinary sibling and must still be killed.
-        let procs = vec![
-            entry(200, 100),
-            entry(300, 200),
-            entry(400, 300),
-            entry(500, 400),
-            entry(600, 400),
-            entry(700, 100),
-        ];
-        let created = |pid: u32| Some(pid as u64);
-        let protected = vec![ProtectedRoot {
-            pid: 400,
-            creation_time: 400,
-        }];
-        let mut walked = process_tree_excluding(100, &procs, &created, &protected);
-        walked.sort_unstable();
-        assert_eq!(
-            walked,
-            vec![100, 200, 300, 700],
-            "the daemon 400 and everything under it (500, 600) must be cut, the rest kept"
-        );
-        // A protected root as the walk's own root: nothing at all, subtree included.
-        assert!(process_tree_excluding(400, &procs, &created, &protected).is_empty());
-        // An unprotected table walks the same nodes `process_tree` does.
-        let mut plain = process_tree(100, &procs, &created);
-        plain.sort_unstable();
-        assert_eq!(plain, vec![100, 200, 300, 400, 500, 600, 700]);
-    }
-
-    #[test]
-    fn the_tree_walk_does_not_protect_a_reused_pid() {
-        let procs = vec![entry(200, 100), entry(300, 200)];
-        let protected = vec![ProtectedRoot {
-            pid: 200,
-            creation_time: 42,
-        }];
-        // The pid 200 that exists now was created at 101 (after its parent, so it is a real child) and not
-        // at the recorded 42: another process, so it and its subtree stay in the kill.
-        let created = |pid: u32| Some(if pid == 200 { 101 } else { pid as u64 });
-        let mut walked = process_tree_excluding(100, &procs, &created, &protected);
-        walked.sort_unstable();
-        assert_eq!(
-            walked,
-            vec![100, 200, 300],
-            "a reused pid must never inherit the daemon's protection"
-        );
-        assert!(!is_protected_pid(200, &protected, &created));
-        assert!(is_protected_pid(200, &protected, &|_pid: u32| Some(42u64)));
     }
 }

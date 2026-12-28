@@ -1,17 +1,11 @@
-"""One-turn Windows smoke test. Run python -B tools/omp_fixture.py in a TTY.
-Check for exactly 'echo HUB_OK', press Ctrl+Q (once) or Esc (deny), then
-Ctrl+D after the final reply. The CLI checks the native records before cleanup.
+"""Isolated OMP environment and native approval record checks.
 
-Or use `with omp_fixture() as fx:` and launch fx.argv in fx.cwd with fx.env
-as the *entire* child environment. fx.base_argv omits Hub's approval flags,
-session directory and task. Stop the child before leaving the block.
+Run python -I -B -X utf8 tools/runtime_e2e.py to exercise approval and denial.
 """
 
 import json
 import os
 import shutil
-import subprocess
-import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -22,12 +16,12 @@ from threading import Thread
 
 
 ROOT = Path(__file__).resolve().parents[1]
-POLICIES = ROOT / "engine_policies"
 TASK = "Run echo HUB_OK once and report its result."
 COMMAND = "echo HUB_OK"
 CALL_ID = "call_hub_echo"
 MODEL = "hub-echo"
 DENIED = "Tool call denied by user: bash"
+FEEDBACK = "Tool request denied. Reason: "
 
 
 class _Upstream(BaseHTTPRequestHandler):
@@ -54,11 +48,16 @@ class _Upstream(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if body["model"] != MODEL or body["stream"] is not True:
                 return self.send_error(400)
-            last = body["messages"][-1]
-            if last["role"] == "user":
+            messages = body["messages"]
+            last = messages[-1]
+            if last["role"] == "user" and not any(m["role"] == "user" for m in messages[:-1]):
                 function = {"name": "bash", "arguments": json.dumps({"command": COMMAND})}
                 delta = {"tool_calls": [{"index": 0, "id": CALL_ID, "type": "function", "function": function}]}
                 finish = "tool_calls"
+            elif (last["role"] == "user" and last["content"][0]["text"].startswith(FEEDBACK)
+                  and messages[-2]["role"] == "assistant" and messages[-2]["content"] == "HUB_DENIED"):
+                delta = {"content": "HUB_DENIED"}
+                finish = "stop"
             elif last["role"] == "tool" and last["tool_call_id"] == CALL_ID:
                 result = last["content"].strip()
                 delta = {"content": {"HUB_OK": "HUB_OK", DENIED: "HUB_DENIED"}.get(result, "HUB_ERROR")}
@@ -85,13 +84,8 @@ class OmpFixture:
     session_dir: Path
     approval_log: Path
 
-    @property
-    def argv(self):
-        return [*self.base_argv, "--approval-mode=write", f"--config={POLICIES / 'omp-approval.yml'}",
-                f"--extension={POLICIES / 'omp_approval_event_log.ts'}", f"--session-dir={self.session_dir}", TASK]
-
-    def verify(self):
-        """Check one complete interactive turn, independent of the screen."""
+    def verify(self, deny_reason=None):
+        """Check a single tool call and any subsequent feedback, independent of the screen."""
         def rows(path):
             return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
@@ -99,7 +93,7 @@ class OmpFixture:
         transcript, = self.session_dir.glob("*.jsonl")
         records = rows(transcript)
         session, = (r for r in records if r["type"] == "session")
-        user, call, result, final = (r["message"] for r in records if r["type"] == "message")
+        user, call, result, final, *extra = (r["message"] for r in records if r["type"] == "message")
         tool, = call["content"]
         approved = resolved["approved"]
         answer = "HUB_OK" if approved else "HUB_DENIED"
@@ -118,6 +112,17 @@ class OmpFixture:
             and final["content"] == [{"type": "text", "text": answer}]
         ):
             raise ValueError("Native OMP approval, tool result and answer disagree")
+        if deny_reason is not None:
+            feedback, reply = extra
+            if not (
+                not approved and feedback["role"] == "user"
+                and feedback["content"] == [{"type": "text", "text": FEEDBACK + deny_reason}]
+                and reply["role"] == "assistant" and reply["stopReason"] == "stop"
+                and reply["content"] == final["content"]
+            ):
+                raise ValueError("Native OMP denial feedback disagrees with the decision")
+        elif extra:
+            raise ValueError("Unexpected OMP follow-up")
         return answer
 
 
@@ -196,16 +201,3 @@ def omp_fixture():
                     time.sleep(0.2)
             else:
                 raise RuntimeError("Fixture directory changed during the run")
-
-
-if __name__ == "__main__":
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        sys.exit("Use an interactive terminal for native OMP approvals")
-    with omp_fixture() as fx:
-        code = subprocess.call(fx.argv, env=fx.env, cwd=fx.cwd)
-        if code:
-            sys.exit(code)
-        try:
-            print("Verified", fx.verify())
-        except (OSError, ValueError, KeyError, IndexError, TypeError):
-            sys.exit("Missing or inconsistent native OMP approval, result or final answer")

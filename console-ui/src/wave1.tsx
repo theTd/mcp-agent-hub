@@ -4,18 +4,18 @@ import { AttentionPill } from './AttentionPill';
 import { DoubaoDegradedBanner } from './DoubaoDegradedBanner';
 import { FleetRail } from './FleetRail';
 import { ReadOnlyWall } from './ReadOnlyWall';
-import { CommandPalette, failureFromStatus, QuickLaunchModal, ShortcutSheet } from './commands';
+import { CommandPalette, failureFromStatus, QuickLaunchModal, ShortcutSheet, type QuickLaunchModalProps } from './commands';
 import type {
   EngineCatalog, LaunchedRecord, LaunchOutcome, LaunchPorts, LaunchProfile,
   LaunchSeed, LaunchSessionSummary, PaletteAction, PaletteArchiveSession,
 } from './commands';
 import { isSettingsPageId, normalizeProfiles, SETTINGS_PAGES, SettingsWorkbench } from './settings';
 import type {
-  ProfilesPayload, ProfileRecipe, RoutingCriticPayload, ReviewerPayload, SettingsPageId, SettingsPorts, SettingsSnapshot,
-  SettingsUpdateStatus, UpdatePreferences, UpdateRequestAck,
+  ProfilesPayload, ProfileRecipe, RoutingCriticPayload, ReviewerPayload, SettingsPageId, SettingsPorts, LoadedSettings,
+  SettingsUpdateStatus, UpdatePreferences, UpdateRequestAck, UpdateSnapshot,
 } from './settings';
 import { consoleTheme, type ThemeController } from './theme';
-import type { UpdateController } from './update-controller';
+import type { UpdateController, UpdateViewState } from './update-controller';
 import { banner, clearBanner, snackbar } from './feedback';
 import { createWorkspaceRuntime, focusWorkspaceTab, paneDescriptor, Workspace } from './Workspace';
 import type { WorkspaceAdapters } from './Workspace';
@@ -40,8 +40,8 @@ import type { TranscriptData, TranscriptRegistration, TranscriptTransport } from
 interface ConsoleApi {
   engineAccounts?: SettingsPorts['accounts'];
   listProfiles(refresh?: boolean): Promise<ProfilesPayload>;
-  getRoutingCriticConfig(): Promise<RoutingCriticPayload>;
-  getApprovalReviewerConfig(): Promise<ReviewerPayload>;
+  getRoutingCriticConfig?(): Promise<RoutingCriticPayload | null>;
+  getApprovalReviewerConfig?(): Promise<ReviewerPayload | null>;
   saveProfile(profile: ProfileRecipe | Parameters<SettingsPorts['saveProfile']>[0],
     options?: Parameters<SettingsPorts['saveProfile']>[1]): Promise<ProfilesPayload & { profile: ProfileRecipe }>;
   deleteProfile(id: string): Promise<ProfilesPayload>;
@@ -54,13 +54,9 @@ interface ConsoleApi {
   setEngineConcurrency(...args: Parameters<SettingsPorts['saveEngineConcurrency']>): Promise<ProfilesPayload>;
   routingStatus?(signal: AbortSignal): Promise<{ version: number; id: string; source: string }>;
   saveRoutingGuide(...args: Parameters<SettingsPorts['saveRoutingGuide']>): Promise<ProfilesPayload>;
-  saveRoutingCriticConfig(payload: Parameters<SettingsPorts['saveRoutingCriticConfig']>[0]
-    | { clear_saved_key: true }): Promise<RoutingCriticPayload>;
-  saveApprovalReviewerConfig(payload: Parameters<SettingsPorts['saveReviewerConfig']>[0]
-    | { clear_saved_key: true }): Promise<ReviewerPayload>;
+  saveRoutingCriticConfig: SettingsPorts['saveRoutingCriticConfig'];
+  saveApprovalReviewerConfig: SettingsPorts['saveReviewerConfig'];
   testRoutingCriticConfig: SettingsPorts['testRoutingCriticConfig'];
-  getRoutingCriticRecent?: SettingsPorts['readRoutingCriticRecent'];
-  testApprovalReviewerConfig: SettingsPorts['testReviewerConfig'];
   requestDesktopApp(body: { action: 'open_logs' } | {
     action: 'save_update_preferences'; preferences: UpdatePreferences;
   }): Promise<UpdateRequestAck>;
@@ -76,6 +72,19 @@ const PALETTE_ACTIONS: readonly PaletteAction[] = [
   { id: 'wall', label: '切换工作区 / 缩略墙' },
   { id: 'shortcuts', label: '快捷键速查', keys: ['?'] },
 ];
+
+const UPDATE_REFUSALS: Partial<Record<string, string>> = {
+  busy: '正在处理另一个更新操作，请稍后再试',
+  conflict: '更新状态已变化，请重新查看',
+  rate_limited: '操作过于频繁，请稍后再试',
+  unavailable: '更新状态已变化，请刷新后重试',
+  unsupported: '当前页面不支持桌面更新',
+};
+
+const updateSnapshot = (view?: UpdateViewState): UpdateSnapshot => ({
+  status: (view?.status ?? null) as SettingsUpdateStatus | null, descriptor: view?.button ?? null,
+  answered: view?.answered ?? true,
+});
 
 const PREFS_KEY = 'subAgentHub.console.prefs.v1';
 const LEGACY_DIALOG = '#historyModal:not([hidden]), #confirmDialog:not([hidden])';
@@ -99,6 +108,8 @@ export interface Wave1Options {
   onSendMessage?(id: string, payload: SteerSendPayload): Promise<SteerSendResult>;
   onClearDraft?(id: string): Promise<ClearDraftResult>;
   getBudget?: ReturnType<typeof createGetBudget>;
+  /** What the Hub behind `api` cannot do. The controls stay visible, locked, with the reason. */
+  limits?: { settings?: SettingsPorts['limits']; launch?: QuickLaunchModalProps['limit'] };
   updateController?: UpdateController | null;
   theme?: ThemeController;
   document?: Document;
@@ -192,6 +203,12 @@ export function mountWave1(options: Wave1Options) {
   const get = options.getBudget ?? createGetBudget();
   const listArchive: HubApi['listArchive'] = source.listArchive && ((query, options) =>
     get(options?.signal ?? lifetime.signal, () => source.listArchive!(query, options)));
+  /** A change that the session rows show: read them again once it is through. */
+  const listed = <A extends unknown[], R>(change?: (...args: A) => Promise<R>) => change && (async (...args: A) => {
+    const result = await change(...args);
+    void store.refreshSessions();
+    return result;
+  });
   const api = {
     ...source,
     listSessions: () => get(lifetime.signal, () => source.listSessions()),
@@ -204,6 +221,9 @@ export function mountWave1(options: Wave1Options) {
       get(signal, () => source.getSessionDetail!(id, signal))),
     getSessionApprovalReviews: source.getSessionApprovalReviews && ((id: string, limit: number, signal: AbortSignal) =>
       get(signal, () => source.getSessionApprovalReviews!(id, limit, signal))),
+    releaseControl: listed(source.releaseControl),
+    handOff: listed(source.handOff),
+    pauseDispatch: listed(source.pauseDispatch),
   };
   const store = createHubStore({
     api, document: doc, storage: options.storage, onLegacySync: options.syncLegacy,
@@ -276,8 +296,12 @@ export function mountWave1(options: Wave1Options) {
   const adapters: WorkspaceAdapters = {
     ...options.adapters,
     mountTerminal: options.adapters.mountTerminal ?? ((container, id, propagate) => {
+      const session = store.getSnapshot().sessions.find((row) => row.session_id === id);
       const handle = terminals.mount({
         container, sessionId: id, propagate,
+        // omp.rs starts this grid and holds it while observing a prompt. The replay
+        // stream carries cursor moves but no size changes.
+        replayGrid: session?.engine === 'omp' ? { cols: 160, rows: 48 } : undefined,
         ticket: (id, signal) => get(signal, () => source.terminalTicket?.(id, signal) ?? Promise.resolve(null)),
         isLive: (id) => store.getSnapshot().sessions.some((session) => session.session_id === id && session.process_alive),
         onClosed: () => { void store.refreshSessions(); },
@@ -417,8 +441,8 @@ export function mountWave1(options: Wave1Options) {
     renderCommands(store.getSnapshot());
   }
 
-  const catalogLoads = new Map<boolean, Promise<SettingsSnapshot>>();
-  function loadSettings(refresh = false): Promise<SettingsSnapshot> {
+  const catalogLoads = new Map<boolean, Promise<LoadedSettings>>();
+  function loadSettings(refresh = false): Promise<LoadedSettings> {
     const pending = catalogLoads.get(refresh) ?? (!refresh ? catalogLoads.get(true) : undefined);
     if (pending) return pending;
     const version = ++catalogVersion;
@@ -430,12 +454,11 @@ export function mountWave1(options: Wave1Options) {
 
     const load = Promise.all([profilesRequest, reviewerRequest, routingCriticRequest]).then(() => {
       if (destroyed) throw new DOMException('Aborted', 'AbortError');
-      if (!routingCritic) throw new Error('无法读取路由审查配置');
-      if (!reviewer) throw new Error('无法读取审批代理配置');
       const current = profileData;
       return {
         profiles: normalizeProfiles(current.profiles),
         engines: current.engines_catalog ?? {},
+        canDeriveProfiles: current.can_derive_profiles === true,
         concurrency: current.concurrency ?? {},
         routing: {
           presets: current.presets,
@@ -454,16 +477,18 @@ export function mountWave1(options: Wave1Options) {
   }
 
   function loadRoutingCritic(): Promise<void> {
+    if (!source.getRoutingCriticConfig) return Promise.resolve();
     const version = ++routingCriticVersion;
-    return get(lifetime.signal, () => source.getRoutingCriticConfig()).then((data) => {
+    return get(lifetime.signal, () => source.getRoutingCriticConfig!()).then((data) => {
       if (destroyed || version !== routingCriticVersion) return;
       routingCritic = data;
     });
   }
 
   function loadReviewer(): Promise<void> {
+    if (!source.getApprovalReviewerConfig) return Promise.resolve();
     const version = ++reviewerVersion;
-    return get(lifetime.signal, () => source.getApprovalReviewerConfig()).then((data) => {
+    return get(lifetime.signal, () => source.getApprovalReviewerConfig!()).then((data) => {
       if (destroyed || version !== reviewerVersion) return;
       reviewer = data;
       renderCommands(store.getSnapshot());
@@ -499,30 +524,17 @@ export function mountWave1(options: Wave1Options) {
   }
 
   const settingsPorts: Omit<SettingsPorts, 'mcp'> = {
+    limits: options.limits?.settings,
     load: () => loadSettings(),
     accounts: source.engineAccounts,
+    dispatchPauses: source.dispatchPauses,
+    pauseDispatch: api.pauseDispatch,
     rescanEngines: () => loadSettings(true),
     async saveProfile(payload, options) {
       const data = await updateCatalog(source.saveProfile(payload, options));
       return data.profile;
     },
     async deleteProfile(id) { await updateCatalog(source.deleteProfile(id)); },
-    onUndoDeleteProfile({ recipe, name }) {
-      snackbar({
-        message: `已删除 Profile「${name}」`,
-        undo: { label: '撤销', run: () => {
-          void updateCatalog(source.saveProfile(recipe, { createOnly: true })).then(
-            () => {
-              if (destroyed) return;
-              settingsRefresh += 1;
-              renderSettings(store.getSnapshot());
-              snackbar({ message: `已恢复 Profile「${name}」`, tone: 'success' });
-            },
-            (error) => banner({ message: `恢复 Profile 失败：${error.message}`, tone: 'danger' }),
-          );
-        } },
-      });
-    },
     async setEngineEnabled(...args) { await updateCatalog(source.toggleEngine(...args)); },
     async setModelEnabled(...args) { await updateCatalog(source.toggleEngineModel(...args)); },
     async setModelsEnabled(...args) { await updateCatalog(source.toggleEngineModelsBatch(...args)); },
@@ -533,22 +545,16 @@ export function mountWave1(options: Wave1Options) {
     async saveRoutingGuide(payload) { await writeRouting(payload); },
     saveRoutingCriticConfig: saveRoutingCritic,
     saveReviewerConfig: saveReviewer,
-    clearRoutingCriticKey: () => saveRoutingCritic({ clear_saved_key: true }),
-    clearReviewerKey: () => saveReviewer({ clear_saved_key: true }),
     testRoutingCriticConfig: () => source.testRoutingCriticConfig(),
-    readRoutingCriticRecent: (query) => (source.getRoutingCriticRecent
-      ? source.getRoutingCriticRecent(query)
-      : Promise.reject(new Error('当前 Hub 不提供审计统计接口'))),
-    testReviewerConfig: () => source.testApprovalReviewerConfig(),
-    async readUpdate() {
-      const view = await options.updateController?.refresh();
-      return { status: (view?.status ?? null) as SettingsUpdateStatus | null, descriptor: view?.button ?? null };
-    },
+    readUpdate: async () => updateSnapshot(await options.updateController?.refresh()),
+    watchUpdate: (listener) => options.updateController?.subscribe((view) => listener(updateSnapshot(view)))
+      ?? (() => undefined),
     async runUpdateAction(action, control) {
       const result = await options.updateController?.act(action, control ? {
         version: control.version, stage_id: control.stage_id,
       } : undefined);
-      return result ? { ok: result.ok, requestId: result.requestId ?? undefined, message: result.message }
+      return result ? { ok: result.ok, requestId: result.requestId ?? undefined,
+        message: result.message ?? (result.code && UPDATE_REFUSALS[result.code]) }
         : { ok: false, message: '桌面更新不可用' };
     },
     saveUpdatePreferences: (preferences) => source.requestDesktopApp({ action: 'save_update_preferences', preferences }),
@@ -713,10 +719,8 @@ export function mountWave1(options: Wave1Options) {
   function renderCommands(snapshot: HubSnapshot) {
     if (roots.launch) render(<QuickLaunchModal open={commandModal === 'launch'} profiles={profiles}
       engines={engines} recentProfileIds={recentProfileIds} recentCwds={recentCwds}
-      defaultCwd={profileData.default_cwd ?? snapshot.defaultCwd} reviewerConfig={reviewer && {
-        ...reviewer.config, secret_status: reviewer.secret_status,
-      }} seed={launchSeed} initialFocus={launchSeed?.task === undefined ? 'profile' : 'task'}
-      ports={launchPorts} onClose={() => closeCommand('launch')} onLaunched={onLaunched}
+      defaultCwd={profileData.default_cwd ?? snapshot.defaultCwd} reviewerConfig={reviewer?.config} seed={launchSeed} initialFocus={launchSeed?.task === undefined ? 'profile' : 'task'}
+      ports={launchPorts} limit={options.limits?.launch} onClose={() => closeCommand('launch')} onLaunched={onLaunched}
       returnFocusTo={commandOpener} />, roots.launch);
     if (roots.palette) {
       const archive = commandModal === 'palette' ? archiveChoices(snapshot) : new Map<string, PaletteArchiveSession>();
@@ -934,7 +938,7 @@ export function mountWave1(options: Wave1Options) {
       inspectorTrigger = null;
     }
     wasInspectorOpen = snapshot.inspectorOpen;
-    if (roots.historyComposer) render(historyRecord
+    if (roots.historyComposer) render(historyRecord && !historyRecord.read_only
       ? <SteerComposer key={historyRecord.session_id} sessionId={historyRecord.session_id}
         session={null} archive={historyRecord} ended onSend={continueArchive} />
       : null, roots.historyComposer);
@@ -1083,14 +1087,17 @@ export function mountWave1(options: Wave1Options) {
   redraw(store.getSnapshot());
   store.start();
   const unsubscribeTheme = theme.subscribe(() => renderSettings(store.getSnapshot()));
-  const primeCatalog = () => loadSettings().then(() => clearBanner('profiles-load'), () => {
-    if (!destroyed) banner({ id: 'profiles-load', tone: 'danger', message: '无法读取 Profile 或审批代理设置',
+  const primeCatalog = () => loadSettings().then(() => clearBanner('profiles-load'), (error) => {
+    // A missing or refused credential has its own prompt; the page primes again once it is accepted.
+    if (destroyed || (error as { status?: number } | null)?.status === 401) return;
+    banner({ id: 'profiles-load', tone: 'danger',
+      message: source.getApprovalReviewerConfig ? '无法读取 Profile 或审批代理设置' : '无法读取 Profile',
       action: { label: '重试', run: primeCatalog } });
   });
   void primeCatalog();
   return {
     store, openLaunch, openSettings, openPalette: () => openCommand('palette'),
-    openTab, setArchiveRecord, startArchiveGet: get,
+    openTab, openArchive, setArchiveRecord, startArchiveGet: get, primeCatalog,
     destroy() {
       destroyed = true;
       unsubscribe();

@@ -1,5 +1,5 @@
 /**
- * The context window gauge beside 插话: the ring, the share, the four tones, the threshold tick, the
+ * The context window gauge beside 追加: the ring, the share, the four tones, the threshold tick, the
  * details card — and the 26px alignment that keeps the send button on the row's centreline.
  *
  * The gauge is a port of `renderContextWindowHtml` (static/js/transcript-view.js) into JSX, so these
@@ -105,22 +105,25 @@ async function flush(rounds = 2): Promise<void> {
 }
 
 describe('context window gauge visibility', () => {
-  it('draws nothing without a reading, or without a window to draw it against', () => {
+  it('draws nothing without a reading', () => {
     for (const absent of [undefined, null]) {
       mountChip(absent);
       expect(host.querySelector('.tx-ctx')).toBeNull();
     }
-    // PowerShell, the desktop GUI, a session that has not run a turn: no measured window.
-    mountChip(ctx({ window_tokens: 0 }));
+    mountChip(ctx({ used_tokens: null }));
     expect(host.querySelector('.tx-ctx')).toBeNull();
-    mountChip(ctx({ window_tokens: -1 }));
-    expect(host.querySelector('.tx-ctx')).toBeNull();
-    mountChip(ctx({ window_tokens: Number.NaN }));
-    expect(host.querySelector('.tx-ctx')).toBeNull();
-    // A payload that only counts tokens is not a gauge either: the ring has no scale.
-    mountChip(ctx({ window_tokens: null }));
-    expect(host.querySelector('.tx-ctx')).toBeNull();
-    expect(contextWindowReading(ctx({ window_tokens: null }))).toBeNull();
+  });
+
+  it('shows what is used without a ring when the size of the window is unknown', () => {
+    for (const unknown of [null, 0, -1, Number.NaN]) {
+      mountChip(ctx({ window_tokens: unknown }));
+      const chip = host.querySelector('.tx-ctx-wrap')!;
+      expect(chip.hasAttribute('data-partial')).toBe(true);
+      expect(chip.textContent).toMatch(/^已用 \d/);
+      expect(chip.textContent).not.toContain('%');
+      expect(host.querySelector('.tx-ctx-ring')).toBeNull();
+      expect(contextWindowReading(ctx({ window_tokens: unknown }))).toBeNull();
+    }
   });
 });
 
@@ -451,7 +454,7 @@ describe('the pane feeds the composer from the transcript poll', () => {
     expect(gauge).not.toBeNull();
     expect(gauge?.querySelector('.tx-ctx-pct')?.textContent).toBe('91%');
     expect(gauge?.querySelector('.tx-ctx-wrap')?.getAttribute('data-tone')).toBe('danger');
-    // And it still sits where the playtest asked for it: immediately left of 插话 / 发送.
+    // And it still sits where the playtest asked for it: immediately left of 追加 / 发送.
     expect(pane.querySelector('button.sc-send')?.previousElementSibling).toBe(gauge);
   });
 });

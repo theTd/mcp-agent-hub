@@ -24,7 +24,6 @@ type PaneMode = SlotView | 'starting' | 'archive' | 'missing';
 
 interface TranscriptRenderer {
   update(data: TranscriptData): void;
-  setPendingInteraction(pending: boolean): void;
   reveal(): void;
   jumpToFile?(path: string): boolean;
   dispose(): void;
@@ -158,7 +157,7 @@ export interface WorkspaceProps {
   openInspector?(sessionId: string, tab: InspectorTab, trigger: HTMLElement | null): void;
   /** A modal (`#historyModal`) owns the screen: background terminals and the composer stand down. */
   suspended?: boolean;
-  /** Optional transports for the composer; defaults to `POST /api/sessions/{id}/message`. */
+  /** Optional transports for the composer; without them it reports that it is not connected. */
   onSendMessage?(sessionId: string, payload: SteerSendPayload): Promise<SteerSendResult>;
   onClearDraft?(sessionId: string): Promise<ClearDraftResult>;
 }
@@ -345,9 +344,6 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
     });
   }, [visible, key]);
 
-  useLayoutEffect(() => {
-    transcript.current?.setPendingInteraction(Boolean(session?.pending_interaction));
-  }, [key, visible, session?.pending_interaction]);
 
   // A modal owns the screen: the background terminal parks its resize work instead of fighting for
   // layout, and resumes when the modal closes.
@@ -403,8 +399,6 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
     store.openInspector(tab, id!);
   }
 
-  const codex = String(session?.engine ?? '').toLowerCase().includes('codex');
-  const live = Boolean(session?.process_alive);
   const draftLocked = Boolean(session?.turn_open || session?.pending_interaction);
   const menuItems: PaneMenuItem[] = [
     {
@@ -416,7 +410,7 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
     { label: '打开检查器', run: (trigger) => openInspector('overview', trigger) },
     { label: '审批记录', run: (trigger) => openInspector('approvals', trigger) },
   ];
-  if (codex && live) {
+  if (session?.can_clear_draft) {
     menuItems.push({
       label: '清空终端草稿',
       disabled: draftLocked,
@@ -429,7 +423,8 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
 
   // The composer belongs to the reading surfaces only. A live terminal keeps xterm (and the Deck
   // when this pane is the focused one) to itself, with no second message box underneath it.
-  const showComposer = mode === 'transcript' || mode === 'archive';
+  const readOnly = Boolean(session?.read_only || archive?.read_only);
+  const showComposer = mode === 'transcript' || (mode === 'archive' && !readOnly);
 
   return (
     <section class="ws-pane" data-active={active} data-pane-slot={slot + 1} role="tabpanel"
@@ -456,6 +451,11 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
           items={menuItems}
         />
       </header>
+      {(session?.needs_takeover || Boolean(session?.paused_by?.length)) && <div class="ws-notice" role="status">
+        <span>{session?.needs_takeover ? '原来的控制者已离开，这个会话等待接管。' : ''}
+          {session?.paused_by?.length ? `派发已暂停（${session.paused_by.join('、')}），本轮照常进行，新消息会排队。` : ''}</span>
+        <button type="button" class="btn btn-sm" onClick={(event) => openInspector('overview', event.currentTarget)}>处理</button>
+      </div>}
       <div class="pane-body">
         {(mode === 'terminal' || mode === 'transcript') && (
           <div class={mode === 'transcript' ? 'transcript-slot' : 'ws-terminal'} ref={host} />
@@ -473,6 +473,7 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
         )}
         {mode === 'archive' && <div class="ws-placeholder">
           <strong>会话已结束</strong>
+          {readOnly && <span>旧版历史，只读</span>}
           <button class="btn" type="button" onClick={() => adapters.openArchive(id)}>打开会话记录</button>
         </div>}
         {mode === 'missing' && <div class="ws-placeholder">找不到会话 {id}</div>}
@@ -485,9 +486,9 @@ function WorkspacePane({ slot, props }: { slot: Slot; props: WorkspaceProps }) {
             refresh={() => { void store.refreshSessions(); }} accept={onSettled} step={props.stepAttention}
             ownsRequest={() => {
               const latest = store.getSnapshot();
+              const open = latest.sessions.find((item) => item.session_id === id)?.pending_interaction;
               return latest.viewMode === 'workspace' && latest.activeSlot === slot && latest.splitSlots[slot] === id
-                && latest.sessions.find((item) => item.session_id === id)?.pending_interaction?.request_id
-                === model.request.request_id;
+                && open?.request_id === model.request.request_id && open.evidence === model.request.evidence;
             }} />
         ) : deckPending && <button type="button" class="ws-passive" onClick={() => store.setActiveSlot(slot)}>
           {model.approval ? '待审批' : '待回复'} · 切换至此栏

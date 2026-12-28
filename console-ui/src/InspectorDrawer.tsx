@@ -6,12 +6,16 @@ import { engineLabel, sessionLabel, statusLabel } from './fleet-derivations';
 import type { HubSnapshot } from './hub-store';
 import { COMPLETED_STATUSES, normalizeSession } from './hub-types';
 import type { ApprovalReviewerStatus, ArchiveRecord, HubSession, InspectorTab } from './hub-types';
+import { contextWindowText } from './ContextWindowChip';
 import type { createPrinciplesCache, PrinciplesSnapshot } from './principles-cache';
 import {
   decisionLabel, executedStateLabel, gateStageLabel, laneLabel, reasonCodeLabel, reviewerStatusLabel,
   reviewStateLabel, reviewVerdict, subjectKindLabel,
 } from './review-labels';
-
+import { SessionControl } from './SessionControl';
+import type { SessionControlApi } from './SessionControl';
+import { GitReading, RoutingReviewReading } from './SessionEvidence';
+import type { SessionEvidenceApi } from './SessionEvidence';
 interface ReviewRow {
   review_id?: string;
   created_at?: number;
@@ -33,9 +37,28 @@ interface Reviewer {
   approval_reviewer_status?: ApprovalReviewerStatus | null;
 }
 
-export interface InspectorApi extends Pick<ApprovalApi, 'listApprovalPrinciples' | 'revokeApprovalPrinciple'> {
+/** What may answer for a person in one session. Absent where the Hub keeps no such settings. */
+interface ApprovalSettings {
+  gate_mode: string | null;
+  prefixes: string[];
+  rules: {
+    rule_id: string; effect: string; tool: string[]; argv: string[][]; path_glob: string;
+    remaining: number; expires_at_ms: number | null;
+  }[];
+}
+
+interface ReviewList {
+  reviews: ReviewRow[];
+  reviewer?: Reviewer;
+  settings?: ApprovalSettings;
+}
+
+export interface InspectorApi extends Pick<ApprovalApi, 'listApprovalPrinciples' | 'revokeApprovalPrinciple'>,
+  SessionControlApi, SessionEvidenceApi {
   getSessionDetail?(id: string, signal: AbortSignal): Promise<unknown>;
-  getSessionApprovalReviews?(id: string, limit: number, signal: AbortSignal): Promise<{ reviews: ReviewRow[] }>;
+  getSessionApprovalReviews?(id: string, limit: number, signal: AbortSignal): Promise<ReviewList>;
+  configureSessionApprovals?(id: string, change: Record<string, unknown>): Promise<ReviewList>;
+  removeSessionApprovalRule?(id: string, ruleId: string): Promise<ReviewList>;
   setSessionApprovalReviewer?(id: string, body: { enabled: boolean }): Promise<Reviewer>;
 }
 
@@ -130,8 +153,8 @@ function duration(start?: number | null, end?: number | null) {
     .slice(seconds >= 3600 ? 0 : seconds >= 60 ? 1 : 2).join(' ');
 }
 
-function Overview({ id, session, archive, detail, detailError, openSession, openFile, routingPreset }: {
-  id: string; session?: HubSession; archive?: ArchiveRecord; detail?: HubSession | null; detailError?: string;
+function Overview({ id, api, session, archive, detail, detailError, openSession, openFile, routingPreset }: {
+  id: string; api: InspectorApi; session?: HubSession; archive?: ArchiveRecord; detail?: HubSession | null; detailError?: string;
   openSession: InspectorProps['openSession']; openFile: InspectorProps['openFile'];
   routingPreset?: RoutingPresetSnapshot | null;
 }) {
@@ -147,6 +170,7 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
   const ids = typeof ref === 'string' ? [['对话 ID', ref]] : ref && typeof ref === 'object'
     ? Object.entries(ref).filter(([, value]) => typeof value === 'string' && value.trim()) : [];
   const turn = session?.turn_id ?? detail?.turn_id;
+  const old = view?.read_only || archive?.read_only;
   return <>
     {detailError && <p class="insp-inline-error" role="alert">{detailError}</p>}
     <Card title="引擎"><dl>
@@ -154,7 +178,10 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
       <Field label="Profile">{archive?.profile_name ?? view?.profile_id ?? archive?.profile_id}</Field>
       <Field label="模型">{rawId && displayLabel !== rawId ? <span title={rawId}>{displayLabel}</span> : displayLabel}</Field>
       <Field label="思考级别">{view?.effective_thinking_level ?? archive?.effective_thinking_level}</Field>
+      {view?.account && <Field label="登录账号">{view.account}</Field>}
     </dl></Card>
+    {session && !session.archived && typeof session.needs_takeover === 'boolean'
+      && <Card title="控制权"><SessionControl key={id} session={session} api={api} /></Card>}
     <Card title="路由预设"><dl>
       <Field label="预设">{routingPreset
         ? <span title={routingPreset.id || undefined}>{routingPreset.name}</span> : null}</Field>
@@ -162,11 +189,12 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
         ? <span title={routingPreset.source}>{routingSourceLabel(routingPreset.source)}</span> : null}</Field>
       <Field label="修订">{routingPreset?.revision ?? null}</Field>
       {routingPreset?.id && <Field label="预设 ID"><code>{routingPreset.id}</code></Field>}
-    </dl></Card>
+    </dl>{!old && <RoutingReviewReading id={id} turnId={turn} api={api} />}</Card>
     <Card title="运行"><dl>
       <Field label="状态"><span class="status-dot" data-status={status} /> {statusLabel(status)}</Field>
       <Field label="时长">{duration(view?.created_at ?? archive?.created_at, view?.ended_at ?? archive?.ended_at)}</Field>
-      <Field label="步骤">{view?.step_count ?? archive?.step_count}</Field>
+      <Field label="步骤">{(view?.step_count ?? archive?.step_count) || null}</Field>
+      <Field label="上下文">{contextWindowText(view?.context_window ?? archive?.context_window)}</Field>
       {view?.queue && <Field label="排队">{[view.queue.position ? `第 ${view.queue.position} 位` : '',
         view.queue.engine, view.queue.group].filter(Boolean).join(' · ')}</Field>}
     </dl></Card>
@@ -182,7 +210,9 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
           event.preventDefault();
           openSession(parentId);
         }}>{parentTitle || parentId}</a> : '—'}
-    </Field></dl></Card>
+    </Field>
+      {parent && 'process' in parent && parent.process && <Field label="来自">{parent.process}</Field>}
+    </dl></Card>
     <Card title="标识"><dl>
       <CopyId key={id} label="会话 ID" value={id} />
       {turn ? <CopyId key={turn} label="轮次 ID" value={turn} /> : <Field label="轮次 ID">{null}</Field>}
@@ -191,7 +221,8 @@ function Overview({ id, session, archive, detail, detailError, openSession, open
     <Card title="改动文件">
       {files.length ? <ul class="insp-files">{files.map((path) => <li key={path}>
         <button type="button" class="insp-link" title={path} onClick={() => openFile(id, path)}>{path}</button>
-      </li>)}</ul> : <p class="insp-muted">暂无改动文件</p>}
+      </li>)}</ul> : <p class="insp-muted">没有改动文件的记录</p>}
+      {!old && <GitReading id={id} api={api} />}
     </Card>
   </>;
 }
@@ -229,6 +260,62 @@ function ReviewerSwitch({ id, session, api, update }: {
     <p class="insp-muted">{reviewerStatusLabel(status?.reason ?? (disabled && session ? 'session_inactive' : null))}</p>
     {failed && <div class="insp-inline-error" role="alert">{failed.error}{' '}
       <button type="button" class="insp-link" onClick={() => void toggle(failed.enabled)}>重试</button></div>}
+  </Card>;
+}
+
+const GATE_MODES: Record<string, string> = { legacy: '旧版规则', shadow: '只记录不放行', layered: '分层判断' };
+
+const ruleState = (rule: ApprovalSettings['rules'][number]) => rule.remaining < 1 ? '已用完'
+  : rule.expires_at_ms !== null && rule.expires_at_ms <= Date.now() ? '已过期' : `剩余 ${rule.remaining} 次`;
+
+/** The session's own prefixes and rules. */
+function ApprovalRules({ id, engine, settings, disabled, api, show }: {
+  id: string; engine: string; settings: ApprovalSettings; disabled: boolean; api: InspectorApi; show(data: ReviewList): void;
+}) {
+  const saved = settings.prefixes.join('\n');
+  const [draft, setDraft] = useState(saved);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => setDraft(saved), [saved]);
+  async function apply(change: Promise<ReviewList>) {
+    setBusy(true);
+    setError('');
+    try {
+      show(await change);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const lines = draft.split('\n').map((line) => line.trim()).filter(Boolean);
+  // Only these engines hand the Hub a prompt whose command it can match against a prefix.
+  const prefixes = engine === 'omp' || engine === 'agy';
+  return <Card title="会话规则">
+    <dl><Field label="判断方式">{settings.gate_mode ? GATE_MODES[settings.gate_mode] ?? settings.gate_mode : '跟随全局'}</Field></dl>
+    {prefixes && <label class="insp-prefixes">
+      <span>放行前缀，每行一个</span>
+      <textarea rows={3} spellcheck={false} value={draft} disabled={disabled || busy}
+        placeholder="<程序的绝对路径> status"
+        onInput={(event) => setDraft(event.currentTarget.value)} />
+      <small class="insp-muted">以程序的绝对路径开头。符合的命令会直接批准一次，不再问人。</small>
+      <button type="button" class="btn btn-sm" disabled={disabled || busy || lines.join('\n') === saved}
+        onClick={() => void apply(api.configureSessionApprovals!(id, { auto_approve_once_prefixes: lines }))}>保存前缀</button>
+    </label>}
+    {settings.rules.map((rule) => <article class="insp-principle" key={rule.rule_id}>
+      <div><span class="ad-verdict" data-decision={rule.effect === 'deny' ? 'forbid' : 'permit'}>
+        {rule.effect === 'deny' ? '禁止' : '允许'}</span>{' '}
+        <span class="ad-verdict insp-scope">{ruleState(rule)}</span></div>
+      {rule.argv.map((argv) => <p key={argv.join(' ')}><code>{argv.join(' ')}</code></p>)}
+      {rule.tool.length > 0 && <p class="insp-muted">工具：{rule.tool.join('、')}</p>}
+      {rule.path_glob && <p class="insp-muted">路径：{rule.path_glob}</p>}
+      {rule.expires_at_ms !== null && <p class="insp-muted">到期：<time>{formatTime(rule.expires_at_ms / 1000)}</time></p>}
+      <footer><span>{rule.rule_id}</span>
+        <button type="button" class="btn btn-sm" disabled={disabled || busy}
+          onClick={() => void apply(api.removeSessionApprovalRule!(id, rule.rule_id))}>移除</button></footer>
+    </article>)}
+    {!settings.rules.length && <p class="insp-muted">没有会话规则。规则由父 Agent 用 configure_approvals 添加。</p>}
+    {error && <p class="insp-inline-error" role="alert">{error}</p>}
   </Card>;
 }
 
@@ -283,7 +370,7 @@ function PrincipleList({ id, group, api, cache, value }: {
         <div><span class="ad-verdict" data-decision={row.decision}>{row.decision === 'permit' ? '允许' : '禁止'}</span>{' '}
           <span class="ad-verdict insp-scope">{shared ? '本组' : oneOff ? '仅这一次' : '本会话'}</span></div>
         <p>{row.text}</p>
-        <footer><time>{formatTime(row.created_at)}</time>
+        <footer>{row.created_at == null ? <span /> : <time>{formatTime(row.created_at)}</time>}
           <button type="button" class="btn btn-sm btn-confirm insp-revoke" disabled={busy}
             data-armed={armed === row.principle_id ? '' : undefined} onBlur={disarm}
             onClick={() => void revoke(row.principle_id, shared ? row.group_name ?? group : null)}>
@@ -310,7 +397,7 @@ function Reviews({ rows, error, loading, refresh }: {
       return <article key={row.review_id ?? index}>
         <header><span class="ad-verdict" data-verdict={verdict}>{decision} · {executedStateLabel(row.executed_state)}</span>
           <time>{formatTime(row.created_at)}</time></header>
-        <p>{gateStageLabel(row.gate_stage)} · {laneLabel(row.lane)}</p>
+        <p>{row.gate_stage && `${gateStageLabel(row.gate_stage)} · `}{laneLabel(row.lane)}</p>
         <p>{subjectKindLabel(row.subject_kind)}{row.subject_family && ` · ${row.subject_family}`}</p>
         <p>{reasonCodeLabel(row.reason_code)}</p>
         <details class="insp-review-detail"><summary>详情</summary>
@@ -367,7 +454,9 @@ export function InspectorDrawer({ snapshot, api, principles, setTab, close, open
   const [, showDetail] = useState(0);
   const [count, setCount] = useState<{ id: string; count: number; total: number }>();
   const [principleValue, setPrincipleValue] = useState(EMPTY_PRINCIPLES);
-  const [review, setReview] = useState<{ id: string; rows?: ReviewRow[]; error?: string; loading: boolean }>();
+  const [review, setReview] = useState<{
+    id: string; rows?: ReviewRow[]; settings?: ApprovalSettings; error?: string; loading: boolean;
+  }>();
   const [refresh, setRefresh] = useState(0);
   const group = session?.approval_principle_group ?? null;
   const approvalTab = open && tab === 'approvals';
@@ -405,14 +494,21 @@ export function InspectorDrawer({ snapshot, api, principles, setTab, close, open
     });
   }, [approvalTab, id, group, api, principles]);
 
+  function showReviews(id: string, data: ReviewList) {
+    // A save may answer after the reader has gone to another session.
+    setReview((previous) => previous?.id === id
+      ? { id, rows: data.reviews ?? [], settings: data.settings, loading: false } : previous);
+    if (data.reviewer) updateReviewer(id, data.reviewer);
+  }
+
   useLayoutEffect(() => {
     if (!approvalTab || !id || !api.getSessionApprovalReviews) return;
     const controller = new AbortController();
-    setReview((previous) => ({ id, rows: previous?.id === id ? previous.rows : undefined, loading: true }));
+    setReview((previous) => ({ ...(previous?.id === id ? previous : { id }), error: undefined, loading: true }));
     void api.getSessionApprovalReviews(id, 50, controller.signal).then((data) => {
-      if (!controller.signal.aborted) setReview({ id, rows: data.reviews ?? [], loading: false });
+      if (!controller.signal.aborted) showReviews(id, data);
     }, (error) => {
-      if (!controller.signal.aborted) setReview((previous) => ({ id, rows: previous?.rows, error: errorText(error), loading: false }));
+      if (!controller.signal.aborted) setReview((previous) => ({ ...previous, id, error: errorText(error), loading: false }));
     });
     return () => controller.abort();
   }, [approvalTab, id, api, refresh]);
@@ -453,11 +549,15 @@ export function InspectorDrawer({ snapshot, api, principles, setTab, close, open
     <div class="insp-body" role="tabpanel" id={`insp-panel-${tab}`} aria-labelledby={`insp-tab-${tab}`} tabIndex={0}>
       {open && (tab === 'activity' ? <Activity id={id} events={snapshot.recentEvents} openSession={openSession} />
         : !id ? <p class="insp-muted">请选择会话</p>
-          : tab === 'overview' ? <Overview id={id} session={session} archive={archive}
+          : tab === 'overview' ? <Overview id={id} api={api} session={session} archive={archive}
             detail={detail} detailError={detailError?.id === id ? detailError.message : undefined}
             routingPreset={routingPreset} openSession={openSession} openFile={openFile} />
             : <div key={id}>
               <ReviewerSwitch id={id} session={session} api={api} update={updateReviewer} />
+              {selectedReview?.settings && api.configureSessionApprovals && <ApprovalRules key={id} id={id} api={api}
+                engine={session?.engine ?? archive?.engine ?? ''} settings={selectedReview.settings}
+                disabled={!session || session.archived === true}
+                show={(data) => showReviews(id, data)} />}
               <PrincipleList id={id} group={group} api={api} cache={principles} value={principleValue} />
               <Reviews rows={selectedReview?.rows} error={selectedReview?.error} loading={selectedReview?.loading ?? false}
                 refresh={() => setRefresh((value) => value + 1)} />

@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent / "tools"))
 import hub_wait  # noqa: E402
 
 from agent_guidance import HUB_WAIT_CLI, SERVER_INSTRUCTIONS  # noqa: E402
+from legacy_payload import legacy_payload_entries  # noqa: E402
 
 URL = "http://127.0.0.1:4444/api/wait/wh_abc"
 HUB = "http://127.0.0.1:4444"
@@ -364,8 +365,7 @@ class HubWaitTests(unittest.TestCase):
     def test_guide_names_the_shipped_cli(self):
         self.assertTrue(HUB_WAIT_CLI.is_file())
         self.assertIn(str(HUB_WAIT_CLI), SERVER_INSTRUCTIONS)
-        payload = (Path(__file__).parent / "desktop/portable/payload.txt").read_text(encoding="utf-8").splitlines()
-        self.assertIn("tools/hub_wait.py", payload)
+        self.assertIn("tools/hub_wait.py", legacy_payload_entries())
 
 
 class RespondAndWaitTests(unittest.TestCase):

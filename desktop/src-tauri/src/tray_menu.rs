@@ -1,6 +1,5 @@
 //! The tray icon: dynamic badge with the waiting or live session count, tooltip with session counts, left
-//! click shows the window, and the menu 打开总控台 · 重启 Hub · 开机启动 · 打开日志目录 · (external only:
-//! 接管 Hub) · 退出.
+//! click shows the window, and the menu 打开总控台 · 重启 Hub · 开机启动 · 打开日志目录 · 退出.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -9,14 +8,11 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt;
-#[cfg(feature = "portable")]
-use tauri_plugin_dialog::DialogExt;
 
-use crate::hub_api::SessionCounts;
 use crate::hub_supervisor::{reveal_main_window, HubMode, HubShell};
+use crate::hub_wire::Counts;
 
 pub const TRAY_ID: &str = "hub-tray";
-pub const EXTERNAL_LABEL: &str = "外部 Hub（不随应用退出）";
 
 const BASE_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 
@@ -27,9 +23,9 @@ pub enum BadgeState {
     Failed,
 }
 
-pub fn badge_state(mode: HubMode, counts: &SessionCounts) -> BadgeState {
+pub fn badge_state(mode: HubMode, counts: &Counts) -> BadgeState {
     match mode {
-        HubMode::Owned | HubMode::External => BadgeState::Active {
+        HubMode::Owned => BadgeState::Active {
             count: if counts.waiting > 0 { counts.waiting } else { counts.live },
             waiting: counts.waiting > 0,
         },
@@ -175,19 +171,15 @@ fn last_badge_cache() -> &'static Mutex<Option<BadgeState>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-pub fn tooltip_text(mode: HubMode, counts: &SessionCounts) -> String {
+pub fn tooltip_text(mode: HubMode, counts: &Counts) -> String {
     match mode {
         HubMode::Owned => format!(
             "MCP Agent Hub — {} 个会话，{} 个等待",
             counts.live, counts.waiting
         ),
-        HubMode::External => format!(
-            "MCP Agent Hub — {} 个会话，{} 个等待\n{EXTERNAL_LABEL}",
-            counts.live, counts.waiting
-        ),
         HubMode::Starting => "MCP Agent Hub — 正在启动 Hub…".to_string(),
         HubMode::Stopping => "MCP Agent Hub — 正在停止 Hub…".to_string(),
-        HubMode::Restarting => "MCP Agent Hub — 正在优雅重启并恢复会话…".to_string(),
+        HubMode::Restarting => "MCP Agent Hub — 正在优雅重启…".to_string(),
         HubMode::Failed => "MCP Agent Hub — Hub 未运行".to_string(),
     }
 }
@@ -318,9 +310,9 @@ fn derive_update_row(status: Option<&UpdateMenuState>, now_ms: i64) -> Option<Me
 
 const SUMMARY_ID: &str = "hub-summary";
 
-fn summary_row(mode: HubMode, counts: SessionCounts) -> MenuRow {
+fn summary_row(mode: HubMode, counts: Counts) -> MenuRow {
     MenuRow::disabled(match mode {
-        HubMode::Owned | HubMode::External => {
+        HubMode::Owned => {
             let mut label = format!("{} 个等待 · {} 个运行", counts.waiting, counts.running);
             if counts.starting > 0 {
                 label.push_str(&format!(" · {} 个启动中", counts.starting));
@@ -337,7 +329,6 @@ fn summary_row(mode: HubMode, counts: SessionCounts) -> MenuRow {
 #[derive(PartialEq, Eq)]
 struct MenuPresentation {
     summary: MenuRow,
-    external: bool,
     autostart_on: bool,
     restart: MenuRow,
     update: Option<MenuRow>,
@@ -346,13 +337,12 @@ struct MenuPresentation {
 
 fn menu_presentation(
     mode: HubMode,
-    counts: SessionCounts,
+    counts: Counts,
     autostart_on: bool,
     status: Option<&UpdateMenuState>,
 ) -> MenuPresentation {
     let mut presentation = MenuPresentation {
         summary: summary_row(mode, counts),
-        external: mode == HubMode::External,
         autostart_on,
         restart: MenuRow::new(
             "优雅重启 Hub（保留会话）",
@@ -401,16 +391,6 @@ fn build_menu(app: &AppHandle, presentation: &MenuPresentation) -> tauri::Result
         presentation.summary.enabled,
         None::<&str>,
     )?)?;
-    if presentation.external {
-        menu.append(&MenuItem::with_id(
-            app,
-            "external",
-            EXTERNAL_LABEL,
-            false,
-            None::<&str>,
-        )?)?;
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-    }
     menu.append(&MenuItem::with_id(
         app,
         "open",
@@ -464,15 +444,6 @@ fn build_menu(app: &AppHandle, presentation: &MenuPresentation) -> tauri::Result
         true,
         None::<&str>,
     )?)?;
-    if presentation.external {
-        menu.append(&MenuItem::with_id(
-            app,
-            "takeover",
-            "接管 Hub（重启为应用托管）",
-            true,
-            None::<&str>,
-        )?)?;
-    }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(
         app,
@@ -487,13 +458,13 @@ fn build_menu(app: &AppHandle, presentation: &MenuPresentation) -> tauri::Result
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let presentation = menu_presentation(
         HubMode::Starting,
-        SessionCounts::default(),
+        Counts::default(),
         app.autolaunch().is_enabled().unwrap_or(false),
         None,
     );
     let menu = build_menu(app, &presentation)?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip(tooltip_text(HubMode::Starting, &SessionCounts::default()))
+        .tooltip(tooltip_text(HubMode::Starting, &Counts::default()))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
@@ -614,7 +585,7 @@ fn on_menu(app: &AppHandle, id: &str) {
                 return;
             }
             "upgrade" => {
-                pick_new_exe(app, &shell);
+                updater.choose_local(app, &shell);
                 return;
             }
             "restart" if updater.menu_state().busy => return,
@@ -637,10 +608,6 @@ fn on_menu(app: &AppHandle, id: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { shell.restart(&app).await });
         }
-        "takeover" => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move { shell.takeover(&app).await });
-        }
         "quit" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move { shell.quit(&app).await });
@@ -653,23 +620,6 @@ fn on_menu(app: &AppHandle, id: &str) {
         }
         _ => {}
     }
-}
-
-#[cfg(feature = "portable")]
-fn pick_new_exe(app: &AppHandle, shell: &Arc<HubShell>) {
-    let app = app.clone();
-    let shell = shell.clone();
-    app.dialog()
-        .file()
-        .set_title("选择新版本的 MCP Agent Hub 程序")
-        .add_filter("可执行文件", &["exe"])
-        .pick_file(move |path| {
-            if let Some(Ok(path)) = path.map(|path| path.into_path()) {
-                if let Some(updater) = crate::update_controller::controller(&app) {
-                    updater.prompt_local(&app, &shell, path);
-                }
-            }
-        });
 }
 
 fn toggle_autostart(app: &AppHandle, shell: &HubShell) {
@@ -722,7 +672,7 @@ mod tests {
 
     #[test]
     fn tooltip_shows_counts() {
-        let counts = SessionCounts {
+        let counts = Counts {
             live: 3,
             waiting: 1,
             running: 2,
@@ -732,10 +682,9 @@ mod tests {
             tooltip_text(HubMode::Owned, &counts),
             "MCP Agent Hub — 3 个会话，1 个等待"
         );
-        assert!(tooltip_text(HubMode::External, &counts).ends_with(EXTERNAL_LABEL));
         assert_eq!(
             tooltip_text(HubMode::Restarting, &counts),
-            "MCP Agent Hub — 正在优雅重启并恢复会话…"
+            "MCP Agent Hub — 正在优雅重启…"
         );
         assert_eq!(
             tooltip_text(HubMode::Failed, &counts),
@@ -745,18 +694,16 @@ mod tests {
 
     #[test]
     fn waiting_count_controls_amber_badge_and_live_count_controls_slate() {
-        let counts = SessionCounts { live: 8, waiting: 3, running: 4, starting: 1 };
-        for mode in [HubMode::Owned, HubMode::External] {
-            let badge = badge_state(mode, &counts);
-            assert_eq!(badge, BadgeState::Active { count: 3, waiting: true });
-            assert_eq!(badge_label(badge).as_deref(), Some("3"));
-            assert_eq!(badge_fill(badge), [245, 158, 11, 255]);
-        }
-        let live = SessionCounts { live: 5, running: 5, ..Default::default() };
+        let counts = Counts { live: 8, waiting: 3, running: 4, starting: 1 };
+        let badge = badge_state(HubMode::Owned, &counts);
+        assert_eq!(badge, BadgeState::Active { count: 3, waiting: true });
+        assert_eq!(badge_label(badge).as_deref(), Some("3"));
+        assert_eq!(badge_fill(badge), [245, 158, 11, 255]);
+        let live = Counts { live: 5, running: 5, ..Default::default() };
         let badge = badge_state(HubMode::Owned, &live);
         assert_eq!(badge_label(badge).as_deref(), Some("5"));
         assert_eq!(badge_fill(badge), [51, 65, 85, 255]);
-        assert_eq!(badge_label(badge_state(HubMode::Owned, &SessionCounts::default())).as_deref(), Some("0"));
+        assert_eq!(badge_label(badge_state(HubMode::Owned, &Counts::default())).as_deref(), Some("0"));
         for mode in [HubMode::Starting, HubMode::Stopping, HubMode::Restarting] {
             assert_eq!(badge_state(mode, &counts), BadgeState::None);
         }
@@ -785,7 +732,7 @@ mod tests {
     #[test]
     fn summary_is_disabled_and_unchanged_presentations_retry_only_failed_updates() {
         use std::cell::Cell;
-        let counts = SessionCounts { live: 6, waiting: 2, running: 3, starting: 1 };
+        let counts = Counts { live: 6, waiting: 2, running: 3, starting: 1 };
         let presentation = || menu_presentation(HubMode::Owned, counts, false, None);
         assert_eq!(SUMMARY_ID, "hub-summary");
         assert_eq!(presentation().summary, MenuRow::disabled("2 个等待 · 3 个运行 · 1 个启动中"));

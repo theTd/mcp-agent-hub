@@ -1,66 +1,55 @@
 /**
  * Page 1 — `profiles`.
  *
- * A 240px master column (search + one row per recipe) next to the detail editor. The draft is the
- * unit of work: it survives switching pages, it is compared against the last confirmed recipe for
- * dirty detection, and only the semantic fields are ever sent back (computed launch views stay out
- * of the payload, unknown stored keys are preserved by omission).
+ * A 240px master column (search + one row per profile) next to the detail editor. The draft is the
+ * unit of work: it survives switching pages and is compared against the last confirmed profile. The
+ * engine, command, approval mode and environment belong to the trusted file; a new profile takes them
+ * from the template it is made from.
  */
 import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 
-import { Card, Field, Foot, FormError, Icon, ReadonlyRows, Switch, errorText, useFlash } from './SettingsWorkbench';
+import { Card, Field, Foot, FormError, Icon, Switch, errorText, useFlash } from './SettingsWorkbench';
 import {
-  APPROVAL_ENGINES,
-  BYPASS_HELP,
-  ENGINE_ORDER,
-  FALLBACK_COMMANDS,
-  KIND_ONLY_TUI_HELP,
-  TASK_MODES,
   anchorId,
-  canonicalProfileDraft,
   engineDefaultModel,
   engineModels,
   engineName,
-  engineThinkingLevels,
-  extraProfileEntries,
-  formatValue,
   newProfileDraft,
   profileDraftFromRecipe,
   profileIdsUsingDefault,
-  sortEngineIds,
+  profilePayload,
+  profileTemplates,
   sortProfileEntries,
-  validateProfileDraft,
+  validateNewProfile,
   type EngineInfo,
+  type LoadedSettings,
   type ProfileDraft,
   type ProfileFieldErrors,
   type ProfileRecipe,
   type SettingsPageProps,
-  type SettingsSnapshot,
 } from './types';
 
 export interface ProfilesPageData {
   profiles: Record<string, ProfileRecipe>;
   engines: Record<string, EngineInfo>;
-  defaultCwd: string | null;
-  hubPort: number | null;
+  /** Whether this Hub can make and delete profiles. */
+  canDerive: boolean;
 }
 
 export interface ProfilesPageProps extends SettingsPageProps<ProfilesPageData> {
   /** Re-runs discovery through the shell so every page sees the same fresh snapshot. */
-  rescan: () => Promise<SettingsSnapshot | null>;
+  rescan: () => Promise<LoadedSettings | null>;
   /** Shell-level failure for this page (save/delete raised outside the form). */
   errorMessage: string | null;
 }
 
 type Pending = { kind: 'select'; id: string } | { kind: 'new' } | null;
 
-function profileExistsError(error: unknown): boolean {
-  const status = (error as { status?: unknown } | null)?.status;
-  if (status === 409) return true;
-  const message = errorText(error);
-  return message.includes('已存在') || message.includes('profile_exists');
-}
+const canonical = (draft: ProfileDraft): string => JSON.stringify(profilePayload(draft));
+
+const LOCKED_NOTE = '引擎、启动命令、参数、环境变量和审批方式写在受信配置文件里，这里不能改。模型和思考等级留空时沿用配置文件里的值。';
+const CANNOT_DERIVE = '当前 Hub 还不支持在这里新建 Profile';
 
 export function ProfilesPage({
   data, loading, error, onRetry, anchor, ports, bridge, rescan, errorMessage,
@@ -74,19 +63,12 @@ export function ProfilesPage({
     id: string | null;
     draft: ProfileDraft;
     baseline: string;
-    seed: string;
   } | null>(null);
   if (!initial.current) {
     const list = sortProfileEntries(data.profiles);
-    if (list.length) {
-      const [id, recipe] = list[0];
-      const draft = profileDraftFromRecipe(id, recipe);
-      initial.current = { id, draft, baseline: canonicalProfileDraft(draft), seed: '' };
-    } else {
-      const draft = newProfileDraft('', data.profiles, data.engines);
-      const canonical = canonicalProfileDraft(draft);
-      initial.current = { id: null, draft, baseline: canonical, seed: canonical };
-    }
+    const id = list[0]?.[0] ?? null;
+    const draft = id ? profileDraftFromRecipe(id, data.profiles[id]) : newProfileDraft('', data.profiles);
+    initial.current = { id, draft, baseline: canonical(draft) };
   }
 
   const [selectedId, setSelectedId] = useState<string | null>(initial.current.id);
@@ -98,10 +80,6 @@ export function ProfilesPage({
   draftRef.current = draft;
 
   const [baseline, setBaseline] = useState(initial.current.baseline);
-  const [seedCanonical, setSeedCanonical] = useState(initial.current.seed);
-  const seedCanonicalRef = useRef('');
-  seedCanonicalRef.current = seedCanonical;
-
   const [errors, setErrors] = useState<ProfileFieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -114,30 +92,22 @@ export function ProfilesPage({
 
   const nameRef = useRef<HTMLInputElement | null>(null);
   const idRef = useRef<HTMLInputElement | null>(null);
-  const engineRef = useRef<HTMLSelectElement | null>(null);
-  const commandRef = useRef<HTMLInputElement | null>(null);
-  const argsRef = useRef<HTMLTextAreaElement | null>(null);
-  const envRef = useRef<HTMLTextAreaElement | null>(null);
-  const delayRef = useRef<HTMLInputElement | null>(null);
+  const templateRef = useRef<HTMLSelectElement | null>(null);
   const armTimer = useRef<number | null>(null);
   const flashTimer = useRef<number | null>(null);
 
   const engines = data.engines;
   const profiles = data.profiles;
-  const draftCanonical = useMemo(() => canonicalProfileDraft(draft), [draft]);
-  const dirty = draft.isNew ? draftCanonical !== seedCanonical : draftCanonical !== baseline;
+  const { canDerive } = data;
+  const dirty = useMemo(() => canonical(draft) !== baseline, [draft, baseline]);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
 
   // ---- seeding ---------------------------------------------------------------------
 
-  const applyDraft = (next: ProfileDraft, seed: string): void => {
+  const applyDraft = (next: ProfileDraft, seed = next): void => {
     setDraft(next);
-    setBaseline(canonicalProfileDraft(next));
-    if (next.isNew) {
-      setSeedCanonical(seed);
-      seedCanonicalRef.current = seed;
-    }
+    setBaseline(canonical(seed));
     setErrors({});
     setFormError(null);
     setArmedDelete(false);
@@ -149,13 +119,14 @@ export function ProfilesPage({
     const recipe = dataRef.current.profiles[id];
     if (!recipe) return;
     setSelectedId(id);
-    applyDraft(profileDraftFromRecipe(id, recipe), '');
+    applyDraft(profileDraftFromRecipe(id, recipe));
   };
 
-  const startNew = (engine = ''): void => {
-    const next = newProfileDraft(engine, dataRef.current.profiles, dataRef.current.engines);
+  const startNew = (): void => {
+    const templates = profileTemplates(dataRef.current.profiles);
+    const own = templates.find(([, recipe]) => recipe.engine === draftRef.current.engine) ?? templates[0];
     setSelectedId(null);
-    applyDraft(next, canonicalProfileDraft(next));
+    applyDraft(newProfileDraft(own?.[0] ?? '', dataRef.current.profiles));
   };
 
   // Reseed only when a *new* snapshot arrives (load/save) or the shell discards the drafts. The
@@ -227,77 +198,43 @@ export function ProfilesPage({
     bridge.clearError();
   };
 
-  const changeEngine = (engine: string): void => {
-    const defaults = draft.isNew
-      ? newProfileDraft(engine, dataRef.current.profiles, dataRef.current.engines)
-      : null;
-    update(defaults
-      ? {
-        engine,
-        command: defaults.command,
-        configDir: defaults.configDir,
-        argsText: defaults.argsText,
-        envText: defaults.envText,
-        taskMode: defaults.taskMode,
-        delayText: defaults.delayText,
-        defaultModel: '',
-        defaultThinking: '',
-        bypassApprovals: false,
-      }
-      : { engine, defaultModel: '', defaultThinking: '', bypassApprovals: false });
-  };
-
-  const focusFirstError = (fieldErrors: ProfileFieldErrors): void => {
-    if (fieldErrors.engine) engineRef.current?.focus();
-    else if (fieldErrors.id) idRef.current?.focus();
-    else if (fieldErrors.command) commandRef.current?.focus();
-    else if (fieldErrors.args) argsRef.current?.focus();
-    else if (fieldErrors.env) envRef.current?.focus();
-    else if (fieldErrors.delay) delayRef.current?.focus();
-    else nameRef.current?.focus();
-  };
-
   const save = async (): Promise<boolean> => {
     // Ctrl+S and the foot's button both land here: a second submit while one is in flight would
     // duplicate the write (and a 409 on a rename), so the save itself is single-flight.
     if (saving) return false;
     const current = draftRef.current;
-    const validation = validateProfileDraft(current, {
-      existingIds: Object.keys(dataRef.current.profiles),
-      engines: dataRef.current.engines,
-    });
-    setErrors(validation.errors);
-    setFormError(validation.formError);
-    if (!validation.payload) {
-      bridge.fail(validation.formError ?? '请先修正表单里的错误');
-      focusFirstError(validation.errors);
+    const payload = profilePayload(current);
+    const found = current.isNew ? validateNewProfile(current, dataRef.current.profiles) : {};
+    setErrors(found);
+    const problem = found.template ?? found.id ?? null;
+    setFormError(problem);
+    if (problem) {
+      bridge.fail(problem);
+      (found.template ? templateRef : idRef).current?.focus();
       return false;
     }
     setSaving(true);
     bridge.clearError();
     try {
-      const savedRecipe = await ports.saveProfile(validation.payload, { createOnly: current.isNew });
-      const merged: ProfileRecipe = { ...(current.base ?? {}), ...(savedRecipe ?? {}), ...validation.payload };
-      const next = profileDraftFromRecipe(validation.payload.id, merged);
-      setSelectedId(validation.payload.id);
-      selectedIdRef.current = validation.payload.id;
+      const saved = await ports.saveProfile(payload, { createOnly: current.isNew });
+      const next = profileDraftFromRecipe(payload.id, saved);
+      setSelectedId(payload.id);
+      selectedIdRef.current = payload.id;
       setDraft(next);
-      setBaseline(canonicalProfileDraft(next));
+      setBaseline(canonical(next));
       setErrors({});
       setFormError(null);
       flashSaved();
-      bridge.announce(`Profile「${validation.payload.name}」已保存`);
+      bridge.announce(`Profile「${next.name || next.id}」已保存`);
       seedForced.current = true;
       await bridge.refresh();
       return true;
     } catch (failure) {
-      if (profileExistsError(failure)) {
-        setErrors((prev) => ({ ...prev, id: `ID「${current.id.trim()}」已存在，请换一个` }));
+      const message = errorText(failure);
+      if ((failure as { code?: unknown } | null)?.code === 'profile_exists') {
+        setErrors((prev) => ({ ...prev, id: message }));
         idRef.current?.focus();
       }
-      const message = profileExistsError(failure)
-        ? `ID「${current.id.trim()}」已存在，请换一个`
-        : errorText(failure);
       setFormError(message);
       bridge.fail(message);
       return false;
@@ -309,8 +246,8 @@ export function ProfilesPage({
 
   const revert = (): void => {
     const current = draftRef.current;
-    if (current.base) selectId(current.base.id);
-    else startNew(current.engine);
+    if (current.isNew) startNew();
+    else selectId(current.id);
   };
   revertRef.current = revert;
 
@@ -328,13 +265,13 @@ export function ProfilesPage({
       setPending({ kind: 'new' });
       return;
     }
-    startNew(draft.engine);
+    startNew();
   };
 
   const confirmPending = (): void => {
     if (!pending) return;
     if (pending.kind === 'select') selectId(pending.id);
-    else startNew(draft.engine);
+    else startNew();
     setPending(null);
   };
 
@@ -346,15 +283,14 @@ export function ProfilesPage({
     if (flashTimer.current !== null) clearTimeout(flashTimer.current);
     try {
       const next = await rescan();
-      const count = next
-        ? new Set(Object.values(next.engines).flatMap((info) => engineModels('', { '': info }).map((model) => model.id))).size
-        : 0;
+      if (!next) throw new Error('not loaded');
+      const count = new Set(Object.values(next.engines).flatMap((info) => engineModels('', { '': info }).map((model) => model.id))).size;
       setRescanCount(count);
       setRescanState('done');
       bridge.announce(`已重新扫描：发现 ${count} 个模型`);
     } catch {
       setRescanState('failed');
-      bridge.fail('扫描失败，请检查引擎是否安装');
+      bridge.fail('扫描失败，请稍后重试');
     } finally {
       flashTimer.current = setTimeout(() => setRescanState('idle'), 2500) as unknown as number;
     }
@@ -369,15 +305,13 @@ export function ProfilesPage({
       id = `${base}-copy-${suffix}`;
       suffix += 1;
     }
+    const template = profileTemplates(dataRef.current.profiles)
+      .some(([own]) => own === (current.template || current.id)) ? current.template || current.id : '';
     const next: ProfileDraft = {
-      ...current,
-      isNew: true,
-      id,
-      name: current.name ? `${current.name} 副本` : '',
-      base: null,
+      ...current, isNew: true, id, template, name: current.name ? `${current.name} 副本` : '',
     };
     setSelectedId(null);
-    applyDraft(next, canonicalProfileDraft(newProfileDraft(next.engine, dataRef.current.profiles, dataRef.current.engines)));
+    applyDraft(next, newProfileDraft(template, dataRef.current.profiles));
     bridge.setDirty(true);
     setTimeout(() => {
       nameRef.current?.focus();
@@ -396,7 +330,6 @@ export function ProfilesPage({
       await ports.deleteProfile(id);
       selectedIdRef.current = null;
       setSelectedId(null);
-      if (recipe) ports.onUndoDeleteProfile?.({ id, name, recipe });
       bridge.announce(`已删除 ${name}`);
       seedForced.current = true;
       await bridge.refresh();
@@ -421,16 +354,11 @@ export function ProfilesPage({
       .some((value) => String(value ?? '').toLowerCase().includes(needle)));
   }, [profiles, filter]);
 
-  const engineOptions = useMemo(
-    () => sortEngineIds([...Object.keys(engines), ...ENGINE_ORDER]),
-    [engines],
-  );
+  const templates = useMemo(() => profileTemplates(profiles), [profiles]);
+  const recipe: ProfileRecipe | undefined = draft.isNew ? undefined : profiles[draft.id];
   const models = engineModels(draft.engine, engines);
-  const thinkingLevels = engineThinkingLevels(draft.engine, draft.defaultModel, engines);
-  const approvalApplies = !draft.engine || APPROVAL_ENGINES.includes(draft.engine);
   const defaultModelForEngine = engineDefaultModel(draft.engine, engines);
   const defaultModelLabel = models.find((model) => model.id === defaultModelForEngine)?.label || defaultModelForEngine;
-  const advancedRows = extraProfileEntries(draft.base);
   const usingProfiles = draft.defaultModel
     ? profileIdsUsingDefault(profiles, draft.engine, draft.defaultModel)
     : [];
@@ -446,7 +374,7 @@ export function ProfilesPage({
             class="btn btn-sm"
             data-action="rescan"
             disabled={rescanState === 'busy'}
-            title="重新扫描本机引擎的模型与思考等级"
+            title="重新读取引擎和模型"
             onClick={() => { void runRescan(); }}
           >
             {rescanState === 'busy' ? <span class="spinner spinner-12" aria-hidden="true" /> : <Icon name="refresh" />}
@@ -458,7 +386,9 @@ export function ProfilesPage({
                   ? '扫描失败'
                   : '重新扫描'}
           </button>
-          <button type="button" class="btn btn-primary btn-sm" data-action="new-profile" onClick={requestNew}>
+          <button type="button" class="btn btn-primary btn-sm" data-action="new-profile"
+            disabled={!canDerive || !templates.length}
+            title={!canDerive ? CANNOT_DERIVE : templates.length ? undefined : '受信配置里没有启用的 Profile 可作模板'} onClick={requestNew}>
             <Icon name="plus" />
             新建
           </button>
@@ -533,10 +463,7 @@ export function ProfilesPage({
             })}
             {!rows.length && (
               <div class="list-empty">
-                还没有 Profile。
-                <button type="button" class="btn btn-sm" data-action="empty-new" onClick={requestNew}>
-                  新建第一个
-                </button>
+                {filter.trim() ? '没有匹配的 Profile。' : '还没有 Profile。请先在受信配置文件里添加。'}
               </div>
             )}
           </div>
@@ -558,14 +485,16 @@ export function ProfilesPage({
             />
             {!draft.isNew && (
               <>
-                <button type="button" class="btn btn-sm" data-action="duplicate-profile" onClick={duplicate}>
+                <button type="button" class="btn btn-sm" data-action="duplicate-profile"
+                  disabled={!canDerive} title={canDerive ? undefined : CANNOT_DERIVE} onClick={duplicate}>
                   <Icon name="copy" />
                   复制为新 Profile
                 </button>
-                <button
+                {recipe?.template && <button
                   type="button"
                   class={armedDelete ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-danger-text'}
                   data-action="delete-profile"
+                  title="删除后这个 ID 不能再用。已归档的会话不受影响"
                   aria-live="polite"
                   onClick={() => {
                     if (armedDelete) {
@@ -578,7 +507,7 @@ export function ProfilesPage({
                 >
                   <Icon name="trash" />
                   {armedDelete ? '确认删除?' : '删除'}
-                </button>
+                </button>}
               </>
             )}
           </div>
@@ -599,9 +528,13 @@ export function ProfilesPage({
               </div>
             )}
 
+            <p class="swb-inline-note">{LOCKED_NOTE}</p>
+            {recipe?.unavailable && (
+              <p class="swb-inline-note is-warn">当前不能启动：{recipe.unavailable}</p>
+            )}
             <Card title="基本">
               <div class="form-grid">
-                <Field label="显示名称" code="name" error={errors.name}>
+                <Field label="显示名称" code="name">
                   <input
                     ref={nameRef}
                     type="text"
@@ -614,7 +547,7 @@ export function ProfilesPage({
                   label="Profile ID"
                   code="id"
                   error={errors.id}
-                  hint={draft.isNew ? '主 Agent 调用时使用的 agent_type，保存后不可修改。' : 'ID 创建后不可修改；需要改名时请用「复制为新 Profile」。'}
+                  hint={draft.isNew ? '主 Agent 调用时使用的 agent_type，保存后不可修改，删除后也不能再用。' : 'ID 创建后不可修改；需要改名时请用「复制为新 Profile」。'}
                 >
                   <input
                     ref={idRef}
@@ -629,36 +562,34 @@ export function ProfilesPage({
                     }}
                   />
                 </Field>
-                <Field label="引擎" code="engine" error={errors.engine}>
-                  <select
-                    ref={engineRef}
-                    value={draft.engine}
-                    onChange={(event) => changeEngine((event.currentTarget as HTMLSelectElement).value)}
-                  >
-                    <option value="">选择引擎…</option>
-                    {engineOptions.map((engine) => (
-                      <option value={engine} key={engine}>
-                        {engine} · {engineName(engine, engines)}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <Field label="启动命令" code="command" error={errors.command}>
-                  <input
-                    ref={commandRef}
-                    type="text"
-                    class="mono-input"
-                    value={draft.command}
-                    placeholder={FALLBACK_COMMANDS[draft.engine] ?? '例如 claude.exe'}
-                    spellcheck={false}
-                    onInput={(event) => update({ command: (event.currentTarget as HTMLInputElement).value })}
-                  />
-                </Field>
+                {draft.isNew ? (
+                  <Field label="模板" code="template" error={errors.template}
+                    hint="引擎、启动命令和审批方式都沿用这个 Profile。">
+                    <select
+                      ref={templateRef}
+                      value={draft.template}
+                      onChange={(event) => {
+                        const template = event.currentTarget.value;
+                        update({ template, engine: profiles[template]?.engine ?? '', defaultModel: '', defaultThinking: '' });
+                        setErrors((prev) => ({ ...prev, template: undefined }));
+                      }}
+                    >
+                      <option value="">选择模板…</option>
+                      {templates.map(([id, { name, engine }]) => (
+                        <option value={id} key={id}>{name || id} · {engineName(engine, engines)}</option>
+                      ))}
+                    </select>
+                  </Field>
+                ) : (
+                  <Field label="引擎" code="engine"
+                    hint={recipe?.template ? `由「${profiles[recipe.template]?.name || recipe.template}」派生。` : undefined}>
+                    <input type="text" value={engineName(draft.engine, engines)} readOnly />
+                  </Field>
+                )}
                 <Field
                   label="默认模型"
                   code="default_model"
-                  error={errors.model}
-                  hint={models.length ? '留空则继承该引擎的默认值。' : '该引擎没有模型探测结果，启动时不会注入模型参数。'}
+                  hint="留空则沿用配置文件或引擎的默认值。"
                 >
                   <select
                     value={draft.defaultModel}
@@ -677,19 +608,15 @@ export function ProfilesPage({
                 <Field
                   label="默认思考等级"
                   code="default_thinking_level"
-                  error={errors.thinking}
-                  hint={thinkingLevels.length ? '按模型默认时由引擎决定。' : '该模型没有可选的思考等级。'}
+                  hint="小写英文，例如 high。Hub 不检查模型是否支持。"
                 >
-                  <select
+                  <input
+                    type="text"
                     value={draft.defaultThinking}
-                    disabled={!thinkingLevels.length}
-                    onChange={(event) => update({ defaultThinking: (event.currentTarget as HTMLSelectElement).value })}
-                  >
-                    <option value="">按模型默认</option>
-                    {thinkingLevels.map((level) => (
-                      <option value={level} key={level}>{level}</option>
-                    ))}
-                  </select>
+                    placeholder="按配置文件"
+                    spellcheck={false}
+                    onInput={(event) => update({ defaultThinking: event.currentTarget.value })}
+                  />
                 </Field>
                 <Field label="何时调用" code="when_to_use" class="full" hint="写给主 Agent 的派发依据：一句话说清什么任务交给它。">
                   <textarea
@@ -713,137 +640,7 @@ export function ProfilesPage({
               )}
             </Card>
 
-            <Card title="审批">
-              <div class="swb-row">
-                <Switch
-                  checked={draft.bypassApprovals}
-                  disabled={!approvalApplies}
-                  onChange={(checked) => update({ bypassApprovals: checked })}
-                  label="跳过高风险审批"
-                  title={approvalApplies ? '打开后高风险操作直接执行' : '该引擎没有 Hub 注入的审批参数'}
-                />
-                <span class="swb-spacer" />
-                {draft.bypassApprovals && <span class="swb-badge is-danger">高风险</span>}
-              </div>
-              <p class={approvalApplies ? 'field-help warn' : 'field-help'}>
-                {approvalApplies
-                  ? BYPASS_HELP
-                  : `不适用：${draft.engine} 引擎没有 Hub 注入的审批参数，这个开关对它没有作用。`}
-              </p>
-            </Card>
-
-            <details class="swb-adv">
-              <summary>高级：参数、环境变量与启动细节</summary>
-              <div class="swb-adv-body">
-                <div class="form-grid">
-                  <Field
-                    label="参数"
-                    code="args"
-                    class="full"
-                    error={errors.args}
-                    hint="每行一个参数；模型与思考等级由 Hub 启动时注入，不要写在这里。"
-                  >
-                    <textarea
-                      ref={argsRef}
-                      rows={3}
-                      class="mono-input"
-                      value={draft.argsText}
-                      spellcheck={false}
-                      onInput={(event) => update({ argsText: (event.currentTarget as HTMLTextAreaElement).value })}
-                    />
-                  </Field>
-                  <Field
-                    label="环境变量"
-                    code="env"
-                    class="full"
-                    error={errors.env}
-                    hint="每行一个 KEY=VALUE，空行或 # 注释行忽略；启动面板传入的同名变量会覆盖这里。"
-                  >
-                    <textarea
-                      ref={envRef}
-                      rows={3}
-                      class="mono-input"
-                      value={draft.envText}
-                      spellcheck={false}
-                      onInput={(event) => update({ envText: (event.currentTarget as HTMLTextAreaElement).value })}
-                    />
-                  </Field>
-                  {draft.engine === 'claude' && (
-                    <Field label="配置目录" code="config_dir" class="full" hint="留空则使用 Claude 的默认配置目录。">
-                      <input
-                        type="text"
-                        class="mono-input"
-                        value={draft.configDir}
-                        spellcheck={false}
-                        onInput={(event) => update({ configDir: (event.currentTarget as HTMLInputElement).value })}
-                      />
-                    </Field>
-                  )}
-                  <Field label="任务传入方式" code="task_mode">
-                    <select
-                      value={draft.taskMode}
-                      onChange={(event) => update({ taskMode: (event.currentTarget as HTMLSelectElement).value })}
-                    >
-                      {TASK_MODES.map((mode) => (
-                        <option value={mode.value} key={mode.value || 'unset'}>{mode.label}</option>
-                      ))}
-                    </select>
-                  </Field>
-                  <Field label="启动等待（秒）" code="startup_delay_sec" error={errors.delay} hint="留空使用 Hub 默认的 2.5 秒。">
-                    <input
-                      ref={delayRef}
-                      type="number"
-                      step="0.5"
-                      min="0"
-                      value={draft.delayText}
-                      onInput={(event) => update({ delayText: (event.currentTarget as HTMLInputElement).value })}
-                    />
-                  </Field>
-                  <Field
-                    label="提交键"
-                    code="submit_key"
-                    error={errors.submitKey}
-                    hint={'默认 \\r（Enter）；支持 \\n、\\t 与 \\\\。'}
-                  >
-                    <input
-                      type="text"
-                      class="mono-input"
-                      value={draft.submitKeyText}
-                      spellcheck={false}
-                      onInput={(event) => update({ submitKeyText: (event.currentTarget as HTMLInputElement).value })}
-                    />
-                  </Field>
-                  <Field label="会话形式" code="kind" hint={KIND_ONLY_TUI_HELP}>
-                    <input type="text" class="mono-input" value="tui" readOnly />
-                  </Field>
-                </div>
-
-                {advancedRows.length > 0 && (
-                  <div class="swb-adv-group">
-                    <span class="swb-adv-title">其他已存字段（只读）</span>
-                    <ReadonlyRows rows={advancedRows.map(([key, value]) => [key, formatValue(value)])} />
-                  </div>
-                )}
-
-                <div class="swb-adv-group">
-                  <span class="swb-adv-title">引擎自动识别信息（只读）</span>
-                  <ReadonlyRows
-                    rows={[
-                      ['引擎', engines[draft.engine]?.name || draft.engine || '—'],
-                      ['可执行文件', engines[draft.engine]?.binary || draft.command || '—'],
-                      ['模型参数', engines[draft.engine]?.cli_flags_template?.model || '自动'],
-                      ['思考等级参数', engines[draft.engine]?.cli_flags_template?.thinking_level
-                        || engines[draft.engine]?.cli_flags_template?.thinking || '自动'],
-                      ['已启用模型', `${models.filter((model) => model.enabled !== false).length} / ${models.length}`],
-                    ]}
-                  />
-                </div>
-                <p class="swb-env-hint">
-                  默认工作目录 {data.defaultCwd || '（Hub 默认）'} · Hub 端口 {data.hubPort ?? '—'} ·
-                  启动模板可用 {'{cwd}'} / {'{port}'}
-                </p>
-              </div>
-            </details>
+            {recipe?.bypass_approvals && <p class="swb-inline-note is-warn">这个 Profile 跳过审批，高风险操作会直接执行。</p>}
           </div>
 
           {(errorMessage || formError) && <FormError message={errorMessage || formError} />}
@@ -853,7 +650,7 @@ export function ProfilesPage({
             saving={saving}
             saved={saved}
             blocker={formError && !dirty ? formError : null}
-            hint={loading ? '正在刷新…' : '本页保存后立即生效'}
+            hint={loading ? '正在刷新…' : '保存后对新会话生效'}
             onSave={() => { void save(); }}
             onRevert={revert}
           />

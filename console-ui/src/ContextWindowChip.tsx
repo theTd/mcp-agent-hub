@@ -3,15 +3,10 @@ import type { ContextWindowInfo } from './hub-types';
 
 /**
  * The context window gauge: a 16px ring plus the used share, in a 26px chip whose hover or focus
- * opens a details card. Ported from `renderContextWindowHtml` in `static/js/transcript-view.js` —
- * same classes and data attributes, so the rules already in `static/css/transcript-view.css` apply
- * unchanged (the page links that sheet for every view, Preact or not).
+ * opens a details card. Its rules are the `.tx-ctx*` ones in `static/css/transcript-view.css`.
  *
  * The ring is the model's window, filled clockwise from 12 o'clock; a hairline tick crossing the 2px
  * band marks the auto-compaction threshold. Colour is the signal: neutral until the reading matters.
- *
- * Everything here is a JSX element. The legacy version built this markup as an HTML string; the
- * console never does (markup strings are how engine output becomes markup).
  */
 
 const RING_CENTER = 8; // centre of the 16×16 viewBox
@@ -99,17 +94,22 @@ function ringPoint(ratio: number, radius: number): [number, number] {
   ];
 }
 
-/**
- * Read one `context_window` payload into what the chip draws. `null` when there is nothing to draw:
- * a missing reading, or a window the hub has not measured (PowerShell, the desktop GUI, a session
- * that has not run a turn yet).
- */
+/** The reading in one line. The parts the engine gave no evidence for are said to be unknown. */
+export function contextWindowText(info: ContextWindowInfo | null | undefined): string {
+  if (!info) return '未知';
+  const used = info.used_tokens === null ? '用量未知' : `已用 ${formatTokenCount(info.used_tokens)}`;
+  if (!info.window_tokens) return `${used}，容量未知`;
+  const share = info.used_tokens === null ? '' : `（${chipPct((info.used_tokens / info.window_tokens) * 100)}）`;
+  return `${used}，容量 ${formatTokenCount(info.window_tokens)}${share}`;
+}
+
+/** Read one `context_window` payload into the ring. `null` unless both of its counts are known. */
 export function contextWindowReading(
   contextWindow: ContextWindowInfo | null | undefined,
 ): ContextWindowReading | null {
   if (!contextWindow || typeof contextWindow !== 'object') return null;
   const windowTokens = Number(contextWindow.window_tokens);
-  if (!Number.isFinite(windowTokens) || windowTokens <= 0) return null;
+  if (!Number.isFinite(windowTokens) || windowTokens <= 0 || contextWindow.used_tokens === null) return null;
 
   const used = Math.max(0, Number(contextWindow.used_tokens) || 0);
   const pct = (used / windowTokens) * 100;
@@ -274,7 +274,12 @@ export interface ContextWindowChipProps {
 
 export function ContextWindowChip({ contextWindow }: ContextWindowChipProps) {
   const reading = contextWindowReading(contextWindow);
-  if (!reading) return null;
+  if (!reading) {
+    if (!contextWindow || contextWindow.used_tokens === null) return null;
+    const text = `上下文${contextWindowText(contextWindow)}`;
+    return <div class="tx-ctx"><span class="tx-ctx-wrap" data-partial role="img" aria-label={text} title={text}>
+      <span class="tx-ctx-pct">已用 {formatTokenCount(contextWindow.used_tokens)}</span></span></div>;
+  }
   return (
     <div class="tx-ctx">
       <div

@@ -89,7 +89,7 @@ export function deriveApprovalDeck(
     if (!label.trim()) return [];
     const optionAction = request.option_actions === null
       ? LEGACY_ACTIONS.get(label.trim().toLowerCase()) : request.option_actions[index];
-    return [{ label, index: index + 1, action: approval ? optionAction ?? 'other' : 'other' }];
+    return [{ label, index: index + 1, action: approval || request.plain_answers ? optionAction ?? 'other' : 'other' }];
   });
   const familyKey = request.subject_family || request.subject_kind || '';
   const prefix = familyKey.split('|')[0];
@@ -139,6 +139,8 @@ export interface DeckDraft {
   scope: PrincipleScope;
   feedback: string;
   feedbackOpen: boolean;
+  /** On a question: the open form is a denial, not an answer. */
+  denying?: boolean;
   busy: boolean;
   error: string;
 }
@@ -152,15 +154,17 @@ export interface SettledResponse {
 }
 
 export function createApprovalState() {
-  const drafts = new Map<string, { key: string; draft: DeckDraft }>();
+  const drafts = new Map<string, { key: string; evidence: string; draft: DeckDraft }>();
   return {
-    draft(id: string, key: string): DeckDraft {
+    /** The draft of one request. It starts over when what the request asks for has changed. */
+    draft(id: string, key: string, evidence = ''): DeckDraft {
       const saved = drafts.get(id);
-      if (saved?.key === key) return saved.draft;
+      if (saved?.key === key && saved.evidence === evidence) return saved.draft;
       const draft: DeckDraft = {
-        principle: '', scope: 'session', feedback: '', feedbackOpen: false, busy: false, error: '',
+        principle: '', scope: 'session', feedback: '', feedbackOpen: false, busy: false,
+        error: saved?.key === key ? '请求内容已更新，请重新核对' : '',
       };
-      drafts.set(id, { key, draft });
+      drafts.set(id, { key, evidence, draft });
       return draft;
     },
     clearDraft(id: string) { drafts.delete(id); },

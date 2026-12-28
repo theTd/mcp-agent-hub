@@ -79,7 +79,7 @@ pub fn last_lines(text: &str, n: usize) -> String {
     lines[from..].join("\n")
 }
 
-/// Python writes redirected stdout/stderr in the ANSI code page unless told otherwise; accept
+/// Engine tools may write to stderr in the ANSI code page; accept
 /// UTF-8 first, else decode as the system code page.
 pub fn decode_log_bytes(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
@@ -155,6 +155,26 @@ pub fn desktop_log(log_dir: &Path, line: &str) {
     if let Ok(mut f) = open_append(&path) {
         let _ = writeln!(f, "{} {line}", local_timestamp());
     }
+}
+
+/// A panic would leave nothing to read: the app has no console, and it may happen in a callback of
+/// Windows, where it ends the process at once.
+pub fn log_panics(log_dir: PathBuf) {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let place = info.location().map(ToString::to_string);
+        desktop_log(&log_dir, &panic_line(place, info.payload()));
+        print(info);
+    }));
+}
+
+/// The place, and the message only if it was fixed at compile time: a formatted one may quote a path
+/// or a credential.
+fn panic_line(place: Option<String>, message: &dyn std::any::Any) -> String {
+    let place = place.unwrap_or_default();
+    let fixed = message.downcast_ref::<&'static str>();
+    let text = fixed.unwrap_or(&"(message left out)");
+    format!("panic at {place}: {text}")
 }
 
 /// Rotate desktop.log the same way as hub.log, once per app start.
@@ -243,6 +263,15 @@ mod tests {
         }
         fs::write(&log, text).unwrap();
         assert_eq!(tail_lines(&log, 3), "末尾 2\n末尾 3\n末尾 4");
+    }
+
+    #[test]
+    fn a_panic_is_logged_without_its_formatted_message() {
+        let place = || Some("src/main.rs:1:2".to_string());
+        let line = panic_line(place(), &"no window");
+        assert_eq!(line, "panic at src/main.rs:1:2: no window");
+        let line = panic_line(place(), &format!("bad key {}", "synthetic-secret"));
+        assert_eq!(line, "panic at src/main.rs:1:2: (message left out)");
     }
 
     #[test]

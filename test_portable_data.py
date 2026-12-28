@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from legacy_payload import legacy_payload_entries
 from session_manager import HubSessionManager
 
 ROOT = Path(__file__).parent
@@ -29,7 +30,7 @@ _MODULE_EDGES = (
 
 
 def payload_entries() -> set:
-    """The manifest as a set of repository-relative paths, ignoring blank lines."""
+    """The Rust edition's manifest as repository-relative paths, ignoring blank lines."""
     lines = PAYLOAD_PATH.read_text(encoding="utf-8").splitlines()
     return {line.strip() for line in lines if line.strip()}
 
@@ -222,8 +223,14 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await hub.archive_all_sessions_on_shutdown()
 
+    def test_the_rust_payload_is_one_program_and_the_console(self):
+        listed = payload_entries()
+        self.assertEqual({name for name in listed if not name.startswith("static/")},
+                         {"terminal-core/target/release/hub.exe", "desktop/portable/README.zh-CN.md"})
+        self.assertEqual([name for name in listed if name.endswith((".py", ".pyd", ".ts", ".yml"))], [])
+
     def test_payload_includes_local_python_imports(self):
-        payload = payload_entries()
+        payload = legacy_payload_entries()
         for filename in sorted(payload):
             if not filename.endswith(".py"):
                 continue
@@ -239,22 +246,22 @@ class PortableDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(imported), 20)
         for name in sorted(imported):
             self.assertTrue((ROOT / name).is_file(), f"{name} is imported but not in the repository")
-        self.assertEqual(sorted(imported - payload_entries()), [],
+        self.assertEqual(sorted(imported - legacy_payload_entries()), [],
                          "the portable payload leaves out modules server.py imports")
 
     def test_payload_includes_routing_critic(self):
-        payload = payload_entries()
+        payload = legacy_payload_entries()
         for suffix in ("", "_config", "_context", "_backend", "_env"):
             self.assertIn(f"routing_critic{suffix}.py", payload)
 
     def test_payload_includes_desktop_update_modules(self):
-        payload = payload_entries()
+        payload = legacy_payload_entries()
         for name in ("desktop_update_bridge.py", "desktop_theme_bridge.py"):
             self.assertIn(name, payload)
             self.assertTrue((ROOT / name).is_file(), f"{name} is listed but missing from the repository")
         # Wave 0 moved the console half of the updater into the bundle: the old page-side module is
         # retired and must not reappear in the manifest.
-        self.assertNotIn("static/js/desktop-update.js", payload)
+        self.assertNotIn("static/js/desktop-update.js", payload | payload_entries())
 
     def test_payload_includes_console_modules_and_styles(self):
         """Every `/static/` asset index.html names — in single or double quotes — must ship."""

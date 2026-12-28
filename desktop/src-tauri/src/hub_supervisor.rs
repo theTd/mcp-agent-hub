@@ -1,7 +1,8 @@
-//! The app owns the hub: start it (or attach to one already on the port), wait until it answers,
-//! show the splash / error view or the console, stop it gracefully, restart it, take over an
-//! external one, and keep a 5 s watch for the tray and for a hub that died.
+//! The app owns the hub: start it, wait until it answers, show the splash / error view or the
+//! console, stop it gracefully, restart it, relaunch one that asked for a supervised restart, and
+//! watch for one that died. A hub this app did not start is never talked to and never ended.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,36 +12,35 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-use crate::desktop_app_bridge::{DesktopAppBridge, UpdatePreferences};
-use crate::desktop_toast;
-#[cfg(not(feature = "portable"))]
-use crate::hub_api::HubInfo;
-use crate::hub_api::{
-    count_sessions, HubApi, RestartConsoleResult, RestartError, RestartRequest, RestartStatus, SessionCounts,
-};
+use crate::console_desktop_api::Access;
+use crate::desktop_app_bridge::DesktopApp;
+use crate::console_access;
+use crate::hub_api::{HubApi, RestartError};
 use crate::hub_config::{self, HubConfig};
 use crate::hub_log;
-#[cfg(not(feature = "portable"))]
-use crate::owned_hub::PortProbe;
-use crate::owned_hub::{self, OwnedHub, ReadyError, PORT_RELEASE_WAIT};
+use crate::hub_wire::{self, Counts};
+use crate::owned_hub::{
+    self, OwnedHub, ReadyError, RestartRequest, StopReport, RESTART_EXIT_CODE,
+};
+#[cfg(feature = "portable")]
+use crate::owned_hub::{Claim, HubRequest};
 use crate::tray_menu;
-use crate::update_helper::{self, RestartPlan};
 use crate::webview_recovery::{self, PendingRecovery, Trigger};
-use crate::windows_process;
 
-const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+/// How soon an exited hub is noticed; everything else is checked every `STATUS_TICKS` of these.
+const EXIT_INTERVAL: Duration = Duration::from_secs(1);
+const STATUS_TICKS: u32 = 5;
 const STARTUP_REVEAL_TIMEOUT: Duration = Duration::from_secs(3);
-const EXTERNAL_MISSES_BEFORE_ERROR: u32 = 3;
 /// Checks in a row an owned hub may run without listening on its port before the error view.
 const NOT_LISTENING_BEFORE_ERROR: u32 = 3;
-/// How long the shell waits for the restarted hub to report `ready` / `failed`.
-const RESTART_STATUS_TIMEOUT: Duration = Duration::from_secs(45);
+/// Requests of the hub that nobody has looked at yet.
+#[cfg(feature = "portable")]
+const REQUEST_QUEUE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubMode {
     Starting,
     Owned,
-    External,
     Failed,
     Stopping,
     /// 优雅重启 / 重启并升级: a planned stop is in flight and the hub is expected to go away. A child
@@ -48,74 +48,22 @@ pub enum HubMode {
     Restarting,
 }
 
-/// What an owned hub's exit means, decided from `restart_plan.json`. A stop this app (or an external
-/// CLI hitting the same hub) asked for must never surface as "Hub 进程意外退出".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlannedExit {
-    /// mode `hub`: restart the hub here and let it resume the archived sessions.
-    Restart,
-    /// mode `replace-exe`: exit so the detached helper can swap the EXE.
-    ExitForUpgrade,
-    /// No plan, an expired plan, a plan for another app instance, or an unknown mode.
-    UnexpectedFailure,
-}
+/// Back-to-back supervised restarts are a crash loop in disguise: a hub that keeps asking for one
+/// ends in the error view instead of starting forever.
+#[derive(Default)]
+struct RestartBudget(VecDeque<Instant>);
 
-pub fn classify_owned_exit(
-    plan: Option<&RestartPlan>,
-    app_pid: u32,
-    app_creation_time: Option<u64>,
-    now: f64,
-) -> PlannedExit {
-    let Some(plan) = plan else {
-        return PlannedExit::UnexpectedFailure;
-    };
-    if plan.is_expired(now) || plan.app_pid == 0 || plan.app_pid != app_pid {
-        return PlannedExit::UnexpectedFailure;
-    }
-    // Windows reuses PIDs within minutes. A plan left behind by an older app instance whose PID
-    // this app happens to own must never excuse a real crash of this app's hub — and must never
-    // make this app exit "for an upgrade" it never staged.
-    if plan.app_creation_time != 0 {
-        match app_creation_time {
-            Some(current) if current == plan.app_creation_time => {}
-            _ => return PlannedExit::UnexpectedFailure,
-        }
-    }
-    match plan.mode.as_str() {
-        "hub" => PlannedExit::Restart,
-        "replace-exe" => PlannedExit::ExitForUpgrade,
-        _ => PlannedExit::UnexpectedFailure,
-    }
-}
+impl RestartBudget {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const LIMIT: usize = 3;
 
-fn new_restart_id() -> String {
-    windows_process::random_token()
-        .map(|token| token.chars().take(16).collect())
-        .unwrap_or_else(|_| format!("restart-{}", std::process::id()))
-}
-
-/// A `replace-exe` hand-off is only safe when the build the helper is going to swap in really
-/// exists: either the staged copy with its planned hash, or a target that already carries the new
-/// bytes (the helper finished the swap while this app was still running).
-fn upgrade_handoff_is_ready(plan: &RestartPlan) -> bool {
-    let expected = plan
-        .new_exe_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|sha| sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()));
-    let Some(expected) = expected else {
-        return false;
-    };
-    if let Some(target) = plan.target_exe.as_deref() {
-        if update_helper::sha256_file(target).is_ok_and(|sha| sha.eq_ignore_ascii_case(expected)) {
-            return true;
+    fn allows(&mut self, now: Instant) -> bool {
+        self.0.retain(|at| now.duration_since(*at) < Self::WINDOW);
+        let allowed = self.0.len() < Self::LIMIT;
+        if allowed {
+            self.0.push_back(now);
         }
-    }
-    match plan.staged_exe.as_deref() {
-        Some(staged) if staged.is_file() => {
-            update_helper::sha256_file(staged).is_ok_and(|sha| sha.eq_ignore_ascii_case(expected))
-        }
-        _ => false,
+        allowed
     }
 }
 
@@ -132,8 +80,6 @@ pub struct SplashView {
     pub detail: String,
     pub log_tail: String,
     pub log_path: String,
-    pub can_recover: bool,
-    pub recovery_detail: String,
     /// Set while the hub answers: the splash page sends the window here itself, so a window that
     /// came back to the splash never stays on it.
     pub console_url: Option<String>,
@@ -197,14 +143,17 @@ fn console_handoff_target(
     Some(target)
 }
 
+fn endpoint_text(config: &HubConfig) -> String {
+    format!("127.0.0.1:{} · {}", config.port, config.data_dir.display())
+}
+
 struct ShellState {
     mode: HubMode,
     config: Option<HubConfig>,
     owned: Option<OwnedHub>,
     splash: SplashView,
-    counts: SessionCounts,
+    counts: Counts,
     pending_session: PendingConsoleSession,
-    reported_restart: Option<(u64, String)>,
 }
 
 /// The console session a `"main"` window should open next.
@@ -247,29 +196,65 @@ pub struct ReadyTarget {
     pub api: HubApi,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RestartTarget {
+/// The live sessions of one hub generation, as far as the hub says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Live {
     generation: u64,
-    launcher: windows_process::ProcessIdentity,
-    listener: windows_process::ProcessIdentity,
+    count: LiveCount,
 }
 
-fn matching_restart_result<'a>(status: &'a RestartStatus, id: &str) -> Option<&'a RestartConsoleResult> {
-    let result = status.console_result.as_ref()?;
-    (matches!(status.phase.as_str(), "ready" | "failed")
-        && status.mode.as_deref() == Some("hub")
-        && status.restart_id.as_deref() == Some(id)
-        && result.restart_id == id)
-        .then_some(result)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveCount {
+    /// No hub runs, or it runs none.
+    None,
+    Known(usize),
+    /// A hub runs and does not say. It is never taken for an idle one.
+    Unknown,
 }
 
-fn restart_result_message(result: Option<&RestartConsoleResult>) -> String {
-    match result {
-        Some(result) => format!(
-            "已恢复 {} / {} 个会话 · {} 个失败 · {} 个跳过",
-            result.restored_count, result.target_count, result.failed_count, result.skipped_count
-        ),
-        None => "会话恢复状态未知".into(),
+impl Live {
+    fn needs_consent(self) -> bool {
+        self.count != LiveCount::None
+    }
+
+    /// Whether the user, who agreed to end `self`, has thereby agreed to end what runs `now`.
+    fn covers(self, now: Self) -> bool {
+        !now.needs_consent()
+            || self.generation == now.generation
+                && (self.count == now.count || self.count == LiveCount::Unknown)
+    }
+
+    fn text(self) -> String {
+        match self.count {
+            LiveCount::Known(n) => format!("当前有 {n} 个活跃会话。"),
+            _ => "无法确认 Hub 里是否还有活跃会话。".into(),
+        }
+    }
+}
+
+/// What the new hub says about the restart that brought it up.
+pub(crate) struct Settled {
+    pub kept: usize,
+    pub lost: Vec<String>,
+}
+
+impl Settled {
+    /// `None` unless the receipt says that the restart is complete and what became of each session.
+    pub fn read(receipt: &serde_json::Value) -> Option<Self> {
+        let (kept, lost) = hub_wire::lost(receipt).filter(|_| receipt["state"] == "restarted")?;
+        Some(Self { kept, lost })
+    }
+
+    /// What to tell the user when some sessions did not come back.
+    pub fn loss(&self) -> Option<String> {
+        let Self { kept, lost } = self;
+        (!lost.is_empty()).then(|| {
+            format!(
+                "Hub 已重启，恢复了 {kept} 个会话，以下 {} 个没有恢复：\n{}",
+                lost.len(),
+                lost.join("\n")
+            )
+        })
     }
 }
 
@@ -281,7 +266,11 @@ pub struct HubShell {
     close_hint_shown: AtomicBool,
     splash_url: Mutex<Option<Url>>,
     surface: Mutex<SurfaceState>,
-    effective_preferences: std::sync::OnceLock<UpdatePreferences>,
+    desktop_app: Mutex<DesktopApp>,
+    #[cfg(feature = "portable")]
+    requests: tokio::sync::mpsc::Sender<HubRequest>,
+    #[cfg(feature = "portable")]
+    inbox: Mutex<Option<tokio::sync::mpsc::Receiver<HubRequest>>>,
     log_dir: PathBuf,
 }
 
@@ -391,6 +380,9 @@ pub fn reveal_main_window(app: &AppHandle) -> bool {
 /// Show, restore and raise the window. Raw Win32 on top of the Tauri calls so a minimized window
 /// really comes back in front of whatever the user was looking at.
 fn show_main_window(w: &tauri::WebviewWindow) {
+    // Never reveal the window below the bottom of its monitor's work area (behind the Win11
+    // taskbar, which would hide the sidebar footer's 新建 / 归档 buttons).
+    webview_recovery::fit_existing_window_to_work_area(w);
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
@@ -446,6 +438,8 @@ pub(crate) fn show_restart_error(app: &AppHandle, title: &str, reason: &str) {
 impl HubShell {
     pub fn new(log_dir: PathBuf) -> Arc<Self> {
         let (generation, _) = tokio::sync::watch::channel(0u64);
+        #[cfg(feature = "portable")]
+        let (requests, inbox) = tokio::sync::mpsc::channel(REQUEST_QUEUE);
         let log_path = hub_log::hub_log_path(&log_dir).display().to_string();
         Arc::new(HubShell {
             state: Mutex::new(ShellState {
@@ -463,13 +457,10 @@ impl HubShell {
                     detail: String::new(),
                     log_tail: String::new(),
                     log_path,
-                    can_recover: false,
-                    recovery_detail: String::new(),
                     console_url: None,
                 },
-                counts: SessionCounts::default(),
+                counts: Counts::default(),
                 pending_session: PendingConsoleSession::new(),
-                reported_restart: None,
             }),
             ops: tokio::sync::Mutex::new(()),
             generation,
@@ -477,7 +468,14 @@ impl HubShell {
             close_hint_shown: AtomicBool::new(false),
             splash_url: Mutex::new(None),
             surface: Mutex::new(SurfaceState::default()),
-            effective_preferences: std::sync::OnceLock::new(),
+            desktop_app: Mutex::new(DesktopApp::new(
+                crate::update_store::new_update_id().unwrap_or_default(),
+                hub_config::saved_update_preferences(),
+            )),
+            #[cfg(feature = "portable")]
+            requests,
+            #[cfg(feature = "portable")]
+            inbox: Mutex::new(Some(inbox)),
             log_dir,
         })
     }
@@ -494,14 +492,31 @@ impl HubShell {
         &self.log_dir
     }
 
-    pub(crate) fn poll_desktop_app(&self) -> Result<(), String> {
-        let mut state = self.st();
-        if state.mode == HubMode::Owned {
-            if let Some(bridge) = state.owned.as_mut().and_then(|owned| owned.app_bridge.as_mut()) {
-                bridge.poll(&self.log_dir)?;
-            }
-        }
-        Ok(())
+    pub fn desktop_app(&self) -> MutexGuard<'_, DesktopApp> {
+        self.desktop_app.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The only page `console_desktop_api` answers, and the hub it forwards to.
+    pub fn console_access(&self) -> Option<Access> {
+        let st = self.st();
+        let owned = st.owned.as_ref().filter(|_| st.mode == HubMode::Owned)?;
+        Some(Access {
+            origin: st.config.as_ref()?.origin(),
+            capability: owned.capability().clone(),
+            api: owned.api(),
+        })
+    }
+
+    /// What the hubs of this app ask for. There is one reader.
+    #[cfg(feature = "portable")]
+    pub fn take_requests(&self) -> Option<tokio::sync::mpsc::Receiver<HubRequest>> {
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Tell the running hub about a request. `false` when there is none that takes it now.
+    #[cfg(feature = "portable")]
+    pub fn report(&self, report: &hub_wire::Report) -> bool {
+        self.st().owned.as_ref().is_some_and(|hub| hub.report(report))
     }
 
     pub fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -516,7 +531,7 @@ impl HubShell {
         self.st().mode
     }
 
-    pub fn tray_state(&self) -> (HubMode, SessionCounts) {
+    pub fn tray_state(&self) -> (HubMode, Counts) {
         let state = self.st();
         (state.mode, state.counts)
     }
@@ -615,7 +630,6 @@ impl HubShell {
                 "正在恢复控制台窗口…"
             }.into();
             view.detail = "Hub 与会话不受影响".into();
-            view.recovery_detail.clear();
             view.progress = None;
             view.console_url = None;
         }
@@ -690,21 +704,31 @@ impl HubShell {
 
     pub fn ready_target(&self) -> Option<ReadyTarget> {
         let st = self.st();
-        match (st.mode, &st.config) {
-            (HubMode::Owned | HubMode::External, Some(cfg)) => Some(ReadyTarget {
-                generation: *self.generation.borrow(),
-                api: HubApi::new(cfg.port),
-            }),
-            _ => None,
-        }
+        let owned = st.owned.as_ref().filter(|_| st.mode == HubMode::Owned)?;
+        Some(ReadyTarget {
+            generation: *self.generation.borrow(),
+            api: owned.api(),
+        })
     }
 
     fn ready_config(&self) -> Option<HubConfig> {
         let st = self.st();
-        match st.mode {
-            HubMode::Owned | HubMode::External => st.config.clone(),
-            _ => None,
+        st.config.clone().filter(|_| st.mode == HubMode::Owned)
+    }
+
+    /// The main window shows the bundled splash and the console of the hub this app talks to right
+    /// now, nothing else. A program that took the port after our hub exited is not that hub.
+    pub fn allows_navigation(&self, url: &Url) -> bool {
+        if is_splash_url(url) || url.as_str() == "about:blank" {
+            return true;
         }
+        let st = self.st();
+        let Some(cfg) = st.config.as_ref() else {
+            return false;
+        };
+        url.origin().ascii_serialization() == cfg.origin()
+            && st.mode == HubMode::Owned
+            && st.owned.as_ref().is_some_and(OwnedHub::is_listening)
     }
 
     /// Reveal the main window or defer the session to the active surface handoff.
@@ -793,7 +817,8 @@ impl HubShell {
         if !self.is_local_splash(&window) {
             return;
         }
-        let cfg = self.ready_config();
+        let capability = self.console_access().map(|access| access.capability);
+        let ready = self.ready_config().zip(capability);
         let (generation, attempt, recovery_url) = {
             let mut surface = self.surface();
             if surface.handed_off || surface.failed
@@ -804,7 +829,7 @@ impl HubShell {
             {
                 return;
             }
-            if cfg.is_none() {
+            if ready.is_none() {
                 // The WebView recovered while the Hub is still starting or showing its own error.
                 surface.recovery = false;
                 return;
@@ -812,20 +837,33 @@ impl HubShell {
             surface.handed_off = true;
             (surface.generation, surface.attempt, surface.recovery_console_url.clone())
         };
-        let cfg = cfg.expect("a Hub is ready at handoff");
+        let (cfg, capability) = ready.expect("a Hub is ready at handoff");
         let session = self.st().pending_session.take();
-        let result = console_handoff_target(&cfg, session.as_deref(), recovery_url)
-            .ok_or_else(|| "invalid console URL".to_string())
-            .and_then(|url| window.navigate(url).map_err(|error| error.to_string()));
-        if let Err(error) = result {
-            let mut surface = self.surface();
-            if (surface.generation, surface.attempt) == (generation, attempt) {
-                surface.handed_off = false;
-                surface.failed = surface.recovery;
+        let target = console_handoff_target(&cfg, session.as_deref(), recovery_url);
+        let shell = app.state::<Arc<HubShell>>().inner().clone();
+        let done = {
+            let shell = shell.clone();
+            move |result: Result<(), String>| {
+                let Err(error) = result else {
+                    return shell.log("console opened");
+                };
+                let mut surface = shell.surface();
+                if (surface.generation, surface.attempt) == (generation, attempt) {
+                    surface.handed_off = false;
+                    surface.failed = surface.recovery;
+                }
+                drop(surface);
+                shell.restore_pending_session(session.as_deref());
+                shell.log(&format!("console handoff failed: {error}"));
             }
-            drop(surface);
-            self.restore_pending_session(session.as_deref());
-            self.log(&format!("console handoff failed: {error}"));
+        };
+        match target {
+            Some(url) => {
+                let console = url.clone();
+                let still_ready = move || shell.allows_navigation(&console);
+                console_access::open(&window, &cfg, &capability, url, still_ready, done);
+            }
+            None => done(Err("invalid console URL".into())),
         }
     }
 
@@ -867,8 +905,6 @@ impl HubShell {
         st.splash.message = message.into();
         st.splash.detail = detail.into();
         st.splash.log_tail.clear();
-        st.splash.can_recover = false;
-        st.splash.recovery_detail.clear();
         st.splash.console_url = None;
     }
 
@@ -878,15 +914,13 @@ impl HubShell {
 
     /// The hub answers: switch the mode and the splash view in one step, so the splash page can
     /// send the window to the console itself even when the shell's own navigation is not applied.
-    fn mark_ready_state(&self, mode: HubMode, cfg: &HubConfig) {
+    fn mark_ready_state(&self, cfg: &HubConfig) {
         let mut st = self.st();
-        st.mode = mode;
+        st.mode = HubMode::Owned;
         st.splash.phase = "ready".into();
         st.splash.message = "Hub 已就绪，正在打开总控台…".into();
-        st.splash.detail = format!("127.0.0.1:{} · {}", cfg.port, cfg.repo_dir.display());
+        st.splash.detail = endpoint_text(cfg);
         st.splash.log_tail.clear();
-        st.splash.can_recover = false;
-        st.splash.recovery_detail.clear();
         st.splash.console_url = Some(cfg.console_url(None));
     }
 
@@ -910,25 +944,24 @@ impl HubShell {
     fn set_failed_state(&self, message: &str, tail: String) {
         let mut st = self.st();
         st.mode = HubMode::Failed;
-        st.counts = SessionCounts::default();
+        st.counts = Counts::default();
         st.splash.phase = "error".into();
         st.splash.message = message.into();
         st.splash.detail.clear();
         st.splash.log_tail = tail;
         st.splash.console_url = None;
-        #[cfg(feature = "portable")]
-        {
-            st.splash.can_recover = message.contains("占用") || message.contains("残留 Hub");
-            st.splash.recovery_detail = if st.splash.can_recover {
-                "仅会结束已验证属于本便携版的残留 Hub；无法验证归属的进程不会被结束".into()
-            } else {
-                String::new()
-            };
-        }
     }
 
-    fn owned_exit(&self) -> Option<String> {
-        self.st().owned.as_mut()?.exit_text()
+    fn owned_exit(&self) -> Option<std::process::ExitStatus> {
+        self.st().owned.as_mut()?.exit_status()
+    }
+
+    /// End what is left of the owned hub without a graceful stop. The next start verifies the rest.
+    fn drop_owned(&self) {
+        let owned = self.st().owned.take();
+        if let Some(owned) = owned {
+            owned.terminate();
+        }
     }
 
     pub async fn start(self: &Arc<Self>, app: &AppHandle) {
@@ -936,57 +969,27 @@ impl HubShell {
         self.start_locked(app).await;
     }
 
-    /// The 重试 button: start again from the error view.
+    /// The 重试 button: start again from the error view the user clicked it in. A second click, or one
+    /// that waited while something else brought the hub up, starts nothing.
     pub fn retry(self: &Arc<Self>, app: &AppHandle) {
+        let clicked = *self.generation.borrow();
         if self.mode() != HubMode::Failed {
             return;
         }
         self.log("retry requested");
         let shell = self.clone();
         let app = app.clone();
-        tauri::async_runtime::spawn(async move { shell.start(&app).await });
-    }
-
-    #[cfg(feature = "portable")]
-    pub fn recover_stale(self: &Arc<Self>, app: &AppHandle) {
-        if self.mode() != HubMode::Failed {
-            return;
-        }
-        let shell = self.clone();
-        let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let _guard = shell.ops.lock().await;
-            shell.set_starting(
-                &app,
-                "正在清理已验证的残留 Hub…",
-                "不会结束无法验证归属的进程",
-            );
-            match crate::portable_runtime::recover_stale().await {
-                Ok(report) => {
-                    shell.log(&format!(
-                        "stale hub recovery: live_peer={:?}, stopped={:?}",
-                        report.live_peer, report.stopped
-                    ));
-                    if report.live_peer.is_some() {
-                        shell.fail(&app, "另一个便携版实例仍在运行，请先关闭它", false);
-                        return;
-                    }
-                    let payload = crate::hub_config::portable_root()
-                        .join("resources")
-                        .join(crate::portable_runtime::PAYLOAD_ID);
-                    let holders = crate::portable_runtime::payload_holders(&payload);
-                    match crate::portable_runtime::stop_holders(&holders).await {
-                        Ok(_) => shell.start_locked(&app).await,
-                        Err(error) => shell.fail(&app, &error.to_string(), false),
-                    }
-                }
-                Err(error) => shell.fail(&app, &error.to_string(), false),
+            if let Some(_guard) = shell.claim_retry(clicked).await {
+                shell.start_locked(&app).await;
             }
         });
     }
 
-    #[cfg(not(feature = "portable"))]
-    pub fn recover_stale(self: &Arc<Self>, _app: &AppHandle) {}
+    async fn claim_retry(&self, clicked: u64) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.ops.lock().await;
+        (self.mode() == HubMode::Failed && *self.generation.borrow() == clicked).then_some(guard)
+    }
 
     pub(crate) async fn start_locked(self: &Arc<Self>, app: &AppHandle) {
         #[cfg(feature = "portable")]
@@ -1004,16 +1007,23 @@ impl HubShell {
         }
         self.set_starting(app, "正在启动 Hub…", "");
         #[cfg(not(feature = "portable"))]
-        let config_result = hub_config::load();
-        #[cfg(feature = "portable")]
-        let config_result = crate::portable_runtime::prepare_detailed(
-            |message, detail| self.set_starting(app, message, detail),
-            &self.cancel_start,
-        )
-        .await;
-        let cfg = match config_result {
+        let cfg = match hub_config::load() {
             Ok(cfg) => cfg,
             Err(e) => return self.fail(app, &e.to_string(), false),
+        };
+        #[cfg(feature = "portable")]
+        let (cfg, claim) = {
+            let progress = |message: &str, detail: &str| self.set_starting(app, message, detail);
+            match crate::portable_runtime::prepare(progress, &self.cancel_start).await {
+                Ok(prepared) => {
+                    if let Some(pid) = prepared.ended {
+                        self.log(&format!("ended the leftover hub of an earlier run (pid {pid})"));
+                    }
+                    let requests = self.requests.clone();
+                    (prepared.config, Claim { data_lock: prepared.data_lock, requests })
+                }
+                Err(e) => return self.fail(app, &e.to_string(), false),
+            }
         };
         self.st().config = Some(cfg.clone());
         if let Err(e) = hub_config::validate(&cfg) {
@@ -1022,104 +1032,61 @@ impl HubShell {
         self.set_starting(
             app,
             "正在启动 Hub…",
-            &format!("127.0.0.1:{} · {}", cfg.port, cfg.repo_dir.display()),
+            &endpoint_text(&cfg),
         );
-        let api = HubApi::new(cfg.port);
         #[cfg(not(feature = "portable"))]
-        match owned_hub::probe_port(&api, cfg.port).await {
-            PortProbe::ExternalHub(info) => return self.attach_external(app, &cfg, &info).await,
-            PortProbe::Busy { pid, name } => {
-                let name = name.map(|n| format!("（{n}）")).unwrap_or_default();
-                return self.fail(
-                    app,
-                    &format!(
-                        "端口 {} 已被另一个程序占用：PID {pid}{name}，它不是 MCP Agent Hub。请关闭它，或用 AGENT_HUB_PORT / config.json 换一个端口。",
-                        cfg.port
-                    ),
-                    false,
-                );
-            }
-            PortProbe::Free => {}
+        if let Some(occupier) = owned_hub::port_occupier(cfg.port) {
+            return self.fail(
+                app,
+                &format!(
+                    "端口 {} 已被{occupier}占用。本应用不会连接或结束它，请关闭它，或用 AGENT_HUB_PORT / config.json 换一个端口。",
+                    cfg.port
+                ),
+                false,
+            );
         }
         let log = |line: &str| self.log(line);
-        let saved = UpdatePreferences::from(&hub_config::load_file().unwrap_or_default().updater);
-        let effective = *self.effective_preferences.get_or_init(|| {
+        let launched = OwnedHub::launch(
+            &cfg,
+            &self.log_dir,
             #[cfg(feature = "portable")]
-            if let Some(updater) = crate::update_controller::controller(app) {
-                return updater.effective_preferences();
+            claim,
+            &log,
+        );
+        let (api, announced) = match launched {
+            Ok(owned) => {
+                let access = (owned.api(), owned.announcement());
+                self.st().owned = Some(owned);
+                access
             }
-            saved
-        });
-        let bridge = match DesktopAppBridge::create(effective, saved) {
-            Ok(bridge) => Some(bridge),
-            Err(error) => {
-                self.log(&format!("desktop app bridge unavailable: {error}"));
-                None
-            }
-        };
-        match OwnedHub::launch_with_bridge(&cfg, &self.log_dir, &log, bridge) {
-            Ok(owned) => self.st().owned = Some(owned),
             Err(e) => return self.fail(app, &format!("无法启动 Hub：{e}"), true),
-        }
-        match owned_hub::wait_ready(&api, &self.cancel_start, || self.owned_exit()).await {
+        };
+        let exited = || self.owned_exit().map(owned_hub::exit_text);
+        match owned_hub::wait_ready(&api, &announced, &self.cancel_start, exited).await {
             Ok(info) => {
-                if !self
-                    .st()
-                    .owned
-                    .as_ref()
-                    .is_some_and(|owned| owned.owns_server(info.pid))
-                {
-                    if let Some(owned) = self.st().owned.take() {
-                        owned.terminate();
-                    }
-                    return self.fail(
-                        app,
-                        "启动期间端口被其他 Hub 占用，请重试。",
-                        false,
-                    );
-                }
                 #[cfg(feature = "portable")]
                 if let Some(updater) = crate::update_controller::controller(app) {
-                    if let Err(error) = updater.trial_ready(&info) {
-                        if let Some(owned) = self.st().owned.take() {
-                            owned.terminate();
-                        }
+                    if let Err(error) = updater.trial_ready(&info, &api).await {
+                        self.drop_owned();
                         return self.fail(app, &error, false);
                     }
                 }
-                self.mark_ready_state(HubMode::Owned, &cfg);
+                self.mark_ready_state(&cfg);
                 self.bump_generation();
-                self.log(&format!(
-                    "hub ready on port {} (hub pid {}, repo {}, started {})",
-                    cfg.port, info.pid, info.repo, info.started_at
-                ));
+                self.log(&format!("hub ready on port {} (hub pid {})", cfg.port, info.pid));
                 self.reconcile_console_if_ready(app);
                 tray_menu::refresh(app);
             }
             Err(ReadyError::Cancelled) => self.log("start cancelled by a stop"),
             Err(ReadyError::Failed(msg)) => {
-                if let Some(owned) = self.st().owned.take() {
-                    owned.terminate();
-                }
+                self.drop_owned();
                 self.fail(app, &msg, true);
             }
         }
     }
 
-    #[cfg(not(feature = "portable"))]
-    async fn attach_external(&self, app: &AppHandle, cfg: &HubConfig, info: &HubInfo) {
-        self.mark_ready_state(HubMode::External, cfg);
-        self.bump_generation();
-        self.log(&format!(
-            "attached to an external hub on port {} (pid {}, repo {}, started {}, shutdown_enabled {})",
-            cfg.port, info.pid, info.repo, info.started_at, info.shutdown_enabled
-        ));
-        self.reconcile_console_if_ready(app);
-        tray_menu::refresh(app);
-    }
-
-    /// Graceful stop of an owned hub (owned_hub::OwnedHub::stop_gracefully): shutdown request with
-    /// the token, up to 10 s for the process to exit, then terminate the job.
+    /// Graceful stop of an owned hub (owned_hub::OwnedHub::stop_gracefully): close its stdin, up to
+    /// 10 s for the process to exit, then terminate the job.
     async fn stop_owned_locked(&self, app: &AppHandle) {
         let Some(owned) = self.st().owned.take() else {
             return;
@@ -1127,78 +1094,94 @@ impl HubShell {
         {
             let mut st = self.st();
             st.mode = HubMode::Stopping;
-            st.counts = SessionCounts::default();
+            st.counts = Counts::default();
         }
         // Ends the notifier's long-poll, so the hub has no open request holding up its shutdown.
         self.bump_generation();
         tray_menu::refresh(app);
         let log = |line: &str| self.log(line);
-        let report = owned.stop_gracefully(&log).await;
-        self.log(&format!(
-            "stop finished: graceful={}, exit={}",
-            report.graceful,
-            report.exit.as_deref().unwrap_or("terminated by the job")
-        ));
+        owned.stop_gracefully(&log).await;
     }
 
-    async fn live_session_count(&self) -> usize {
-        let Some(target) = self.ready_target() else {
-            return 0;
+    /// Ask the running hub itself, also in the error view: a hub that lost its port still holds its
+    /// sessions.
+    async fn live(&self) -> Live {
+        let (generation, api) = {
+            let st = self.st();
+            (*self.generation.borrow(), st.owned.as_ref().map(OwnedHub::api))
         };
-        match target.api.sessions().await {
-            Ok(list) => count_sessions(&list).live,
-            Err(_) => 0,
+        let count = match api {
+            None => LiveCount::None,
+            Some(api) => match api.summary(None).await {
+                Ok(summary) if summary.counts.live == 0 => LiveCount::None,
+                Ok(summary) => LiveCount::Known(summary.counts.live),
+                Err(_) if self.owned_exit().is_some() => LiveCount::None,
+                Err(_) => LiveCount::Unknown,
+            },
+        };
+        Live { generation, count }
+    }
+
+    /// The operation lock, once the user agreed to interrupt what runs at that very moment. `ask`
+    /// opens the dialog. `before_lock` runs after each consent.
+    async fn consented<F: std::future::Future<Output = bool>>(
+        &self,
+        before_lock: impl Fn(),
+        ask: impl Fn(Live) -> F,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let mut agreed = self.live().await;
+        loop {
+            if agreed.needs_consent() && !ask(agreed).await {
+                return None;
+            }
+            before_lock();
+            let guard = self.ops.lock().await;
+            // The dialog may have been open while a turn started or the hub was replaced.
+            let now = self.live().await;
+            if agreed.covers(now) {
+                return Some(guard);
+            }
+            agreed = now;
         }
     }
 
-    /// Tray 退出: confirm if sessions are live, stop an owned hub gracefully, then exit. An external
-    /// hub is left running.
+    /// Tray 退出: confirm unless the hub says that nothing runs, stop it gracefully, then exit.
     pub async fn quit(self: &Arc<Self>, app: &AppHandle) {
-        if self.mode() != HubMode::External {
-            let n = self.live_session_count().await;
-            if n > 0
-                && !confirm(
-                    app,
-                    "退出 MCP Agent Hub",
-                    &format!("有 {n} 个会话正在运行。退出会停止 Hub 和这些会话。确定退出？"),
-                    "退出",
-                )
-                .await
-            {
-                self.log(&format!("quit cancelled ({n} live sessions)"));
-                return;
+        let ask = |live: Live| async move {
+            let message = format!("{}退出会停止 Hub 和其中的会话。确定退出？", live.text());
+            confirm(app, "退出 MCP Agent Hub", &message, "退出").await
+        };
+        // A start in progress holds the lock, so it is told to give up.
+        let cancel_start = || self.cancel_start.store(true, Ordering::SeqCst);
+        let Some(_guard) = self.consented(cancel_start, ask).await else {
+            self.log("quit cancelled");
+            if self.mode() == HubMode::Starting && self.cancel_start.load(Ordering::SeqCst) {
+                self.start(app).await;
             }
-        }
-        self.cancel_start.store(true, Ordering::SeqCst);
-        let _guard = self.ops.lock().await;
+            return;
+        };
         self.log("quit");
         self.stop_owned_locked(app).await;
         app.exit(0);
     }
 
-    /// Tray 优雅重启 Hub（保留会话）: write `restart_plan.json`, ask the hub to stop with
-    /// `/api/hub/graceful-restart` (it archives the live sessions and plans to resume them), start a
-    /// new hub, then wait until it reports how many sessions it resumed.
+    /// Tray 优雅重启 Hub（保留会话）: the hub accepts only when no turn is unfinished, exits with the
+    /// supervised-restart code, and the hub started here settles the same receipt.
     pub async fn restart(self: &Arc<Self>, app: &AppHandle) {
         if !matches!(self.mode(), HubMode::Owned | HubMode::Failed) {
             return;
         }
-        let n = self.live_session_count().await;
-        if n > 0
-            && !confirm(
-                app,
-                "优雅重启 Hub",
-                &format!(
-                    "当前有 {n} 个活跃会话。优雅重启会重启 Hub 并自动恢复这些会话，是否继续？"
-                ),
-                "优雅重启",
-            )
-            .await
-        {
-            self.log(&format!("restart cancelled ({n} live sessions)"));
+        let ask = |live: Live| async move {
+            let message = format!(
+                "{}仍有未结束的轮次时，Hub 会拒绝重启。是否继续？",
+                live.text()
+            );
+            confirm(app, "优雅重启 Hub", &message, "优雅重启").await
+        };
+        let Some(_guard) = self.consented(|| (), ask).await else {
+            self.log("restart cancelled");
             return;
-        }
-        let _guard = self.ops.lock().await;
+        };
         // The confirmation dialog may have run while a start was finishing.
         if !matches!(self.mode(), HubMode::Owned | HubMode::Failed) {
             return;
@@ -1207,34 +1190,48 @@ impl HubShell {
             self.start_locked(app).await;
             return;
         }
-        let restart_id = new_restart_id();
-        let request = RestartRequest::new("hub", Some(&restart_id));
-        if let Err(error) = self.restart_hub_locked(app, &request, |_| {}).await {
-            show_restart_error(app, "优雅重启已中止", &error.to_string());
+        let restart_id = match crate::update_store::new_update_id() {
+            Ok(id) => id,
+            Err(error) => return show_restart_error(app, "优雅重启已中止", &error),
+        };
+        let request = RestartRequest::new(&restart_id);
+        match self.restart_hub_locked(app, &request).await {
+            Err(error) => show_restart_error(app, "优雅重启已中止", &error.to_string()),
+            // The error view already says that no hub came up.
+            Ok(None) if self.mode() == HubMode::Failed => {}
+            Ok(None) => show_restart_error(
+                app,
+                "无法确认优雅重启",
+                "Hub 已重新启动，但没有确认这次重启已完成。请在控制台核对各个会话的状态。",
+            ),
+            Ok(Some(settled)) => {
+                if let Some(loss) = settled.loss() {
+                    show_restart_error(app, "部分会话没有恢复", &loss);
+                }
+            }
         }
     }
 
+    /// `Ok(None)`: the hub is gone and was started again, but nothing proves that the new one
+    /// carried this restart through.
     pub(crate) async fn restart_hub_locked(
         self: &Arc<Self>,
         app: &AppHandle,
         request: &RestartRequest<'_>,
-        accepted: impl FnOnce(usize),
-    ) -> Result<bool, RestartError> {
-        let restart_id = request.restart_id.expect("shell restart ID");
+    ) -> Result<Option<Settled>, RestartError> {
         self.log("graceful restart requested");
-        self.set_restarting(app, "正在优雅重启并恢复会话…", "");
-        let port = self.write_restart_plan(restart_id, "hub");
-        if let Err(error) = self.stop_owned_for_restart(request, accepted).await {
-            update_helper::remove_restart_plan(&update_helper::restart_plan_path());
-            self.abort_planned_stop(Some(app), &error.to_string());
-            return Err(error);
-        }
+        self.set_restarting(app, "正在优雅重启…", "");
+        let report = match self.stop_owned_for_restart(request).await {
+            Ok(report) => report,
+            Err(error) => {
+                self.abort_planned_stop(Some(app), &error.to_string());
+                return Err(error);
+            }
+        };
         self.start_locked(app).await;
-        let completed =
-            self.mode() == HubMode::Owned && self.settle_restart(app, restart_id, port).await;
-        update_helper::remove_restart_plan(&update_helper::restart_plan_path());
+        let settled = self.settle_restart(request.id).await;
         tray_menu::refresh(app);
-        Ok(completed)
+        Ok(settled.filter(|_| report.restarting()))
     }
 
     #[cfg(feature = "portable")]
@@ -1244,69 +1241,16 @@ impl HubShell {
             return None;
         }
         let owned = st.owned.as_ref()?;
-        let (port, token) = owned.restart_endpoint();
         Some(crate::update_controller::UpdateHub {
-            bridge_id: owned.bridge_id.clone(),
-            port,
-            token,
+            bridge_id: owned.run_id.clone(),
+            port: st.config.as_ref()?.port,
+            api: owned.api(),
             process: owned.hub_identity()?,
         })
     }
 
-    /// `restart_plan.json` for an in-place restart. Returns the port the new hub will listen on.
-    fn write_restart_plan(&self, restart_id: &str, mode: &str) -> u16 {
-        let (port, hub) = {
-            let st = self.st();
-            (
-                st.config.as_ref().map(|c| c.port).unwrap_or(0),
-                st.owned.as_ref().and_then(|owned| owned.hub_identity()),
-            )
-        };
-        let app_pid = std::process::id();
-        let now = update_helper::now_secs();
-        let plan = RestartPlan {
-            version: update_helper::PLAN_VERSION,
-            restart_id: restart_id.to_string(),
-            mode: mode.to_string(),
-            requested_at: now,
-            expires_at: now + update_helper::RESTART_PLAN_TTL_SECS,
-            port,
-            app_pid,
-            app_creation_time: windows_process::creation_time(app_pid).unwrap_or(0),
-            hub_pid: hub.map(|identity| identity.pid).unwrap_or(0),
-            hub_creation_time: hub.map(|identity| identity.creation_time).unwrap_or(0),
-            data_dir: self.data_dir_for_plan(),
-            target_exe: None,
-            old_exe_sha256: None,
-            new_exe: None,
-            new_exe_sha256: None,
-            staged_exe: None,
-            backup_exe: None,
-        };
-        let path = update_helper::restart_plan_path();
-        match update_helper::write_restart_plan(&path, &plan) {
-            Ok(()) => self.log(&format!(
-                "restart plan written: {} (mode {mode}, restart_id {restart_id}, port {port})",
-                path.display()
-            )),
-            Err(error) => self.log(&format!("restart plan write failed: {error}")),
-        }
-        port
-    }
-
-    fn data_dir_for_plan(&self) -> Option<PathBuf> {
-        #[cfg(feature = "portable")]
-        {
-            Some(hub_config::portable_root().join("data"))
-        }
-        #[cfg(not(feature = "portable"))]
-        {
-            None
-        }
-    }
-
     /// Stop an owned hub as part of a planned restart: the same wait / terminate / port release as
-    /// 退出, but the request goes to the graceful-restart endpoint so sessions are archived first.
+    /// 退出, but the hub itself exits after accepting the restart command.
     ///
     /// **Fail-closed**: when the hub does not confirm the graceful restart, this puts the untouched
     /// hub back into the shell state (mode `Owned`, so this app keeps supervising it) and returns
@@ -1314,32 +1258,23 @@ impl HubShell {
     pub(crate) async fn stop_owned_for_restart(
         &self,
         request: &RestartRequest<'_>,
-        accepted: impl FnOnce(usize),
-    ) -> Result<(), RestartError> {
+    ) -> Result<StopReport, RestartError> {
         let owned = {
             let mut st = self.st();
             let Some(owned) = st.owned.take() else {
                 return Err(RestartError::Refused("当前没有应用托管的 Hub".into()));
             };
             st.mode = HubMode::Restarting;
-            st.counts = SessionCounts::default();
+            st.counts = Counts::default();
             owned
         };
         self.bump_generation();
         let log = |line: &str| self.log(line);
         match owned
-            .stop_for_graceful_restart(request, accepted, &log)
+            .stop_for_graceful_restart(request, &log)
             .await
         {
-            Ok(report) => {
-                self.log(&format!(
-                    "planned stop finished: graceful={}, restart_endpoint={}, exit={}",
-                    report.graceful,
-                    report.graceful_restart_supported,
-                    report.exit.as_deref().unwrap_or("terminated by the job")
-                ));
-                Ok(())
-            }
+            Ok(report) => Ok(report),
             Err((owned, error)) => {
                 self.st().owned = Some(owned);
                 Err(error)
@@ -1352,7 +1287,7 @@ impl HubShell {
         self.bump_generation();
         let config = { self.st().config.clone() };
         if let Some(cfg) = config {
-            self.mark_ready_state(HubMode::Owned, &cfg);
+            self.mark_ready_state(&cfg);
             if let Some(app) = app {
                 self.reconcile_console_if_ready(app);
             }
@@ -1364,267 +1299,53 @@ impl HubShell {
         }
     }
 
-    /// Finish an in-place restart with the result from the new owned Hub.
-    pub(crate) async fn settle_restart(&self, app: &AppHandle, restart_id: &str, port: u16) -> bool {
-        let Some(target) = self.restart_target(port) else {
-            return false;
-        };
-        let api = HubApi::new(port);
-        let deadline = Instant::now() + RESTART_STATUS_TIMEOUT;
-        let result = loop {
-            if self.restart_target(port) != Some(target) {
-                return false;
-            }
-            let status = api.restart_status(Duration::from_secs(2)).await;
-            if self.restart_target(port) != Some(target) {
-                return false;
-            }
-            if let Ok(status) = status {
-                if let Some(result) = matching_restart_result(&status, restart_id) {
-                    self.log(&format!(
-                        "restart phase {}: {} target, {} restored, {} failed, {} skipped",
-                        status.phase, result.target_count, result.restored_count,
-                        result.failed_count, result.skipped_count
-                    ));
-                    break Some((status.phase == "ready", restart_result_message(Some(result))));
-                }
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        };
-        if result.is_none() {
-            let confirmed = api.info(Duration::from_secs(2)).await.is_ok_and(|info| {
-                info.is_agent_hub() && info.pid == target.listener.pid && info.port == port
-            });
-            if !confirmed || self.restart_target(port) != Some(target) {
-                return false;
-            }
-            self.log("restart phase unknown");
+    /// Whether the hub that runs now settled the receipt the previous one accepted, and what became
+    /// of the sessions.
+    pub(crate) async fn settle_restart(&self, id: &str) -> Option<Settled> {
+        let target = self.ready_target()?;
+        let receipt = target.api.receipt(id).await;
+        let state = receipt.as_ref().map(|receipt| receipt["state"].to_string());
+        self.log(&format!("restart receipt: {state:?}"));
+        let settled = Settled::read(&receipt.ok()?)?;
+        if let Some(loss) = settled.loss() {
+            self.log(&loss);
         }
-        let (ready, message) = result.unwrap_or_else(|| (false, restart_result_message(None)));
-        let key = (target.generation, restart_id.to_owned());
-        let mut state = self.st();
-        if state.mode != HubMode::Owned || *self.generation.borrow() != target.generation {
-            return false;
-        }
-        if state.reported_restart.as_ref() != Some(&key) {
-            state.reported_restart = Some(key);
-            drop(state);
-            desktop_toast::show_counts_if_away(app, &message);
-        }
-        ready
+        (*self.generation.borrow() == target.generation).then_some(settled)
     }
 
-    fn restart_target(&self, port: u16) -> Option<RestartTarget> {
-        let state = self.st();
-        if state.mode != HubMode::Owned || state.config.as_ref()?.port != port || port == 0 {
-            return None;
-        }
-        let owned = state.owned.as_ref()?;
-        let pid = windows_process::listening_pid(port)?;
-        if !owned.owns_server(pid) {
-            return None;
-        }
-        Some(RestartTarget {
-            generation: *self.generation.borrow(),
-            launcher: owned.hub_identity()?,
-            listener: windows_process::process_identity(pid)?,
-        })
-    }
-
-    /// Tray 接管 Hub: stop the external hub (its pid from /api/hub/info and its process tree) and
-    /// start one this app owns.
-    pub async fn takeover(self: &Arc<Self>, app: &AppHandle) {
-        if self.mode() != HubMode::External {
-            return;
-        }
-        let Some(target) = self.ready_target() else {
-            return;
-        };
-        let info = match target.api.info(Duration::from_secs(3)).await {
-            Ok(info) if info.is_agent_hub() => info,
-            _ => {
-                self.log("takeover: the external hub no longer answers; starting an owned hub");
-                let _guard = self.ops.lock().await;
-                return self.start_locked(app).await;
-            }
-        };
-        let n = self.live_session_count().await;
-        if n > 0
-            && !confirm(
-                app,
-                "接管 Hub",
-                &format!("外部 Hub 有 {n} 个会话正在运行。接管会停止这个 Hub 和这些会话，再由应用重新启动 Hub。确定接管？"),
-                "接管",
-            )
-            .await
-        {
-            self.log(&format!("takeover cancelled ({n} live sessions)"));
-            return;
-        }
-        let _guard = self.ops.lock().await;
-        self.log(&format!(
-            "takeover: stopping external hub pid {} and its process tree",
-            info.pid
-        ));
-        self.set_starting(
-            app,
-            "正在接管 Hub…",
-            &format!("停止外部 Hub（PID {}）", info.pid),
-        );
-        self.bump_generation();
-        match windows_process::kill_process_tree(info.pid) {
-            Ok(n) => self.log(&format!("takeover: terminated {n} process(es)")),
-            Err(e) => self.log(&format!("takeover: kill failed: {e}")),
-        }
-        let port = info.port;
-        let port = if port == 0 {
-            self.st().config.as_ref().map(|c| c.port).unwrap_or(0)
-        } else {
-            port
-        };
-        if port != 0 && !owned_hub::wait_port_free(port, PORT_RELEASE_WAIT).await {
-            let holder = windows_process::listening_pid(port)
-                .map(|p| p.to_string())
-                .unwrap_or_default();
-            return self.fail(
-                app,
-                &format!(
-                    "外部 Hub（PID {}）已结束，但端口 {port} 仍被 PID {holder} 占用。",
-                    info.pid
-                ),
-                false,
-            );
-        }
-        self.start_locked(app).await;
-    }
-
-    /// Every 5 s: session counts for the tray, a crashed owned hub → error view, an owned hub that
-    /// runs but no longer listens on its port → error view (its sessions keep running until 重试),
-    /// an external hub that stopped answering → error view (重试 then starts an owned one).
-    ///
-    /// A hub that exited because `restart_plan.json` says so was *not* a crash: `mode="hub"` restarts
-    /// it here (the sessions were archived and the new hub resumes them), `mode="replace-exe"` exits
-    /// the shell so the detached helper can swap the EXE.
+    /// An owned hub that exited: the supervised-restart code (asked for through the API or the CLI)
+    /// starts a fresh one, anything else is a crash → error view. Every 5 s also: an owned hub that
+    /// runs but no longer listens on its port → error view (its sessions keep running until 重试).
     pub async fn watch(self: Arc<Self>, app: AppHandle) {
-        let mut external_misses = 0u32;
         let mut not_listening = 0u32;
-        loop {
-            tokio::time::sleep(STATUS_INTERVAL).await;
+        let mut restarts = RestartBudget::default();
+        for tick in 1u32.. {
+            tokio::time::sleep(EXIT_INTERVAL).await;
+            if self.mode() == HubMode::Owned && self.settle_owned_exit(&app, &mut restarts).await {
+                not_listening = 0;
+                continue;
+            }
+            if tick % STATUS_TICKS != 0 {
+                continue;
+            }
             match self.mode() {
                 HubMode::Restarting | HubMode::Stopping => {
                     // A planned stop is in flight: the child is supposed to exit. Whoever started the
                     // restart owns the transition out of this mode; the watch must not react at all.
-                    external_misses = 0;
                     not_listening = 0;
                 }
                 HubMode::Owned => {
-                    external_misses = 0;
-                    let mut planned = false;
                     if let Ok(_guard) = self.ops.try_lock() {
-                        if let Some(code) = self.owned_exit() {
-                            not_listening = 0;
-                            let plan = update_helper::read_restart_plan(
-                                &update_helper::restart_plan_path(),
-                            );
-                            match classify_owned_exit(
-                                plan.as_ref(),
-                                std::process::id(),
-                                // The plan names a process *instance*: a reused PID is another app.
-                                windows_process::process_identity(std::process::id())
-                                    .map(|identity| identity.creation_time),
-                                update_helper::now_secs(),
-                            ) {
-                                PlannedExit::Restart => {
-                                    let restart_id = plan
-                                        .as_ref()
-                                        .map(|p| p.restart_id.clone())
-                                        .unwrap_or_default();
-                                    let port =
-                                        self.st().config.as_ref().map(|c| c.port).unwrap_or(0);
-                                    self.log(&format!(
-                                        "planned restart detected via restart_plan.json (hub exited with {code}); starting a new hub"
-                                    ));
-                                    self.bump_generation();
-                                    if let Some(owned) = self.st().owned.take() {
-                                        owned.terminate();
-                                    }
-                                    #[cfg(feature = "portable")]
-                                    let _ = std::fs::remove_file(
-                                        hub_config::portable_root().join("launch.json"),
-                                    );
-                                    self.set_restarting(&app, "正在优雅重启并恢复会话…", "");
-                                    self.start_locked(&app).await;
-                                    self.settle_restart(&app, &restart_id, port).await;
-                                    update_helper::remove_restart_plan(
-                                        &update_helper::restart_plan_path(),
-                                    );
-                                    tray_menu::refresh(&app);
-                                    planned = true;
-                                }
-                                PlannedExit::ExitForUpgrade => {
-                                    // Only hand the EXE over when the staged build really exists (or
-                                    // the swap already happened). A plan whose staged file is missing
-                                    // or whose hash does not match must not make this app exit and
-                                    // leave the desktop with no shell and no hub.
-                                    let handoff_ready =
-                                        plan.as_ref().is_some_and(upgrade_handoff_is_ready);
-                                    if !handoff_ready {
-                                        self.log("planned EXE upgrade is incomplete: staged build missing or hash mismatch; keeping the shell");
-                                        update_helper::remove_restart_plan(
-                                            &update_helper::restart_plan_path(),
-                                        );
-                                        if let Some(owned) = self.st().owned.take() {
-                                            owned.terminate();
-                                        }
-                                        self.fail(
-                                            &app,
-                                            "升级计划不完整（暂存文件缺失或哈希不一致），已取消升级并保留当前程序。\
-                                             点「重试」可重新启动 Hub。",
-                                            false,
-                                        );
-                                        continue;
-                                    }
-                                    self.log(&format!(
-                                        "planned EXE upgrade detected (hub exited with {code}); exiting shell cleanly so the helper can replace it"
-                                    ));
-                                    if let Some(owned) = self.st().owned.take() {
-                                        owned.terminate();
-                                    }
-                                    #[cfg(feature = "portable")]
-                                    let _ = std::fs::remove_file(
-                                        hub_config::portable_root().join("launch.json"),
-                                    );
-                                    planned = true;
-                                    app.exit(0);
-                                }
-                                PlannedExit::UnexpectedFailure => {
-                                    if let Some(owned) = self.st().owned.take() {
-                                        owned.terminate();
-                                    }
-                                    self.fail(
-                                        &app,
-                                        &format!("Hub 进程意外退出了（退出码 {code}）。"),
-                                        true,
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                        if planned {
-                            tray_menu::refresh_tooltip(&app);
-                            continue;
-                        }
                         // Connections that were already open keep working, so session counts
                         // alone would not notice; the port itself says whether new ones can come in.
-                        let port = self.st().config.as_ref().map(|c| c.port).unwrap_or(0);
-                        if port != 0 && windows_process::listening_pid(port).is_none() {
-                            not_listening += 1;
-                        } else {
-                            not_listening = 0;
-                        }
+                        let (port, listening) = {
+                            let st = self.st();
+                            (
+                                st.config.as_ref().map_or(0, |c| c.port),
+                                st.owned.as_ref().is_none_or(OwnedHub::is_listening),
+                            )
+                        };
+                        not_listening = if listening { 0 } else { not_listening + 1 };
                         if not_listening >= NOT_LISTENING_BEFORE_ERROR {
                             not_listening = 0;
                             self.fail(
@@ -1639,39 +1360,38 @@ impl HubShell {
                         }
                     }
                 }
-                HubMode::External => {
-                    if let Some(target) = self.ready_target() {
-                        if target.api.info(Duration::from_secs(2)).await.is_ok_and(|info| info.is_agent_hub())
-                            || *self.generation.borrow() != target.generation
-                        {
-                            external_misses = 0;
-                            continue;
-                        }
-                        external_misses += 1;
-                        if external_misses >= EXTERNAL_MISSES_BEFORE_ERROR {
-                            external_misses = 0;
-                            if let Ok(_guard) = self.ops.try_lock() {
-                                let port = self.st().config.as_ref().map(|c| c.port).unwrap_or(0);
-                                self.fail(
-                                    &app,
-                                    &format!("外部 Hub（端口 {port}）已停止响应。点「重试」由应用启动并托管 Hub。"),
-                                    false,
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                }
-                _ => external_misses = 0,
+                _ => {}
             }
             tray_menu::refresh_tooltip(&app);
         }
     }
 
-    pub fn publish_counts(&self, app: &AppHandle, generation: u64, counts: SessionCounts) {
+    /// `true` when the owned hub had exited and was replaced or reported.
+    async fn settle_owned_exit(self: &Arc<Self>, app: &AppHandle, restarts: &mut RestartBudget) -> bool {
+        // Whoever holds the operation lock is starting or stopping this hub and owns the outcome.
+        let Ok(_guard) = self.ops.try_lock() else {
+            return false;
+        };
+        let Some(status) = self.owned_exit().filter(|_| self.mode() == HubMode::Owned) else {
+            return false;
+        };
+        self.drop_owned();
+        let code = owned_hub::exit_text(status);
+        if status.code() == Some(RESTART_EXIT_CODE) && restarts.allows(Instant::now()) {
+            self.log("the hub exited for a supervised restart; starting a new one");
+            self.bump_generation();
+            self.set_restarting(app, "正在优雅重启…", "");
+            self.start_locked(app).await;
+        } else {
+            self.fail(app, &format!("Hub 进程意外退出了（退出码 {code}）。"), true);
+        }
+        true
+    }
+
+    pub fn publish_counts(&self, app: &AppHandle, generation: u64, counts: Counts) {
         let mut state = self.st();
         if *self.generation.borrow() != generation
-            || !matches!(state.mode, HubMode::Owned | HubMode::External)
+            || state.mode != HubMode::Owned
             || state.counts == counts
         {
             return;
@@ -1693,11 +1413,14 @@ impl HubShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owned_hub::tests::{owned_for_test, summary, FakeHub, STAYS};
 
     fn cfg(port: u16) -> HubConfig {
         HubConfig {
-            repo_dir: PathBuf::from("C:/repo"),
-            python: PathBuf::from("C:/repo/.venv/Scripts/python.exe"),
+            hub_exe: PathBuf::from("C:/hub/hub.exe"),
+            assets: PathBuf::from("C:/hub/static"),
+            profile: PathBuf::from("C:/hub/private/hub-profile.json"),
+            data_dir: PathBuf::from("C:/hub/data"),
             port,
         }
     }
@@ -1788,35 +1511,13 @@ mod tests {
     }
 
     #[test]
-    fn matching_restart_result_requires_terminal_hub_mode_and_both_ids() {
-        let mut status: RestartStatus = serde_json::from_value(serde_json::json!({
-            "phase":"ready", "mode":"hub", "restart_id":"original",
-            "console_result":{"restart_id":"original","finished_at":"2026-01-01T00:00:00Z",
-                "target_count":5,"restored_count":3,"failed_count":1,"skipped_count":1,
-                "failed_sessions":[{"session_id":"private-id","code":"private-code"}]}
-        })).unwrap();
-        assert_eq!(restart_result_message(matching_restart_result(&status, "original")),
-            "已恢复 3 / 5 个会话 · 1 个失败 · 1 个跳过");
-        assert!(matching_restart_result(&status, "different").is_none());
-        status.console_result.as_mut().unwrap().restart_id = "different".into();
-        assert!(matching_restart_result(&status, "original").is_none());
-        status.console_result.as_mut().unwrap().restart_id = "original".into();
-        status.mode = Some("replace-exe".into());
-        assert!(matching_restart_result(&status, "original").is_none());
-        status.mode = Some("hub".into());
-        status.phase = "resuming".into();
-        assert!(matching_restart_result(&status, "original").is_none());
-        assert_eq!(restart_result_message(None), "会话恢复状态未知");
-    }
-
-    #[test]
     fn splash_view_follows_the_hub_state() {
         let shell = HubShell::new(std::env::temp_dir());
         let starting = shell.splash_view();
         assert_eq!(starting.phase, "starting");
         assert_eq!(starting.console_url, None);
 
-        shell.mark_ready_state(HubMode::Owned, &cfg(4444));
+        shell.mark_ready_state(&cfg(4444));
         let ready = shell.splash_view();
         assert_eq!(shell.mode(), HubMode::Owned);
         assert_eq!(ready.phase, "ready");
@@ -1829,7 +1530,7 @@ mod tests {
         assert_eq!(restarted.phase, "starting");
         assert_eq!(restarted.console_url, None);
 
-        shell.mark_ready_state(HubMode::External, &cfg(4465));
+        shell.mark_ready_state(&cfg(4465));
         assert_eq!(
             shell.splash_view().console_url.as_deref(),
             Some("http://127.0.0.1:4465/")
@@ -1845,12 +1546,12 @@ mod tests {
     #[test]
     fn restarting_is_its_own_mode_with_a_restart_message() {
         let shell = HubShell::new(std::env::temp_dir());
-        shell.mark_ready_state(HubMode::Owned, &cfg(4444));
+        shell.mark_ready_state(&cfg(4444));
         // A restart is not a failure: the mode, the splash message and the console target all change.
         let mut st = shell.st();
         st.mode = HubMode::Restarting;
         st.splash.phase = "starting".into();
-        st.splash.message = "正在优雅重启并恢复会话…".into();
+        st.splash.message = "正在优雅重启…".into();
         st.splash.console_url = None;
         drop(st);
         assert_eq!(shell.mode(), HubMode::Restarting);
@@ -1898,7 +1599,7 @@ mod tests {
     fn a_new_window_target_consumes_the_pending_session_exactly_once() {
         let shell = HubShell::new(std::env::temp_dir());
         shell.st().config = Some(cfg(4444));
-        shell.mark_ready_state(HubMode::Owned, &cfg(4444));
+        shell.mark_ready_state(&cfg(4444));
         shell.st().pending_session.request(Some("session-a"));
         let target = shell.take_console_target().expect("the hub answers");
         assert_eq!(target.as_str(), "http://127.0.0.1:4444/?session=session-a");
@@ -1912,138 +1613,160 @@ mod tests {
         assert_eq!(shell.st().pending_session.peek(), Some("session-b"));
     }
 
-    fn plan(mode: &str, app_pid: u32, expires_at: f64) -> RestartPlan {
-        RestartPlan {
-            version: update_helper::PLAN_VERSION,
-            restart_id: "r".into(),
-            mode: mode.into(),
-            requested_at: expires_at - 600.0,
-            expires_at,
-            port: 4444,
-            app_pid,
-            app_creation_time: 1,
-            hub_pid: 2,
-            hub_creation_time: 3,
-            data_dir: None,
-            target_exe: None,
-            old_exe_sha256: None,
-            new_exe: None,
-            new_exe_sha256: None,
-            staged_exe: None,
-            backup_exe: None,
+    #[test]
+    fn a_restart_loop_ends_in_the_error_view_and_recovers_later() {
+        let start = Instant::now();
+        let mut budget = RestartBudget::default();
+        for second in 0..3 {
+            assert!(budget.allows(start + Duration::from_secs(second)));
         }
+        assert!(!budget.allows(start + Duration::from_secs(3)));
+        assert!(budget.allows(start + Duration::from_secs(61)));
+    }
+
+    /// A shell whose hub is a stand-in process, answered for by `hub`.
+    fn shell_with(hub: &FakeHub, dir: &Path, mode: HubMode) -> Arc<HubShell> {
+        let shell = HubShell::new(dir.to_path_buf());
+        let mut st = shell.st();
+        st.owned = Some(owned_for_test(hub.port, dir, STAYS));
+        st.mode = mode;
+        drop(st);
+        shell
+    }
+
+    fn summaries(answers: Vec<(u16, String)>) -> FakeHub {
+        let answers = Mutex::new(answers.into_iter());
+        let last = Mutex::new((503, "{}".to_string()));
+        FakeHub::new(move |_, path| {
+            if path != "/api/desktop/summary" {
+                return (404, "{}".into());
+            }
+            let mut last = last.lock().unwrap();
+            if let Some(next) = answers.lock().unwrap().next() {
+                *last = next;
+            }
+            last.clone()
+        })
+    }
+
+    /// Ask for consent with scripted answers. Returns whether the lock was granted, and what each
+    /// question was about.
+    fn consent(shell: &Arc<HubShell>, answers: &[bool]) -> (bool, Vec<LiveCount>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let granted = tauri::async_runtime::block_on(async {
+            let ask = |live: Live| {
+                let mut asked = asked.lock().unwrap();
+                asked.push(live.count);
+                let answer = answers[asked.len() - 1];
+                async move { answer }
+            };
+            shell.consented(|| (), ask).await.is_some()
+        });
+        let asked = asked.lock().unwrap().clone();
+        (granted, asked)
+    }
+
+    fn still_runs(shell: &HubShell) -> bool {
+        shell.owned_exit().is_none() && shell.st().owned.is_some()
     }
 
     #[test]
-    fn a_planned_exit_is_told_apart_from_a_crash() {
-        let me = std::process::id();
-        let now = 1_795_470_500.0;
-
-        // The plan this app wrote for itself: restart the hub, never an error.
-        assert_eq!(
-            classify_owned_exit(Some(&plan("hub", me, 1_795_470_600.0)), me, Some(1), now),
-            PlannedExit::Restart
-        );
-        // The same for an EXE swap: exit so the helper can take over.
-        assert_eq!(
-            classify_owned_exit(
-                Some(&plan("replace-exe", me, 1_795_471_800.0)),
-                me,
-                Some(1),
-                now
-            ),
-            PlannedExit::ExitForUpgrade
-        );
-        // Expired plan, another app instance, no plan, unknown mode: all real failures.
-        assert_eq!(
-            classify_owned_exit(Some(&plan("hub", me, now - 10.0)), me, Some(1), now),
-            PlannedExit::UnexpectedFailure
-        );
-        assert_eq!(
-            classify_owned_exit(
-                Some(&plan("hub", me + 1, 1_795_470_600.0)),
-                me,
-                Some(1),
-                now
-            ),
-            PlannedExit::UnexpectedFailure
-        );
-        assert_eq!(
-            classify_owned_exit(Some(&plan("hub", 0, 1_795_470_600.0)), me, Some(1), now),
-            PlannedExit::UnexpectedFailure
-        );
-        assert_eq!(
-            classify_owned_exit(None, me, Some(1), now),
-            PlannedExit::UnexpectedFailure
-        );
-        assert_eq!(
-            classify_owned_exit(
-                Some(&plan("shutdown", me, 1_795_470_600.0)),
-                me,
-                Some(1),
-                now
-            ),
-            PlannedExit::UnexpectedFailure
-        );
-        // A plan with no deadline at all can never justify skipping the error view.
-        assert_eq!(
-            classify_owned_exit(Some(&plan("hub", me, 0.0)), me, Some(1), now),
-            PlannedExit::UnexpectedFailure
-        );
+    fn a_hub_that_does_not_say_what_it_runs_is_never_taken_for_idle() {
+        // The error view keeps the hub of a lost port, and that hub answers 503 here.
+        for mode in [HubMode::Owned, HubMode::Failed, HubMode::Starting] {
+            let hub = summaries(vec![(503, "{}".into())]);
+            let dir = tempfile::tempdir().unwrap();
+            let shell = shell_with(&hub, dir.path(), mode);
+            assert_eq!(consent(&shell, &[false]), (false, vec![LiveCount::Unknown]));
+            assert!(still_runs(&shell), "declining ends nothing");
+            assert!(shell.ops.try_lock().is_ok(), "and holds nothing");
+            // Agreeing to the unknown covers whatever that same hub runs.
+            assert_eq!(consent(&shell, &[true]), (true, vec![LiveCount::Unknown]));
+            shell.terminate_on_exit();
+            assert_eq!(consent(&shell, &[]), (true, vec![]), "no hub, no question");
+        }
+        let idle = summaries(vec![(200, summary(0))]);
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_with(&idle, dir.path(), HubMode::Owned);
+        assert_eq!(consent(&shell, &[]), (true, vec![]));
     }
 
     #[test]
-    fn a_reused_app_pid_never_turns_a_crash_into_a_planned_exit() {
-        let me = std::process::id();
-        let now = 1_795_470_500.0;
-        let mut reuse = plan("replace-exe", me, now + 100.0);
-        reuse.app_creation_time = 7;
-        // Same PID, different process instance: the plan belongs to an app that is already gone,
-        // so this app's hub exit is a real crash and this app must not exit "for the upgrade".
-        assert_eq!(
-            classify_owned_exit(Some(&reuse), me, Some(9), now),
-            PlannedExit::UnexpectedFailure
-        );
-        assert_eq!(
-            classify_owned_exit(Some(&reuse), me, Some(7), now),
-            PlannedExit::ExitForUpgrade
-        );
-        // A plan that names an instance can never be honoured without our own creation time.
-        assert_eq!(
-            classify_owned_exit(Some(&reuse), me, None, now),
-            PlannedExit::UnexpectedFailure
-        );
+    fn consent_is_asked_again_when_something_else_runs_by_then() {
+        use LiveCount::Known;
+        let answer = |live| (200, summary(live));
+        let dir = tempfile::tempdir().unwrap();
+        // One session when asked, two once the lock is held.
+        let hub = summaries(vec![answer(1), answer(2)]);
+        let shell = shell_with(&hub, dir.path(), HubMode::Owned);
+        assert_eq!(consent(&shell, &[true, false]), (false, vec![Known(1), Known(2)]));
+        assert!(still_runs(&shell));
+        // None when asked, one once the lock is held.
+        let hub = summaries(vec![answer(0), answer(1)]);
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_with(&hub, dir.path(), HubMode::Owned);
+        assert_eq!(consent(&shell, &[true]), (true, vec![Known(1)]));
+        // The same number, but another run of the hub.
+        let hub = summaries(vec![answer(1)]);
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_with(&hub, dir.path(), HubMode::Owned);
+        let asked = AtomicBool::new(false);
+        let granted = tauri::async_runtime::block_on(async {
+            let ask = |_| {
+                let again = asked.swap(true, Ordering::SeqCst);
+                shell.bump_generation();
+                async move { !again }
+            };
+            shell.consented(|| (), ask).await.is_some()
+        });
+        assert!(!granted, "the second question was declined");
     }
 
     #[test]
-    fn an_upgrade_hand_off_needs_the_staged_build_it_promises() {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("app.exe");
-        let staged = temp.path().join(".hub-update-x.exe");
-        std::fs::write(&target, b"OLD").unwrap();
-        std::fs::write(&staged, b"NEW").unwrap();
-        let mut handoff = plan("replace-exe", 1, 1_795_471_800.0);
-        handoff.target_exe = Some(target.clone());
-        handoff.staged_exe = Some(staged.clone());
-        handoff.new_exe_sha256 = Some("0".repeat(64));
-        assert!(!upgrade_handoff_is_ready(&handoff), "staged hash mismatch");
+    fn of_two_queued_retries_only_the_first_starts_a_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = HubShell::new(dir.path().to_path_buf());
+        shell.set_failed_state("x", String::new());
+        shell.bump_generation();
+        let clicked = *shell.generation.borrow();
+        tauri::async_runtime::block_on(async {
+            assert!(shell.claim_retry(clicked).await.is_some());
+            // That start failed too: a new error view, which the second click never saw.
+            shell.bump_generation();
+            assert!(shell.claim_retry(clicked).await.is_none());
+            let shown = *shell.generation.borrow();
+            shell.mark_ready_state(&cfg(4444));
+            assert!(shell.claim_retry(shown).await.is_none(), "a hub runs by now");
+        });
+    }
 
-        handoff.new_exe_sha256 = Some(update_helper::sha256_file(&staged).unwrap());
-        assert!(upgrade_handoff_is_ready(&handoff));
+    #[test]
+    fn the_console_gets_its_own_token_while_the_hub_is_ready() {
+        let hub = summaries(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_with(&hub, dir.path(), HubMode::Owned);
+        shell.st().config = Some(cfg(hub.port));
+        let access = shell.console_access().unwrap();
+        assert_eq!(access.origin, format!("http://127.0.0.1:{}", hub.port));
+        assert_eq!(access.capability.as_str(), "synthetic-window-0001");
+        shell.st().mode = HubMode::Failed;
+        assert!(shell.console_access().is_none());
+    }
 
-        std::fs::remove_file(&staged).unwrap();
-        assert!(
-            !upgrade_handoff_is_ready(&handoff),
-            "the staged build is gone"
-        );
-        // The helper may have finished the swap already: a target with the new bytes is ready too.
-        std::fs::write(&target, b"NEW").unwrap();
-        assert!(upgrade_handoff_is_ready(&handoff));
-
-        handoff.new_exe_sha256 = Some("zz".into());
-        assert!(
-            !upgrade_handoff_is_ready(&handoff),
-            "a malformed hash never counts"
-        );
+    #[test]
+    fn the_window_may_only_visit_the_splash_and_the_live_hub() {
+        let shell = HubShell::new(std::env::temp_dir());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let console = Url::parse(&format!("http://127.0.0.1:{port}/?session=a")).unwrap();
+        let allows = |url: &str| shell.allows_navigation(&Url::parse(url).unwrap());
+        assert!(allows("http://tauri.localhost/") && allows("about:blank"));
+        assert!(!shell.allows_navigation(&console), "no hub is ready");
+        shell.st().config = Some(cfg(port));
+        shell.mark_ready_state(&cfg(port));
+        assert!(!shell.allows_navigation(&console), "the listener is not our hub process");
+        for url in ["https://example.com/", "http://localhost:4455/", "file:///C:/x", "data:text/html,x"] {
+            assert!(!allows(url), "{url}");
+        }
     }
 }

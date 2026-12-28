@@ -1,263 +1,141 @@
+//! The single writer. It admits commands, owns the terminals and the queue, and
+//! is the only one that starts, answers or ends anything.
 use crate::{
+    config::{merge, Config, Profile, Switches},
     contract::*,
-    omp::{Omp, Profile},
+    desktop::{self, Payload},
+    engines,
+    routing::Quota,
     store::{Receipt, Signals, Store},
-    watch::Watch,
+    watch::{Changes, Watch},
 };
 use conpty_session::{Core, CoreOptions};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs, io,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
+use tokio::sync::{mpsc as pipe, Notify};
+use worker::*;
 
+mod admission;
+#[path = "control/runtime.rs"]
+mod control;
+mod draft;
+pub use admission::Admission;
+mod judge;
+pub mod link;
+mod places;
 #[cfg(test)]
 mod tests;
+mod worker;
+#[cfg(test)]
+pub use tests::flow::{script, script_again, SCRIPT};
 
-const MAX_ACTIVE: usize = 32;
-const RETRY: Duration = Duration::from_millis(250);
-// Process effects can outlive the HTTP request. Only the writer consumes the
-// result, and only a successful commit clears it. No process work is replayed.
-enum Effect {
-    Running(mpsc::Receiver<Effect>),
-    Launch(std::result::Result<u32, String>),
-    Stop(bool),
-}
-impl Effect {
-    fn start(
-        wake: Arc<Notify>,
-        work: impl FnOnce() -> Self + Send + 'static,
-        failed: Self,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let _job = std::thread::Builder::new()
-            .name("hub-process".into())
-            .spawn(move || {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(failed);
-                let _ = tx.send(result);
-                wake.notify_one();
-            });
-        // A thread creation error disconnects rx. The initial pump handles
-        // it via the same durable failure path as a failed launch.
-        Self::Running(rx)
-    }
-}
-struct Worker {
-    actor: String,
-    omp: Omp,
-    pending: Option<Effect>,
-    exit: Option<(u32, Option<i32>)>,
-    due: Option<Instant>,
-    failures: u32,
-    dirty: bool,
-    settled: bool,
-    retired: bool,
-}
-impl Worker {
-    fn new(s: &Session, runs: &Path) -> Self {
-        Self {
-            actor: s.owner.clone(),
-            omp: Omp::new(runs, &s.binding, s.pid.unwrap_or_default()),
-            pending: None,
-            exit: None,
-            due: None,
-            failures: 0,
-            dirty: true,
-            settled: s.settled(),
-            retired: false,
-        }
-    }
+/// Messages that one session may have waiting.
+const MESSAGES: usize = 16;
+const BATCH: usize = 32;
+
+/// A start or a message that waits for a slot, by ticket.
+#[derive(Clone)]
+struct Waiting {
+    sid: String,
+    owner: String,
+    slot: Slot,
+    since: Instant,
+    message: bool,
 }
 
 pub struct Runtime {
     pub store: Store,
-    config: Profile,
+    pub gate: crate::critic::Gate,
+    review_backend: Option<crate::critic::Backend>,
+    reviews: admission::Reviews,
+    config: Config,
+    /// The stored switches of the owner, and what holds with them.
+    settings: Value,
+    set: Switches,
+    /// Reviewers that are still to be ended.
+    dismissed: Vec<String>,
+    /// Reviews of ended sessions that are still to be withdrawn.
+    orphans: Vec<Value>,
+    data: PathBuf,
     runs: PathBuf,
     core: Arc<Core>,
-    engines: HashMap<String, Worker>,
+    /// By session instance.
+    workers: HashMap<String, Worker>,
+    services: engines::Services,
+    queue: BTreeMap<i64, Waiting>,
+    /// Sessions whose conversation is to be taken up again, and when.
+    relinks: BTreeMap<String, i64>,
+    ticket: i64,
     watcher: Option<Watch>,
     wake: Arc<Notify>,
+    pub supervised: bool,
+    /// The file with the tokens of this Hub. No engine may work beside it.
+    pub secret: Option<PathBuf>,
+    pub drops: Drops,
+    /// Leads to the desktop app, if that started this process.
+    pub desktop: Option<pipe::Sender<desktop::Request>>,
+    restarting: bool,
     _lock: fs::File,
+}
+/// What terminal clients lost since this Hub started, because they read too
+/// slowly. A socket reports its own total each time, and once more as it ends.
+#[derive(Default)]
+pub struct Drops {
+    /// Only sockets that lost something, by session instance and handle.
+    seen: HashMap<(String, u64), u64>,
+    pub total: Arc<AtomicU64>,
+}
+impl Drops {
+    fn note(&mut self, instance: &str, sockets: &[(u64, u64)]) {
+        for (handle, bytes) in sockets {
+            let seen = self.seen.entry((instance.into(), *handle)).or_default();
+            let more = bytes.saturating_sub(*seen);
+            *seen += more;
+            self.total.fetch_add(more, Ordering::Relaxed);
+        }
+    }
 }
 fn io<T>(v: io::Result<T>) -> Result<T> {
     v.map_err(|_| UNAVAILABLE)
 }
-
-fn request<'a>(s: &'a Session, target: &Value) -> Result<&'a Request> {
-    let rid = target["request_id"].as_str().ok_or(INVALID)?;
-    if target.as_object().map(|o| o.len()) != Some(2)
-        || target["session_id"] != s.binding.session_id
-    {
-        return Err(INVALID);
-    }
-    s.request
-        .as_ref()
-        .filter(|r| r.request_id == rid && r.session_id == s.binding.session_id)
-        .ok_or(STALE)
+fn session_id(c: &Command) -> Result<&str> {
+    c.target["session_id"]
+        .as_str()
+        .filter(|_| c.target.as_object().map(|o| o.len()) == Some(1))
+        .ok_or(INVALID)
 }
-fn resolve(store: &mut Store, s: &mut Session, b: &Binding, approved: bool) -> Result<()> {
-    if &s.binding != b || s.settled() || s.archived {
-        return Err(STALE);
-    }
-    let req = s.request.take().ok_or(STALE)?;
-    if s.pid != Some(req.root_pid) {
-        return Err(STALE);
-    }
-    s.logger_pid = Some(req.native_pid);
-    let confirmed = req.claim.as_ref().map(|c| {
-        (
-            c.command_id.as_str(),
-            if approved == (c.decision == "approve") {
-                "confirmed"
-            } else {
-                "failed"
-            },
-        )
-    });
-    store.save(
-        s,
-        "approval_resolved",
-        json!({"request_id":req.request_id,"call_id":req.call_id,"approved":approved,"input_count":s.input_count}),
-        None,
-        confirmed,
-    )
-}
-
-fn settle(
-    store: &mut Store,
-    s: &mut Session,
-    b: &Binding,
-    outcome: std::result::Result<String, String>,
-) -> Result<()> {
-    if &s.binding != b || s.settled() || s.request.is_some() {
-        return Err(STALE);
-    }
-    match outcome {
-        Ok(answer) => {
-            s.status = Status::Done;
-            s.final_response = Some(answer);
-        }
-        Err(code) => {
-            s.status = Status::Failed;
-            s.error = Some(code);
-        }
-    }
-    store.save(
-        s,
-        "turn_ended",
-        json!({"status":s.status,"source":"omp_transcript","error":s.error}),
-        None,
-        None,
-    )
-}
-
-// This is the irreversible boundary. Both an interrupted send and a lost
-// completion leave exactly this same durable claim. Only evidence can clear it.
-fn handoff(
-    store: &mut Store,
-    s: &mut Session,
-    c: &Command,
-    answer: Answer,
-    enqueue: impl FnOnce(&[u8]) -> bool,
-) -> Result<Value> {
-    let req = s.request.as_mut().ok_or(STALE)?;
-    if req.claim.is_some() {
-        return Err(Error(409, "already_resolved"));
-    }
-    answer.validate(req)?;
-    let key = if answer.decision == "approve" {
-        b"\x11"
+fn empty(c: &Command) -> Result<()> {
+    if c.payload == json!({}) {
+        Ok(())
     } else {
-        b"\x1b"
-    };
-    req.claim = Some(Claim {
-        command_id: c.command_id.clone(),
-        decision: answer.decision,
-        deny_reason: answer.deny_reason,
-        approval_principle: answer.approval_principle,
-    });
-    let event = json!(req);
-    let mut body = s.wait();
-    body["delivery"] = json!("unconfirmed");
-    body["revision"] = json!(s.revision + 1);
-    store.save(
-        s,
-        "answer_claimed",
-        event,
-        Some(Receipt {
-            command: c,
-            body: &body,
-        }),
-        None,
-    )?;
-    // A stale focus or explicit queue refusal is the only proof of zero input.
-    if !enqueue(key) {
-        let req = s.request.as_mut().unwrap();
-        req.claim = None;
-        let event = json!({"request_id":req.request_id});
-        store.save(
-            s,
-            "input_refused",
-            event,
-            None,
-            Some((&c.command_id, "failed")),
-        )?;
-        return store.receipt(&s.owner, &c.command_id, None)?.ok_or(UNKNOWN);
+        Err(INVALID)
     }
-    Ok(body)
 }
-
-fn recover(store: &mut Store, runs: &Path) -> Result<()> {
-    for mut s in store.active()? {
-        // The old terminal is gone. Read only evidence from its unique directory.
-        let mut engine = Omp::new(runs, &s.binding, s.pid.unwrap_or_default());
-        // A pre-upgrade card can also attest the logger. Without a witness
-        // even the old launcher's PID is not proof of who wrote the log.
-        engine.recovered_logger = s.logger_pid.or_else(|| {
-            s.request
-                .as_ref()
-                .filter(|r| r.root_pid == engine.root_pid && r.session_id == s.binding.session_id)
-                .map(|r| r.native_pid)
-        });
-        if !s.settled() && engine.recovered_logger.is_some() {
-            if let Err(e) = engine.refresh() {
-                match e.kind() {
-                    io::ErrorKind::InvalidData => s.fail("invalid_engine_record"),
-                    io::ErrorKind::NotFound => s.fail("interrupted"),
-                    // A busy log must not become a permanent negative result.
-                    _ => return Err(UNAVAILABLE),
-                }
-            }
-        }
-        if !s.settled() {
-            if let Some(result) = s.request.as_ref().and_then(|r| engine.resolution(r)) {
-                resolve(store, &mut s, &engine.binding, result)?;
-            }
-            if s.request.is_none() && engine.finished() {
-                settle(
-                    store,
-                    &mut s,
-                    &engine.binding,
-                    engine.outcome.take().unwrap(),
-                )?;
-            }
-        }
-        if !s.settled() {
-            s.fail("interrupted");
-        }
-        s.archived = true;
-        store.save(&mut s, "recovered", json!({"replayed":false}), None, None)?;
-    }
-    Ok(())
+/// The immediate reply to an accepted command, as its receipt keeps it.
+fn reply(s: &Session, c: &Command, state: &str) -> Value {
+    let mut body = s.view();
+    body["revision"] = json!(s.revision + 1);
+    body["command_id"] = json!(c.command_id);
+    body["state"] = json!(state);
+    body
 }
 
 impl Runtime {
-    pub fn open(config: Profile, data: &Path, wake: Arc<Notify>, changes: Signals) -> Result<Self> {
+    pub fn open(
+        mut config: Config,
+        data: &Path,
+        wake: Arc<Notify>,
+        changes: Signals,
+    ) -> Result<Self> {
         io(fs::create_dir_all(data))?;
         let lock = io(fs::OpenOptions::new()
             .create(true)
@@ -266,10 +144,39 @@ impl Runtime {
             .write(true)
             .open(data.join("hub.lock")))?;
         lock.try_lock().map_err(|_| Error(409, "data_in_use"))?;
+        // An import that was cut short must be finished or removed first.
+        let incomplete = |_| Error(503, "import_incomplete");
+        crate::import::check(data).map_err(incomplete)?;
+        let mut backend = Config::provider(config.routing_critic.take())?;
+        let review_backend = Config::provider(config.review_backend.take())?;
+        if let Some(imported) = crate::import::settings(data).map_err(incomplete)? {
+            config.adopt(&imported)?;
+            if let Some(updated) = backend
+                .as_ref()
+                .and_then(|b| b.adopt(&imported["routing_critic"]).ok())
+            {
+                config.unused.retain(|name| *name != "routing_critic");
+                backend = Some(updated);
+            }
+        }
         let runs = data.join("runs");
         io(fs::create_dir_all(&runs))?;
-        let mut store = Store::open(&data.join("runtime.db"), changes)?;
-        recover(&mut store, &runs)?;
+        let mut store = Store::open(&data.join("runtime.db"), &config.actor, changes)?;
+        let gate = store.open_gate(backend)?;
+        config.account_root = Some(data.to_owned());
+        store.detach_missing(&config.actors())?;
+        let settings = store.settings()?;
+        let set = config.load_settings(&settings)?;
+        store.restore_accounts(&set.accounts.usage)?;
+        store.review = set.approval.review.clone();
+        recover(&mut store, &runs, |s| {
+            if s.owner.is_empty() {
+                Value::Null
+            } else {
+                trusted(&set, s)
+            }
+        })?;
+        store.restore_accounts(&set.accounts.usage)?;
         let watcher = Watch::start(&runs, wake.clone()).ok();
         let signal = wake.clone();
         let core = Core::new(
@@ -281,78 +188,376 @@ impl Runtime {
             CoreOptions::default(),
         )
         .map_err(|_| UNAVAILABLE)?;
-        Ok(Self {
+        let mut rt = Self {
             store,
+            gate,
+            review_backend,
+            reviews: Default::default(),
             config,
+            settings,
+            set,
+            dismissed: vec![],
+            orphans: vec![],
+            data: data.into(),
             runs,
             core,
-            engines: HashMap::new(),
+            workers: HashMap::new(),
+            services: Default::default(),
+            relinks: BTreeMap::new(),
+            queue: BTreeMap::new(),
+            ticket: 0,
             watcher,
             wake,
+            supervised: false,
+            secret: None,
+            drops: Drops::default(),
+            desktop: None,
+            restarting: false,
             _lock: lock,
-        })
+        };
+        // What had not begun before a restart keeps its place.
+        for s in rt.store.active()? {
+            if let Some(ticket) = s.ticket {
+                rt.ticket = rt.ticket.max(ticket);
+                rt.enqueue(ticket, &s, false);
+            }
+            rt.store.announce(&s);
+        }
+        // Only now has the restart succeeded.
+        rt.store.restarted()?;
+        rt.wake.notify_one();
+        Ok(rt)
     }
 
-    pub fn command(&mut self, owner: &str, c: Command) -> Result<Value> {
+    pub fn command(&mut self, actor: &str, mut c: Command) -> Result<Value> {
         c.validate()?;
-        if let Some(receipt) = self.store.receipt(owner, &c.command_id, Some(&c))? {
-            return Ok(receipt);
+        if c.action == "desktop" {
+            // Written out or left out, a default is the same request.
+            if let Some(payload) = Payload::parse(&c.payload) {
+                c.payload = json!(payload);
+            }
+        }
+        if let Some(receipt) = self.store.receipt(actor, &c.command_id, Some(&c))? {
+            // A batch that was cut short goes on where it stopped.
+            if receipt["state"] != "incomplete" {
+                return Ok(receipt);
+            }
+        }
+        if self.restarting {
+            return Err(UNAVAILABLE);
+        }
+        if !matches!(c.action.as_str(), "spawn_subagent" | "spawn_subagents")
+            && self.reviews.occupied(actor, &c.command_id)
+        {
+            return Err(Error(409, "key_reuse"));
         }
         match c.action.as_str() {
-            "spawn_subagent" => self.spawn(owner, &c),
-            "respond_to_subagent" => self.respond(owner, &c),
-            "collect_and_terminate" | "terminate_subagent" => self.close(owner, &c),
+            "spawn_subagent" | "spawn_subagents" => match self.prepare(actor, c)? {
+                Admission::Done(v) => Ok(v),
+                Admission::Review(..) => Err(UNAVAILABLE), // async boundary is mandatory
+            },
+            "create_wait_group" => self.group(actor, &c),
+            "respond_to_subagent" => self.respond(actor, &c),
+            "send_to_subagent" => self.send(actor, &c),
+            "clear_session_draft" => self.clear_draft(actor, &c),
+            "resume_subagent" => self.resume(actor, &c),
+            "interrupt_subagent" => self.interrupt(actor, &c),
+            "cancel_queue" => self.cancel(actor, &c),
+            "collect_and_terminate" | "terminate_subagent" => self.close(actor, &c),
+            "configure_approvals" => self.approvals(actor, &c),
+            "pause_dispatch" | "resume_dispatch" | "handoff" | "release_control"
+            | "delete_archive" => self.control(actor, &c),
+            "configure" => self.configure(actor, &c),
+            "restart" => self.restart(actor, &c),
+            "desktop" => self.relay(actor, &c),
             _ => Err(INVALID),
         }
     }
-    fn spawn(&mut self, owner: &str, c: &Command) -> Result<Value> {
-        let spec: Spawn = serde_json::from_value(c.payload.clone()).map_err(|_| INVALID)?;
-        if !c.target.is_null()
-            || spec.agent_type != "omp"
-            || spec.approval_reviewer
-            || !matches!(spec.approval_mode.as_deref(), None | Some("ask" | "auto"))
-            || spec
-                .cwd
-                .as_ref()
-                .is_some_and(|cwd| Path::new(cwd) != self.config.cwd)
-            || spec.task.trim().is_empty()
-            || spec.task.contains('\0')
-            || spec.task.encode_utf16().count() > 16000
-        {
+
+    // ---- starting ----
+
+    /// Check a request against the trusted profile and fix every option of the start.
+    fn plan(&self, actor: &str, payload: &Value, pending: &[(usize, Session)]) -> Result<Session> {
+        let mut launch = payload.clone();
+        let fields = launch.as_object_mut().ok_or(INVALID)?;
+        for key in [
+            "review_token",
+            "routing_override_reason",
+            "routing_reason",
+            "user_directive",
+        ] {
+            fields.remove(key);
+        }
+        if let Some(brief) = fields.remove("brief_markdown").filter(|v| !v.is_null()) {
+            let brief = brief.as_str().ok_or(INVALID)?;
+            if !brief.trim().is_empty() {
+                let task = fields
+                    .get("task")
+                    .map_or(Ok(""), |v| v.as_str().ok_or(INVALID))?;
+                fields.insert(
+                    "task".into(),
+                    json!(if task.is_empty() {
+                        brief.into()
+                    } else {
+                        format!("{task}\n\n{brief}")
+                    }),
+                );
+            }
+        }
+        let spec: Spawn = serde_json::from_value(launch).map_err(|_| INVALID)?;
+        let profile = self.set.profiles.get(&spec.agent_type).ok_or(INVALID)?;
+        let features = engines::features(&profile.engine);
+        if features.interactive && !self.store.admin(actor) {
+            return Err(Error(403, "owner_only"));
+        }
+        if !features.interactive || !spec.task.is_empty() {
+            text(&spec.task)?;
+        }
+        match spec.approval_mode.as_deref() {
+            None | Some("ask" | "auto") => {}
+            Some("bypass") if profile.bypass_approvals => {}
+            Some("bypass") => return Err(Error(403, "bypass_not_allowed")),
+            _ => return Err(INVALID),
+        }
+        if !profile.valid_level(spec.thinking_level.as_deref()) {
             return Err(INVALID);
         }
-        if self.engines.len() >= MAX_ACTIVE {
-            return Err(UNAVAILABLE);
+        let model = profile.model(spec.model.as_deref())?;
+        let mut effort = None;
+        if profile.engine == "agy" {
+            if let Some(name) = spec.model.as_deref() {
+                if let Some((_, level)) = crate::routing::agy_effort(name) {
+                    if !self.set.offers(profile, name) {
+                        return Err(Error(409, "model_disabled"));
+                    }
+                    effort = Some(level.to_owned());
+                }
+            }
         }
-        let mut s = Session::new(owner, &spec.task);
-        s.launching = Some(c.command_id.clone());
-        let b = s.binding.clone();
-        let mut body = s.view();
-        body["revision"] = json!(1);
-
-        body["command_id"] = json!(c.command_id);
-        body["state"] = json!("starting");
-        self.store.save(
-            &mut s,
-            "spawn_accepted",
-            json!({"command_id":c.command_id}),
-            Some(Receipt {
-                command: c,
-                body: &body,
-            }),
-            None,
-        )?;
-        let mut worker = Worker::new(&s, &self.runs);
-        let profile = self.config.clone();
-        let runs = self.runs.clone();
-        let core = self.core.clone();
+        let cwd = self.directory(profile, spec.cwd.as_deref())?;
+        if !spec.auto_approve_once_prefixes.is_empty()
+            && !matches!(profile.engine.as_str(), "omp" | "agy")
+        {
+            return Err(Error(400, "setting_unsupported"));
+        }
+        crate::policy::check_prefixes(&spec.auto_approve_once_prefixes)?;
+        let mut settings = spec.settings()?;
+        let mut asked = settings.iter();
+        if !asked.all(|(name, value)| engines::honours(&profile.engine, name, value)) {
+            return Err(Error(400, "setting_unsupported"));
+        }
+        if let Some(roots) = settings.get_mut("extra_roots") {
+            *roots = json!(self.roots(profile, &cwd, &spec.extra_roots)?);
+        }
+        let mut s = Session::new(actor, &spec.agent_type, &profile.engine, &spec.task);
+        if spec.agent_type.starts_with("legacy_") {
+            return Err(INVALID);
+        }
+        self.store.dispatchable(&s)?;
+        s.model = model;
+        self.usable(&s)?;
+        if !features.interactive {
+            self.sign_in(&mut s, &cwd, pending)?;
+        }
+        let first = spec.task.lines().find(|line| !line.trim().is_empty());
+        let title = first.map(|line| line.trim().chars().take(80).collect::<String>());
+        let thinking = spec
+            .thinking_level
+            .or(effort)
+            .or(profile.thinking_level.clone());
+        let asked = spec.approval_mode.as_deref();
+        let mode = engines::mode(&s.engine, asked, profile.bypass_approvals);
+        let source = asked.map_or("profile", |_| "caller");
+        s.spawn = json!({"task":spec.task,"leaf_worker":spec.leaf_worker,"model":s.model,
+            "title":spec.title.or(title),"approval_mode":mode,"mode_source":source,
+            "thinking_level":thinking,"cwd":cwd});
+        s.spawn.as_object_mut().unwrap().extend(settings);
+        s.judged = spec.approval_reviewer || !spec.auto_approve_once_prefixes.is_empty();
+        let set = json!({"approval_mode":mode,"approval_reviewer":spec.approval_reviewer,
+            "approve_once_prefixes":spec.auto_approve_once_prefixes});
+        s.audit
+            .push((judge::context(&s, None, &self.data), Audit::Configure(set)));
+        Ok(s)
+    }
+    /// Whether the profile, its engine, the model and the login may be used now.
+    fn usable(&self, s: &Session) -> Result<()> {
+        let profile = self.set.profiles.get(&s.agent_type).ok_or(INVALID)?;
+        let (model, account) = (s.model.as_deref(), s.account.as_deref());
+        let refused = self.set.refuses(&s.agent_type, model, account);
+        match refused.or_else(|| profile.missing()) {
+            Some(reason) => Err(Error(409, reason)),
+            None => Ok(()),
+        }
+    }
+    /// Every login that has run out, here or in the old Hub.
+    fn quotas(&self) -> Result<Vec<Quota>> {
+        let mut all = self.store.quotas()?;
+        all.extend(self.config.resting.iter().cloned());
+        Ok(all)
+    }
+    /// Fix the login of a new session, and the guide that its caller had read.
+    fn sign_in(&self, s: &mut Session, cwd: &Path, pending: &[(usize, Session)]) -> Result<()> {
+        let quotas = self.quotas()?;
+        let (accounts, model) = (&self.set.accounts, s.model.as_deref());
+        // Earlier members of the same batch count as reservations even
+        // though nobody has written a usage row or taken a slot yet.
+        let prior = || {
+            pending
+                .iter()
+                .map(|(_, p)| p)
+                .filter(|p| p.engine == s.engine)
+        };
+        let last = match prior().rev().find(|p| p.usage == Some("pick")) {
+            Some(p) => p.account.clone(),
+            None => self.store.picked(&s.engine)?,
+        };
+        let busy = |id: &str| {
+            let open = self.workers.values().filter(|w| w.open()).map(|w| &w.slot);
+            let slots = open.chain(self.queue.values().map(|item| &item.slot));
+            slots
+                .filter(|slot| {
+                    slot.engine == s.engine
+                        && slot.account.as_deref().unwrap_or(crate::routing::DEFAULT) == id
+                })
+                .count()
+                + prior()
+                    .filter(|p| p.account.as_deref().unwrap_or(crate::routing::DEFAULT) == id)
+                    .count()
+        };
+        let picked = accounts.choose(&s.engine, model, last.as_deref(), &quotas, busy)?;
+        if picked
+            .as_deref()
+            .is_some_and(|id| id != crate::routing::DEFAULT)
+            && self
+                .set
+                .signed_in(&s.agent_type, picked.as_deref())
+                .is_none()
+        {
+            return Err(Error(409, "account_profile_incompatible"));
+        }
+        let pooled = picked.is_some() && accounts.bound(&s.engine, model).is_none();
+        s.usage = pooled.then_some("pick");
+        s.account = picked;
+        if s.owner != REVIEWER {
+            s.route = self.set.routing.effective(cwd.to_str(), &quotas);
+            for name in ["instructions", "until_ms"] {
+                s.route.as_object_mut().and_then(|route| route.remove(name));
+            }
+        }
+        Ok(())
+    }
+    fn spawn(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        if actor != REVIEWER || !c.target.is_null() {
+            return Err(INVALID);
+        }
+        let s = self.plan(actor, &c.payload, &[])?;
+        self.admit(actor, c, s, "spawn", None)
+    }
+    /// Commit a start, now or in the queue. `from` is the identity it replaces.
+    fn admit(
+        &mut self,
+        actor: &str,
+        c: &Command,
+        mut s: Session,
+        kind: &str,
+        from: Option<(Binding, bool)>,
+    ) -> Result<Value> {
+        self.store.dispatchable(&s)?;
+        let interactive = engines::features(&s.engine).interactive;
+        // The previous terminal of a resumed session leaves first.
+        let mut all = self.workers.values();
+        let leaving = all.any(|w| w.binding.session_id == s.binding.session_id);
+        let room = self.workers.len() - usize::from(leaving) < self.config.limits.terminals;
+        // Whatever fits has already left the queue, so this overtakes nobody
+        // but a session that waits for its own terminal to leave.
+        let fits = room && (interactive || self.fits(&Slot::of(&s)));
+        if actor == REVIEWER && !fits {
+            return Err(Error(503, "reviewer_busy"));
+        }
+        if !fits && (interactive || self.queue.len() >= self.set.concurrency.max_queue) {
+            return Err(Error(503, "queue_full"));
+        }
+        let now = fits && !leaving;
+        s.launching = Some(Origin::new(actor, c));
+        let (state, event) = if now {
+            s.status = Status::Starting;
+            ("starting", format!("{kind}_accepted"))
+        } else {
+            self.ticket += 1;
+            s.status = Status::Queued;
+            s.ticket = Some(self.ticket);
+            // Without a line to wait in, it is as good as started: a caller that
+            // just ended the session need not tell the two apart.
+            let state = if fits { "starting" } else { "queued" };
+            (state, format!("{kind}_queued"))
+        };
+        let body = reply(&s, c, state);
+        let receipt = Some(Receipt {
+            actor,
+            command: c,
+            body: &body,
+        });
+        let payload = json!({"command_id":c.command_id});
+        match from {
+            None => self.store.save(&mut s, &event, payload, receipt, None)?,
+            Some(from) => self.store.advance(&mut s, &event, payload, receipt, from)?,
+        }
+        if now {
+            self.launch(&s);
+        } else {
+            self.enqueue(self.ticket, &s, false);
+        }
+        Ok(body)
+    }
+    /// The start is committed. From here only its result is.
+    fn launch(&mut self, s: &Session) {
+        let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let engine = self.services.create_with_wake(
+            &s.engine,
+            worker::notifier(signal.clone(), self.wake.clone()),
+        );
+        let profile = self.set.signed_in(&s.agent_type, s.account.as_deref());
+        let (Some(engine), Some(mut profile)) = (engine, profile) else {
+            // The profile was checked before the commit. Report a late change.
+            let mut w = Worker::new(s, Box::new(engines::Missing));
+            w.pending = Some(Effect::Launch(Err("profile unavailable".into())));
+            self.workers.insert(s.binding.session_instance.clone(), w);
+            return self.wake.notify_one();
+        };
+        if s.owner == REVIEWER {
+            // Not every engine lets a session be stricter than its profile.
+            profile["bypass_approvals"] = json!(false);
+        }
+        let mut worker = Worker::new(s, engine);
+        worker.signalled = signal;
+        worker.usage = self.set.accounts.usage.clone();
+        worker.pid = 0;
+        let mut spawn = s.spawn.clone();
+        if s.owner == REVIEWER {
+            // Decided by who owns it. No caller can ask for it, or for less.
+            spawn["toolless"] = json!(true);
+        }
+        spawn["native_session"] = json!(s.native_session);
+        spawn["native_instance"] = json!(s.native_instance);
+        let engine = worker.engine.clone();
+        let (runs, core, b) = (self.runs.clone(), self.core.clone(), s.binding.clone());
         worker.pending = Some(Effect::start(
             self.wake.clone(),
             move || {
-                let result = profile
-                    .launch(&runs, &b, &spec.task, spec.leaf_worker)
-                    .map_err(|e| format!("prepare: {:?}", e.kind()))
+                let Ok(_guard) = crate::config::accounts::agy_launch(&profile) else {
+                    return Effect::Launch(Err("prepare: agy_private_login_unsupported".into()));
+                };
+                let prepared = lock(&engine).launch(&profile, &spawn, &runs, &b);
+                let result = prepared
+                    // Only an adapter words its own errors. The rest may name files.
+                    .map_err(|e| match e.get_ref() {
+                        Some(said) => format!("prepare: {said}"),
+                        None => format!("prepare: {:?}", e.kind()),
+                    })
                     .and_then(|req| {
+                        if req.session_id != b.session_instance {
+                            return Err("prepare: foreign terminal".into());
+                        }
                         core.spawn(req)
                             .map(|reply| reply.pid)
                             .map_err(|e| format!("spawn: {e}"))
@@ -361,109 +566,561 @@ impl Runtime {
             },
             Effect::Launch(Err("launch interrupted".into())),
         ));
-        self.engines
+        self.workers
             .insert(s.binding.session_instance.clone(), worker);
         self.wake.notify_one();
+    }
+
+    // ---- the queue ----
+
+    fn enqueue(&mut self, ticket: i64, s: &Session, message: bool) {
+        self.queue.insert(
+            ticket,
+            Waiting {
+                sid: s.binding.session_id.clone(),
+                owner: s.owner.clone(),
+                slot: Slot::of(s),
+                since: Instant::now(),
+                message,
+            },
+        );
+    }
+    fn fits(&self, slot: &Slot) -> bool {
+        let (mut engine, mut group, mut profile) = (0, 0, 0);
+        for other in self.workers.values().filter(|w| w.open()).map(|w| &w.slot) {
+            if other.engine == slot.engine {
+                engine += 1;
+                group += usize::from(other.group() == slot.group());
+            }
+            profile += usize::from(other.profile == slot.profile);
+        }
+        let limits = &self.set.concurrency;
+        let shared = limits
+            .model_groups
+            .get(&slot.engine)
+            .zip(slot.group())
+            .and_then(|(g, name)| g.get(name));
+        let own = self.set.profiles.get(&slot.profile);
+        let own = own.and_then(|p| p.max_concurrency);
+        engine < limits.engine(&slot.engine)
+            && shared.is_none_or(|max| group < *max)
+            && own.is_none_or(|max| profile < max)
+    }
+    /// Begin whatever fits, in ticket order. A blocked head holds up only its
+    /// own slot. A cancel runs on this same thread, so each ticket has one fate.
+    fn dispatch(&mut self) -> Result<Option<Instant>> {
+        let mut next: Option<Instant> = None;
+        if self.restarting {
+            return Ok(next);
+        }
+        for ticket in self.queue.keys().copied().collect::<Vec<_>>() {
+            let item = self.queue[&ticket].clone();
+            let worker = self
+                .workers
+                .values_mut()
+                .find(|w| w.binding.session_id == item.sid);
+            let limit = self.set.concurrency.queue_timeout_sec;
+            let expires = item.since + Duration::from_secs(limit);
+            let (model, account) = (item.slot.model.as_deref(), item.slot.account.as_deref());
+            if let Some(reason) = self.set.refuses(&item.slot.profile, model, account) {
+                self.drop_ticket(ticket, &item, reason)?;
+                continue;
+            }
+            if limit > 0 && expires <= Instant::now() {
+                self.drop_ticket(ticket, &item, "queue_timeout")?;
+                continue;
+            }
+            if limit > 0 {
+                next = Some(next.map_or(expires, |old| old.min(expires)));
+            }
+            let can_begin = if item.message {
+                match worker {
+                    Some(w) => w.settled && !w.owes && w.ready(),
+                    // The process ended, and its last commit cancelled the message.
+                    None => {
+                        self.queue.remove(&ticket);
+                        continue;
+                    }
+                }
+            } else {
+                // The previous terminal of a resumed session leaves first.
+                worker.is_none() && self.workers.len() < self.config.limits.terminals
+            };
+            if !can_begin || !self.fits(&item.slot) {
+                continue;
+            }
+            let mut s = self.store.session(&item.owner, &item.sid)?;
+            if self.store.stopped(&s)? {
+                continue;
+            }
+            if let Err(Error(_, reason)) = self.revalidate(&mut s, !item.message) {
+                self.drop_ticket(ticket, &item, reason)?;
+                continue;
+            }
+            if item.message {
+                if let Err(error) = self.store.check_turn(&s) {
+                    if error != Error(409, "transition_pending") {
+                        return Err(error);
+                    }
+                    self.drop_ticket(ticket, &item, "answer_unconfirmed")?;
+                    continue;
+                }
+                let known = s.messages.iter().position(|m| m.ticket == ticket);
+                if let Some(i) = known {
+                    let message = s.messages.remove(i);
+                    self.begin(&mut s, message)?;
+                }
+            } else if s.ticket == Some(ticket) {
+                s.ticket = None;
+                s.status = Status::Starting;
+                s.finish
+                    .extend(s.launching.clone().map(|o| (o, "starting")));
+                self.store
+                    .save(&mut s, "dequeued", json!({"ticket":ticket}), None, None)?;
+                self.launch(&s);
+            }
+            self.queue.remove(&ticket);
+        }
+        Ok(next)
+    }
+    /// The next turn of a live process.
+    fn begin(&mut self, s: &mut Session, message: Message) -> Result<()> {
+        let from = (s.binding.clone(), false);
+        let event = json!({"command_id":message.origin.command_id,"text":message.text});
+        s.finish.push((message.origin.clone(), "starting"));
+        s.next_turn(Some(message.origin), message.text.clone());
+        s.message_origin = s.launching.clone();
+        self.store.advance(s, "turn_started", event, None, from)?;
+        self.follow(s, &message.text)
+    }
+    fn follow(&mut self, s: &Session, text: &str) -> Result<()> {
+        let worker = self.workers.get_mut(&s.binding.session_instance);
+        worker.ok_or(STALE)?.next_turn(s, text, &self.core);
+        self.wake.notify_one();
+        Ok(())
+    }
+    /// Reasons that an engine could not take with the refusal itself open the
+    /// next turn, before any message. They are committed first and written once.
+    fn feed_back(&mut self) -> Result<()> {
+        let open = |w: &&Worker| w.owes && w.settled && w.ready() && self.fits(&w.slot);
+        if self.restarting {
+            return Ok(());
+        }
+        let mut next = self.workers.values().filter(open);
+        let mut s = loop {
+            let Some(w) = next.next() else { return Ok(()) };
+            let s = self.store.session(&w.owner, &w.binding.session_id)?;
+            if !s.feedback.is_empty()
+                && s.closing.is_none()
+                && !self.store.stopped(&s)?
+                && self.store.check_turn(&s).is_ok()
+            {
+                break s;
+            }
+        };
+        let from = (s.binding.clone(), false);
+        let said = s.feedback.iter().map(|f| f.text.as_str());
+        let said = said.collect::<Vec<_>>().join("\n");
+        // It narrows what the turn before was asked for, and replaces nothing.
+        let before = s.intent.take().map(|intent| intent.text);
+        let intent = [Some(said.clone()), before].into_iter().flatten();
+        let intent = intent.collect::<Vec<_>>().join("\n\n");
+        s.next_turn(None, intent.chars().take(16_000).collect());
+        for f in &mut s.feedback {
+            f.turn_id = Some(s.binding.turn_id.clone());
+            s.told.push((f.origin.clone(), "unconfirmed"));
+        }
+        self.store
+            .advance(&mut s, "feedback_started", json!({"text":said}), None, from)?;
+        self.follow(&s, &said)
+    }
+    fn drop_ticket(&mut self, ticket: i64, item: &Waiting, reason: &str) -> Result<()> {
+        let mut s = self.store.session(&item.owner, &item.sid)?;
+        let state = if reason == "queue_timeout" {
+            "failed"
+        } else {
+            "cancelled"
+        };
+        let event = json!({"ticket":ticket,"reason":reason});
+        if let Some(i) = s.messages.iter().position(|m| m.ticket == ticket) {
+            let message = s.messages.remove(i);
+            s.finish.push((message.origin, state));
+            self.store
+                .save(&mut s, "message_dropped", event, None, None)?;
+        } else if s.ticket == Some(ticket) {
+            s.fail(if state == "failed" {
+                reason
+            } else {
+                "cancelled"
+            });
+            s.error_detail = Some(reason.into());
+            s.archive();
+            self.store.save(&mut s, "queue_ended", event, None, None)?;
+        }
+        self.queue.remove(&ticket);
+        Ok(())
+    }
+    fn cancel(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        empty(c)?;
+        let mut s = self.store.session(actor, session_id(c)?)?;
+        let queued = s.status == Status::Queued;
+        if s.archived || !queued && s.messages.is_empty() {
+            return Err(Error(409, "not_queued"));
+        }
+        if queued {
+            s.fail("cancelled");
+            s.archive();
+        } else {
+            s.cancel_messages();
+        }
+        self.end(actor, c, s, "queue_cancelled", "cancelled")
+    }
+    /// Commit a command that is complete at once and leaves nothing in the queue.
+    fn end(
+        &mut self,
+        actor: &str,
+        c: &Command,
+        mut s: Session,
+        event: &str,
+        state: &str,
+    ) -> Result<Value> {
+        let body = reply(&s, c, state);
+        let receipt = Receipt {
+            actor,
+            command: c,
+            body: &body,
+        };
+        let payload = json!({"command_id":c.command_id});
+        self.store
+            .save(&mut s, event, payload, Some(receipt), None)?;
+        self.queue
+            .retain(|_, item| item.sid != s.binding.session_id);
         Ok(body)
     }
 
-    fn respond(&mut self, owner: &str, c: &Command) -> Result<Value> {
-        let Some(sid) = c.target["session_id"].as_str() else {
-            return Err(INVALID);
-        };
+    // ---- running sessions ----
+
+    fn respond(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        let sid = c.target["session_id"].as_str().ok_or(INVALID)?;
         let answer: Answer = serde_json::from_value(c.payload.clone()).map_err(|_| INVALID)?;
-        let mut s = self.store.session(owner, sid)?;
+        let s = self.store.session(actor, sid)?;
+        if s.owner.is_empty() {
+            return Err(Error(409, "needs_takeover"));
+        }
         let req = request(&s, &c.target)?;
         if req.claim.is_some() {
             return Err(Error(409, "already_resolved"));
         }
-        answer.validate(req)?;
-        let instance = s.binding.session_instance.clone();
-        let worker = self.engines.get_mut(&instance).ok_or(STALE)?;
-        if worker.pending.is_some() || worker.exit.is_some() || s.closing.is_some() {
+        let answer = answer.choose(req)?;
+        answer.validate(req, self.caller(actor))?;
+        let mut context = judge::context(&s, Some(&self.set), &self.data);
+        judge::forbid(&mut context, self.secret.as_deref());
+        // A principle covers the folders that this card was found to touch.
+        let worker = self.workers.get(&s.binding.session_instance);
+        let disk = worker.and_then(|w| w.disk.as_ref());
+        if let Some((_, facts)) = disk.filter(|(id, _)| *id == req.request_id) {
+            context["facts"] = facts.clone();
+        }
+        let (principle, once) = answer.standing(req);
+        let record = json!({"actor":actor,"command_id":c.command_id,"decision":answer.decision,
+            "deny_reason":answer.deny_reason,"approval_principle":principle,
+            "one_off":once,"share":answer.principle_group_scope});
+        self.deliver(actor, c, s, answer, |s| {
+            let request = json!(s.request);
+            s.audit.push((
+                context,
+                Audit::Answered {
+                    request,
+                    answer: record,
+                },
+            ));
+        })
+    }
+    /// The bearer has proved who this is.
+    fn caller(&self, actor: &str) -> Caller {
+        match actor {
+            REVIEWER => Caller::Policy,
+            _ if self.store.admin(actor) => Caller::Person,
+            _ => Caller::Agent,
+        }
+    }
+    /// The one way to an open card, for a caller and for the policy.
+    /// `ground` adds what the answer rests on to the same commit.
+    fn deliver(
+        &mut self,
+        actor: &str,
+        c: &Command,
+        mut s: Session,
+        answer: Answer,
+        ground: impl FnOnce(&mut Session),
+    ) -> Result<Value> {
+        let caller = self.caller(actor);
+        if s.owner.is_empty() {
+            return Err(Error(409, "needs_takeover"));
+        }
+        let worker = self
+            .workers
+            .get_mut(&s.binding.session_instance)
+            .filter(|w| w.ready() && w.binding == s.binding && w.owner == s.owner)
+            .ok_or(STALE)?;
+        if s.closing.is_some() || s.archived || (s.settled() && !s.async_question()) {
             return Err(STALE);
         }
-        let engine = &mut worker.omp;
-        if s.binding != engine.binding || s.archived || s.settled() {
-            return Err(STALE);
-        }
-        // OMP ignores Ctrl+Q for the first 500ms. The card is only published
-        // once stable, then checked again immediately before the actual input.
-        let wanted = req.option_digest.clone();
-        // A direct recheck may consume the very log edge the pump was about
-        // to read. Reconcile the instance even on an early stale/IO return.
+        // Look once more before the claim. The look may consume the very log
+        // edge the pump was about to read, so it commits what it finds.
         worker.dirty = true;
         self.wake.notify_one();
-        let valid = |engine: &mut Omp| -> Result<bool> {
-            io(engine.refresh())?;
-            let screen = self
-                .core
-                .screen(&instance, 48, Duration::from_millis(100))
-                .map_err(|_| UNAVAILABLE)?;
-            Ok(engine
-                .prompt(&screen.text)
-                .is_some_and(|p| p.option_digest == wanted)
-                && engine.guard().is_zero())
-        };
-        if !valid(engine)? {
-            return Err(STALE);
-        }
-        handoff(&mut self.store, &mut s, c, answer, |key| {
-            if !valid(engine).unwrap_or(false) {
-                return false;
+        observe(&mut self.store, &mut s, worker, Some(&self.core))?;
+        request(&s, &c.target)?;
+        ground(&mut s);
+        let core = &self.core;
+        handoff(&mut self.store, &mut s, actor, c, answer, caller, |req| {
+            let engine = worker.engine.clone();
+            let Ok(screen) = worker.screen(core) else {
+                return Delivery::Refused(None);
+            };
+            let decision = &req.claim.as_ref().unwrap().decision;
+            let reply = lock(&engine).respond(&worker.binding, &json!(req), decision, &screen);
+            match reply {
+                Ok(bytes) if worker.direct(core, &bytes) => Delivery::Taken,
+                Ok(_) => Delivery::Refused(None),
+                Err(e) => Delivery::Refused(engines::Refusal::of(&e)),
             }
-            let sent = self
-                .core
-                .write(&instance, key, Duration::from_millis(150))
-                .is_ok();
-            if sent {
-                engine.input_count += 1;
-            }
-            sent
         })
     }
 
-    fn close(&mut self, owner: &str, c: &Command) -> Result<Value> {
-        if c.payload != json!({}) || c.target.as_object().map(|o| o.len()) != Some(1) {
+    fn send(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        let s = self.store.session(actor, session_id(c)?)?;
+        let raw = Self::message(c)?;
+        let features = engines::features(&s.engine);
+        if s.archived {
+            return Err(Error(409, "already_archived"));
+        }
+        if s.status == Status::Queued {
+            return Err(Error(409, "session_queued"));
+        }
+        if !features.follow_up {
+            return Err(Error(409, "unsupported"));
+        }
+        let instance = &s.binding.session_instance;
+        let live = self.workers.get(instance).is_some_and(|w| w.exit.is_none());
+        if !live || s.closing.is_some() {
+            return Err(Error(409, "not_running"));
+        }
+        // A live turn may still prove its current answer before dequeue.
+        // A replaced card or a settled turn has no such reservation.
+        if s.settled() || !s.replaced.is_empty() || features.interactive {
+            self.store.check_turn(&s)?;
+        }
+        if features.interactive {
+            return self.inject(actor, c, s, |w, _| {
+                lock(&w.engine).follow_up(&w.binding, raw)
+            });
+        }
+        self.queue_message(actor, c, s, raw)
+    }
+    fn message(c: &Command) -> Result<&str> {
+        let raw = c.payload["text"].as_str().ok_or(INVALID)?;
+        if c.payload.as_object().map(|o| o.len()) != Some(1) {
             return Err(INVALID);
         }
-        let mut s = if let Some(sid) = c.target["session_id"].as_str() {
-            self.store.session(owner, sid)?
-        } else if let Some(handle) = c.target["wait_handle"].as_str() {
-            let v = self.store.wait(owner, handle)?;
-            self.store
-                .session(owner, v["session_id"].as_str().ok_or(UNKNOWN)?)?
+        text(raw)?;
+        Ok(raw)
+    }
+    fn queue_message(
+        &mut self,
+        actor: &str,
+        c: &Command,
+        mut s: Session,
+        raw: &str,
+    ) -> Result<Value> {
+        self.store.dispatchable(&s)?;
+        if s.clear_pending || s.draft_rev.is_some() {
+            return Err(Error(409, "draft_pending"));
+        }
+        if s.messages.len() >= MESSAGES || self.queue.len() >= self.set.concurrency.max_queue.max(1)
+        {
+            return Err(Error(503, "queue_full"));
+        }
+        self.ticket += 1;
+        let ticket = self.ticket;
+        s.messages.push(Message {
+            origin: Origin::new(actor, c),
+            ticket,
+            text: raw.into(),
+        });
+        let body = reply(&s, c, "queued");
+        let receipt = Receipt {
+            actor,
+            command: c,
+            body: &body,
+        };
+        let event = json!({"command_id":c.command_id,"ticket":ticket});
+        self.store
+            .save(&mut s, "message_queued", event, Some(receipt), None)?;
+        self.enqueue(ticket, &s, true);
+        // An idle session begins at once. A failed commit leaves it queued.
+        let _ = self.dispatch();
+        self.wake.notify_one();
+        self.store
+            .receipt(actor, &c.command_id, None)?
+            .ok_or(UNKNOWN)
+    }
+    fn resume(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        let mut s = self.store.session(actor, session_id(c)?)?;
+        let raw = Self::message(c)?.to_owned();
+        if s.clear_pending {
+            return Err(Error(409, "draft_pending"));
+        }
+        if s.archived {
+            self.store.check_archived(&s)?;
         } else {
-            return Err(INVALID);
+            self.store.check_turn(&s)?;
+        }
+        if s.opening() && !s.archived {
+            return Err(Error(409, "session_starting"));
+        }
+        // One that has ended may still be tracked until its terminal and its
+        // adapter are gone.
+        let worker = self.workers.get(&s.binding.session_instance);
+        if !s.archived && worker.is_some_and(|w| !w.retired) {
+            return self.send(actor, c);
+        }
+        if s.closing.is_some() {
+            return Err(Error(409, "transition_pending"));
+        }
+        let again = s.repeats(&raw);
+        let known = again || s.native_session.is_some();
+        if !known || !engines::features(&s.engine).resume {
+            return Err(Error(409, "not_resumable"));
+        }
+        // The options are those of the first start, as far as the profile still has them.
+        self.revalidate(&mut s, true)?;
+        let from = (s.binding.clone(), s.archived);
+        s.next_turn(Some(Origin::new(actor, c)), raw.clone());
+        let old = std::mem::replace(&mut s.binding.session_instance, id("instance-"));
+        s.spawn["relaunch_of"] = json!(again.then_some(old));
+        s.archived = false;
+        s.pid = None;
+        s.logger_pid = None;
+        s.spawn["task"] = json!(raw);
+        self.admit(actor, c, s, "resume", Some(from))
+    }
+
+    fn interrupt(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        empty(c)?;
+        let mut s = self.store.session(actor, session_id(c)?)?;
+        if s.request.is_some() {
+            return Err(Error(409, "answer_required"));
+        }
+        if s.relink.due_ms.take().is_some() {
+            // The turn has ended. It only is not taken up again.
+            s.notice = Value::Null;
+            let body = reply(&s, c, "accepted");
+            let receipt = Receipt {
+                actor,
+                command: c,
+                body: &body,
+            };
+            let event = json!({"command_id":c.command_id});
+            self.store
+                .save(&mut s, "relink_cancelled", event, Some(receipt), None)?;
+            return Ok(body);
+        }
+        if s.status != Status::Running || s.archived || s.closing.is_some() {
+            return Err(Error(409, "not_running"));
+        }
+        if !engines::features(&s.engine).interrupt {
+            return Err(Error(409, "unsupported"));
+        }
+        self.inject(actor, c, s, |w, core| {
+            let reply = w.interrupt_input(core)?;
+            Ok(reply["input"].as_str().unwrap_or_default().into())
+        })
+    }
+    /// Input outside a turn. The receipt says `unconfirmed` until the terminal took it.
+    fn inject(
+        &mut self,
+        actor: &str,
+        c: &Command,
+        mut s: Session,
+        input: impl FnOnce(&Worker, &Core) -> io::Result<Vec<u8>>,
+    ) -> Result<Value> {
+        let worker = self
+            .workers
+            .get_mut(&s.binding.session_instance)
+            .filter(|w| w.ready() && w.binding == s.binding)
+            .ok_or(Error(409, "not_running"))?;
+        let body = reply(&s, c, "unconfirmed");
+        let receipt = Receipt {
+            actor,
+            command: c,
+            body: &body,
+        };
+        let event = json!({"command_id":c.command_id,"action":c.action});
+        self.store
+            .save(&mut s, "input_claimed", event, Some(receipt), None)?;
+        let bytes = input(worker, &self.core);
+        // An interrupt that comes before the engine can take it is kept.
+        let early = |e: &io::Error| e.kind() == io::ErrorKind::WouldBlock;
+        let kept = c.action == "interrupt_subagent" && bytes.as_ref().is_err_and(early);
+        if kept {
+            worker.interrupt = Some(c.command_id.clone());
+        }
+        let sent = bytes.is_ok_and(|bytes| worker.direct(&self.core, &bytes));
+        s.input_count = worker.input_count;
+        worker.dirty = true;
+        self.wake.notify_one();
+        let state = if sent || kept { "accepted" } else { "failed" };
+        s.finish.push((Origin::new(actor, c), state));
+        let event = json!({"command_id":c.command_id,"sent":sent,"kept":kept});
+        self.store.save(&mut s, "input_ended", event, None, None)?;
+        self.store
+            .receipt(actor, &c.command_id, None)?
+            .ok_or(UNKNOWN)
+    }
+
+    fn close(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        empty(c)?;
+        let mut s = match c.target["wait_handle"].as_str() {
+            Some(handle) if c.target.as_object().map(|o| o.len()) == Some(1) => {
+                self.store.by_handle(actor, handle)?
+            }
+            _ => self.store.session(actor, session_id(c)?)?,
         };
         if s.archived {
             return Err(Error(409, "already_archived"));
         }
-        if !s.settled() && c.action == "collect_and_terminate" {
+        let idle = s.settled() && !s.owes() && s.request.is_none() && s.replaced.is_empty();
+        if !idle && c.action == "collect_and_terminate" {
             return Err(Error(409, "still_running"));
+        }
+        if s.status == Status::Queued {
+            s.fail("cancelled");
+            s.archive();
+            return self.end(actor, c, s, "archived", "closed");
         }
         if s.closing.is_some() || s.launching.is_some() {
             return Err(Error(409, "transition_pending"));
         }
         let instance = s.binding.session_instance.clone();
-        s.closing = Some(c.command_id.clone());
-        let mut body = s.view();
-        body["revision"] = json!(s.revision + 1);
-        body["command_id"] = json!(c.command_id);
-        body["state"] = json!("closing");
+        s.closing = Some(Origin::new(actor, c));
+        let body = reply(&s, c, "closing");
         self.store.save(
             &mut s,
             "close_requested",
             json!({"command_id":c.command_id}),
             Some(Receipt {
+                actor,
                 command: c,
                 body: &body,
             }),
             None,
         )?;
         let core = self.core.clone();
-        let worker = self.engines.entry(instance.clone()).or_insert_with(|| {
-            let mut w = Worker::new(&s, &self.runs);
+        let worker = self.workers.entry(instance.clone()).or_insert_with(|| {
+            // Its process has already gone.
+            let mut w = Worker::new(&s, Box::new(engines::Missing));
             w.retired = true;
             w
         });
@@ -481,38 +1138,549 @@ impl Runtime {
         Ok(body)
     }
 
-    pub fn screen(&self, owner: &str, sid: &str) -> Result<Value> {
-        let s = self.store.session(owner, sid)?;
-        let screen = self
-            .core
-            .screen(&s.binding.session_instance, 48, Duration::from_millis(100))
-            .map_err(|_| UNKNOWN)?;
-        Ok(
-            json!({"session_id":sid,"screen":terminal_stream::strip_terminal_replies(&screen.text),"screen_rev":screen.rev}),
-        )
+    /// The standing answers of one session. They never widen what an engine may do by itself.
+    fn approvals(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        let mut s = self.store.session(actor, session_id(c)?)?;
+        if s.owner.is_empty() {
+            return Err(Error(409, "needs_takeover"));
+        }
+        let mut change = c.payload.clone();
+        let fields = change
+            .as_object_mut()
+            .filter(|f| !f.is_empty())
+            .ok_or(INVALID)?;
+        if s.archived || engines::features(&s.engine).interactive {
+            return Err(Error(409, "unsupported"));
+        }
+        let context = judge::context(&s, None, &self.data);
+        let revoked = fields.remove("revoke_principles").unwrap_or(json!([]));
+        for id in revoked.as_array().ok_or(INVALID)? {
+            let id = id.as_str().ok_or(INVALID)?.into();
+            s.audit.push((context.clone(), Audit::Revoke(id)));
+        }
+        if let Some(prefixes) = fields.remove("auto_approve_once_prefixes") {
+            fields.insert("approve_once_prefixes".into(), prefixes);
+        }
+        let known = [
+            "approval_reviewer",
+            "gate_mode",
+            "rules",
+            "approve_once_prefixes",
+        ];
+        if fields.keys().any(|k| !known.contains(&k.as_str())) {
+            return Err(INVALID);
+        }
+        if !fields.is_empty() {
+            s.judged = true;
+            s.audit.push((context, Audit::Configure(change)));
+        }
+        let body = reply(&s, c, "accepted");
+        let receipt = Receipt {
+            actor,
+            command: c,
+            body: &body,
+        };
+        let event = json!({"command_id":c.command_id});
+        self.store
+            .save(&mut s, "approvals_configured", event, Some(receipt), None)?;
+        Ok(body)
     }
 
+    // ---- several sessions ----
+
+    /// Fix what a batch consists of before any member has an effect. The same
+    /// id with another content is refused here, and the receipt finds the members.
+    pub fn batch(&mut self, actor: &str, c: &Command, of: &[Command], state: &str) -> Result<()> {
+        if self.restarting {
+            return Err(UNAVAILABLE);
+        }
+        if self.store.receipt(actor, &c.command_id, Some(c))?.is_some() {
+            return Ok(());
+        }
+        let ids = of.iter().map(|m| &m.command_id).collect::<Vec<_>>();
+        let body =
+            json!({"v":1,"command_id":c.command_id,"state":state,"accepted":true,"commands":ids});
+        let receipt = Receipt {
+            actor,
+            command: c,
+            body: &body,
+        };
+        if c.action == "respond_to_subagents" {
+            if std::iter::once(c)
+                .chain(of)
+                .any(|m| self.reviews.occupied(actor, &m.command_id))
+            {
+                return Err(Error(409, "key_reuse"));
+            }
+            self.store.reserve_answers(receipt, of)
+        } else {
+            self.store.record(receipt)
+        }
+    }
+    pub(crate) fn respond_batch(
+        &mut self,
+        actor: &str,
+        c: &Command,
+        members: &[Command],
+    ) -> Result<Value> {
+        if let Some(saved) = self.store.receipt(actor, &c.command_id, Some(c))? {
+            return Ok(saved);
+        }
+        self.batch(actor, c, members, "accepted")?;
+        for command in members {
+            if let Err(e) = command
+                .validate()
+                .and_then(|()| self.respond(actor, command))
+            {
+                // A write may already have been claimed. Never replace that evidence.
+                let saved = self
+                    .store
+                    .receipt(actor, &command.command_id, Some(command))?
+                    .ok_or(STALE)?;
+                if saved["state"] == "not_accepted" {
+                    let mut body = e.body();
+                    body["accepted"] = json!(false);
+                    body["state"] = json!("rejected");
+                    body["command_id"] = json!(command.command_id);
+                    self.store.record(Receipt {
+                        actor,
+                        command,
+                        body: &body,
+                    })?;
+                }
+            }
+        }
+        self.store
+            .receipt(actor, &c.command_id, Some(c))?
+            .ok_or(STALE)
+    }
+    fn group(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        let (handles, mode) = Self::several(c, "handles")?;
+        let mut known: Vec<String> = vec![];
+        for handle in handles {
+            let handle = handle.as_str().ok_or(INVALID)?;
+            for member in self.store.members(actor, handle)? {
+                self.store.by_handle(actor, &member)?;
+                if !known.contains(&member) {
+                    known.push(member);
+                }
+            }
+        }
+        let members = known.iter().map(|h| json!({"wait_handle":h})).collect();
+        self.save_group(actor, c, mode, &known, members)
+    }
+    fn several<'a>(c: &'a Command, list: &str) -> Result<(&'a Vec<Value>, &'a str)> {
+        let fields = c.payload.as_object().ok_or(INVALID)?;
+        let mode = c.payload.get("mode").map_or(Some("all"), Value::as_str);
+        let items = c.payload[list].as_array().ok_or(INVALID)?;
+        let last = format!("{}.{BATCH}", c.command_id);
+        if !c.target.is_null()
+            || fields.keys().any(|k| k != list && k != "mode")
+            || !(1..=BATCH).contains(&items.len())
+            || !key(&last)
+        {
+            return Err(INVALID);
+        }
+        match mode {
+            Some(mode @ ("all" | "any")) => Ok((items, mode)),
+            _ => Err(INVALID),
+        }
+    }
+    fn save_group(
+        &mut self,
+        actor: &str,
+        c: &Command,
+        mode: &str,
+        handles: &[String],
+        members: Value,
+    ) -> Result<Value> {
+        let handle = id(GROUP);
+        let body = json!({"v":1,"command_id":c.command_id,"state":"accepted","accepted":true,
+            "wait_handle":handle,"mode":mode,"members":members});
+        let receipt = Receipt {
+            actor,
+            command: c,
+            body: &body,
+        };
+        self.store.create_group(&handle, mode, handles, receipt)?;
+        Ok(body)
+    }
+
+    // ---- the owner ----
+
+    fn owner(&self, actor: &str, target: &Value) -> Result<()> {
+        if !self.store.admin(actor) {
+            return Err(Error(403, "owner_only"));
+        }
+        if target.is_null() {
+            Ok(())
+        } else {
+            Err(INVALID)
+        }
+    }
+    fn configure(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        self.owner(actor, &c.target)?;
+        if let Some(id) = c.payload["remove_profile"].as_str() {
+            if self.store.active()?.iter().any(|s| s.agent_type == id)
+                || self.workers.values().any(|w| w.slot.profile == id)
+                || self.queue.values().any(|w| w.slot.profile == id)
+                || self.set.approval.agent.as_deref() == Some(id)
+            {
+                return Err(Error(409, "profile_in_use"));
+            }
+        }
+        let settings = self.config.amend(&self.set, &self.settings, &c.payload)?;
+        let set = self.config.load_settings(&settings)?;
+        let body = json!({"v":1,"command_id":c.command_id,"state":"accepted","accepted":true,
+            "routing_revision":set.routing.revision});
+        let receipt = Receipt {
+            actor,
+            command: c,
+            body: &body,
+        };
+        self.store.configure(&settings, receipt)?;
+        self.store.review = set.approval.review.clone();
+        (self.settings, self.set) = (settings, set);
+        self.wake.notify_one();
+        Ok(body)
+    }
+    fn restart(&mut self, actor: &str, c: &Command) -> Result<Value> {
+        self.owner(actor, &c.target)?;
+        empty(c)?;
+        if !self.supervised {
+            return Err(Error(409, "restart_unsupervised"));
+        }
+        // Idle terminals can be resumed. An open turn or a transition cannot.
+        let busy = |w: &Worker| !w.leaving() && (!w.settled || !w.ready());
+        if self.workers.values().any(busy) {
+            return Err(Error(409, "busy"));
+        }
+        let open = self.store.active()?;
+        let open = open
+            .iter()
+            .map(|s| (s.binding.session_id.clone(), s.standing()));
+        let body = json!({"v":1,"command_id":c.command_id,"state":"restarting","accepted":true,
+            "sessions":desktop::remember(&open.collect::<Vec<_>>())});
+        self.store.record(Receipt {
+            actor,
+            command: c,
+            body: &body,
+        })?;
+        self.restarting = true;
+        Ok(body)
+    }
+
+    // ---- reading ----
+
+    pub fn checkout(&self, actor: &str, sid: &str) -> Result<(Binding, PathBuf)> {
+        self.owner(actor, &Value::Null)?;
+        let s = self.store.session(actor, sid)?;
+        let cwd = s.spawn["cwd"].as_str().ok_or(UNKNOWN)?;
+        let profile = self
+            .set
+            .profiles
+            .get(&s.agent_type)
+            .filter(|p| p.enabled && p.engine == s.engine)
+            .ok_or(UNKNOWN)?;
+        let dir = self.directory(profile, Some(cwd))?;
+        if dir != Path::new(cwd) || s.owner == REVIEWER {
+            return Err(UNKNOWN);
+        }
+        Ok((s.binding, dir))
+    }
+    pub fn screen(&self, actor: &str, sid: &str) -> Result<Value> {
+        let s = self.store.session(actor, sid)?;
+        let instance = s.binding.session_instance;
+        let screen = self
+            .core
+            .screen(&instance, 48, Duration::from_millis(100))
+            .map_err(|_| UNKNOWN)?;
+        Ok(
+            json!({"session_id":sid,"session_instance":instance,"screen":crate::insights::clean(&terminal_stream::strip_terminal_replies(&screen.text)),"screen_rev":screen.rev}),
+        )
+    }
+    /// A console for this incarnation. Only the owner's own shell may be typed
+    /// into. The terminal core enforces that, not the page.
+    pub fn terminal(&self, actor: &str, sid: &str, origin: &str) -> Result<Value> {
+        let s = self.store.session(actor, sid)?;
+        let instance = s.binding.session_instance;
+        let input = engines::features(&s.engine).interactive && self.store.admin(actor);
+        let (url, expires_at) = self
+            .core
+            .ws_ticket_for(&instance, Duration::from_secs(30), origin, input)
+            .map_err(|_| UNKNOWN)?;
+        Ok(json!({"url":url,"session_instance":instance,"expires_at":expires_at,"input":input}))
+    }
+    /// Everything the owner has set, and what of the old settings has no effect.
+    pub fn settings(&self, actor: &str) -> Result<Value> {
+        self.owner(actor, &Value::Null)?;
+        let mut settings = self.set.view(&self.quotas()?);
+        if let Some(backend) = &self.review_backend {
+            settings["approval"]["review"]["backend"] = backend.settings();
+        }
+        Ok(json!({"v":1,"settings":settings,
+            "not_applied":self.config.unused,"load":self.load()}))
+    }
+    /// Open turns and waiting ones, by engine and by group of models.
+    fn load(&self) -> Value {
+        let mut all = BTreeMap::new();
+        let open = self.workers.values().filter(|w| w.open());
+        let open = open.map(|w| (&w.slot, true));
+        for (slot, runs) in open.chain(self.queue.values().map(|item| (&item.slot, false))) {
+            for group in [None, slot.group()]
+                .into_iter()
+                .take(1 + usize::from(slot.group().is_some()))
+            {
+                let n: &mut (usize, usize) = all
+                    .entry((slot.engine.clone(), group.map(String::from)))
+                    .or_default();
+                n.0 += usize::from(runs);
+                n.1 += usize::from(!runs);
+            }
+        }
+        let limits = &self.set.concurrency;
+        let rows = all.into_iter().map(|((engine, group), (running, queued))| {
+            let limit = match &group {
+                Some(group) => limits
+                    .model_groups
+                    .get(&engine)
+                    .and_then(|g| g.get(group))
+                    .copied(),
+                None => Some(limits.engine(&engine)),
+            };
+            json!({"engine":engine,"group":group,"running":running,"queued":queued,"limit":limit})
+        });
+        rows.collect()
+    }
+    /// The profiles, and the guide for choosing among them in `cwd`.
+    pub fn profiles(&self, actor: &str, cwd: Option<&str>) -> Result<Value> {
+        let admin = self.store.admin(actor);
+        let profiles = self
+            .set
+            .profiles
+            .iter()
+            .filter(|(_, p)| admin || !engines::features(&p.engine).interactive)
+            .map(|(id, p)| {
+                let f = engines::features(&p.engine);
+                let reason = self.set.refuses(id, None, None).or_else(|| p.missing());
+                let engine = self.set.engines.get(&p.engine);
+                let open = |w: &&Worker| w.slot.profile == *id && !w.settled;
+                let models = p.model.iter().chain(&p.models).filter(|m| self.set.offers(p, m));
+                let models = models.collect::<std::collections::BTreeSet<_>>();
+                let notes = engine.map(|e| e.model_notes.iter().filter(|(m, _)| models.contains(m)));
+                json!({"id":id,"engine":p.engine,"enabled":p.enabled,"available":reason.is_none(),
+                    "reason":reason,"model":p.model,"models":models,
+                    "model_notes":notes.map(|n| n.collect::<BTreeMap<_, _>>()),
+                    "name":p.name,"description":p.description,"when_to_use":p.when_to_use,
+                    "thinking_level":p.thinking_level,
+                    "capabilities":{"follow_up":f.follow_up,"resume":f.resume,"interrupt":f.interrupt,
+                        "interactive":f.interactive,"bypass":p.bypass_approvals,
+                        "user_rules_can_skip_hub_cards":p.engine=="kimi"},
+                    "running":self.workers.values().filter(open).count(),
+                    "queued":self.queue.values().filter(|q| q.slot.profile == *id).count(),
+                    "limit":p.max_concurrency.unwrap_or(usize::MAX).min(self.set.concurrency.engine(&p.engine))})
+            })
+            .collect::<Vec<_>>();
+        let guide = self.set.routing.effective(cwd, &self.quotas()?);
+        Ok(
+            json!({"v":1,"profiles":profiles,"concurrency":self.set.concurrency,"load":self.load(),"routing":guide}),
+        )
+    }
+    /// Compact MCP projection of `profiles`: omits disabled profiles/engines,
+    /// redundant default/empty fields, and inactive engine concurrency rows
+    /// while keeping HTTP `/api/profiles` and `view="full"` unchanged.
+    pub fn profiles_compact(&self, actor: &str, cwd: Option<&str>) -> Result<Value> {
+        let admin = self.store.admin(actor);
+        let mut active_engines = std::collections::BTreeSet::new();
+        let profiles = self
+            .set
+            .profiles
+            .iter()
+            .filter(|(_, p)| {
+                (admin || !engines::features(&p.engine).interactive)
+                    && p.enabled
+                    && self.set.engines.get(&p.engine).is_none_or(|e| e.enabled)
+            })
+            .map(|(id, p)| {
+                active_engines.insert(p.engine.clone());
+                let f = engines::features(&p.engine);
+                let reason = self.set.refuses(id, None, None).or_else(|| p.missing());
+                let engine = self.set.engines.get(&p.engine);
+                let open = |w: &&Worker| w.slot.profile == *id && !w.settled;
+                let models = p
+                    .model
+                    .iter()
+                    .chain(&p.models)
+                    .filter(|m| self.set.offers(p, m))
+                    .collect::<std::collections::BTreeSet<_>>();
+                let notes = engine
+                    .map(|e| {
+                        e.model_notes
+                            .iter()
+                            .filter(|(m, _)| models.contains(m))
+                            .collect::<BTreeMap<_, _>>()
+                    })
+                    .unwrap_or_default();
+                let running = self.workers.values().filter(open).count();
+                let queued = self
+                    .queue
+                    .values()
+                    .filter(|q| q.slot.profile == *id)
+                    .count();
+                let limit = p
+                    .max_concurrency
+                    .unwrap_or(usize::MAX)
+                    .min(self.set.concurrency.engine(&p.engine));
+                let mut item = serde_json::Map::new();
+                item.insert("id".into(), json!(id));
+                item.insert("engine".into(), json!(p.engine));
+                if let Some(reason) = reason {
+                    item.insert("available".into(), json!(false));
+                    item.insert("reason".into(), json!(reason));
+                }
+                if let Some(model) = &p.model {
+                    item.insert("model".into(), json!(model));
+                }
+                if !models.is_empty() {
+                    item.insert("models".into(), json!(models));
+                }
+                if !notes.is_empty() {
+                    item.insert("model_notes".into(), json!(notes));
+                }
+                if let Some(level) = &p.thinking_level {
+                    item.insert("thinking_level".into(), json!(level));
+                }
+                let when = p.when_to_use.trim();
+                if !when.is_empty() {
+                    item.insert("when_to_use".into(), json!(when));
+                }
+                let desc = p.description.trim();
+                if !desc.is_empty() && desc != id && desc != p.name.trim() {
+                    item.insert("description".into(), json!(desc));
+                }
+                let mut caps = serde_json::Map::new();
+                if !f.follow_up {
+                    caps.insert("follow_up".into(), json!(false));
+                }
+                if !f.resume {
+                    caps.insert("resume".into(), json!(false));
+                }
+                if !f.interrupt {
+                    caps.insert("interrupt".into(), json!(false));
+                }
+                if f.interactive {
+                    caps.insert("interactive".into(), json!(true));
+                }
+                if p.bypass_approvals {
+                    caps.insert("bypass".into(), json!(true));
+                }
+                if p.engine == "kimi" {
+                    caps.insert("user_rules_can_skip_hub_cards".into(), json!(true));
+                }
+                if !caps.is_empty() {
+                    item.insert("capabilities".into(), Value::Object(caps));
+                }
+                if running > 0 {
+                    item.insert("running".into(), json!(running));
+                }
+                if queued > 0 {
+                    item.insert("queued".into(), json!(queued));
+                }
+                item.insert("limit".into(), json!(limit));
+                Value::Object(item)
+            })
+            .collect::<Vec<_>>();
+        let limits = &self.set.concurrency;
+        let mut concurrency = serde_json::Map::new();
+        concurrency.insert("default".into(), json!(limits.default));
+        let engines: BTreeMap<_, _> = limits
+            .engines
+            .iter()
+            .filter(|(eng, lim)| active_engines.contains(*eng) && **lim != limits.default)
+            .map(|(eng, lim)| (eng.clone(), *lim))
+            .collect();
+        if !engines.is_empty() {
+            concurrency.insert("engines".into(), json!(engines));
+        }
+        let groups: BTreeMap<_, _> = limits
+            .model_groups
+            .iter()
+            .filter(|(eng, g)| active_engines.contains(*eng) && !g.is_empty())
+            .map(|(eng, g)| (eng.clone(), g.clone()))
+            .collect();
+        if !groups.is_empty() {
+            concurrency.insert("model_groups".into(), json!(groups));
+        }
+        concurrency.insert("max_queue".into(), json!(limits.max_queue));
+        if limits.queue_timeout_sec > 0 {
+            concurrency.insert("queue_timeout_sec".into(), json!(limits.queue_timeout_sec));
+        }
+        concurrency.insert(
+            "idle_timeout_minutes".into(),
+            json!(self.set.idle_timeout_minutes),
+        );
+        let mut guide = self.set.routing.effective(cwd, &self.quotas()?);
+        if let Some(obj) = guide.as_object_mut() {
+            if obj.get("until_ms").is_some_and(Value::is_null) {
+                obj.remove("until_ms");
+            }
+        }
+        let load = self.load();
+        let mut out = serde_json::Map::new();
+        out.insert("v".into(), json!(1));
+        out.insert("profiles".into(), Value::Array(profiles));
+        out.insert("concurrency".into(), Value::Object(concurrency));
+        if load.as_array().is_some_and(|rows| !rows.is_empty()) {
+            out.insert("load".into(), load);
+        }
+        out.insert("routing".into(), guide);
+        Ok(Value::Object(out))
+    }
+
+    // ---- the pump ----
+
+    /// Handle every edge since the last call. Returns when to look again without one.
     pub fn pump(&mut self) -> Result<Option<Duration>> {
+        let now = Instant::now();
         // Capture *every* edge before doing fallible work on any one session.
         for rec in self.core.drain() {
-            if let Some(w) = self.engines.get_mut(&rec.session_id) {
-                if !rec.alive {
+            self.drops.note(&rec.session_id, &rec.socket_drops);
+            if let Some(w) = self.workers.get_mut(&rec.session_id) {
+                w.request_size(&rec.resize_requests);
+                if rec.alive {
+                    w.printed(now);
+                } else {
                     w.exit = Some((rec.pid, rec.exit_code));
+                    w.dirty = true;
                 }
-                w.dirty |= !rec.alive || !w.settled && (w.omp.pending() || w.omp.logs_changed());
             }
         }
         let lost = self.watcher.as_ref().is_none_or(Watch::lost);
-        let logs = lost || self.watcher.as_ref().is_some_and(Watch::changed);
-        let mut next = None;
-        let now = Instant::now();
-        self.engines.retain(|id, w| {
+        let changes = match &self.watcher {
+            Some(watcher) if !lost => watcher.changed(),
+            _ => Changes {
+                all: true,
+                ..Default::default()
+            },
+        };
+        let mut next: Option<Instant> = None;
+        let mut soonest = |at: Option<Instant>| {
+            if let Some(at) = at {
+                next = Some(next.map_or(at, |old| old.min(at)));
+            }
+        };
+        let (store, core, runs) = (&mut self.store, &self.core, &self.runs);
+        let (dismissed, orphans) = (&mut self.dismissed, &mut self.orphans);
+        let (relinks, wake) = (&mut self.relinks, &self.wake);
+        self.workers.retain(|id, w| {
             if let Some(Effect::Running(rx)) = &w.pending {
                 match rx.try_recv() {
                     Ok(effect) => w.pending = Some(effect),
                     Err(mpsc::TryRecvError::Empty) => return true,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        w.pending = Some(if w.omp.root_pid == 0 {
+                        w.pending = Some(if w.retired {
+                            Effect::Closed
+                        } else if w.pid == 0 {
                             Effect::Launch(Err("launch unavailable".into()))
                         } else {
                             Effect::Stop(false)
@@ -521,42 +1689,167 @@ impl Runtime {
                 }
                 w.dirty = true;
             }
-            if !w.settled && logs && w.omp.logs_changed() {
-                w.dirty = true;
+            if matches!(w.pending, Some(Effect::Closed)) {
+                return false;
             }
+            let named = |name: &String| changes.names.contains(name);
+            w.dirty |= w.signalled.swap(false, Ordering::AcqRel);
+            w.dirty |=
+                !w.settled && (changes.all || named(id) || w.home.as_ref().is_some_and(named));
             // Repeated terminal output must not defeat a failed commit's
             // backoff. Keep the dirty bit and the exit until the retry.
             if (w.dirty && w.failures == 0) || w.due.is_some_and(|t| t <= now) {
                 w.dirty = false;
                 w.due = None;
-                match step(&mut self.store, &self.core, w, false) {
-                    Ok(true) => return false,
+                let done = step(store, core, w, false);
+                if let Some(due) = w.relink.take().filter(|_| done.is_ok()) {
+                    relinks.insert(w.binding.session_id.clone(), due);
+                }
+                match done {
+                    Ok(true) => {
+                        if let Some(judge) = w.judge.take() {
+                            orphans
+                                .push(json!({"session_id":w.binding.session_id,"now_ms":now_ms()}));
+                            dismissed.extend(judge.reviewer());
+                        }
+                        w.leave(wake, runs.join(id).join("tmp"));
+                        return true;
+                    }
                     Ok(false) => w.failures = 0,
                     Err(e) => {
                         if w.failures == 0 {
                             eprintln!("hub observation {id}: {}, retrying", e.1);
                         }
-                        w.due = Some(Instant::now() + RETRY * (1 << w.failures));
-                        w.failures = (w.failures + 1).min(3);
+                        w.retry();
                     }
                 }
             }
-            if let Some(at) = w.due {
-                next = Some(next.map_or(at, |old: Instant| old.min(at)));
-            }
+            w.resize(core);
+            soonest(w.due);
             true
         });
-        if lost && self.engines.values().any(|w| !w.settled) {
-            let fallback = now + Duration::from_millis(750);
-            next = Some(next.map_or(fallback, |old| old.min(fallback)));
+        if lost && self.workers.values().any(|w| !w.settled) {
+            soonest(Some(now + Duration::from_millis(750)));
         }
+        soonest(self.sweep());
+        soonest(self.retire_idle());
+        soonest(self.judge());
+        soonest(self.relink());
+        if self.feed_back().is_err() {
+            soonest(Some(now + Duration::from_millis(500)));
+        }
+        if !self.queue.is_empty() {
+            soonest(
+                self.dispatch()
+                    .unwrap_or(Some(now + Duration::from_millis(500))),
+            );
+        }
+        // Keep the scheduler lock through maintenance. If any operation or
+        // recovery evidence is uncertain, the service stays untouched.
+        self.services.maintain(|| {
+            !self.restarting
+                && self.workers.is_empty()
+                && self.queue.is_empty()
+                && self.relinks.is_empty()
+                && self.store.idle().unwrap_or(false)
+        });
         Ok(next.map(|at| at.saturating_duration_since(Instant::now())))
+    }
+
+    /// Take up the conversations whose engine lost its service, one at a time:
+    /// they often lose it together. Returns when the next one is due.
+    fn relink(&mut self) -> Option<Instant> {
+        const GAP_MS: i64 = 2000;
+        if self.restarting || self.relinks.is_empty() {
+            return None;
+        }
+        let (now, hub) = (now_ms(), self.config.actor.clone());
+        let due = self.relinks.iter().filter(|(_, due)| **due <= now);
+        if let Some(sid) = due.min_by_key(|(_, due)| **due).map(|(sid, _)| sid.clone()) {
+            let old = |s: &Session| self.workers.get(&s.binding.session_instance);
+            let later = match self.store.session(&hub, &sid) {
+                // The caller went on, or ended it.
+                Ok(s) if s.relink.due_ms.is_none() => false,
+                // The process without a service is still on its way out.
+                Ok(s) if old(&s).is_some_and(|w| !w.ready()) => true,
+                Ok(mut s) => {
+                    let task = s.intent.as_ref().filter(|_| s.relink.unsent);
+                    let c = judge::command(
+                        "resume_subagent",
+                        json!({"session_id":sid}),
+                        json!({"text":task.map_or(CONTINUE, |i| &i.text)}),
+                    );
+                    match self.resume(&hub, &c) {
+                        Ok(_) => {
+                            for other in self.relinks.values_mut() {
+                                *other = (*other).max(now + GAP_MS);
+                            }
+                            false
+                        }
+                        Err(Error(503, _) | Error(_, "transition_pending" | "dispatch_paused")) => {
+                            true
+                        }
+                        Err(Error(_, reason)) => {
+                            s.relink.due_ms = None;
+                            s.notice = json!({"message":reason});
+                            let event = json!({"reason":reason});
+                            let kept = self.store.save(&mut s, "relink_refused", event, None, None);
+                            kept.is_err()
+                        }
+                    }
+                }
+                Err(e) => e != UNKNOWN,
+            };
+            if later {
+                self.relinks.insert(sid, now + 1000);
+            } else {
+                self.relinks.remove(&sid);
+            }
+        }
+        let next = self.relinks.values().min()?;
+        Some(Instant::now() + Duration::from_millis((next - now).max(0) as u64))
+    }
+
+    /// Close the terminals that have had nothing to do for too long. Their
+    /// conversations can still be resumed. Returns when the next one is due.
+    fn retire_idle(&mut self) -> Option<Instant> {
+        let minutes = self.set.idle_timeout_minutes;
+        let limit = Duration::from_secs(minutes.min(1 << 32) * 60);
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut over = vec![];
+        for w in self.workers.values_mut().filter(|w| !w.interactive()) {
+            if minutes == 0 || !w.settled || !w.ready() || w.awaiting_answer {
+                w.idle = None;
+                continue;
+            }
+            let due = *w.idle.get_or_insert(now) + limit;
+            if due <= now {
+                over.push(w.binding.session_id.clone());
+            } else {
+                next = Some(next.map_or(due, |old| old.min(due)));
+            }
+        }
+        let hub = self.config.actor.clone();
+        for sid in over {
+            // It refuses whatever has just been given something to do.
+            let c = judge::command(
+                "collect_and_terminate",
+                json!({"session_id":sid}),
+                json!({}),
+            );
+            if self.close(&hub, &c).is_err() {
+                next = Some(now + Duration::from_secs(1));
+            }
+        }
+        next
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
         // No further commands can be admitted. Finish already committed
         // launches before taking the process snapshot for collective stop.
-        for w in self.engines.values_mut() {
+        self.restarting = true;
+        for w in self.workers.values_mut() {
             if let Some(Effect::Running(rx)) = &w.pending {
                 // Leave a disconnected receiver for the normal pump failure path.
                 if let Ok(effect) = rx.recv() {
@@ -573,170 +1866,48 @@ impl Runtime {
         self.core
             .kill_all(Duration::from_secs(2))
             .map_err(|_| UNAVAILABLE)?;
-        for w in self.engines.values_mut() {
+        for w in self.workers.values_mut() {
             // During orderly shutdown the reason is interrupted, even if a
             // death edge is waiting in Core. Preserve any final native proof.
             w.exit = None;
-            if w.pending.is_some() {
+            if w.pending.is_some() && !w.leaving() {
                 step(&mut self.store, &self.core, w, true)?;
             }
         }
-        recover(&mut self.store, &self.runs)?;
+        // Each may take seconds, so they do it side by side.
+        std::thread::scope(|all| {
+            for engine in self.workers.values().map(|w| &w.engine) {
+                let close = move || lock(engine).close();
+                let thread = std::thread::Builder::new().name("hub-close".into());
+                if thread.spawn_scoped(all, close).is_err() {
+                    close();
+                }
+            }
+        });
+        let set = &self.set;
+        recover(&mut self.store, &self.runs, |s| trusted(set, s))?;
         self.core.shutdown();
         Ok(())
     }
 }
-fn observe(
-    store: &mut Store,
-    s: &mut Session,
-    worker: &mut Worker,
-    core: &Core,
-    ending: bool,
-) -> Result<()> {
-    let engine = &mut worker.omp;
-    if s.settled() || s.archived || s.binding != engine.binding {
-        return Ok(());
-    }
-    // Once the terminal has exited, a fresh OS lookup could see a reused
-    // PID. Only a logger already verified by this worker can supply results.
-    if ending && engine.logger_pid().is_none() {
-        return Ok(());
-    }
-    s.input_count = engine.input_count;
-    if let Err(e) = engine.refresh() {
-        if e.kind() != io::ErrorKind::InvalidData {
-            return Err(UNAVAILABLE);
-        }
-        s.fail("invalid_engine_record");
-        return store.save(s, "invalid_engine_record", json!({}), None, None);
-    }
-    if let Some(pid) = engine.logger_pid() {
-        if s.pid != Some(engine.root_pid) || s.logger_pid.is_some_and(|known| known != pid) {
-            return Err(STALE);
-        }
-        if s.logger_pid.is_none() {
-            store.remember_logger(s, pid)?;
-        }
-    }
-    if let Some(result) = s.request.as_ref().and_then(|r| engine.resolution(r)) {
-        resolve(store, s, &engine.binding, result)?;
-    }
-    if engine.finished() && s.request.is_none() {
-        return settle(store, s, &engine.binding, engine.outcome.clone().unwrap());
-    }
-    if ending
-        || s.request.as_ref().is_some_and(|r| r.claim.is_some())
-        || (!engine.pending() && s.request.is_none())
-    {
-        return Ok(());
-    }
-    let screen = core
-        .screen(
-            &engine.binding.session_instance,
-            48,
-            Duration::from_millis(100),
-        )
-        .map_err(|_| UNAVAILABLE)?;
-    let pending = engine.prompt(&screen.text);
-    worker.due = publish_card(store, s, pending, engine.guard())?;
-    Ok(())
-}
-fn publish_card(
-    store: &mut Store,
-    s: &mut Session,
-    pending: Option<Request>,
-    guard: Duration,
-) -> Result<Option<Instant>> {
-    if pending.as_ref().map(|r| &r.option_digest) != s.request.as_ref().map(|r| &r.option_digest) {
-        if let Some(old) = s.request.take() {
-            store.save(
-                s,
-                "request_superseded",
-                json!({"request_id":old.request_id}),
-                None,
-                None,
-            )?;
-        }
-        if let Some(req) = pending {
-            if !guard.is_zero() {
-                return Ok(Some(Instant::now() + guard));
-            }
-            let payload = json!(req);
-            s.request = Some(req);
-            store.save(s, "approval_requested", payload, None, None)?;
-        }
-    }
-    Ok(None)
-}
-
-// A worker stays tracked until its database transition and terminal retirement
-// have both succeeded. A failed observation must not be overwritten by exit.
-fn step(store: &mut Store, core: &Core, w: &mut Worker, killed_all: bool) -> Result<bool> {
-    let b = w.omp.binding.clone();
-    let mut s = store.session(&w.actor, &b.session_id)?;
-    if s.binding != b {
-        return Ok(true);
-    }
-    if let Some(Effect::Launch(result)) = &w.pending {
-        match result {
-            Ok(pid) => {
-                s.pid = Some(*pid);
-                s.status = Status::Running;
-                store.save(&mut s, "started", json!({"pid":pid}), None, None)?;
-                w.omp.root_pid = *pid;
-                w.pending = None;
-            }
-            Err(reason) => {
-                s.fail("launch_failed");
-                s.archived = true;
-                store.save(
-                    &mut s,
-                    "launch_failed",
-                    json!({"reason":reason}),
-                    None,
-                    None,
-                )?;
-                return Ok(true);
-            }
-        }
-    }
-    if w.exit.is_some_and(|(pid, _)| Some(pid) != s.pid) {
-        w.exit = None;
-    }
-    let stopping = matches!(w.pending, Some(Effect::Stop(_)));
-    if matches!(w.pending, Some(Effect::Stop(false))) && w.exit.is_none() && !killed_all {
-        core.kill(&b.session_instance, Duration::from_millis(100))
-            .map_err(|_| UNAVAILABLE)?;
-        w.pending = Some(Effect::Stop(true));
-    }
-    if !s.archived && !w.retired {
-        let ending = killed_all || stopping || w.exit.is_some();
-        observe(store, &mut s, w, core, ending)?;
-    }
-    if !s.archived && stopping {
-        if !s.settled() {
-            s.fail("terminated");
-        }
-        s.archived = true;
-        store.save(&mut s, "archived", json!({}), None, None)?;
-        w.pending = None;
-    }
-    w.settled = s.settled();
-    if let Some((_, code)) = w.exit {
-        if !s.archived && !w.retired {
-            if !s.settled() {
-                s.fail("engine_exited");
-            }
-            store.save(&mut s, "exit", json!({"code":code}), None, None)?;
-        }
-        w.retired = true;
-        core.retire(&b.session_instance).map_err(|_| UNAVAILABLE)?;
-        return Ok(true);
-    }
-    Ok(w.retired)
+/// The profile that a session was started with, as far as it still may be. Null
+/// if it was removed, switched off or changed to another engine.
+fn trusted(set: &Switches, s: &Session) -> Value {
+    let (model, account) = (s.model.as_deref(), s.account.as_deref());
+    let profile = set.profiles.get(&s.agent_type);
+    let same = profile.is_some_and(|p| p.engine == s.engine);
+    let refused = set.refuses(&s.agent_type, model, account).is_some();
+    let profile = set.signed_in(&s.agent_type, account);
+    profile.filter(|_| same && !refused).unwrap_or(Value::Null)
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
+        // A start that is under way must not outlive the runtime.
+        for w in self.workers.values().filter(|w| !w.retired) {
+            if let Some(Effect::Running(rx)) = &w.pending {
+                let _ = rx.recv();
+            }
+        }
         let _ = self.core.kill_all(Duration::from_secs(2));
         self.core.shutdown();
     }

@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   createUpdateController,
+  UPDATE_BACKOFF_MAX_MS,
   UPDATE_CONFLICT_MS,
   UPDATE_FAST_POLL_MS,
   UPDATE_FAST_POLL_WINDOW_MS,
@@ -500,6 +501,89 @@ describe('lifecycle', () => {
     expect(seen[0].button.state).toBe('idle');
     expect(seen[0]).toBe(controller.getView());
     unsubscribe();
+    controller.stop();
+  });
+
+  it('asks for a local file with the action alone, and waits as long as the system dialog does', async () => {
+    const offered = statusOf('idle', { enabled_actions: ['check', 'choose_local'] });
+    const { clock, transport, controller } = setup({ status: statusOf('idle', { enabled_actions: ['check'] }) });
+    controller.start();
+    await flush();
+    expect(await controller.act('choose_local')).toMatchObject({ ok: false, code: 'unavailable' });
+    transport.setStatus(offered);
+    await controller.refresh();
+    expect((await controller.act('choose_local')).ok).toBe(true);
+    expect(transport.requestMock.mock.calls).toEqual([[{ action: 'choose_local' }]]);
+
+    const receipt = (phase: 'started' | 'cancelled') => [{ request_id: 'req-1', action: 'choose_local' as const, phase, at: '' }];
+    const busy = { ...offered, busy: true, enabled_actions: [] };
+    transport.setStatus({ ...busy, console_results: receipt('started') });
+    await clock.advance(100_000);
+    transport.setStatus({ ...busy, console_results: [] }); // the shell forgets the entry after 120 s
+    await clock.advance(100_000);
+    expect(controller.getView()).toMatchObject({ pending: { action: 'choose_local' }, unconfirmed: false });
+    expect((await controller.act('check')).ok).toBe(false);
+    expect(transport.requestMock).toHaveBeenCalledTimes(1);
+
+    transport.setStatus({ ...offered, console_results: receipt('cancelled') });
+    await clock.advance(UPDATE_POLL_MS);
+    expect(controller.getView()).toMatchObject({ pending: null, unconfirmed: false, receipt: { phase: 'cancelled' } });
+    controller.stop();
+  });
+
+  it('stops asking where nothing can answer, until somebody asks for it', async () => {
+    for (const status of [null, { supported: false, activity: 'unsupported' } as DesktopUpdateStatus]) {
+      const { clock, transport, visibility, controller } = setup({ status });
+      controller.start();
+      await flush();
+      await clock.advance(600_000);
+      visibility.set(true);
+      visibility.set(false);
+      await clock.advance(600_000);
+      expect(transport.calls()).toBe(1);
+      expect(clock.pending()).toBe(0);
+
+      transport.setStatus(statusOf('idle'));
+      expect((await controller.refresh()).button.visible).toBe(true);
+      await clock.advance(UPDATE_POLL_MS);
+      expect(transport.calls()).toBe(3);
+      controller.stop();
+    }
+  });
+
+  it('asks less and less often while the polls fail', async () => {
+    const { clock, transport, controller } = setup();
+    const at: number[] = [];
+    transport.statusMock.mockImplementation(async () => { at.push(clock.now()); throw new Error('gone'); });
+    controller.start();
+    await flush();
+    await clock.advance(200_000);
+    expect(at).toEqual([0, 5_000, 15_000, 35_000, 75_000, 135_000, 195_000]);
+    expect(at.at(-1)! - at.at(-2)!).toBe(UPDATE_BACKOFF_MAX_MS);
+    transport.statusMock.mockImplementation(async () => statusOf('idle'));
+    await clock.advance(UPDATE_BACKOFF_MAX_MS);
+    const calls = transport.calls();
+    await clock.advance(UPDATE_POLL_MS);
+    expect(transport.calls()).toBe(calls + 1);
+    controller.stop();
+  });
+
+  it('does not count the time a hidden page reads nothing', async () => {
+    const { clock, transport, visibility, controller } = setup({ status: statusOf('available') });
+    controller.start();
+    await flush();
+    await controller.act('download', { version: '2.1.0+feed.8' });
+    visibility.set(true);
+    const calls = transport.calls();
+    await clock.advance(UPDATE_FAST_POLL_WINDOW_MS * 4);
+    expect(transport.calls()).toBe(calls);
+    expect(controller.getView().unconfirmed).toBe(false);
+    transport.setStatus(statusOf('available', {
+      console_results: [{ request_id: 'req-1', action: 'download', phase: 'completed', at: '' }],
+    }));
+    visibility.set(false);
+    await flush();
+    expect(controller.getView()).toMatchObject({ pending: null, receipt: { phase: 'completed' } });
     controller.stop();
   });
 

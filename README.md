@@ -3,9 +3,21 @@
 [![CI](https://github.com/theTd/mcp-agent-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/theTd/mcp-agent-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
-![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB)
+![Python (legacy and tests)](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB)
 ![Rust](https://img.shields.io/badge/rust-MSVC%20toolchain-000000)
 ![Tauri](https://img.shields.io/badge/Tauri-2-FFC131)
+
+## Rust candidate on this branch
+
+The Windows x64 candidate runs the Hub, terminal service, MCP server, CLI, engine adapters, import and desktop supervisor in Rust. Its [portable manifest](desktop/portable/payload.txt) embeds one program, `hub.exe`, plus the console and its resources. A clean machine needs WebView2. Each external engine still needs its own CLI and setup.
+
+- [Build the candidate](docs/BUILDING.md) or [run the portable app](desktop/portable/README.zh-CN.md). Use a separate test directory and an unused loopback port.
+- [Configure the service](docs/rust-runtime.md), [connect a parent agent](terminal-core/hub_runtime/src/cli/parent_guide.md) and [use the CLI](docs/rust-client.md).
+- [Import a frozen copy of settings and history](docs/rust-import.md), [rehearse rollback](docs/rust-rehearsal.md) and [check validation status](desktop/portable/VALIDATION.md).
+
+Production cutover is pending. The rest of this README documents the Python release retained for comparison and recovery. Its setup, credentials, endpoints and update instructions apply to that release only.
+
+## Python release reference
 
 MCP Agent Hub is a local, single-process **MCP server + web console + Windows desktop shell** that turns terminal AI coding agents into a controllable, observable, resumable worker pool. A parent agent connects over Streamable HTTP MCP, spawns workers by profile, and then simply waits on a long-poll URL; every worker runs in a real ConPTY terminal, so the hub can read the live TUI, answer approvals, steer a turn that is already running, and resume a session that has ended.
 

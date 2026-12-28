@@ -61,8 +61,6 @@ kbd {
 }
 .icon-xs { width: 12px; height: 12px; }
 .icon-sm { width: var(--icon-sm); height: var(--icon-sm); }
-.icon-lg { width: 20px; height: 20px; }
-.icon-xl { width: 28px; height: 28px; stroke-width: 1.6; }
 
 /* ---------------------------------------------------------------- buttons */
 .btn {
@@ -103,7 +101,6 @@ kbd {
 
 .btn-sm { height: var(--ctl-sm); padding: 0 9px; font-size: var(--fs-dense); gap: 5px; }
 .btn-lg { height: var(--ctl-lg); padding: 0 14px; font-size: var(--fs-body); }
-.btn-block { width: 100%; }
 
 /* A two-step destructive action: the first press arms it, the second one commits. */
 .btn-confirm[data-armed] { background: var(--danger); border-color: var(--danger-strong); color: var(--text-on-accent); }
@@ -199,9 +196,6 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
 .field-error { font-size: var(--fs-dense); line-height: var(--lh-prose); color: var(--danger-text); }
 /* A value that has been written and needs no further attention: quiet, never an error. */
 .settled { color: var(--done-text); }
-.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-2); }
-.mcp-config > summary { display: list-item; cursor: pointer; }
-.mcp-config[open] > .field { margin-top: var(--sp-2); }
 
 .search-input { position: relative; display: block; flex: 1; min-width: 0; }
 .search-input .icon { z-index: 1; position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--text-3); pointer-events: none; }
@@ -255,18 +249,6 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
 .switch.is-disabled { cursor: not-allowed; opacity: 0.5; }
 /* bypass_approvals: an on switch is a warning, not a success. */
 #editBypassSwitch input:checked + .switch-track { background: var(--danger); }
-/* A session launched with bypass_approvals on (high_risk_approval === false). */
-.approval-off-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 18px;
-  padding: 0 6px;
-  flex: none;
-  border-radius: var(--r-1);
-  background: var(--danger-soft);
-  color: var(--danger-text);
-  font: var(--fw-strong) var(--fs-meta)/1 var(--font-ui);
-}
 
 /* ------------------------------------------------------ pills and badges */
 .pill {
@@ -284,10 +266,6 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
   text-overflow: ellipsis;
 }
 .pill .icon { width: 12px; height: 12px; }
-.pill-model { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
-.pill-effort { background: var(--warning-soft); border-color: var(--warning-line); color: var(--warning-text); }
-.pill-muted { background: var(--bg-3); border-color: var(--line); color: var(--text-2); }
-.pill.is-default { border-color: var(--warning); }
 
 /* One neutral engine label: the engine name in lowercase mono, no per-engine colour, no dot. */
 .engine-badge {
@@ -302,29 +280,6 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
   color: var(--badge-text);
   font: var(--fw-strong) var(--fs-meta)/1 var(--font-mono);
   text-transform: lowercase;
-}
-
-.state-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-1);
-  height: 20px;
-  padding: 0 var(--sp-2);
-  border-radius: var(--r-round);
-  font-size: var(--fs-dense);
-  flex: none;
-}
-.state-badge.ok { background: var(--success-soft); color: var(--success-text); }
-.state-badge.off { background: var(--bg-3); color: var(--text-3); }
-
-.tag-off {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: var(--r-1);
-  background: var(--bg-3);
-  color: var(--text-3);
-  font-size: var(--fs-meta);
-  font-weight: var(--fw-regular);
 }
 
 /* session status: filled = has a process, ring = has none, amber = waiting on a human.
@@ -348,18 +303,6 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
 .status-dot[data-status="completed"],
 .status-dot[data-status="exited"] { background: var(--done); }
 .status-dot[data-status="terminated"] { background: transparent; border: 1.5px solid var(--done); }
-
-.status-text { font-weight: var(--fw-strong); }
-.status-text[data-tone="run"] { color: var(--run-text); }
-.status-text[data-tone="success"] { color: var(--success-text); }
-.status-text[data-tone="warning"] { color: var(--warning-text); }
-.status-text[data-tone="danger"] { color: var(--danger-text); }
-.status-text[data-tone="done"] { color: var(--done-text); }
-.status-text[data-tone="muted"] { color: var(--text-3); }
-/* Legacy tone names from the pre-Wave-0 copy: `info` meant the run family (starting / queued) and
-   `violet` meant "ended without failing". They resolve to the same two tokens, never to violet. */
-.status-text[data-tone="info"] { color: var(--run-text); }
-.status-text[data-tone="violet"] { color: var(--done-text); }
 
 /* ----------------------------------------------------------------- topbar */
 .topbar {
@@ -526,6 +469,18 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
   font-size: var(--fs-dense);
 }
 .conn-banner .icon { flex: none; }
+.conn-token, .conn-reload { margin-left: auto; }
+.conn-token { display: flex; gap: var(--sp-2); }
+.conn-token input {
+  width: 200px;
+  min-width: 0;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: var(--fs-dense);
+}
 .conn-banner[data-tone="pending"] { background: var(--accent-soft); color: var(--accent-text); }
 .conn-banner[data-tone="danger"] { background: var(--danger-soft); color: var(--danger-text); }
 
@@ -566,7 +521,6 @@ textarea { resize: vertical; min-height: 64px; line-height: var(--lh-prose); }
 /* ------------------------------------------------------------- responsive */
 @media (max-width: 1180px) {
   .btn-label { display: none; }
-  .btn-label.keep-label { display: inline; }
   .topbar .btn { padding: 0 var(--sp-2); }
 }
 @media (max-width: 980px) {

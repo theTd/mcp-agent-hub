@@ -381,6 +381,16 @@ describe('FleetRail list', () => {
     expect(actions.batchArchiveCompleted).toHaveBeenCalledTimes(1);
   });
 
+  it('offers no 全部归档 when every completed row is archived already', async () => {
+    await mount({
+      sessions: [
+        row({ session_id: 'old', status: 'completed', process_alive: false, ended_at: 900, archived: true }),
+      ],
+    });
+    expect(host.querySelector('.fl-group-head')?.textContent).toContain('已完成');
+    expect(host.querySelector('.fl-archive-all')).toBeNull();
+  });
+
   it('leaves the queued bucket open only after an explicit first toggle', async () => {
     const { actions } = await mount({
       sessions: [row({ session_id: 'q', title: 'Waiting', status: 'queued', process_alive: false })],

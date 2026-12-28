@@ -1,4 +1,4 @@
-//! Windows toasts using the app's own AppUserModelID (`local.mcp-agent-hub.desktop`), display name
+//! Windows toasts using the app's own AppUserModelID (`local.mcp-agent-hub.rust-desktop`), display name
 //! (`MCP Agent Hub`), and icon (`toast-icon.png`). A single persistent WinRT worker thread creates
 //! and shows `ToastNotification` instances and keeps them alive in a bounded ring buffer so
 //! `ToastNotification::Activated` stays connected for the lifetime of the notification.
@@ -28,9 +28,9 @@ use crate::hub_config;
 use crate::hub_supervisor::HubShell;
 
 #[cfg(not(feature = "portable"))]
-pub const APP_USER_MODEL_ID: &str = "local.mcp-agent-hub.desktop";
+pub const APP_USER_MODEL_ID: &str = "local.mcp-agent-hub.rust-desktop";
 #[cfg(feature = "portable")]
-pub const APP_USER_MODEL_ID: &str = "local.mcp-agent-hub.portable";
+pub const APP_USER_MODEL_ID: &str = "local.mcp-agent-hub.rust-portable";
 #[cfg(not(feature = "portable"))]
 pub const APP_DISPLAY_NAME: &str = "MCP Agent Hub";
 #[cfg(feature = "portable")]
@@ -446,19 +446,6 @@ pub fn update_committed(app: &AppHandle, from: &str, to: &str) {
 }
 
 #[cfg(feature = "portable")]
-pub fn update_started(app: &AppHandle, version: &str) {
-    notify_if_away(app, || {
-        show(
-            app,
-            APP_DISPLAY_NAME,
-            &format!("已启动更新后的 v{version}"),
-            None,
-            ToastAction::ShowWindow,
-        )
-    });
-}
-
-#[cfg(feature = "portable")]
 pub fn update_rolled_back(app: &AppHandle, version: Option<&str>) {
     let message = version.map_or_else(|| "已恢复之前的版本".into(), |v| format!("已恢复 v{v}"));
     notify_if_away(app, || {
@@ -485,19 +472,6 @@ pub fn update_failed(app: &AppHandle, recovery_required: bool) {
             APP_DISPLAY_NAME,
             title,
             Some(detail),
-            ToastAction::ShowWindow,
-        )
-    });
-}
-
-#[cfg(feature = "portable")]
-pub fn resume_failed(app: &AppHandle, count: u32) {
-    notify_if_away(app, || {
-        show(
-            app,
-            APP_DISPLAY_NAME,
-            &format!("{count} 个会话未能恢复"),
-            Some("可在「归档」里手动恢复"),
             ToastAction::ShowWindow,
         )
     });

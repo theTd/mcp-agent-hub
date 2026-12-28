@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use crate::session::{
     DrainRecord, RawReply, ResizeError, ScreenReply, Session, SessionFlags,
     SessionOptions, SessionSnapshot, TextReply, TickFlags,
 };
-use crate::ws::WsServer;
+use crate::ws::{ticket::Access, WsServer};
 
 /// The answer `attach_socket` gives the listener: a registered console socket, an id the core never
 /// had, one that ended and was retired, or one whose table read missed its deadline.
@@ -750,10 +750,16 @@ impl Core {
 
     /// Registers one console socket's sink on the id's fan-out and hands back the replay that goes with
     /// the registration (§6.4, Q11). The three refusals are the listener's close codes.
-    pub(crate) fn attach_socket(&self, id: &str, sink: Arc<dyn FrameSink>) -> SocketAttach {
-        let session = match self.session(id) {
+    pub(crate) fn attach_socket(
+        &self,
+        id: &str,
+        access: &Access,
+        sink: Arc<dyn FrameSink>,
+    ) -> SocketAttach {
+        let session = match self.socket_session(id, access) {
             Ok(session) => session,
             Err(CoreError::UnknownSession(_)) => return SocketAttach::Unknown,
+            Err(CoreError::Invalid(_)) => return SocketAttach::Ended,
             Err(_) => return SocketAttach::Busy,
         };
         match session.attach_sink(sink) {
@@ -768,17 +774,40 @@ impl Core {
         }
     }
 
-    /// Console input from a socket (§6.4 "Input"). A session with a PTY gets the bytes written; a
+    /// The session a socket acts on. One bound to an incarnation never reaches its successor.
+    pub(crate) fn socket_session(
+        &self,
+        id: &str,
+        access: &Access,
+    ) -> Result<Arc<Session>, CoreError> {
+        let session = self.session(id)?;
+        if !access.current() {
+            return Err(CoreError::Invalid("viewer revoked".into()));
+        }
+        match &access.session {
+            Some(bound) if !Weak::ptr_eq(bound, &Arc::downgrade(&session)) => Err(
+                CoreError::Invalid(format!("session {id}: the socket's incarnation has ended")),
+            ),
+            _ => Ok(session),
+        }
+    }
+
+    /// Console input from a socket (§6.4 "Input"). A read-only ticket is refused here, whatever the
+    /// page behind it does: its hub takes input through its own commands. A session with a PTY gets the bytes written; a
     /// text-only session has no PTY and no echo owner since DSH was dropped (2026-11-15), so its input
     /// is accepted and discarded. Either way a failure is logged by the caller and costs only that
     /// frame.
-    pub fn socket_input(
+    pub(crate) fn socket_input(
         &self,
         id: &str,
+        access: &Access,
         text: &str,
         deadline: Duration,
     ) -> Result<(), CoreError> {
-        let session = self.session(id)?;
+        if !access.input {
+            return Err(CoreError::Invalid(format!("session {id}: the socket is read-only")));
+        }
+        let session = self.socket_session(id, access)?;
         if session.is_text_only() {
             return Ok(());
         }
@@ -817,7 +846,37 @@ impl Core {
     /// does not exist.
     pub fn ws_ticket(&self, id: &str, ttl: Duration) -> Result<(String, u64), CoreError> {
         self.session(id)?;
-        let minted = self.ws.ticket(id, ttl)?;
+        self.mint(id, ttl, Access::default())
+    }
+
+    /// A ticket for this incarnation of `id` and for a page of `origin` alone. Without `input` the
+    /// socket shows output and may ask for a size, and the core refuses everything it types.
+    pub fn ws_ticket_for(
+        &self,
+        id: &str,
+        ttl: Duration,
+        origin: &str,
+        input: bool,
+    ) -> Result<(String, u64), CoreError> {
+        let session = self.session(id)?;
+        let access = Access {
+            input,
+            origin: Some(origin.to_string()),
+            session: Some(Arc::downgrade(&session)),
+            epoch: session.viewer_epoch.load(Ordering::Acquire),
+        };
+        self.mint(id, ttl, access)
+    }
+
+    /// Fence old tickets and handshakes, then cut off registered sockets.
+    pub fn revoke_viewers(&self, id: &str) -> Result<(), CoreError> {
+        self.session(id)?.viewer_epoch.fetch_add(1, Ordering::AcqRel);
+        self.ws.revoke_viewers(id);
+        Ok(())
+    }
+
+    fn mint(&self, id: &str, ttl: Duration, access: Access) -> Result<(String, u64), CoreError> {
+        let minted = self.ws.ticket(id, ttl, access)?;
         Ok((self.ws.ticket_url(&minted, id), minted.expires_at_unix))
     }
 

@@ -121,18 +121,19 @@ function secondsStamp(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
-function rowDuration(session: HubSession, clockMs: number): number {
+/** `null` when the Hub reports no start time: the row then shows no duration instead of `0s`. */
+function rowDuration(session: HubSession, clockMs: number): number | null {
   const started = secondsStamp(session.created_at);
-  if (started === null) return 0;
+  if (started === null) return null;
   const latest = clockMs / 1000;
   if (session.process_alive) return Math.max(0, latest - started);
   const ended = secondsStamp(session.ended_at) ?? secondsStamp(session.last_output_at) ?? latest;
   return Math.max(0, ended - started);
 }
 
-function queueAge(session: HubSession, clockMs: number): number {
+function queueAge(session: HubSession, clockMs: number): number | null {
   const queuedAt = secondsStamp(session.queue?.queued_at) ?? secondsStamp(session.created_at);
-  if (queuedAt === null) return 0;
+  if (queuedAt === null) return null;
   return Math.max(0, clockMs / 1000 - queuedAt);
 }
 
@@ -387,7 +388,7 @@ export function FleetRail({
         ) : session.step_count > 0 ? (
           <span class="fl-step">{session.step_count} 步</span>
         ) : null}
-        <span class="fl-dur">{formatDuration(duration)}</span>
+        <span class="fl-dur">{duration === null ? '' : formatDuration(duration)}</span>
         <span class="fl-actions">
           <button
             type="button"
@@ -456,7 +457,7 @@ export function FleetRail({
             <span class="fl-group-label">{group.label}</span>
             <span class="fl-group-count">({group.count})</span>
           </button>
-          {completed ? (
+          {completed && group.sessions.some((session) => !session.archived) ? (
             <button
               type="button"
               class="btn btn-ghost btn-sm fl-archive-all"
@@ -649,7 +650,7 @@ export function FleetRail({
               {engineCode(record.engine) || '—'}
             </span>
             <span class="fl-title">{record.title || record.task_first_line || record.session_id}</span>
-            <span class="fl-dur">{formatAge(when === null || when === undefined ? null : clock / 1000 - when)}</span>
+            <span class="fl-dur">{when === null || when === undefined ? '' : formatAge(clock / 1000 - when)}</span>
           </button>
         );
       })}

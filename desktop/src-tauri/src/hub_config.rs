@@ -1,5 +1,6 @@
-//! Where the hub lives and how it is launched: env first, then `%APPDATA%\mcp-agent-hub-desktop\config.json`,
-//! then the defaults (the repo this app was built from, its `.venv` python, port 4444).
+//! Where the hub lives and how it is launched. The portable build only knows its embedded payload and
+//! its own directories; a development build resolves env first, then `config.json`, then the repo
+//! this app was built from.
 
 #[cfg(any(not(feature = "portable"), test))]
 use std::path::Component;
@@ -8,35 +9,57 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::desktop_app_bridge::UpdatePreferences;
 use crate::update_feed::FeedPolicy;
 pub use crate::update_store::UpdateChannel;
 
-pub const DEFAULT_PORT: u16 = 4444;
+/// Not 4444: that endpoint belongs to the Python edition, which may be running next to this one.
+pub const DEFAULT_PORT: u16 = 4455;
+/// Config and logs of the Rust edition. Never shared with the Python edition's
+/// `mcp-agent-hub-portable` / `mcp-agent-hub-desktop` directories.
 #[cfg(not(feature = "portable"))]
-pub const APP_DIR_NAME: &str = "mcp-agent-hub-desktop";
+pub const APP_DIR_NAME: &str = "mcp-agent-hub-rust-desktop";
 #[cfg(feature = "portable")]
-pub const APP_DIR_NAME: &str = "mcp-agent-hub-portable";
+pub const APP_DIR_NAME: &str = "mcp-agent-hub-rust-portable";
+/// Managed Codex homes leave only 58 UTF-8 bytes for the real data directory.
+const PORTABLE_DIR_NAME: &str = "mah-r";
+const PORTABLE_OWNER: &str = ".mcp-agent-hub-rust-v1";
+/// The start-at-login registry value. The display name is shared with the Python edition.
+#[cfg(not(feature = "portable"))]
+pub const AUTOSTART_NAME: &str = "MCP Agent Hub (Rust)";
+#[cfg(feature = "portable")]
+pub const AUTOSTART_NAME: &str = "MCP Agent Hub Portable (Rust)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubConfig {
-    pub repo_dir: PathBuf,
-    pub python: PathBuf,
+    pub hub_exe: PathBuf,
+    /// The directory holding the console's `index.html`.
+    pub assets: PathBuf,
+    /// The trusted service profile, which holds the desktop's Bearer token. Private to this user.
+    pub profile: PathBuf,
+    pub data_dir: PathBuf,
     pub port: u16,
 }
 
 impl HubConfig {
-    pub fn server_py(&self) -> PathBuf {
-        self.repo_dir.join("server.py")
+    fn new(hub_exe: PathBuf, assets: PathBuf, state_root: &Path, port: u16) -> Self {
+        HubConfig {
+            hub_exe,
+            assets,
+            profile: state_root.join("private").join("hub-profile.json"),
+            data_dir: state_root.join("data"),
+            port,
+        }
+    }
+
+    pub fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
     }
 
     pub fn console_url(&self, session_id: Option<&str>) -> String {
         match session_id {
-            Some(sid) => format!(
-                "http://127.0.0.1:{}/?session={}",
-                self.port,
-                encode_query_value(sid)
-            ),
-            None => format!("http://127.0.0.1:{}/", self.port),
+            Some(sid) => format!("{}/?session={}", self.origin(), encode_query_value(sid)),
+            None => format!("{}/", self.origin()),
         }
     }
 }
@@ -52,11 +75,12 @@ pub struct UpdaterConfig {
     pub update_feed_url: Option<String>,
 }
 
+/// The candidate never goes online by itself: checking and downloading are opt-in until cutover.
 impl Default for UpdaterConfig {
     fn default() -> Self {
         Self {
-            auto_update: true,
-            auto_download: true,
+            auto_update: false,
+            auto_download: false,
             auto_apply_on_restart: true,
             update_channel: UpdateChannel::Stable,
             update_check_interval_minutes: 360,
@@ -69,8 +93,9 @@ impl Default for UpdaterConfig {
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
 #[serde(from = "RawFileConfig")]
 pub struct FileConfig {
+    /// Development build only: the portable build always runs its embedded hub.
     pub repo_dir: Option<String>,
-    pub python: Option<String>,
+    pub hub_exe: Option<String>,
     pub port: Option<Value>,
     pub updater: UpdaterConfig,
     pub updater_config_error: Option<String>,
@@ -81,7 +106,7 @@ struct RawFileConfig {
     #[serde(default)]
     repo_dir: Option<String>,
     #[serde(default)]
-    python: Option<String>,
+    hub_exe: Option<String>,
     #[serde(default)]
     port: Option<Value>,
     #[serde(flatten)]
@@ -100,7 +125,7 @@ impl From<RawFileConfig> for FileConfig {
                 ..UpdaterConfig::default()
             }, Some(error)),
         };
-        Self { repo_dir: raw.repo_dir, python: raw.python, port: raw.port, updater, updater_config_error }
+        Self { repo_dir: raw.repo_dir, hub_exe: raw.hub_exe, port: raw.port, updater, updater_config_error }
     }
 }
 
@@ -133,246 +158,97 @@ pub fn parse_file_config(text: &str) -> Result<FileConfig, String> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("config.json 无法解析：{e}"))
 }
 
-/// The portable startup record next to `prepare.lock`. Version 0 is the old record with only
-/// `python`, `repo_dir` and `port`; version 1 adds the hub's process identity and shutdown token so
-/// a later start can tell a leftover hub from an unrelated process and stop it before reusing the
-/// payload or the port.
+/// The portable startup record next to `prepare.lock`: which hub process this root started and which
+/// app instance owns it. A later start uses it to tell a leftover hub from an unrelated process. It
+/// never carries a credential.
 #[cfg(any(feature = "portable", test))]
 pub mod launch_record {
-    use std::fs;
-    use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use serde::{Deserialize, Serialize};
-    use serde_json::Value;
 
-    use crate::windows_process;
+    use crate::update_store;
+    use crate::windows_process::{self, ProcessIdentity};
 
     pub const LAUNCH_RECORD_VERSION: u32 = 1;
-    pub const LEGACY_LAUNCH_RECORD_VERSION: u32 = 0;
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct LaunchRecord {
         pub version: u32,
-        pub python: PathBuf,
-        pub repo_dir: PathBuf,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub data_dir: Option<PathBuf>,
+        pub hub_exe: PathBuf,
+        pub data_dir: PathBuf,
         pub port: u16,
-        /// Root hub process (the venv launcher); 0 until a hub has been launched for this record.
+        /// The hub process and its Windows creation time; both 0 until a hub has been launched.
         pub pid: u32,
-        /// Windows creation time of `pid`; 0 together with `pid == 0`.
         pub creation_time: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub app_pid: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub app_creation_time: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub spawn_path: Option<String>,
+        #[serde(default, with = "update_store::optional_identity")]
+        pub app: Option<ProcessIdentity>,
         pub state: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub shutdown_token: Option<String>,
     }
 
     impl LaunchRecord {
-        pub fn prepared(python: PathBuf, repo_dir: PathBuf, port: u16) -> Self {
+        pub fn prepared(config: &super::HubConfig) -> Self {
             LaunchRecord {
                 version: LAUNCH_RECORD_VERSION,
-                python,
-                repo_dir,
-                data_dir: None,
-                port,
+                hub_exe: config.hub_exe.clone(),
+                data_dir: config.data_dir.clone(),
+                port: config.port,
                 pid: 0,
                 creation_time: 0,
-                app_pid: None,
-                app_creation_time: None,
-                spawn_path: None,
+                app: None,
                 state: "prepared".into(),
-                shutdown_token: None,
             }
         }
 
-        /// Pin the record to the process that was just spawned. Fails when that process is already
-        /// gone, so a record never names a PID it did not observe.
-        pub fn with_owner(
-            mut self,
-            pid: u32,
-            shutdown_token: Option<String>,
-        ) -> Result<Self, String> {
-            let creation_time = windows_process::creation_time(pid)
-                .ok_or_else(|| format!("无法读取刚启动的 Hub 进程 PID {pid} 的创建时间"))?;
-            self.pid = pid;
-            self.creation_time = creation_time;
-            self.shutdown_token = shutdown_token.filter(|token| !token.trim().is_empty());
+        /// Pin the record to the process that was just spawned and to the app that spawned it.
+        /// Fails when either is already gone, so a record never names a PID it did not observe.
+        pub fn with_owner(mut self, hub_pid: u32, app_pid: u32) -> Result<Self, String> {
+            let hub = windows_process::process_identity(hub_pid)
+                .ok_or_else(|| format!("无法读取刚启动的 Hub 进程 PID {hub_pid} 的创建时间"))?;
+            self.pid = hub.pid;
+            self.creation_time = hub.creation_time;
+            self.app = Some(
+                windows_process::process_identity(app_pid)
+                    .ok_or_else(|| format!("无法读取应用进程 PID {app_pid} 的创建时间"))?,
+            );
             self.state = "running".into();
             validate_launch_record(&self)?;
             Ok(self)
         }
 
-        pub fn with_runtime_metadata(
-            mut self,
-            app_pid: u32,
-            data_dir: PathBuf,
-            spawn_path: impl Into<String>,
-        ) -> Result<Self, String> {
-            self.app_pid = Some(app_pid);
-            self.app_creation_time = windows_process::creation_time(app_pid);
-            self.data_dir = Some(data_dir);
-            self.spawn_path = Some(spawn_path.into());
-            validate_launch_record(&self)?;
-            Ok(self)
+        /// The recorded app, when it is still that exact process. A reused PID (same number,
+        /// different creation time) is another program and never keeps an orphan hub alive.
+        pub fn live_app_pid(&self) -> Option<u32> {
+            self.app
+                .filter(|identity| windows_process::process_is_alive(*identity))
+                .map(|identity| identity.pid)
         }
-
-        /// The exact desktop-app process instance this record belongs to, when the record names
-        /// one. `None` for a legacy record (version 0), for a record written before the app pinned
-        /// itself, and for a record that only kept `app_pid`.
-        pub fn owner_app_identity(&self) -> Option<windows_process::ProcessIdentity> {
-            let pid = self.app_pid.filter(|pid| *pid != 0)?;
-            let creation_time = self.app_creation_time.filter(|ticks| *ticks != 0)?;
-            Some(windows_process::ProcessIdentity { pid, creation_time })
-        }
-
-        /// `Some(app_pid)` when the app that wrote this record is still that exact process. A
-        /// reused PID (same number, different creation time) is a different program and reports
-        /// `None`, so it can never keep an orphan hub alive by accident.
-        pub fn owner_app_pid_if_alive(&self) -> Option<u32> {
-            let identity = self.owner_app_identity()?;
-            windows_process::process_is_alive(identity).then_some(identity.pid)
-        }
-
-        /// `Some(app_pid)` for an old record that carries only `app_pid`, with no creation time to
-        /// pin the instance. The PID alone proves nothing, so a caller must verify the image name
-        /// before treating it as a live app. `None` when the record has no usable app PID.
-        pub fn owner_app_pid_without_identity(&self) -> Option<u32> {
-            let pid = self.app_pid.filter(|pid| *pid != 0)?;
-            self.owner_app_identity().is_none().then_some(pid)
-        }
-    }
-
-    #[derive(Debug, Deserialize)]
-    struct RawLaunchRecord {
-        #[serde(default)]
-        version: Option<u32>,
-        #[serde(default)]
-        python: Option<String>,
-        #[serde(default)]
-        repo_dir: Option<String>,
-        #[serde(default)]
-        data_dir: Option<String>,
-        #[serde(default)]
-        port: Option<Value>,
-        #[serde(default)]
-        pid: Option<u32>,
-        #[serde(default)]
-        creation_time: Option<u64>,
-        #[serde(default)]
-        app_pid: Option<u32>,
-        #[serde(default)]
-        app_creation_time: Option<u64>,
-        #[serde(default)]
-        spawn_path: Option<String>,
-        #[serde(default)]
-        state: Option<String>,
-        #[serde(default)]
-        shutdown_token: Option<String>,
-    }
-
-    fn required_path(value: Option<String>, field: &str) -> Result<PathBuf, String> {
-        let text = value.map(|v| v.trim().to_string()).unwrap_or_default();
-        if text.is_empty() {
-            return Err(format!("launch.json 缺少 {field}"));
-        }
-        if text.contains('\0') {
-            return Err(format!("launch.json 的 {field} 含非法字符"));
-        }
-        Ok(PathBuf::from(text))
     }
 
     pub fn parse_launch_record(text: &str) -> Result<LaunchRecord, String> {
-        let raw: RawLaunchRecord = serde_json::from_str(text)
+        let record: LaunchRecord = serde_json::from_str(text.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("launch.json 无法解析：{e}"))?;
-        let version = raw.version.unwrap_or(LEGACY_LAUNCH_RECORD_VERSION);
-        if version > LAUNCH_RECORD_VERSION {
-            return Err(format!(
-                "launch.json 版本 {version} 比当前程序新，请使用较新的便携版"
-            ));
-        }
-        let python = required_path(raw.python, "python")?;
-        let repo_dir = required_path(raw.repo_dir, "repo_dir")?;
-        let port = raw
-            .port
-            .as_ref()
-            .ok_or_else(|| "launch.json 缺少 port".to_string())
-            .and_then(|value| super::port_from_json(value))?
-            .ok_or_else(|| "launch.json 的 port 为空".to_string())?;
-        let record = LaunchRecord {
-            version,
-            python,
-            repo_dir,
-            data_dir: raw.data_dir.map(PathBuf::from),
-            port,
-            pid: raw.pid.unwrap_or(0),
-            creation_time: raw.creation_time.unwrap_or(0),
-            app_pid: raw.app_pid,
-            app_creation_time: raw.app_creation_time,
-            spawn_path: raw.spawn_path,
-            state: raw.state.unwrap_or_else(|| "prepared".into()),
-            shutdown_token: raw
-                .shutdown_token
-                .map(|token| token.trim().to_string())
-                .filter(|token| !token.is_empty()),
-        };
         validate_launch_record(&record)?;
         Ok(record)
     }
 
     pub fn validate_launch_record(record: &LaunchRecord) -> Result<(), String> {
-        if record.version > LAUNCH_RECORD_VERSION {
-            return Err(format!(
-                "launch.json 版本 {} 比当前程序新，请使用较新的便携版",
-                record.version
-            ));
+        if record.version != LAUNCH_RECORD_VERSION {
+            return Err(format!("launch.json 版本 {} 不受支持", record.version));
         }
         if record.port == 0 {
             return Err("launch.json 的 port 不是有效端口：0".into());
         }
-        if record.python.as_os_str().is_empty() || !record.python.is_absolute() {
-            return Err(format!(
-                "launch.json 的 python 不是绝对路径：{}",
-                record.python.display()
-            ));
-        }
-        if record.repo_dir.as_os_str().is_empty() || !record.repo_dir.is_absolute() {
-            return Err(format!(
-                "launch.json 的 repo_dir 不是绝对路径：{}",
-                record.repo_dir.display()
-            ));
-        }
-        if let Some(data_dir) = &record.data_dir {
-            if !data_dir.is_absolute() {
-                return Err(format!("launch.json 的 data_dir 不是绝对路径：{}", data_dir.display()));
+        for (field, path) in [("hub_exe", &record.hub_exe), ("data_dir", &record.data_dir)] {
+            if !path.is_absolute() {
+                return Err(format!("launch.json 的 {field} 不是绝对路径：{}", path.display()));
             }
         }
-        match (record.pid, record.creation_time) {
-            (0, 0) => {}
-            (0, _) => return Err("launch.json 有 creation_time 但没有 pid".into()),
-            (_, 0) => return Err("launch.json 有 pid 但没有 creation_time".into()),
-            _ => {}
-        }
-        match (record.app_pid, record.app_creation_time) {
-            (None, None) | (Some(0), None) => {}
-            // An old record may name only `app_pid`. It stays readable instead of being moved
-            // aside — possibly while the app that wrote it is still running — and its PID is
-            // verified by image name where the record is used.
-            (Some(_), None) => {}
-            (Some(_), Some(0)) | (None, Some(_)) => return Err("launch.json 的 app_pid/app_creation_time 不一致".into()),
-            (Some(_), Some(_)) => {}
-        }
-        if let Some(token) = &record.shutdown_token {
-            if token.is_empty() || token.len() > 256 {
-                return Err("launch.json 的 shutdown_token 长度无效".into());
-            }
+        if (record.pid == 0) != (record.creation_time == 0)
+            || record.app.is_some_and(|app| app.pid == 0 || app.creation_time == 0)
+        {
+            return Err("launch.json 的进程标识不完整".into());
         }
         if record.state.trim().is_empty() {
             return Err("launch.json 的 state 为空".into());
@@ -380,99 +256,41 @@ pub mod launch_record {
         Ok(())
     }
 
-    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_sibling(path: &Path, tag: &str) -> PathBuf {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "launch.json".to_string());
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        path.with_file_name(format!(
-            ".{name}.{tag}-{}-{sequence}",
-            std::process::id()
-        ))
-    }
-
-    /// Write the record with a rename: a reader sees the old record or the new one, never a prefix.
+    /// Atomic: a reader sees the old record or the new one, never a prefix.
     pub fn write_launch_record(path: &Path, record: &LaunchRecord) -> Result<(), String> {
         validate_launch_record(record)?;
-        let bytes = serde_json::to_vec(record)
-            .map_err(|e| format!("launch.json 无法序列化：{e}"))?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建 {}：{e}", parent.display()))?;
-        let temp = temp_sibling(path, "tmp");
-        let write = (|| -> std::io::Result<()> {
-            let mut file = fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()
-        })();
-        if let Err(error) = write {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("无法写入 {}：{error}", temp.display()));
-        }
-        if let Err(error) = fs::rename(&temp, path) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("无法替换 {}：{error}", path.display()));
-        }
-        Ok(())
+        update_store::write_json(path, record)
     }
 
     /// `None` when the record does not exist. An unreadable or invalid record is moved aside, so a
-    /// crash during an old version's non-atomic write cannot block every later start.
+    /// damaged file cannot block every later start.
     pub fn recover_launch_record(path: &Path) -> Result<Option<LaunchRecord>, String> {
-        let bytes = match fs::read(path) {
+        let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("无法读取 {}：{error}", path.display())),
         };
-        let text = String::from_utf8_lossy(&bytes);
-        match parse_launch_record(text.trim_start_matches('\u{feff}')) {
+        match parse_launch_record(&String::from_utf8_lossy(&bytes)) {
             Ok(record) => Ok(Some(record)),
             Err(error) => {
-                let aside = temp_sibling(path, "invalid");
-                fs::rename(path, &aside).map_err(|e| {
-                    format!(
-                        "{error}；且无法移走损坏的 {}（{e}），请手动删除",
-                        path.display()
-                    )
+                let aside = path.with_file_name(format!(
+                    ".launch.json.invalid-{}",
+                    update_store::new_update_id()?
+                ));
+                std::fs::rename(path, &aside).map_err(|e| {
+                    format!("{error}；且无法移走损坏的 {}（{e}），请手动删除", path.display())
                 })?;
                 Ok(None)
             }
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum LaunchRecordOwner {
-        /// Version 0, or a version 1 record written before the hub was launched.
-        Unrecorded,
-        /// The exact process instance the record names is still running.
-        Alive(windows_process::ProcessIdentity),
-        /// The PID is gone, or Windows reused it for a different process.
-        Stale,
-    }
-
-    pub fn launch_record_owner(record: &LaunchRecord) -> LaunchRecordOwner {
-        if record.pid == 0 || record.creation_time == 0 {
-            return LaunchRecordOwner::Unrecorded;
-        }
-        match windows_process::process_identity(record.pid) {
-            Some(identity) if identity.creation_time == record.creation_time => {
-                LaunchRecordOwner::Alive(identity)
-            }
-            _ => LaunchRecordOwner::Stale,
-        }
-    }
 }
 
+#[cfg(feature = "portable")]
+pub use launch_record::parse_launch_record;
 #[cfg(any(feature = "portable", test))]
-pub use launch_record::{
-    launch_record_owner, recover_launch_record, write_launch_record, LaunchRecord,
-    LaunchRecordOwner,
-};
-#[cfg(test)]
-pub use launch_record::{parse_launch_record, validate_launch_record};
+pub use launch_record::{recover_launch_record, write_launch_record, LaunchRecord};
 
 /// The repo this app was built from: `CARGO_MANIFEST_DIR\..\..` (desktop\src-tauri → repo).
 #[cfg(any(not(feature = "portable"), test))]
@@ -498,6 +316,7 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(any(test, not(feature = "portable")))]
 fn non_empty(value: Option<String>) -> Option<String> {
     value
         .map(|v| v.trim().to_string())
@@ -524,117 +343,56 @@ fn port_from_json(value: &Value) -> Result<Option<u16>, String> {
     }
 }
 
-/// Resolve each setting: env var, else config.json, else the default. The python default follows the
-/// resolved repo (`<repo>\.venv\Scripts\python.exe`).
+/// Development build: env var, else config.json, else the default. The hub and the console default to
+/// the resolved repo's release build and `static/`.
 #[cfg(any(not(feature = "portable"), test))]
 pub fn resolve(
     env: &dyn Fn(&str) -> Option<String>,
     file: &FileConfig,
     default_repo: &Path,
+    state_root: &Path,
 ) -> Result<HubConfig, String> {
-    let repo_dir = non_empty(env("AGENT_HUB_REPO"))
+    let repo = non_empty(env("AGENT_HUB_REPO"))
         .or_else(|| non_empty(file.repo_dir.clone()))
         .map(PathBuf::from)
         .unwrap_or_else(|| default_repo.to_path_buf());
-    let python = non_empty(env("AGENT_HUB_PYTHON"))
-        .or_else(|| non_empty(file.python.clone()))
+    let hub_exe = non_empty(env("AGENT_HUB_EXE"))
+        .or_else(|| non_empty(file.hub_exe.clone()))
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo_dir.join(".venv").join("Scripts").join("python.exe"));
+        .unwrap_or_else(|| repo.join("terminal-core/target/release/hub.exe"));
     let port = match non_empty(env("AGENT_HUB_PORT")) {
         Some(text) => parse_port(&text, "AGENT_HUB_PORT")?,
-        None => match &file.port {
-            Some(v) => port_from_json(v)?.unwrap_or(DEFAULT_PORT),
-            None => DEFAULT_PORT,
-        },
+        None => configured_port(file)?,
     };
-    Ok(HubConfig {
-        repo_dir,
-        python,
-        port,
-    })
+    Ok(HubConfig::new(hub_exe, repo.join("static"), state_root, port))
 }
 
-/// Prefer the windowless twin of `python.exe` when it exists.
-///
-/// Windows venvs (and the managed runtime) ship `pythonw.exe` beside `python.exe`. Running the hub
-/// through it keeps both the venv launcher and the real interpreter under the image name
-/// `pythonw.exe`, so a stray `Stop-Process -Name python` / `taskkill /IM python.exe` — easy for a
-/// subagent to fire at the machine — can no longer take the hub down with it. Output still reaches
-/// `hub.log` because `OwnedHub::launch` attaches stdout/stderr handles explicitly.
-///
-/// Any other executable (a name that is not `python.exe`, or a `python.exe` with no windowless
-/// sibling) is returned unchanged, so an explicit `AGENT_HUB_PYTHON`/`config.json` choice is kept
-/// exactly as written.
-pub fn prefer_windowless_python(path: &Path) -> PathBuf {
-    let is_console_python = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("python.exe"));
-    if !is_console_python {
-        return path.to_path_buf();
-    }
-    let candidate = path.with_file_name("pythonw.exe");
-    if candidate.is_file() {
-        return candidate;
-    }
-    path.to_path_buf()
-}
-
-/// Portable configuration never consults the installed edition's environment or repository.
+/// The portable build runs only what it unpacked: no environment, repository or executable override.
 #[cfg(feature = "portable")]
-pub fn resolve_portable(file: &FileConfig, resources: &Path) -> Result<HubConfig, String> {
-    Ok(HubConfig {
-        repo_dir: resources.to_path_buf(),
-        python: non_empty(file.python.clone()).map(PathBuf::from).unwrap_or_default(),
-        port: file.port.as_ref().map(port_from_json).transpose()?.flatten().unwrap_or(DEFAULT_PORT),
-    })
+pub fn resolve_portable(file: &FileConfig, resources: &Path, root: &Path) -> Result<HubConfig, String> {
+    Ok(HubConfig::new(
+        resources.join("hub.exe"),
+        resources.join("static"),
+        root,
+        configured_port(file)?,
+    ))
 }
 
-#[cfg(feature = "portable")]
-pub fn select_port(file: &FileConfig) -> Result<u16, String> {
-    let explicit = file.port.as_ref().map(port_from_json).transpose()?.flatten();
-    // Portable mode owns one configured endpoint. Silently moving to 4445 would allow a second
-    // Hub to open the same data directory while the original Hub is still alive.
-    Ok(explicit.unwrap_or(DEFAULT_PORT))
-}
-
-#[cfg(feature = "portable")]
-fn port_owner_text(port: u16) -> String {
-    match crate::windows_process::listening_pid(port) {
-        Some(pid) => {
-            let name = crate::windows_process::process_name(pid)
-                .map(|name| format!("（{name}）"))
-                .unwrap_or_default();
-            format!("PID {pid}{name}")
-        }
-        None => "另一个程序".to_string(),
-    }
-}
-
-/// Fail closed: the caller is about to launch into `port`, so a listener now means another program
-/// won the race. The message names it; the caller must not attach to it.
-#[cfg(feature = "portable")]
-pub fn require_free_port(port: u16) -> Result<(), String> {
-    if crate::windows_process::listening_pid(port).is_some() {
-        return Err(format!("端口 {port} 已被{}占用", port_owner_text(port)));
-    }
-    Ok(())
+/// One configured endpoint. Silently moving to another port would let a second hub open the same
+/// data directory while the first one is still alive.
+pub fn configured_port(file: &FileConfig) -> Result<u16, String> {
+    Ok(file.port.as_ref().map(port_from_json).transpose()?.flatten().unwrap_or(DEFAULT_PORT))
 }
 
 /// Both launch inputs must exist; the message names the missing path.
 pub fn validate(cfg: &HubConfig) -> Result<(), String> {
-    let server = cfg.server_py();
-    if !server.is_file() {
-        return Err(format!(
-            "找不到 Hub 入口 server.py：{}（可用 AGENT_HUB_REPO 或 config.json 的 repo_dir 指定仓库）",
-            server.display()
-        ));
-    }
-    if !cfg.python.is_file() {
-        return Err(format!(
-            "找不到 Python：{}（可用 AGENT_HUB_PYTHON 或 config.json 的 python 指定）",
-            cfg.python.display()
-        ));
+    for (what, path) in [
+        ("Hub 程序", cfg.hub_exe.clone()),
+        ("控制台页面", cfg.assets.join("index.html")),
+    ] {
+        if !path.is_file() {
+            return Err(format!("找不到{what}：{}", path.display()));
+        }
     }
     Ok(())
 }
@@ -645,7 +403,7 @@ fn env_dir(var: &str) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// `%APPDATA%\mcp-agent-hub-desktop\config.json`
+/// `%APPDATA%\<app dir>\config.json`
 pub fn config_file_path() -> PathBuf {
     env_dir("APPDATA").join(APP_DIR_NAME).join("config.json")
 }
@@ -669,38 +427,128 @@ pub fn ui_theme_preference() -> String {
         .unwrap_or_else(|| "system".into())
 }
 
-/// `%LOCALAPPDATA%\mcp-agent-hub-desktop\logs`
+/// `%LOCALAPPDATA%\<app dir>\logs`
 pub fn log_dir() -> PathBuf {
     env_dir("LOCALAPPDATA").join(APP_DIR_NAME).join("logs")
 }
 
-#[cfg(feature = "portable")]
-pub fn portable_root() -> PathBuf {
-    resolved_portable_root().unwrap_or_else(|_| portable_root_path())
-}
-
 pub(crate) fn portable_root_path() -> PathBuf {
-    portable_base().join("portable")
-}
-
-fn portable_base() -> PathBuf {
-    env_dir("LOCALAPPDATA").join("mcp-agent-hub-portable")
+    env_dir("LOCALAPPDATA").join(PORTABLE_DIR_NAME).join("portable")
 }
 
 pub fn resolved_portable_root() -> Result<PathBuf, String> {
-    let base = crate::update_store::resolve_real_root(&portable_base())?;
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("缺少本机应用数据目录")?;
+    portable_root_in(Path::new(&local))
+}
+
+/// Only the known LocalAppData parent may have been relocated. Never
+/// follow a junction at the short name or adopt a pre-existing directory.
+fn portable_root_in(local: &Path) -> Result<PathBuf, String> {
+    use crate::update_store;
+    use std::path::{Component, Prefix};
+    let drive = matches!(local.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    if !drive || !local.is_absolute() {
+        return Err("本机应用数据目录必须是本地磁盘的绝对路径".into());
+    }
+    let local = update_store::resolve_real_root(local)?;
+    let base = local.join(PORTABLE_DIR_NAME);
+    if update_store::safe_metadata(&base)?.is_none() {
+        publish_portable_root(&base)?;
+    }
     let root = base.join("portable");
-    crate::update_store::ensure_dir(&root)?;
+    let conflict = || format!("无法确认 {} 属于本便携版，已停止启动，请核对目录归属", base.display());
+    let owner = update_store::read_json::<(u32, u32, u32)>(&root.join(PORTABLE_OWNER), 128)
+        .map_err(|_| conflict())?;
+    if owner != Some(portable_identity(&root).map_err(|_| conflict())?) {
+        return Err(conflict());
+    }
     Ok(root)
 }
 
-pub fn desktop_app_root() -> PathBuf {
-    env_dir("LOCALAPPDATA").join(APP_DIR_NAME).join("app-bridge")
+/// Keep the non-secret marker bound to this directory across a rename.
+fn portable_identity(root: &Path) -> Result<(u32, u32, u32), String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    if !crate::update_store::safe_metadata(root)?.is_some_and(|m| m.is_dir()) {
+        return Err("unsafe_portable_root".into());
+    }
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)
+        .map_err(|e| e.to_string())?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle and output storage are live for the call.
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let kind = info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    if kind != FILE_ATTRIBUTE_DIRECTORY {
+        return Err("unsafe_portable_root".into());
+    }
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+/// Concurrent first starts can only see a complete marked installation.
+/// Publish without replacement, then verify whichever directory won.
+fn publish_portable_root(base: &Path) -> Result<(), String> {
+    use crate::update_store;
+    use std::fs;
+    let nonce = update_store::new_update_id()?;
+    let stage = base.with_file_name(format!(".mah-r-{nonce}"));
+    let root = stage.join("portable");
+    let marker = root.join(PORTABLE_OWNER);
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    if let Err(error) = fs::create_dir(&root) {
+        let _ = fs::remove_dir(&stage);
+        return Err(error.to_string());
+    }
+    let mut marked = None;
+    let result = (|| {
+        let identity = portable_identity(&root)?;
+        // The directory itself is staged. An extra atomic-write temp file
+        // here would lengthen the path and allow replacing an existing mark.
+        let file = fs::File::create_new(&marker).map_err(|e| e.to_string())?;
+        marked = Some(identity);
+        serde_json::to_writer(&file, &identity).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        update_store::move_file(&stage, base, false)
+    })();
+    // Never recursively delete entries or clean the destination.
+    if let Err(error) = result {
+        if marked.is_some() && portable_identity(&root).ok() == marked {
+            let _ = fs::remove_file(&marker);
+        }
+        let _ = fs::remove_dir(&root);
+        let _ = fs::remove_dir(&stage);
+        if update_store::safe_metadata(base)?.is_none() {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The preferences in config.json right now. A file that cannot be read turns everything off, as
+/// the update controller does.
+pub fn saved_update_preferences() -> UpdatePreferences {
+    load_file().map_or(
+        UpdatePreferences {
+            auto_update: false,
+            auto_download: false,
+            auto_apply_on_restart: false,
+        },
+        |file| UpdatePreferences::from(&file.updater),
+    )
 }
 
 pub fn save_update_preferences(
     path: &Path,
-    preferences: &crate::desktop_app_bridge::UpdatePreferences,
+    preferences: &UpdatePreferences,
 ) -> Result<(), String> {
     let mut fields: serde_json::Map<String, Value> = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
@@ -732,12 +580,9 @@ pub fn load_file() -> Result<FileConfig, String> {
 
 #[cfg(not(feature = "portable"))]
 pub fn load() -> Result<HubConfig, String> {
-    let file = load_file()?;
     let env = |name: &str| std::env::var(name).ok();
-    let mut cfg = resolve(&env, &file, &built_from_repo())?;
-    // Only after `resolve`, so the pure resolution stays deterministic for tests with fake paths.
-    cfg.python = prefer_windowless_python(&cfg.python);
-    Ok(cfg)
+    let state_root = crate::update_store::resolve_real_root(&env_dir("LOCALAPPDATA").join(APP_DIR_NAME))?;
+    resolve(&env, &load_file()?, &built_from_repo(), &state_root)
 }
 
 fn encode_query_value(value: &str) -> String {
@@ -765,100 +610,111 @@ mod tests {
         move |name: &str| map.get(name).cloned()
     }
 
-    fn repo() -> PathBuf {
-        PathBuf::from(r"C:\built\repo")
+    fn resolved(pairs: &[(&str, &str)], file: &str) -> Result<HubConfig, String> {
+        let file = parse_file_config(file).unwrap();
+        resolve(&env_of(pairs), &file, Path::new(r"C:\built\repo"), Path::new(r"C:\state"))
     }
 
     #[test]
-    fn defaults_when_nothing_is_set() {
-        let cfg = resolve(&env_of(&[]), &FileConfig::default(), &repo()).unwrap();
-        assert_eq!(cfg.repo_dir, repo());
-        assert_eq!(
-            cfg.python,
-            repo().join(".venv").join("Scripts").join("python.exe")
-        );
-        assert_eq!(cfg.port, 4444);
+    fn defaults_follow_the_built_repo_and_keep_state_apart() {
+        let cfg = resolved(&[], "{}").unwrap();
+        assert_eq!(cfg.hub_exe, Path::new(r"C:\built\repo\terminal-core\target\release\hub.exe"));
+        assert_eq!(cfg.assets, Path::new(r"C:\built\repo\static"));
+        assert_eq!(cfg.profile, Path::new(r"C:\state\private\hub-profile.json"));
+        assert_eq!(cfg.data_dir, Path::new(r"C:\state\data"));
+        assert_eq!(cfg.port, DEFAULT_PORT);
     }
 
     #[test]
-    fn file_overrides_defaults() {
-        let file = parse_file_config(
-            r#"{"repo_dir": "D:\\hub", "python": "D:\\py\\python.exe", "port": 4500}"#,
-        )
-        .unwrap();
-        let cfg = resolve(&env_of(&[]), &file, &repo()).unwrap();
-        assert_eq!(cfg.repo_dir, PathBuf::from(r"D:\hub"));
-        assert_eq!(cfg.python, PathBuf::from(r"D:\py\python.exe"));
-        assert_eq!(cfg.port, 4500);
+    fn portable_root_is_published_once_and_resists_foreign_directories() {
+        use std::fs;
+        assert!(portable_root_in(Path::new("relative")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let local = crate::update_store::resolve_real_root(dir.path()).unwrap();
+        let base = local.join("mah-r");
+        let root = base.join("portable");
+        fs::create_dir(&base).unwrap();
+        assert!(portable_root_in(&local).is_err());
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        let foreign = root.join("keep.txt");
+        fs::write(&foreign, "untouched").unwrap();
+        assert!(portable_root_in(&local).is_err());
+        assert!(!root.join(PORTABLE_OWNER).exists());
+
+        let fresh = local.join("中文 user");
+        fs::create_dir(&fresh).unwrap();
+        let installed = portable_root_in(&fresh).unwrap();
+        assert_eq!(installed, fresh.join(r"mah-r\portable"));
+        let marker = installed.join(PORTABLE_OWNER);
+        let before = crate::update_store::file_identity(&marker).unwrap();
+        // A concurrent creator loses the no-replace rename. It must leave
+        // the winner and all of its files alone and remove its own staging.
+        publish_portable_root(installed.parent().unwrap()).unwrap();
+        assert_eq!(fs::read_dir(&fresh).unwrap().count(), 1);
+        assert_eq!(portable_root_in(&fresh).unwrap(), installed);
+        assert_eq!(crate::update_store::file_identity(&marker).unwrap(), before);
+
+        let copied = root.join(PORTABLE_OWNER);
+        fs::copy(marker, &copied).unwrap();
+        assert!(portable_root_in(&local).is_err());
+        fs::write(&copied, "invalid").unwrap();
+        assert!(portable_root_in(&local).is_err());
+        assert_eq!(fs::read_to_string(copied).unwrap(), "invalid");
+        assert_eq!(fs::read_to_string(foreign).unwrap(), "untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
     }
 
     #[test]
-    fn env_overrides_file_per_key() {
-        let file = parse_file_config(
-            r#"{"repo_dir": "D:\\hub", "python": "D:\\py\\python.exe", "port": 4500}"#,
-        )
-        .unwrap();
-        let env = env_of(&[("AGENT_HUB_PORT", "4465"), ("AGENT_HUB_REPO", r"E:\wt")]);
-        let cfg = resolve(&env, &file, &repo()).unwrap();
-        assert_eq!(cfg.repo_dir, PathBuf::from(r"E:\wt"));
-        assert_eq!(
-            cfg.python,
-            PathBuf::from(r"D:\py\python.exe"),
-            "python still from the file"
-        );
-        assert_eq!(cfg.port, 4465);
+    #[cfg(feature = "portable")]
+    fn portable_paths_match_the_managed_codex_socket_budget() {
+        assert_eq!(APP_DIR_NAME, "mcp-agent-hub-rust-portable");
+        for (user, bytes) in [("bob", 46), ("张三", 49), ("Test User 12345", 58), ("Test User 123456", 59)] {
+            let local = PathBuf::from(format!(r"X:\Users\{user}\AppData\Local"));
+            let root = local.join(PORTABLE_DIR_NAME).join("portable");
+            let cfg = resolve_portable(&parse_file_config("{}").unwrap(), &root.join("resources"), &root).unwrap();
+            assert_eq!(cfg.data_dir, local.join(r"mah-r\portable\data"));
+            assert_eq!(cfg.profile, root.join(r"private\hub-profile.json"));
+            assert_eq!(cfg.data_dir.to_str().unwrap().len(), bytes);
+            let socket = cfg.data_dir.join(r"c1234\app-server-control\app-server-control.sock");
+            assert_eq!(socket.to_str().unwrap().len() <= 107, bytes <= 58);
+        }
     }
 
     #[test]
-    fn python_default_follows_the_resolved_repo() {
-        let cfg = resolve(
-            &env_of(&[("AGENT_HUB_REPO", r"E:\wt")]),
-            &FileConfig::default(),
-            &repo(),
-        )
-        .unwrap();
-        assert_eq!(cfg.python, PathBuf::from(r"E:\wt\.venv\Scripts\python.exe"));
+    fn this_edition_shares_no_endpoint_or_directory_with_the_python_edition() {
+        assert_ne!(DEFAULT_PORT, 4444);
+        for name in [APP_DIR_NAME, PORTABLE_DIR_NAME] {
+            assert!(!["mcp-agent-hub-portable", "mcp-agent-hub-desktop"].contains(&name));
+        }
+        for config in [include_str!("../tauri.conf.json"), include_str!("../tauri.portable.conf.json")] {
+            let config: Value = serde_json::from_str(config).unwrap();
+            let identifier = config["identifier"].as_str().unwrap();
+            assert!(!["local.mcp-agent-hub.portable", "local.mcp-agent-hub.desktop"].contains(&identifier));
+        }
+        assert!(!["MCP Agent Hub", "MCP Agent Hub Portable"].contains(&AUTOSTART_NAME));
     }
 
     #[test]
-    fn blank_values_are_ignored() {
-        let file = parse_file_config(r#"{"repo_dir": "  ", "port": ""}"#).unwrap();
-        let env = env_of(&[("AGENT_HUB_PYTHON", ""), ("AGENT_HUB_PORT", " ")]);
-        let cfg = resolve(&env, &file, &repo()).unwrap();
-        assert_eq!(cfg.repo_dir, repo());
-        assert_eq!(cfg.port, 4444);
-    }
-
-    #[test]
-    fn port_accepts_a_string_in_the_file() {
-        let file = parse_file_config(r#"{"port": "4470"}"#).unwrap();
-        assert_eq!(resolve(&env_of(&[]), &file, &repo()).unwrap().port, 4470);
+    fn env_overrides_file_per_key_and_blank_values_are_ignored() {
+        let file = r#"{"repo_dir":"D:\\hub","hub_exe":"D:\\built\\hub.exe","port":"4500"}"#;
+        let cfg = resolved(&[], file).unwrap();
+        assert_eq!((cfg.hub_exe.as_path(), cfg.port), (Path::new(r"D:\built\hub.exe"), 4500));
+        assert_eq!(cfg.assets, Path::new(r"D:\hub\static"));
+        let cfg = resolved(&[("AGENT_HUB_PORT", "4465"), ("AGENT_HUB_REPO", r"E:\wt"), ("AGENT_HUB_EXE", " ")], file).unwrap();
+        assert_eq!((cfg.hub_exe.as_path(), cfg.port), (Path::new(r"D:\built\hub.exe"), 4465));
+        assert_eq!(cfg.assets, Path::new(r"E:\wt\static"));
+        assert_eq!(resolved(&[], r#"{"repo_dir":"  ","port":""}"#).unwrap().port, DEFAULT_PORT);
     }
 
     #[test]
     fn invalid_ports_are_errors() {
-        assert!(resolve(
-            &env_of(&[("AGENT_HUB_PORT", "abc")]),
-            &FileConfig::default(),
-            &repo()
-        )
-        .is_err());
-        assert!(resolve(
-            &env_of(&[("AGENT_HUB_PORT", "0")]),
-            &FileConfig::default(),
-            &repo()
-        )
-        .is_err());
-        assert!(resolve(
-            &env_of(&[("AGENT_HUB_PORT", "70000")]),
-            &FileConfig::default(),
-            &repo()
-        )
-        .is_err());
-        let file = parse_file_config(r#"{"port": 99999}"#).unwrap();
-        assert!(resolve(&env_of(&[]), &file, &repo()).is_err());
-        let file = parse_file_config(r#"{"port": true}"#).unwrap();
-        assert!(resolve(&env_of(&[]), &file, &repo()).is_err());
+        for port in ["abc", "0", "70000"] {
+            assert!(resolved(&[("AGENT_HUB_PORT", port)], "{}").is_err(), "{port}");
+        }
+        for file in [r#"{"port":99999}"#, r#"{"port":0}"#, r#"{"port":true}"#] {
+            assert!(resolved(&[], file).is_err(), "{file}");
+        }
     }
 
     #[test]
@@ -868,10 +724,10 @@ mod tests {
     }
 
     #[test]
-    fn updater_defaults_and_example_config_agree() {
+    fn updater_defaults_stay_offline_and_match_the_example_config() {
         let empty = parse_file_config("{}").unwrap();
         let example = parse_file_config(include_str!("../../portable/config.example.json")).unwrap();
-        assert_eq!(empty.updater, UpdaterConfig::default());
+        assert!(!empty.updater.auto_update && !empty.updater.auto_download);
         assert_eq!(empty, example);
         assert_eq!(empty.updater_config_error, None);
     }
@@ -887,7 +743,7 @@ mod tests {
             ("update_check_interval_minutes", "10081"),
             ("update_feed_url", "\"http://127.0.0.1:9/latest.json?token=private\""),
         ] {
-            let input = format!("\u{feff}{{\"python\":\"python.exe\",\"repo_dir\":\"repo\",\"port\":4500,\"unknown\":true,\"{name}\":{value}}}");
+            let input = format!("\u{feff}{{\"hub_exe\":\"hub.exe\",\"repo_dir\":\"repo\",\"port\":4500,\"unknown\":true,\"{name}\":{value}}}");
             let file = parse_file_config(&input).unwrap();
             let error = file.updater_config_error.as_deref().unwrap();
             assert!(error.contains(name));
@@ -895,17 +751,15 @@ mod tests {
             assert!(!file.updater.auto_update);
             assert!(!file.updater.auto_download);
             assert!(!file.updater.auto_apply_on_restart);
-            let hub = resolve(&env_of(&[]), &file, &repo()).unwrap();
-            assert_eq!(hub.port, 4500);
-            assert_eq!(hub.python, PathBuf::from("python.exe"));
-            assert_eq!(hub.repo_dir, PathBuf::from("repo"));
+            let hub = resolved(&[], &input).unwrap();
+            assert_eq!((hub.port, hub.hub_exe), (4500, PathBuf::from("hub.exe")));
         }
     }
 
     #[test]
     fn updater_accepts_the_canonical_release_url_and_interval_bounds() {
         for minutes in [15, 10080] {
-            let raw = format!(r#"{{"update_channel":"prerelease","update_check_interval_minutes":{minutes},"update_feed_url":"https://github.com/theTd/mcp-agent-hub/releases/download/v2.0.0-rc.1/latest.json","auto_download":false}}"#);
+            let raw = format!(r#"{{"update_channel":"prerelease","update_check_interval_minutes":{minutes},"auto_update":true,"update_feed_url":"https://github.com/theTd/mcp-agent-hub/releases/download/v2.0.0-rc.1/latest.json","auto_download":false}}"#);
             let file = parse_file_config(&raw).unwrap();
             assert_eq!(file.updater.update_channel, UpdateChannel::Prerelease);
             assert_eq!(file.updater.update_check_interval_minutes, minutes);
@@ -919,266 +773,88 @@ mod tests {
     #[test]
     fn built_from_repo_points_at_the_repo_root() {
         let root = built_from_repo();
-        assert!(root.join("server.py").is_file(), "{}", root.display());
+        assert!(root.join("static/index.html").is_file(), "{}", root.display());
         assert!(!root.to_string_lossy().contains(".."));
     }
 
     #[test]
     fn normalize_resolves_parent_components() {
-        assert_eq!(
-            normalize(Path::new(r"C:\a\b\..\c\.\d")),
-            PathBuf::from(r"C:\a\c\d")
-        );
+        assert_eq!(normalize(Path::new(r"C:\a\b\..\c\.\d")), PathBuf::from(r"C:\a\c\d"));
+    }
+
+    fn config_in(dir: &Path) -> HubConfig {
+        HubConfig::new(dir.join("hub.exe"), dir.join("static"), dir, 4465)
     }
 
     #[test]
     fn validate_names_the_missing_path() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = HubConfig {
-            repo_dir: dir.path().to_path_buf(),
-            python: dir.path().join("python.exe"),
-            port: 4465,
-        };
-        let err = validate(&cfg).unwrap_err();
-        assert!(
-            err.contains(&cfg.server_py().display().to_string()),
-            "{err}"
-        );
-        std::fs::write(cfg.server_py(), "").unwrap();
-        let err = validate(&cfg).unwrap_err();
-        assert!(err.contains(&cfg.python.display().to_string()), "{err}");
-        std::fs::write(&cfg.python, "").unwrap();
+        let cfg = config_in(dir.path());
+        assert!(validate(&cfg).unwrap_err().contains("hub.exe"));
+        std::fs::write(&cfg.hub_exe, "").unwrap();
+        assert!(validate(&cfg).unwrap_err().contains("index.html"));
+        std::fs::create_dir(&cfg.assets).unwrap();
+        std::fs::write(cfg.assets.join("index.html"), "").unwrap();
         assert!(validate(&cfg).is_ok());
     }
 
     #[test]
-    fn prefer_windowless_python_uses_the_sibling_launcher() {
-        let dir = tempfile::tempdir().unwrap();
-        let python = dir.path().join("python.exe");
-        std::fs::write(&python, "").unwrap();
-        std::fs::write(dir.path().join("pythonw.exe"), "").unwrap();
-        assert_eq!(
-            prefer_windowless_python(&python),
-            dir.path().join("pythonw.exe")
-        );
-    }
-
-    #[test]
-    fn prefer_windowless_python_keeps_python_without_a_sibling() {
-        let dir = tempfile::tempdir().unwrap();
-        let python = dir.path().join("python.exe");
-        std::fs::write(&python, "").unwrap();
-        assert_eq!(prefer_windowless_python(&python), python);
-        // A file that does not exist yet is kept too: the caller's own error view names it.
-        assert_eq!(
-            prefer_windowless_python(&dir.path().join("missing").join("python.exe")),
-            dir.path().join("missing").join("python.exe")
-        );
-    }
-
-    #[test]
-    fn prefer_windowless_python_matches_the_name_case_insensitively() {
-        let dir = tempfile::tempdir().unwrap();
-        let python = dir.path().join("Python.EXE");
-        std::fs::write(&python, "").unwrap();
-        std::fs::write(dir.path().join("pythonw.exe"), "").unwrap();
-        assert_eq!(
-            prefer_windowless_python(&python),
-            dir.path().join("pythonw.exe")
-        );
-    }
-
-    #[test]
-    fn prefer_windowless_python_leaves_every_other_executable_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("pythonw.exe"), "").unwrap();
-        for name in ["pythonw.exe", "custom-py.exe", "python3", "pythonw"] {
-            let path = dir.path().join(name);
-            assert_eq!(prefer_windowless_python(&path), path, "{name}");
-        }
-        assert_eq!(
-            prefer_windowless_python(&dir.path().join("Scripts").join("custom-py.exe")),
-            dir.path().join("Scripts").join("custom-py.exe")
-        );
-    }
-
-    #[test]
     fn console_url_encodes_the_session() {
-        let cfg = HubConfig {
-            repo_dir: repo(),
-            python: repo(),
-            port: 4465,
-        };
+        let cfg = config_in(Path::new(r"C:\x"));
         assert_eq!(cfg.console_url(None), "http://127.0.0.1:4465/");
-        assert_eq!(
-            cfg.console_url(Some("ab-12")),
-            "http://127.0.0.1:4465/?session=ab-12"
-        );
-        assert_eq!(
-            cfg.console_url(Some("a b&c")),
-            "http://127.0.0.1:4465/?session=a%20b%26c"
-        );
+        assert_eq!(cfg.console_url(Some("ab-12")), "http://127.0.0.1:4465/?session=ab-12");
+        assert_eq!(cfg.console_url(Some("a b&c")), "http://127.0.0.1:4465/?session=a%20b%26c");
     }
 
     #[cfg(feature = "portable")]
     #[test]
-    fn portable_ignores_external_repository_and_has_its_own_identity() {
-        let file = parse_file_config(r#"{"repo_dir":"E:\\old-hub","port":4500}"#).unwrap();
-        let cfg = resolve_portable(&file, &repo()).unwrap();
-        assert_eq!(cfg.repo_dir, repo());
+    fn portable_runs_only_its_own_payload() {
+        let file = parse_file_config(r#"{"repo_dir":"E:\\old-hub","hub_exe":"E:\\other.exe","port":4500}"#).unwrap();
+        let cfg = resolve_portable(&file, Path::new(r"C:\r\resources\id"), Path::new(r"C:\r")).unwrap();
+        assert_eq!(cfg.hub_exe, Path::new(r"C:\r\resources\id\hub.exe"));
+        assert_eq!(cfg.assets, Path::new(r"C:\r\resources\id\static"));
+        assert_eq!(cfg.data_dir, Path::new(r"C:\r\data"));
         assert_eq!(cfg.port, 4500);
-        assert_eq!(APP_DIR_NAME, "mcp-agent-hub-portable");
-    }
-
-    #[cfg(feature = "portable")]
-    #[test]
-    fn portable_keeps_the_configured_port_instead_of_falling_back() {
-        let file = parse_file_config(r#"{}"#).unwrap();
-        assert_eq!(select_port(&file).unwrap(), DEFAULT_PORT);
-        let file = parse_file_config(r#"{"port": 4501}"#).unwrap();
-        assert_eq!(select_port(&file).unwrap(), 4501);
-    }
-
-    fn launch_record(dir: &std::path::Path) -> LaunchRecord {
-        LaunchRecord::prepared(
-            dir.join("python.exe"),
-            dir.join("resources").join("payload"),
-            4500,
-        )
     }
 
     #[test]
-    fn launch_record_reads_the_legacy_shape_as_version_zero() {
-        let text = r#"{"python":"C:\\hub\\python.exe","repo_dir":"C:\\hub\\resources","port":4444}"#;
-        let record = parse_launch_record(text).unwrap();
-        assert_eq!(record.version, 0);
-        assert_eq!(record.port, 4444);
-        assert_eq!(record.pid, 0);
-        assert_eq!(record.creation_time, 0);
-        assert_eq!(record.shutdown_token, None);
-    }
-
-    #[test]
-    fn launch_record_without_app_fields_has_no_owner_app() {
-        // Both a version 0 record and a version 1 record written before the hub was launched
-        // predate the app fields; they must still parse and simply report no owner app.
-        let legacy =
-            r#"{"python":"C:\\hub\\python.exe","repo_dir":"C:\\hub\\resources","port":4444}"#;
-        let record = parse_launch_record(legacy).unwrap();
-        assert_eq!(record.app_pid, None);
-        assert_eq!(record.app_creation_time, None);
-        assert_eq!(record.owner_app_identity(), None);
-        assert_eq!(record.owner_app_pid_if_alive(), None);
-        assert_eq!(record.owner_app_pid_without_identity(), None);
-
-        let prepared = r#"{"version":1,"python":"C:\\hub\\python.exe","repo_dir":"C:\\hub\\resources","port":4444,"state":"prepared"}"#;
-        let record = parse_launch_record(prepared).unwrap();
-        assert_eq!(record.owner_app_identity(), None);
-    }
-
-    #[test]
-    fn launch_record_reads_an_old_app_pid_without_a_creation_time() {
-        // A record from a build that pinned only the app PID stays readable: moving it aside
-        // could destroy a record a live app is still using.
-        let text = r#"{"version":1,"python":"C:\\hub\\python.exe","repo_dir":"C:\\hub\\resources","port":4500,"pid":0,"creation_time":0,"app_pid":777}"#;
-        let record = parse_launch_record(text).unwrap();
-        assert_eq!(record.app_pid, Some(777));
-        assert_eq!(record.app_creation_time, None);
-        assert_eq!(record.owner_app_identity(), None);
-        assert_eq!(record.owner_app_pid_if_alive(), None);
-        assert_eq!(record.owner_app_pid_without_identity(), Some(777));
-
+    fn launch_record_pins_both_processes_and_carries_no_credential() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("launch.json");
-        std::fs::write(&path, text).unwrap();
-        assert_eq!(recover_launch_record(&path).unwrap(), Some(record));
-        assert!(path.exists(), "the record is kept, not moved aside");
-    }
-
-    #[test]
-    fn owner_app_identity_distinguishes_this_app_from_a_reused_pid() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = launch_record(dir.path())
-            .with_runtime_metadata(std::process::id(), dir.path().join("data"), "test")
-            .unwrap();
-        let identity = record.owner_app_identity().unwrap();
-        assert_eq!(identity.pid, std::process::id());
-        assert_eq!(record.owner_app_pid_if_alive(), Some(identity.pid));
+        let me = std::process::id();
+        let prepared = LaunchRecord::prepared(&config_in(dir.path()));
+        assert_eq!(prepared.live_app_pid(), None);
+        let record = prepared.with_owner(me, me).unwrap();
+        write_launch_record(&path, &record).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("token"));
+        assert_eq!(recover_launch_record(&path).unwrap(), Some(record.clone()));
+        assert_eq!(record.live_app_pid(), Some(me));
         // Same number, different creation time: Windows reused the PID for another program.
         let mut reused = record.clone();
-        reused.app_creation_time = Some(identity.creation_time + 1);
-        assert_eq!(reused.owner_app_pid_if_alive(), None);
-        assert_eq!(reused.owner_app_pid_without_identity(), None);
+        reused.app.as_mut().unwrap().creation_time += 1;
+        assert_eq!(reused.live_app_pid(), None);
     }
 
     #[test]
-    fn launch_record_carries_a_versioned_process_identity() {
-        let text = r#"{"version":1,"python":"C:\\hub\\python.exe","repo_dir":"C:\\hub\\resources","port":"4501","pid":12,"creation_time":99,"shutdown_token":"ab12"}"#;
-        let record = parse_launch_record(text).unwrap();
-        assert_eq!(record.version, 1);
-        assert_eq!(record.port, 4501);
-        assert_eq!(record.pid, 12);
-        assert_eq!(record.creation_time, 99);
-        assert_eq!(record.shutdown_token.as_deref(), Some("ab12"));
-        assert_eq!(launch_record_owner(&record), LaunchRecordOwner::Stale);
-    }
-
-    #[test]
-    fn launch_record_rejects_newer_versions_and_inconsistent_records() {
-        for text in [
-            r#"{"version":2,"python":"C:\\p.exe","repo_dir":"C:\\r","port":4444}"#,
-            r#"{"python":"relative\\python.exe","repo_dir":"C:\\r","port":4444}"#,
-            r#"{"python":"C:\\p.exe","repo_dir":"relative","port":4444}"#,
-            r#"{"python":"C:\\p.exe","repo_dir":"C:\\r","port":0}"#,
-            r#"{"python":"C:\\p.exe","repo_dir":"C:\\r"}"#,
-            r#"{"version":1,"python":"C:\\p.exe","repo_dir":"C:\\r","port":4444,"pid":7}"#,
-            r#"{"version":1,"python":"C:\\p.exe","repo_dir":"C:\\r","port":4444,"creation_time":7}"#,
-        ] {
-            assert!(parse_launch_record(text).is_err(), "{text}");
-        }
-    }
-
-    #[test]
-    fn launch_record_owner_matches_this_process_and_not_a_reused_pid() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut record = launch_record(dir.path());
-        let pid = std::process::id();
-        record = record.with_owner(pid, Some("token".into())).unwrap();
-        assert_eq!(record.pid, pid);
-        assert!(matches!(
-            launch_record_owner(&record),
-            LaunchRecordOwner::Alive(identity) if identity.pid == pid
-        ));
-        record.creation_time += 1;
-        assert_eq!(launch_record_owner(&record), LaunchRecordOwner::Stale);
-        record.pid = 0;
-        record.creation_time = 0;
-        assert_eq!(launch_record_owner(&record), LaunchRecordOwner::Unrecorded);
-    }
-
-    #[test]
-    fn launch_record_write_replaces_atomically_and_recovers_a_bad_file() {
+    fn a_bad_launch_record_is_rejected_and_moved_aside() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("launch.json");
-        let record = launch_record(dir.path());
-        write_launch_record(&path, &record).unwrap();
-        assert_eq!(recover_launch_record(&path).unwrap(), Some(record.clone()));
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"version\":1"), "{text}");
-        assert!(!text.contains("shutdown_token"), "{text}");
-
-        // A rejected record never touches the file that is already published.
-        let mut invalid = record.clone();
-        invalid.port = 0;
-        assert!(write_launch_record(&path, &invalid).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-
+        let good = LaunchRecord::prepared(&config_in(dir.path()));
+        write_launch_record(&path, &good).unwrap();
+        for change in [
+            (|r: &mut LaunchRecord| r.port = 0) as fn(&mut LaunchRecord),
+            |r| r.version = 2,
+            |r| r.pid = 7,
+            |r| r.hub_exe = "relative.exe".into(),
+        ] {
+            let mut bad = good.clone();
+            change(&mut bad);
+            assert!(write_launch_record(&path, &bad).is_err());
+        }
+        assert_eq!(recover_launch_record(&path).unwrap(), Some(good), "a rejected record never replaces the published one");
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(recover_launch_record(&path).unwrap(), None);
         assert!(!path.exists());
-        assert!(std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().contains("invalid")));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the damaged record is kept aside");
     }
 }

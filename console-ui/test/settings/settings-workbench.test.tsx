@@ -85,6 +85,7 @@ describe('登录账号', () => {
     const accounts = vi.fn(async (op?: AccountRequest): Promise<AccountState> => {
       if (reject) throw new Error('账号不可用');
       return {
+        manageable: true,
         accounts: [
           { id: 'one', name: '工作', engine: 'agy', status: 'ready' },
           { id: 'two', name: '个人', engine: 'codex', status: 'ready' },
@@ -124,6 +125,7 @@ describe('登录账号', () => {
 /** A Hub stand-in that keeps pools, policies, weights and bindings the way the backend does. */
 function poolHub(seed: Partial<AccountState> = {}) {
   const state: Required<AccountState> = {
+    manageable: true,
     accounts: [
       { id: 'one', name: '工作', engine: 'agy', status: 'ready' },
       { id: 'two', name: '备用', engine: 'agy', status: 'disabled' },
@@ -141,7 +143,7 @@ function poolHub(seed: Partial<AccountState> = {}) {
       const row = state.usage[op.engine][op.member!];
       if (row) {
         state.usage = { ...state.usage, [op.engine]: {
-          ...state.usage[op.engine], [op.member!]: { ...row, cooldown_until: null, cooldown_reason: null } } };
+          ...state.usage[op.engine], [op.member!]: { ...row, cooldown_until: null } } };
       }
     } else if (op?.action === 'pool') {
       if (!op.members?.length && Object.keys(state.policies[op.engine]).length) {
@@ -557,9 +559,9 @@ describe('登录账号 · 权重随机', () => {
 /** One member's usage row as the Hub sends it; every reading missing unless the test sets it. */
 function usageRow(fields: Partial<AccountUsageSummary> = {}): AccountUsageSummary {
   return {
-    window_tokens: 0, window_sessions: 0, avg_session_tokens: 0, inflight: 0, observed_at: null,
+    window_tokens: 0, inflight: 0, observed_at: null,
     primary_used_pct: null, primary_resets_at: null, secondary_used_pct: null, secondary_resets_at: null,
-    rate_limit_observed_at: null, fresh: false, stale_reason: 'no_data', cooldown_until: null, cooldown_reason: null,
+    fresh: false, cooldown_until: null,
     ...fields,
   };
 }
@@ -639,12 +641,12 @@ describe('登录账号 · 用量均衡与冷却', () => {
       pools: { agy: ['default'], codex: ['cx1', 'cx2', 'default'] },
       policies: { agy: { helium: 'usage_balanced' }, codex: {} },
       usage: {
-        agy: { default: usageRow({ window_tokens: 42_000, window_sessions: 3, observed_at: now, fresh: true,
-          stale_reason: null, inflight: 2 }) },
+        agy: { default: usageRow({ window_tokens: 42_000, observed_at: now, fresh: true,
+          inflight: 2 }) },
         codex: {
           cx1: usageRow({ primary_used_pct: 18.4, primary_resets_at: now + 3600, secondary_used_pct: 6,
-            secondary_resets_at: now + 5 * 86400, fresh: true, stale_reason: null, window_tokens: 1200 }),
-          cx2: usageRow({ primary_used_pct: 40, secondary_used_pct: null, stale_reason: 'expired' }),
+            secondary_resets_at: now + 5 * 86400, fresh: true, window_tokens: 1200 }),
+          cx2: usageRow({ primary_used_pct: 40, secondary_used_pct: null }),
           default: usageRow(),
         },
       },
@@ -678,8 +680,8 @@ describe('登录账号 · 用量均衡与冷却', () => {
       pools: { agy: [], codex: ['cx1', 'cx2'] },
       policies: { agy: {}, codex: { 'gpt-5': 'usage_balanced' } },
       usage: { agy: {}, codex: {
-        cx1: usageRow({ cooldown_until: until, cooldown_reason: 'quota_exhausted' }),
-        cx2: usageRow({ cooldown_until: until + 600, cooldown_reason: 'rate_limit_100' }),
+        cx1: usageRow({ cooldown_until: until }),
+        cx2: usageRow({ cooldown_until: until + 600 }),
       } },
     });
     let gate: (() => void) | undefined;
@@ -729,7 +731,7 @@ describe('登录账号 · 用量均衡与冷却', () => {
       policies: { agy: {}, codex: { 'gpt-5': 'weighted_random' } },
       weights: { agy: {}, codex: { cx1: 0, cx2: 3 } },
       usage: { agy: {}, codex: {
-        cx2: usageRow({ cooldown_until: until, cooldown_reason: 'quota_exhausted' }),
+        cx2: usageRow({ cooldown_until: until }),
       } },
     });
     mount({ page: 'accounts', overrides: { accounts: port } });

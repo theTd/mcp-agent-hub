@@ -70,6 +70,16 @@ export interface ConsolePendingInteraction {
   subject_family: string | null;
   subject_summary: string | null;
   principle_required: boolean;
+  /** Every denial needs a reason, and a principle cannot cover a group of sessions. */
+  plain_answers?: boolean;
+  /** `false` when a question takes only its listed options. */
+  free_answer?: boolean;
+  /** What the engine reports beside the command, such as extra permissions. */
+  facts?: Array<{ label: string; value: string }>;
+  /** What the person must know before answering, such as why approval is not offered. */
+  notice?: string;
+  /** Identifies what is being answered. A draft written for other evidence is void. */
+  evidence?: string;
   active_principles: ActivePrincipleSet;
   review: PendingReviewSummary | null;
 }
@@ -129,20 +139,33 @@ export interface SteerDelivery {
 
 // -------------------------------------------------------------------- context window
 
+/** One place where new turns and launches are held back, or were before. */
+export interface DispatchPause {
+  scope_kind: 'scope' | 'task';
+  scope_id: string;
+  paused: boolean;
+  scope_revision: number;
+  label: string;
+}
+
+/** `GET /api/dispatch-pauses`. `actor` is this page's own name, `null` where the Hub does not say. */
+export interface DispatchState {
+  actor: string | null;
+  /** Every client that a session can be handed to. */
+  clients: readonly string[];
+  pauses: readonly DispatchPause[];
+}
+
 /**
- * The context window reading behind the composer's ring gauge. `session_manager.py` puts it on every
- * session row, the archive row carries it back (`context_window_json`), and the transcript poll ships
- * it beside the entries so a live pane keeps the ring in step with the engine.
- *
- * Only `used_tokens` and a positive `window_tokens` are needed to draw anything: an engine that has
- * not been measured yet (PowerShell, the desktop GUI) sends `window_tokens: null` and the gauge stays
- * out of the way. `window_estimated` is AGY, whose window is its measured compaction point.
+ * The context window reading behind the composer's gauge, on the session row and the archive row.
+ * `window_estimated` is AGY, whose window is its measured compaction point.
  */
 export interface ContextWindowInfo {
   /** The CLI family the reading came from (`codex`, `claude`, `agy`, …). */
   engine?: string | null;
   model?: string | null;
-  used_tokens: number;
+  /** `null` when the engine gave no evidence; that is not zero. */
+  used_tokens: number | null;
   /** The model's window; `null` when the hub does not know it (nothing to draw a ring against). */
   window_tokens: number | null;
   /** The auto-compaction threshold; `null` when the engine does not report one. */
@@ -164,11 +187,6 @@ export interface ContextWindowInfo {
 export interface ContextWindowPayload {
   context_window?: ContextWindowInfo | null;
 }
-
-/** A tool call's change, in one of the two shapes the feed emits. */
-export type ToolDiff =
-  | { kind: 'unified'; text: string }
-  | { kind: 'edit'; before: string; after: string };
 
 /** Which inspector tab is open; the drawer is one surface with three readings. */
 export type InspectorTab = 'overview' | 'approvals' | 'activity';
@@ -203,6 +221,8 @@ export interface HubSession {
   effective_model: string | null;
   effective_model_label: string | null;
   effective_thinking_level: string | null;
+  /** The login a v1 Hub gave the session; only its owner is told. */
+  account?: string | null;
   cwd: string | null;
   status: string;
   end_reason: string | null;
@@ -248,6 +268,16 @@ export interface HubSession {
   /** `false` means the engine says this session cannot be resumed; `null` is "not reported". */
   resumable?: boolean | null;
   resume_block_reason?: string | null;
+  /** A record of the old version: it can be read and never continued. */
+  read_only?: boolean;
+  /** The client in charge; `null` when nobody is, or when the Hub does not say. */
+  owner?: string | null;
+  task_id?: string | null;
+  /** Nobody is in charge and it waits for someone. `null`: this Hub cannot hand sessions over. */
+  needs_takeover?: boolean | null;
+  can_clear_draft?: boolean;
+  /** The dispatch pauses that hold its next turn, in words. */
+  paused_by?: readonly string[];
   approval_reviewer?: Record<string, unknown> | null;
   approval_reviewer_status?: ApprovalReviewerStatus | null;
   /** How much of the model's window this session fills; `null` when unmeasured. */
@@ -344,6 +374,8 @@ export interface ArchiveRecord {
   /** `null` is "the hub did not say", which is not the same answer as `false`. */
   resumable?: boolean | null;
   resume_block_reason?: string | null;
+  /** A record of the old version: it can be read and never continued. */
+  read_only?: boolean;
   archived?: boolean;
   has_final_response?: boolean;
   /** Summary rows the sessions envelope still carries (older hubs) keep the raw caller record. */
@@ -576,6 +608,13 @@ export function normalizePendingInteraction(raw: unknown): ConsolePendingInterac
     summary: str(row.summary) ?? '',
     prompt: str(row.prompt) ?? '',
     source: str(row.source) ?? '',
+    ...(row.plain_answers === true ? { plain_answers: true } : {}),
+    ...(row.free_answer === false ? { free_answer: false } : {}),
+    ...(Array.isArray(row.facts) && row.facts.length ? { facts: row.facts.map((fact) => ({
+      label: str(record(fact)?.label) ?? '', value: str(record(fact)?.value) ?? '',
+    })) } : {}),
+    ...(str(row.notice) ? { notice: str(row.notice)! } : {}),
+    ...(str(row.evidence) ? { evidence: str(row.evidence)! } : {}),
     created_at: num(row.created_at) ?? 0,
     waiting_on: waitingOn,
     // An older hub sends no `can_respond`; a parent-owned request is answerable by definition.
@@ -762,19 +801,6 @@ export function mergeSteerDeliveries(
   return merged;
 }
 
-/** A tool's diff payload; an unknown shape is "no diff", never a half-rendered one. */
-export function normalizeToolDiff(raw: unknown): ToolDiff | null {
-  const row = record(raw);
-  if (!row) return null;
-  if (row.kind === 'unified' && typeof row.text === 'string') {
-    return { kind: 'unified', text: row.text };
-  }
-  if (row.kind === 'edit' && typeof row.before === 'string' && typeof row.after === 'string') {
-    return { kind: 'edit', before: row.before, after: row.after };
-  }
-  return null;
-}
-
 /** The paths a session changed. Strings only: an object shape belongs to the entry, not the row. */
 function normalizeFilesChanged(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -810,21 +836,19 @@ function normalizeReviewerStatus(raw: unknown): ApprovalReviewerStatus | null {
   return status;
 }
 
-/**
- * The context window reading, or `null` when there is nothing to draw. A positive `window_tokens` is
- * the whole contract: without it the ring has no scale (see `ContextWindowChip`), so a payload that
- * carries only a used count is dropped here rather than rendered as an empty dial.
- */
+/** The context window reading, or `null` when neither the used count nor the window is known. */
 export function normalizeContextWindow(raw: unknown): ContextWindowInfo | null {
   const row = record(raw);
   if (!row) return null;
-  const windowTokens = num(row.window_tokens);
-  if (windowTokens === null || windowTokens <= 0) return null;
+  const size = num(row.window_tokens);
+  const windowTokens = size !== null && size > 0 ? size : null;
+  const used = num(row.used_tokens);
+  if (windowTokens === null && used === null) return null;
   const compactTokens = num(row.compact_tokens);
   return {
     engine: str(row.engine),
     model: str(row.model),
-    used_tokens: Math.max(0, Math.round(num(row.used_tokens) ?? 0)),
+    used_tokens: used === null ? null : Math.max(0, Math.round(used)),
     window_tokens: windowTokens,
     compact_tokens: compactTokens !== null && compactTokens > 0 ? compactTokens : null,
     used_pct: num(row.used_pct),
@@ -858,6 +882,7 @@ export function normalizeSession(raw: unknown): HubSession | null {
     effective_model: str(row.effective_model),
     effective_model_label: str(row.effective_model_label),
     effective_thinking_level: str(row.effective_thinking_level),
+    account: str(row.account),
     cwd: str(row.cwd),
     status: str(row.status) ?? 'unknown',
     end_reason: str(row.end_reason),
@@ -899,6 +924,12 @@ export function normalizeSession(raw: unknown): HubSession | null {
     context_window: normalizeContextWindow(row.context_window),
     // `archived_at: 0` is an older payload's "unknown", not the epoch, so only a positive stamp counts.
     archived: bool(row.archived) || (num(row.archived_at) ?? 0) > 0,
+    read_only: bool(row.read_only),
+    owner: str(row.owner),
+    task_id: str(row.task_id),
+    needs_takeover: normalizeOptionalBool(row.needs_takeover),
+    can_clear_draft: bool(row.can_clear_draft),
+    paused_by: Array.isArray(row.paused_by) ? row.paused_by.filter((entry): entry is string => typeof entry === 'string') : [],
   };
 }
 
@@ -1021,6 +1052,7 @@ export function normalizeArchiveRecord(raw: unknown): ArchiveRecord | null {
     conversation_ref: row.conversation_ref ?? null,
     resumable: normalizeOptionalBool(row.resumable),
     resume_block_reason: str(row.resume_block_reason),
+    read_only: bool(row.read_only),
     archived: bool(row.archived) || num(row.archived_at) !== null,
     has_final_response: bool(row.has_final_response),
     routing_preset: normalizeRouteStamp(row.routing_preset),

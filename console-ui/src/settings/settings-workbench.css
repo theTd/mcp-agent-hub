@@ -303,15 +303,6 @@
   overflow-y: auto;
 }
 
-.swb-col {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  width: 100%;
-  max-width: 880px;
-  margin: 0 auto;
-}
-
 /* Flexbox §4.5 guard. A flex item whose own `overflow` is not `visible` (here `overflow: hidden`
    on cards and engine frames) gets an implied `min-height: 0` instead of `min-height: auto`, so
    when the stack overflows a vertical scroll pane every child shrinks and clips itself instead of
@@ -321,7 +312,6 @@
    child that legitimately grows (`flex-grow`) can still take spare height. */
 .swb-nav > *,
 .swb-scroll > *,
-.swb-col > *,
 .swb-detail-scroll > *,
 .swb-master-list > * {
   flex-shrink: 0;
@@ -402,13 +392,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.swb-divide {
-  height: 1px;
-  margin: 0;
-  border: 0;
-  background: var(--line-1);
-}
-
 /* ------------------------------------------------------------------------ foot + errors */
 
 .swb-foot {
@@ -426,13 +409,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-dense);
-  color: var(--text-3);
-}
-
-.swb-foot-hint {
   flex: 1;
   min-width: 0;
   font-size: var(--fs-dense);
@@ -1058,22 +1034,10 @@
   padding: 0 12px 12px;
 }
 
-.swb-adv-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-
 .swb-adv-title {
   font-size: var(--fs-dense);
   font-weight: var(--fw-strong);
   color: var(--text-2);
-}
-
-.swb-env-hint {
-  font-family: var(--font-mono);
-  font-size: var(--fs-meta);
-  color: var(--text-3);
 }
 
 /* ------------------------------------------------------------------------------ engines */
@@ -1091,10 +1055,6 @@
   overflow: hidden;
 }
 
-.swb-engine.is-off {
-  border-style: dashed;
-}
-
 .swb-engine-head {
   display: flex;
   align-items: center;
@@ -1104,61 +1064,10 @@
   padding: var(--sp-3) var(--sp-4);
 }
 
-.swb-engine-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  flex: none;
-  border: 0;
-  border-radius: var(--r-1);
-  background: transparent;
-  color: var(--text-3);
-  cursor: pointer;
-}
-
-.swb-engine-toggle:hover {
-  background: var(--bg-3);
-  color: var(--text-1);
-}
-
-.swb-engine-toggle:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
-}
-
-.swb-engine-toggle > .icon {
-  width: var(--icon-sm);
-  height: var(--icon-sm);
-  transition: transform var(--dur-fast) var(--ease-out);
-}
-
-.swb-engine[data-open="false"] .swb-engine-toggle > .icon {
-  transform: rotate(-90deg);
-}
-
 .swb-engine-name {
   font-size: var(--fs-body);
   font-weight: var(--fw-strong);
   color: var(--text-1);
-}
-
-.swb-engine-count {
-  font-size: var(--fs-dense);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-3);
-}
-
-.swb-engine-bin {
-  min-width: 120px;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-  font-size: var(--fs-mono);
-  color: var(--text-3);
 }
 
 .swb-engine-actions {
@@ -1357,10 +1266,6 @@
   background: var(--bg-2);
 }
 
-.swb-model.is-off {
-  opacity: 0.72;
-}
-
 .swb-model.is-busy {
   opacity: 0.5;
   pointer-events: none;
@@ -1368,31 +1273,6 @@
 
 .swb-model > .switch {
   margin-top: 2px;
-}
-
-.swb-model-main {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.swb-model-id {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-family: var(--font-mono);
-  font-size: var(--fs-mono);
-  color: var(--text-1);
-  overflow-wrap: anywhere;
-}
-
-.swb-model-levels {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
 }
 
 .swb-model-caption {
@@ -1415,28 +1295,6 @@
   min-width: 0;
   flex: 1;
   overflow-wrap: anywhere;
-}
-
-.swb-model-note-text.is-empty {
-  color: var(--line-3);
-}
-
-.swb-note-edit {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: 1;
-  min-width: 0;
-}
-
-.swb-note-edit input {
-  height: var(--ctl-sm);
-  padding: 0 6px;
-  font-size: var(--fs-dense);
-}
-
-.swb-note-ok {
-  color: var(--success-text);
 }
 
 /* -------------------------------------------------------------------------- concurrency */
@@ -1474,62 +1332,6 @@
   background: transparent;
 }
 
-.swb-cc-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  padding: 8px 0;
-  border-top: 1px solid var(--line-1);
-}
-
-.swb-cc-row:first-child {
-  border-top: 0;
-}
-
-.swb-cc-engine {
-  min-width: 92px;
-  font-weight: var(--fw-strong);
-  color: var(--text-1);
-}
-
-.swb-cc-usage {
-  font-size: var(--fs-dense);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
-  white-space: nowrap;
-}
-
-.swb-cc-cap {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-}
-
-.swb-cc-cap input {
-  width: 64px;
-  height: var(--ctl-sm);
-  padding: 0 6px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.swb-cc-group {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  padding: 6px 0 6px 22px;
-  border-top: 1px dashed var(--line-1);
-}
-
-.swb-cc-group-name {
-  font-family: var(--font-mono);
-  font-size: var(--fs-mono);
-  color: var(--text-2);
-}
-
 .swb-queue-row {
   display: flex;
   align-items: center;
@@ -1551,19 +1353,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-1);
-}
-
-.swb-queue-meta {
-  font-family: var(--font-mono);
-  font-size: var(--fs-meta);
-  color: var(--text-3);
-}
-
-.swb-queue-age {
-  min-width: 64px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
 }
 
 /* ------------------------------------------------------------------------------ routing */
@@ -1612,262 +1401,10 @@
   line-height: var(--lh-prose);
 }
 
-/* ----------------------------------------------------------------------------- reviewer */
-
-.rv-key-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-round);
-  font-size: var(--fs-dense);
-  white-space: nowrap;
-}
-
-.rv-key-pill[data-tone="success"] {
-  border-color: var(--success-line);
-  background: var(--success-soft);
-  color: var(--success-text);
-}
-
-.rv-key-pill[data-tone="run"] {
-  border-color: var(--run-line);
-  background: var(--run-soft);
-  color: var(--run-text);
-}
-
-.rv-key-pill[data-tone="warning"] {
-  border-color: var(--warning-line);
-  background: var(--warning-soft);
-  color: var(--warning-text);
-}
-
-.rv-key-pill[data-tone="danger"] {
-  border-color: var(--danger-line);
-  background: var(--danger-soft);
-  color: var(--danger-text);
-}
-
-.rv-key-pill[data-tone="done"] {
-  border-color: var(--line-2);
-  background: var(--bg-2);
-  color: var(--text-2);
-}
-
-.rv-test-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-round);
-  background: var(--bg-2);
-  color: var(--text-2);
-  font-size: var(--fs-dense);
-  white-space: nowrap;
-}
-
-.rv-test-chip[data-tone="ok"] {
-  border-color: var(--success-line);
-  background: var(--success-soft);
-  color: var(--success-text);
-}
-
-.rv-test-chip[data-tone="fail"] {
-  border-color: var(--danger-line);
-  background: var(--danger-soft);
-  color: var(--danger-text);
-}
-
 .swb-engine-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px 18px;
-}
-
-.swb-test-details {
-  font-size: var(--fs-dense);
-  color: var(--text-3);
-}
-
-/* ----------------------------------------------------------------------- routing audit log */
-
-.rca-kpis {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
-  gap: var(--sp-2);
-  margin: 0;
-}
-
-.rca-kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--line-1);
-  border-radius: var(--r-2);
-  background: var(--bg-2);
-}
-
-.rca-kpi-label {
-  font-size: var(--fs-dense);
-  color: var(--text-3);
-}
-
-.rca-kpi-value {
-  margin: 0;
-  font-size: var(--fs-heading);
-  font-weight: var(--fw-strong);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-1);
-}
-
-/* Every cell can wrap, so all five columns fit the pane; the scroll box is only a last resort. */
-.rca-table-wrap {
-  min-width: 0;
-  overflow-x: auto;
-  border: 1px solid var(--line-1);
-  border-radius: var(--r-2);
-}
-
-.rca-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--fs-dense);
-  line-height: var(--lh-prose);
-  color: var(--text-2);
-}
-
-.rca-table th {
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line-1);
-  background: var(--bg-2);
-  color: var(--text-3);
-  font-weight: var(--fw-regular);
-  text-align: left;
-  vertical-align: bottom;
-}
-
-.rca-table th.rca-col-time,
-.rca-table th.rca-col-verdict {
-  white-space: nowrap;
-}
-
-.rca-table td {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--line-1);
-  vertical-align: top;
-  overflow-wrap: anywhere;
-}
-
-.rca-table tr:last-child td {
-  border-bottom: none;
-}
-
-.rca-time {
-  font-family: var(--font-mono);
-  font-size: var(--fs-mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.rca-reason {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  color: var(--text-1);
-}
-
-.rca-route {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  /* Wide enough for a common model id on one line (claude-opus-5-5, gpt-5.1-codex); longer ids
-     still wrap instead of widening the table. */
-  min-width: 128px;
-}
-
-.rca-route-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.rca-agent {
-  color: var(--text-1);
-  overflow-wrap: anywhere;
-}
-
-/* A model id breaks only where it must, never into a dangling "-5 / high" fragment. */
-.rca-model {
-  color: var(--text-3);
-  overflow-wrap: anywhere;
-}
-
-.rca-cell-note {
-  display: block;
-  margin-top: 2px;
-  color: var(--text-3);
-  overflow-wrap: anywhere;
-}
-
-.rca-outcome-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.rca-outcome {
-  font-weight: var(--fw-strong);
-}
-
-@media (max-width: 1080px) {
-  .rca-table th,
-  .rca-table td {
-    padding: 6px 7px;
-  }
-}
-
-.rca-outcome[data-tone="kept"] {
-  color: var(--warning-text);
-}
-
-.rca-outcome[data-tone="blocked"] {
-  color: var(--danger-text);
-}
-
-/* ------------------------------------------------------------------------------- update */
-
-.swb-version {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-}
-
-.swb-version-number {
-  font-size: var(--fs-heading);
-  font-weight: var(--fw-strong);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-1);
-}
-
-.swb-mode {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-1);
-  background: var(--bg-2);
-  color: var(--text-2);
-  font-size: var(--fs-meta);
 }
 
 .swb-progress {
@@ -1885,37 +1422,6 @@
   background: var(--run);
 }
 
-.swb-pref {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-2);
-  padding: 8px 0;
-  border-top: 1px solid var(--line-1);
-}
-
-.swb-pref:first-of-type {
-  border-top: 0;
-}
-
-.swb-pref-body {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.swb-pref-label {
-  font-size: var(--fs-body);
-  color: var(--text-1);
-}
-
-.swb-pref-help {
-  font-size: var(--fs-dense);
-  line-height: var(--lh-prose);
-  color: var(--text-3);
-}
-
 .swb-receipts {
   display: flex;
   flex-direction: column;
@@ -1929,13 +1435,6 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-
-.swb-receipt-time {
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: var(--fs-meta);
-  color: var(--text-3);
 }
 
 /* ---------------------------------------------------------------------------------- mcp */
@@ -2005,10 +1504,6 @@
   background: var(--danger);
 }
 
-.swb-conn-text {
-  font-weight: var(--fw-strong);
-}
-
 .swb-endpoint {
   display: flex;
   align-items: center;
@@ -2029,11 +1524,6 @@
   font-family: var(--font-mono);
   font-size: var(--fs-mono);
   white-space: nowrap;
-}
-
-.swb-copy.is-copied {
-  border-color: var(--success-line);
-  color: var(--success-text);
 }
 
 /* Snippets keep their own horizontal scroller: `pre` stays `white-space: pre` and scrolls inside
@@ -2239,15 +1729,6 @@
   flex-direction: column;
 }
 
-.swb-model-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex: 1;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
 .swb-model-note-edit {
   display: flex;
   align-items: center;
@@ -2370,14 +1851,6 @@
   color: var(--text-2);
 }
 
-/* A section boundary inside one card (endpoint | key), so the page keeps exactly three cards. */
-.swb-card-sep {
-  height: 1px;
-  margin: 0;
-  border: 0;
-  background: var(--line-1);
-}
-
 /* The 1.5 s confirmation chip a per-row write shows once the Hub accepted it. */
 .swb-row-saved {
   display: inline-flex;
@@ -2390,15 +1863,6 @@
   color: var(--success-text);
   font-size: var(--fs-meta);
   line-height: var(--lh-dense);
-}
-
-/* A secondary action strip below the cards: an action, not a fourth section. */
-.swb-action-strip {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  padding: 0 2px;
 }
 
 /* The versions the update channel is currently skipping, listed rather than counted. */
@@ -2417,3 +1881,8 @@
   background: var(--danger-soft);
   color: var(--danger-text);
 }
+
+.swb-pauses { display: grid; gap: var(--sp-1); margin: 0; padding: 0; list-style: none; }
+.swb-pauses li { display: grid; grid-template-columns: minmax(0, 1fr) max-content max-content; align-items: center; gap: var(--sp-2); }
+.swb-pause-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swb-pauses li[data-paused="true"] .swb-meta { color: var(--warning-text); }

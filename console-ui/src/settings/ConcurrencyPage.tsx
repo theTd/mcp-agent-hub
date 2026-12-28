@@ -11,6 +11,7 @@
 import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 
+import { DispatchPauses } from './DispatchPauses';
 import { Card, Field, Foot, FormError, Icon, errorText, useFlash } from './SettingsWorkbench';
 import {
   CONCURRENCY_MAX,
@@ -98,13 +99,15 @@ function engineCanonical(value: EngineDraft | undefined): string {
   });
 }
 
-function limitOrUnlimited(text: string): string {
-  return text.trim() ? text.trim() : '不限';
+function limitOr(text: string, unset: string): string {
+  return text.trim() ? text.trim() : unset;
 }
 
 export function ConcurrencyPage({
   data, loading, error, onRetry, active, ports, bridge, errorMessage,
 }: ConcurrencyPageProps): JSX.Element {
+  const limitNote = ports.limits?.concurrency?.note;
+  const unset = limitNote ? '配置文件的值' : '不限';
   const dataRef = useRef(data);
   dataRef.current = data;
 
@@ -352,7 +355,7 @@ export function ConcurrencyPage({
     setFormError(null);
     setUnsavedCount(null);
     flashSaved();
-    bridge.announce(`并发设置已保存：全局 ${limitOrUnlimited(current.defaultText)}，排队上限 ${queueParse.value}`);
+    bridge.announce(`并发设置已保存：全局 ${limitOr(current.defaultText, unset)}，排队上限 ${queueParse.value}`);
     seedForced.current = true;
     await bridge.refresh();
     return true;
@@ -397,6 +400,7 @@ export function ConcurrencyPage({
       </header>
 
       <div class="swb-scroll">
+        {limitNote && <p class="swb-inline-note">{limitNote}</p>}
         {error && !data.concurrency.config && (
           <div class="swb-load-error" role="alert">
             <Icon name="alert" />
@@ -408,6 +412,8 @@ export function ConcurrencyPage({
           </div>
         )}
 
+        <DispatchPauses ports={ports} bridge={bridge} active={active} engines={data.engines} engineIds={engineIds} />
+
         <Card title="全局" sub="默认上限作用于没有单独设置上限的引擎；排队上限决定第几个派发开始等待。"
           actions={rowSaved.global && <span class="swb-row-saved" role="status"><Icon name="check" /> 已保存</span>}>
           <div class="form-grid">
@@ -415,7 +421,7 @@ export function ConcurrencyPage({
               label="默认同时运行上限"
               code="default"
               error={errors.default}
-              hint={`留空表示不限，最大 ${CONCURRENCY_MAX}。`}
+              hint={`留空表示${unset}，最大 ${CONCURRENCY_MAX}。`}
             >
               <input
                 type="number"
@@ -423,7 +429,7 @@ export function ConcurrencyPage({
                 max={CONCURRENCY_MAX}
                 step="1"
                 value={draft.defaultText}
-                placeholder="不限"
+                placeholder={unset}
                 onInput={(event) => patch((current) => ({
                   ...current,
                   defaultText: (event.currentTarget as HTMLInputElement).value,
@@ -528,7 +534,7 @@ export function ConcurrencyPage({
                         <div class="swb-row swb-group-row" key={group.name}>
                           <span class="swb-group-name">{group.label}</span>
                           <span class="swb-meta">
-                            {Number(groupUsage?.active ?? 0)} 运行中
+                            {groupUsage && groupUsage.active === undefined ? '运行数未提供' : `${Number(groupUsage?.active ?? 0)} 运行中`}
                             {groupUsage?.limit ? ` / ${groupUsage.limit}` : ''}
                           </span>
                           <span class="swb-spacer" />
@@ -577,7 +583,7 @@ export function ConcurrencyPage({
           );
         })}
 
-        <Card title="队列" sub={`最多 ${queueCap} 个派发排队；超过 ${timeoutSec != null ? `${timeoutSec} 秒` : '时限'} 仍未启动时会被取消。`}>
+        <Card title="队列" sub={`最多 ${queueCap} 个派发排队；${timeoutSec != null ? `超过 ${timeoutSec} 秒仍未启动时会被取消。` : '等待时间不限。'}`}>
           {queued.length === 0 ? (
             <div class="list-empty">队列是空的：现在的派发都能立即启动。</div>
           ) : (

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use crate::update_helper::PinnedExe;
 use crate::update_store::{
     is_eligible, is_excluded, new_update_id, now_timestamp, strip_build_metadata, timestamp_after,
     timestamp_seconds, wide_path, CacheEntry, CheckResult, DownloadProgress, FailedVersionRecord,
@@ -1144,13 +1145,16 @@ pub struct BuildInfo {
 }
 
 impl BuildInfo {
-    fn validate(&self, version: &str, sha256: &str) -> Result<(), FeedError> {
+    fn validate(&self, version: Option<&str>, sha256: &str) -> Result<(), FeedError> {
         if !self.portable
-            || self.version != version
+            || version.is_some_and(|version| self.version != version)
             || self.exe_sha256 != sha256
-            || !self.update_plan_versions.contains(&2)
-            || self.update_boot_protocol != 1
+            || !self
+                .update_plan_versions
+                .contains(&crate::update_helper::UPDATE_PLAN_VERSION)
+            || self.update_boot_protocol != crate::update_helper::UPDATE_BOOT_PROTOCOL
             || self.payload_id.trim().is_empty()
+            || self.payload_id.len() > 512
         {
             return Err(FeedError::trust("build_info_mismatch"));
         }
@@ -1158,10 +1162,11 @@ impl BuildInfo {
     }
 }
 
-pub fn probe_build_info(path: &Path, version: &str, sha256: &str) -> Result<BuildInfo, FeedError> {
+/// Run the pinned EXE to ask what it is. A file picked by hand has no expected `version`.
+pub fn probe_build_info(exe: &PinnedExe, version: Option<&str>) -> Result<BuildInfo, FeedError> {
     let failure = || FeedError::trust("build_info_probe_failed");
     let job = HubJob::new_kill_on_close().map_err(|_| failure())?;
-    let mut command = Command::new(path);
+    let mut command = Command::new(exe.path());
     command
         .arg("--print-build-info")
         .stdin(Stdio::null())
@@ -1197,18 +1202,18 @@ pub fn probe_build_info(path: &Path, version: &str, sha256: &str) -> Result<Buil
         return Err(failure());
     }
     let info: BuildInfo = serde_json::from_slice(&bytes).map_err(|_| failure())?;
-    info.validate(version, sha256)?;
+    info.validate(version, exe.sha256())?;
     Ok(info)
 }
 
+/// The download was hashed while it was written. Hash it again under a lock that lasts until the
+/// probe is over, so nothing else can run in its place.
 fn verify_build_info(path: &Path, manifest: &ManifestV1) -> Result<(), FeedError> {
-    probe_build_info(path, &manifest.version, &manifest.exe.sha256)?;
-    let sha = crate::update_helper::sha256_file(path)
-        .map_err(|_| FeedError::trust("download_rehash_failed"))?;
-    if sha != manifest.exe.sha256 {
+    let exe = PinnedExe::open(path).map_err(|_| FeedError::trust("download_rehash_failed"))?;
+    if exe.sha256() != manifest.exe.sha256 {
         return Err(FeedError::trust("download_sha256_mismatch"));
     }
-    Ok(())
+    probe_build_info(&exe, Some(&manifest.version)).map(drop)
 }
 
 #[cfg(test)]
@@ -1830,10 +1835,10 @@ mod tests {
                         version: m.version.clone(),
                         exe_sha256: m.exe.sha256.clone(),
                         payload_id: "payload".into(),
-                        update_plan_versions: vec![1],
-                        update_boot_protocol: 1,
+                        update_plan_versions: vec![2],
+                        update_boot_protocol: 1, // The Python edition.
                     }
-                    .validate(&m.version, &m.exe.sha256)
+                    .validate(Some(&m.version), &m.exe.sha256)
                 },
             )
             .await
@@ -1859,10 +1864,25 @@ mod tests {
         let part = dir.path().join("probe.part");
         let system = std::env::var_os("SystemRoot").unwrap();
         std::fs::copy(Path::new(&system).join("System32").join("where.exe"), &part).unwrap();
-        let error = probe_build_info(&part, "2.0.0", &"0".repeat(64))
-            .err()
-            .unwrap();
+        let exe = PinnedExe::open(&part).unwrap();
+        let error = probe_build_info(&exe, Some("2.0.0")).err().unwrap();
         assert_eq!(error.code, "build_info_probe_failed");
+    }
+
+    #[test]
+    fn a_part_replaced_after_the_download_is_refused_before_it_runs() {
+        let policy = FeedPolicy::production();
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("probe.part");
+        let manifest = test_manifest(&policy, "2.0.0", b"app");
+        // It would answer the probe with an error of its own if it ran.
+        let system = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&system).join("System32").join("where.exe"), &part).unwrap();
+        let error = verify_build_info(&part, &manifest).unwrap_err();
+        assert_eq!(error.code, "download_sha256_mismatch");
+        std::fs::write(&part, b"app").unwrap();
+        let error = verify_build_info(&part, &manifest).unwrap_err();
+        assert_eq!(error.code, "build_info_launch_failed");
     }
 
     #[tokio::test]

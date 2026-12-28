@@ -12,14 +12,16 @@ const repoRoot = path.resolve(__dirname, '..');
 const staticDist = path.resolve(repoRoot, 'static/dist');
 const wave0Entry = path.resolve(__dirname, 'src/wave0.ts');
 
-// The console HTML and its legacy assets stay where the Python server serves them from, so the
+// The console HTML and its legacy assets stay where the Hub serves them from (`--assets`), so the
 // dev server renders the real page instead of a copy that drifts.
 const staticRoot = path.resolve(repoRoot, 'static');
 const consoleHtmlPath = path.resolve(staticRoot, 'index.html');
 const consoleStyleDir = path.resolve(staticRoot, 'css');
 const consoleScriptDir = path.resolve(staticRoot, 'js');
 
-const DEFAULT_HUB_DEV_PORT = 4444;
+const DEFAULT_HUB_DEV_PORT = 4455;
+/** The old Python Hub may still be at work here. A development page never talks to it. */
+const LEGACY_HUB_PORT = 4444;
 const WAVE0_MODULE_PATH = '/static/dist/wave0.mjs';
 const WAVE0_DEV_MODULE_SOURCE = 'export * from "/src/wave0.ts";\n';
 
@@ -36,6 +38,9 @@ function readHubDevPort(raw: string | undefined): number {
   const port = Number(text);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
     throw new Error(`HUB_DEV_PORT must be within 1..65535, received "${raw}".`);
+  }
+  if (port === LEGACY_HUB_PORT) {
+    throw new Error(`HUB_DEV_PORT must not be ${LEGACY_HUB_PORT}: that is the old Hub's port.`);
   }
   return port;
 }

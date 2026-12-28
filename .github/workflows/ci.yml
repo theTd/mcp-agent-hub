@@ -143,7 +143,7 @@ jobs:
         run: |
           from pathlib import Path
 
-          generated = "desktop/portable/hub_terminal_core.pyd"
+          generated = "terminal-core/target/release/hub.exe"
           lines = Path("desktop/portable/payload.txt").read_text(encoding="utf-8").splitlines()
           names = [line.strip() for line in lines if line.strip()]
           checked = [name for name in names if name != generated]
@@ -213,7 +213,7 @@ jobs:
           PYO3_PYTHON: ${{ env.pythonLocation }}\python.exe
         run: cargo test --locked --manifest-path terminal-core/Cargo.toml --features conpty_session/test-hooks
 
-      - name: Build the release PyO3 extension
+      - name: Build the release hub and the PyO3 extension
         shell: pwsh
         env:
           PYO3_PYTHON: ${{ env.pythonLocation }}\python.exe
@@ -224,7 +224,7 @@ jobs:
           $sysroot = (& rustc --print sysroot).Trim()
           if ($LASTEXITCODE -ne 0) { throw "Cannot locate the compiler sysroot." }
           $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
-          # Same remapping as desktop/scripts/build-portable.ps1 so the extension that ships in
+          # Same remapping as desktop/scripts/build-portable.ps1 so the hub.exe that ships in
           # the portable EXE carries no repository, Cargo home, sysroot or user-profile paths.
           $flags = @(
             "-Cdebuginfo=0"
@@ -235,24 +235,54 @@ jobs:
             "--remap-path-prefix=$env:USERPROFILE=/build-user"
           )
           $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
-          & cargo build --release --locked --manifest-path (Join-Path $repoDir "terminal-core/Cargo.toml") --target-dir (Join-Path $repoDir "terminal-core/target")
+          & cargo build --workspace --exclude hub_runtime --release --locked --manifest-path (Join-Path $repoDir "terminal-core/Cargo.toml") --target-dir (Join-Path $repoDir "terminal-core/target")
           if ($LASTEXITCODE -ne 0) { throw "The terminal core release build failed." }
+          # hub.exe runs on machines without a Visual C++ runtime. --target keeps the flag away from
+          # build scripts, and the extension is loaded by a Python that has a runtime.
+          $target = "x86_64-pc-windows-msvc"
+          $env:CARGO_ENCODED_RUSTFLAGS = (@("-Ctarget-feature=+crt-static") + $flags) -join [char]31
+          & cargo build -p hub_runtime --bin hub --target $target --release --locked --manifest-path (Join-Path $repoDir "terminal-core/Cargo.toml") --target-dir (Join-Path $repoDir "terminal-core/target")
+          if ($LASTEXITCODE -ne 0) { throw "The hub release build failed." }
+          Copy-Item -LiteralPath (Join-Path $repoDir "terminal-core/target/$target/release/hub.exe") -Destination (Join-Path $repoDir "terminal-core/target/release/hub.exe") -Force
           Copy-Item -LiteralPath (Join-Path $repoDir "terminal-core/target/release/hub_terminal_core.dll") -Destination (Join-Path $repoDir "hub_terminal_core.pyd") -Force
           if (-not (Test-Path -LiteralPath (Join-Path $repoDir "hub_terminal_core.pyd") -PathType Leaf)) {
             throw "hub_terminal_core.pyd was not produced."
           }
-          # The privacy gate scans the actual artifact, so stage it where the payload manifest expects it.
-          Copy-Item -LiteralPath (Join-Path $repoDir "hub_terminal_core.pyd") -Destination (Join-Path $repoDir "desktop/portable/hub_terminal_core.pyd") -Force
-          Write-Host "Built hub_terminal_core.pyd from terminal-core/target/release/hub_terminal_core.dll"
+          if (-not (Test-Path -LiteralPath (Join-Path $repoDir "terminal-core/target/release/hub.exe") -PathType Leaf)) {
+            throw "hub.exe was not produced."
+          }
 
-      - name: Run the portable source and extension privacy gate
+      - name: Run the portable source and hub.exe privacy gate
         run: node desktop/scripts/check-portable-privacy.mjs
+
+      - name: Test the release Hub CLI, legacy imports and benchmark reports offline
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}\hub-tests
+          TMP: ${{ runner.temp }}\hub-tests
+        run: |
+          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+          $hub = (Resolve-Path -LiteralPath "terminal-core/target/release/hub.exe").Path
+          python -I -B -S -X utf8 tools/rust_cli_smoke.py --hub $hub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -S -X utf8 tools/test_rust_import.py --hub $hub -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -S -X utf8 tools/bench_test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload the PyO3 extension
         uses: actions/upload-artifact@v6
         with:
           name: hub-terminal-core-pyd
           path: hub_terminal_core.pyd
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload hub.exe
+        uses: actions/upload-artifact@v6
+        with:
+          name: hub-exe
+          path: terminal-core/target/release/hub.exe
           retention-days: 1
           if-no-files-found: error
 
@@ -264,6 +294,8 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # legacy_payload.py reads the Python edition's file list from history
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -341,11 +373,11 @@ jobs:
           workspaces: desktop/src-tauri
           cache-on-failure: true
 
-      - name: Download the PyO3 extension
+      - name: Download hub.exe
         uses: actions/download-artifact@v7
         with:
-          name: hub-terminal-core-pyd
-          path: desktop/portable
+          name: hub-exe
+          path: terminal-core/target/release
 
       - name: Run the Tauri tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml

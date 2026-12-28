@@ -66,7 +66,7 @@ describe('settings-workbench.css · flex stack guards', () => {
   });
 
   it('never lets a stacked child of a scroll port shrink', () => {
-    for (const selector of ['.swb-nav > *', '.swb-scroll > *', '.swb-col > *', '.swb-detail-scroll > *', '.swb-master-list > *']) {
+    for (const selector of ['.swb-nav > *', '.swb-scroll > *', '.swb-detail-scroll > *', '.swb-master-list > *']) {
       expect(declarations(workbench, selector), selector).toContain('flex-shrink: 0');
     }
   });

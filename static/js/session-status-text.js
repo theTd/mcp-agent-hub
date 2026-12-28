@@ -15,6 +15,9 @@ export const STATUS_LABELS = {
   crashed: '异常退出',
   interrupted: '已中断',
   resumed: '已恢复',
+  // How a v1 turn ends when it does not complete.
+  failed: '失败',
+  cancelled: '已取消',
 };
 
 /** Archive end-reason label: 已退出 / 异常退出 / 已终止 / 已中断. */

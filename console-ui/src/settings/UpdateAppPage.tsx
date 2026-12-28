@@ -1,29 +1,33 @@
 /**
  * Page 6 — `update`.
  *
- * Reads what the desktop bridge already publishes and never invents a capability: a source-mode hub
- * gets one honest sentence instead of a disabled button wall, a portable shell gets its own wording,
- * and every action comes out of `UpdateButtonDescriptor` (the same projection the toolbar uses).
+ * Shows what the desktop shell publishes and nothing else: a browser and the installed edition get
+ * one honest sentence instead of a disabled button wall, and every action comes out of
+ * `UpdateButtonDescriptor` (the same projection the toolbar uses).
  *
- * Preferences are written through `POST /api/hub/desktop-update/app-request`, which only *requests*:
- * the receipt comes back `completed` / `rejected` / `failed`, and the card says which.
+ * Every request is answered with 202, which only means "accepted". The receipt with the same id says
+ * what became of it, and only then does this page.
  */
 import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 
-import { Card, FormError, Icon, Pill, ReadonlyRows, Switch, errorText, useFlash } from './SettingsWorkbench';
+import { Card, Icon, ReadonlyRows, Switch, errorText, useFlash } from './SettingsWorkbench';
 import { themePreferenceLabel } from '../theme';
+import { errorHintText, requestStarted } from '../update-state';
 import {
   UPDATE_PREFERENCE_LABELS,
-  appModeDetail,
+  appErrorText,
   appModeLabel,
   preferencesRequireRestart,
   sortedReceipts,
   type SettingsPageProps,
+  type SettingsUpdateStatus,
+  type UpdateActionResult,
   type UpdateSnapshot,
   type UpdatePreferences,
 } from './types';
 import type { ThemePreference } from '../theme';
+import type { UpdateControl } from '../update-state';
 
 export interface UpdateAppPageData {
   update: UpdateSnapshot;
@@ -37,12 +41,22 @@ export interface UpdateAppPageProps extends SettingsPageProps<UpdateAppPageData>
 
 const PHASE_LABELS: Record<string, string> = {
   completed: '已完成',
+  cancelled: '已取消',
   rejected: '被拒绝',
   failed: '失败',
 };
 
-/** How long a preferences save waits for the desktop app's own receipt before giving up. */
-const RECEIPT_TIMEOUT_MS = 15000;
+/** How long a request waits for any sign of the desktop app before the page stops claiming anything. */
+const RECEIPT_TIMEOUT_MS = 15_000;
+const RECEIPT_POLL_MS = 1_000;
+const NO_RECEIPT = '没有收到桌面应用的回执：操作可能仍在处理，请稍后刷新状态';
+
+interface Receipt { request_id: string; phase: string; error_code?: string | null }
+
+function receiptOf(status: SettingsUpdateStatus | null, id: string): Receipt | undefined {
+  return [...(status?.desktop_app?.receipts ?? []), ...(status?.console_results ?? [])]
+    .find((entry: Receipt) => entry.request_id === id && entry.phase !== 'started');
+}
 
 const ACTIVITY_LABELS: Record<string, string> = {
   idle: '空闲',
@@ -92,13 +106,16 @@ export function UpdateAppPage({
   const [themeBusy, setThemeBusy] = useState(false);
 
   const noteTimer = useRef<number | null>(null);
+  const alive = useRef(true);
+  /** Two clicks can land before the page has drawn the first one. */
+  const inFlight = useRef(false);
+  const savingRef = useRef(false);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const refreshRef = useRef(onRefreshUpdate);
+  refreshRef.current = onRefreshUpdate;
   /** The confirmed preferences this page last seeded from; polling tick names change it. */
   const seededPrefs = useRef('');
-  /** The `request_id` whose receipt is still outstanding, and the save awaiting it. */
-  const [pendingId, setPendingId] = useState<string | null>(null);
-  const pendingIdRef = useRef<string | null>(null);
-  const settleRef = useRef<((ok: boolean) => void) | null>(null);
-
   const dirty = UPDATE_PREFERENCE_LABELS.some(({ key }) => preferences[key] !== confirmed[key]);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
@@ -129,8 +146,7 @@ export function UpdateAppPage({
 
   useEffect(() => () => {
     if (noteTimer.current !== null) clearTimeout(noteTimer.current);
-    settleRef.current?.(false);
-    settleRef.current = null;
+    alive.current = false;
   }, []);
 
   const flashNote = (message: string): void => {
@@ -145,117 +161,102 @@ export function UpdateAppPage({
   const receipts = useMemo(() => sortedReceipts(app).slice(0, 5), [app]);
   const skipped = descriptor?.skippedVersions ?? [];
 
-  const runAction = async (action: string, run: () => Promise<{ ok: boolean; message?: string }>): Promise<void> => {
-    if (running) return;
+  /**
+   * The receipt of one request, or `null` when the desktop app stays silent. Once it says that it
+   * began, a system dialog may take as long as the person does; a hidden page neither asks nor counts.
+   */
+  const awaitReceipt = async (id: string): Promise<Receipt | null> => {
+    let began = false;
+    for (let quiet = 0; alive.current && quiet < RECEIPT_TIMEOUT_MS;) {
+      if (!document.hidden) {
+        statusRef.current = (await refreshRef.current())?.status ?? statusRef.current;
+        const receipt = receiptOf(statusRef.current, id);
+        if (receipt) return receipt;
+        began = requestStarted(statusRef.current, id) || (began && statusRef.current?.busy === true);
+        quiet = began ? 0 : quiet + RECEIPT_POLL_MS;
+      }
+      await new Promise((resolve) => { setTimeout(resolve, RECEIPT_POLL_MS); });
+    }
+    return null;
+  };
+
+  const runAction = async (
+    action: string, run: () => Promise<UpdateActionResult>, done: string, waiting = '请求已提交，等待桌面应用处理…',
+  ): Promise<void> => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setRunning(action);
     setActionError(null);
+    clearTimeout(noteTimer.current ?? undefined);
+    setActionNote(null);
     try {
       const result = await run();
-      if (!result.ok) {
-        setActionError(result.message ?? '操作被拒绝');
+      if (!result.ok || !result.requestId) {
+        setActionError(result.message ?? '操作被拒绝，请刷新状态后重试');
         return;
       }
-      flashNote(result.message ?? '请求已提交');
-      await onRefreshUpdate();
+      setActionNote(waiting);
+      const receipt = await awaitReceipt(result.requestId);
+      if (!alive.current) return;
+      setActionNote(null);
+      if (!receipt) setActionError(NO_RECEIPT);
+      else if (receipt.phase === 'completed') flashNote(done);
+      else if (receipt.phase === 'cancelled') flashNote('已取消，没有任何改动');
+      else setActionError(action === 'open-logs' ? appErrorText(receipt.error_code) || '日志目录没有打开' : errorHintText(receipt.error_code));
     } catch (failure) {
       setActionError(errorText(failure));
     } finally {
+      inFlight.current = false;
       setRunning(null);
     }
+  };
+
+  const runUpdate = (key: string, control: UpdateControl, done: string, waiting?: string): void => {
+    void runAction(key, () => ports.runUpdateAction(control.action, control), done, waiting);
   };
 
   const primary = descriptor?.primary ?? null;
   const secondary = descriptor?.secondaryAvailable ?? null;
 
-  /**
-   * HTTP 202 only means "the request was queued". The desktop app answers with a receipt carrying
-   * the same `request_id`; only that receipt (completed/rejected/failed) decides the outcome. A
-   * receipt for a *different* request is not this save.
-   */
   const savePreferences = async (): Promise<boolean> => {
-    if (!app || saving) return false;
-    const wanted = { ...preferencesRef.current };
+    if (!app || savingRef.current) return false;
+    savingRef.current = true;
     setSaving(true);
     setActionError(null);
     try {
-      const ack = await ports.saveUpdatePreferences(wanted);
-      const settled = new Promise<boolean>((resolve) => {
-        settleRef.current = resolve;
-      });
-      pendingIdRef.current = ack.request_id;
-      setPendingId(ack.request_id);
-      // Nudge the snapshot once; the shell's own 2.5 s poll keeps the update page fresh as well.
-      void onRefreshUpdate();
-      return await settled;
+      const { request_id: id } = await ports.saveUpdatePreferences({ ...preferencesRef.current });
+      const receipt = await awaitReceipt(id);
+      if (!alive.current) return false;
+      if (receipt?.phase !== 'completed') {
+        // The draft stays exactly as the person left it, so a retry is one click.
+        const why = receipt
+          ? `桌面应用没有保存${receipt.error_code ? `（${appErrorText(receipt.error_code)}）` : ''}；开关保持你改过的值，可以重试`
+          : NO_RECEIPT;
+        setActionError(why);
+        bridge.fail(why);
+        return false;
+      }
+      const block = statusRef.current?.desktop_app?.update_preferences;
+      if (block) {
+        seededPrefs.current = `${statusRef.current?.bridge_id ?? ''}|${JSON.stringify(block.saved)}`;
+        setConfirmed({ ...block.saved });
+        setPreferences({ ...block.saved });
+      }
+      flashSaved();
+      flashNote('已保存更新偏好');
+      bridge.announce('更新偏好已保存');
+      return true;
     } catch (failure) {
       const message = errorText(failure);
       setActionError(message);
       bridge.fail(message);
-      setSaving(false);
       return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
   saveRef.current = savePreferences;
-
-  // The receipt for the pending request — and only that request — settles the save.
-  useEffect(() => {
-    if (!pendingId) return;
-    const receipt = (app?.receipts ?? []).find((entry) => entry.request_id === pendingId);
-    if (!receipt) return;
-    const settle = settleRef.current;
-    settleRef.current = null;
-    pendingIdRef.current = null;
-    setPendingId(null);
-    setSaving(false);
-    if (receipt.phase === 'completed') {
-      const settled = app?.update_preferences?.saved;
-      if (settled) {
-        seededPrefs.current = `${status?.bridge_id ?? ''}|${JSON.stringify(settled)}`;
-        setConfirmed({ ...settled });
-        setPreferences({ ...settled });
-      }
-      flashSaved();
-      flashNote(`已保存更新偏好（${pendingId.slice(0, 8)}…）`);
-      bridge.announce('更新偏好已保存');
-      settle?.(true);
-      return;
-    }
-    const label = PHASE_LABELS[receipt.phase] ?? receipt.phase;
-    const code = receipt.error_code ? `（${receipt.error_code}）` : '';
-    // The draft stays exactly as the person left it, so a retry is one click.
-    const message = `桌面应用${label}了这次保存${code}；开关保持你改过的值，可以重试`;
-    setActionError(message);
-    bridge.fail(`更新偏好未保存：${label}`);
-    settle?.(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingId, app]);
-
-  // While a receipt is outstanding, ask the Hub for the status on a short cadence — the shell's own
-  // 2.5 s poll may be slower than the desktop app's answer, and the page must work without it.
-  const refreshRef = useRef(onRefreshUpdate);
-  refreshRef.current = onRefreshUpdate;
-  useEffect(() => {
-    if (!pendingId) return undefined;
-    const timer = setInterval(() => { void refreshRef.current(); }, 1000);
-    return () => clearInterval(timer);
-  }, [pendingId]);
-
-  useEffect(() => {
-    if (!pendingId) return undefined;
-    const timer = setTimeout(() => {
-      if (pendingIdRef.current !== pendingId) return;
-      const settle = settleRef.current;
-      settleRef.current = null;
-      pendingIdRef.current = null;
-      setPendingId(null);
-      setSaving(false);
-      const message = '没有收到桌面应用的回执：保存可能仍在处理，稍后刷新状态再看';
-      setActionError(message);
-      bridge.fail(message);
-      settle?.(false);
-    }, RECEIPT_TIMEOUT_MS) as unknown as number;
-    return () => clearTimeout(timer);
-  }, [pendingId, bridge]);
 
   const changeTheme = async (preference: ThemePreference): Promise<void> => {
     if (themeBusy || preference === data.theme.preference) return;
@@ -274,7 +275,7 @@ export function UpdateAppPage({
       <header class="swb-page-head">
         <h2 class="swb-page-title">更新与外观</h2>
         <span class="swb-meta">
-          {appModeLabel(status)}
+          {app ? appModeLabel(app) : '外观设置可用'}
           {status?.current_version ? ` · 当前 ${status.current_version}` : ''}
           {loading ? ' · 正在读取…' : ''}
         </span>
@@ -296,15 +297,20 @@ export function UpdateAppPage({
       <div class="swb-scroll">
         {anchor === 'update-preferences' && <span id="update-preferences" />}
 
-        <Card title="版本" sub={appModeDetail(status)}>
+        {actionError && <p class="field-error" role="alert">{actionError}</p>}
+
+        <Card title="版本">
           {!supported ? (
             <div class="swb-source-note">
-              <Icon name="terminal" />
+              <Icon name="info" />
               <div>
-                <p class="swb-source-title">源码运行：更新由 git 管理</p>
+                <p class="swb-source-title">
+                  {app ? '安装版不支持应用内更新' : data.update.answered ? '当前页面不在桌面应用里' : '还没有读到更新状态'}
+                </p>
                 <p class="field-help">
-                  这个 Hub 不是桌面安装包启动的，没有可检查的发布通道。拉取新代码后重启
-                  <code> python server.py</code> 即可；日志就在启动它的终端里。
+                  {app ? '只有便携版可以在这里检查和安装更新。'
+                    : data.update.answered ? '检查更新、更新偏好和日志目录只在桌面应用自己的窗口里可用。'
+                      : '桌面应用还没有答复，可以稍后刷新状态。'}
                 </p>
               </div>
             </div>
@@ -313,7 +319,6 @@ export function UpdateAppPage({
               <ReadonlyRows
                 rows={[
                   ['当前版本', status?.current_version || '—'],
-                  ['通道', appModeLabel(status)],
                   ['上次检查', formatWhen(status?.checked_at)],
                   ['活动', ACTIVITY_LABELS[String(status?.activity ?? '')] ?? (status?.activity || '—')],
                   ['可用版本', status?.available_version || '—'],
@@ -346,30 +351,25 @@ export function UpdateAppPage({
                 <button
                   type="button"
                   class="btn btn-sm"
+                  data-action="update-check"
                   disabled={!descriptor?.canCheck || running !== null}
                   onClick={() => {
-                    if (!descriptor?.canCheck) return;
-                    void runAction('check', async () => {
-                      const result = await ports.runUpdateAction('check', null);
-                      return { ok: result.ok, message: result.ok ? '已开始检查更新' : undefined };
-                    });
+                    void runAction('check', () => ports.runUpdateAction('check', null), '检查完成');
                   }}
                 >
                   {running === 'check' ? <span class="spinner spinner-12" aria-hidden="true" /> : <Icon name="refresh" />}
                   {status?.activity === 'checking' ? '正在检查…' : '检查更新'}
                 </button>
 
-                {primary && (
+                {primary && primary.action !== 'check' && (
                   <button
                     type="button"
                     class="btn btn-sm btn-primary"
                     data-action={`update-${primary.action}`}
                     disabled={!primary.enabled || running !== null}
                     onClick={() => {
-                      void runAction(primary.action, async () => {
-                        const result = await ports.runUpdateAction(primary.action, primary);
-                        return { ok: result.ok, message: result.ok ? `已请求：${primary.label}` : result.message };
-                      });
+                      runUpdate(primary.action, primary, primary.action === 'apply' ? '正在重启应用' : '下载完成',
+                        primary.action === 'apply' ? '请在系统窗口中确认升级' : undefined);
                     }}
                   >
                     {running === primary.action
@@ -385,12 +385,7 @@ export function UpdateAppPage({
                       type="button"
                       class="btn btn-sm"
                       disabled={!secondary.download.enabled || running !== null}
-                      onClick={() => {
-                        void runAction('download-secondary', async () => {
-                          const result = await ports.runUpdateAction(secondary.download.action, secondary.download);
-                          return { ok: result.ok, message: result.ok ? `已请求下载 ${secondary.version}` : result.message };
-                        });
-                      }}
+                      onClick={() => runUpdate('download-secondary', secondary.download, `已下载 ${secondary.version}`)}
                     >
                       <Icon name="download" />
                       下载 {secondary.version}
@@ -400,15 +395,8 @@ export function UpdateAppPage({
                         type="button"
                         class="btn btn-sm btn-ghost"
                         disabled={!secondary.skip.enabled || running !== null}
-                        onClick={() => {
-                          void runAction('skip-secondary', async () => {
-                            const result = await ports.runUpdateAction(secondary.skip.action, secondary.skip);
-                            return {
-                              ok: result.ok,
-                              message: result.ok ? `已跳过 ${secondary.skip.version ?? secondary.version}` : result.message,
-                            };
-                          });
-                        }}
+                        onClick={() => runUpdate('skip-secondary', secondary.skip,
+                          `已跳过 ${secondary.skip.version ?? secondary.version}`)}
                       >
                         跳过 {secondary.skip.version ?? secondary.version}
                       </button>
@@ -421,14 +409,27 @@ export function UpdateAppPage({
                     type="button"
                     class="btn btn-sm btn-ghost"
                     disabled={!descriptor.skip.enabled || running !== null}
-                    onClick={() => {
-                      void runAction('skip', async () => {
-                        const result = await ports.runUpdateAction(descriptor.skip!.action, descriptor.skip);
-                        return { ok: result.ok, message: result.ok ? `已跳过 ${descriptor.skip!.version ?? ''}` : result.message };
-                      });
-                    }}
+                    onClick={() => runUpdate('skip', descriptor.skip!, `已跳过 ${descriptor.skip!.version ?? ''}`)}
                   >
                     跳过此版本
+                  </button>
+                )}
+
+                {(descriptor?.canChooseLocal || running === 'choose_local') && (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    data-action="update-choose-local"
+                    disabled={running !== null}
+                    onClick={() => {
+                      void runAction('choose_local', () => ports.runUpdateAction('choose_local', null),
+                        '正在重启应用', '请在系统窗口中选择文件并确认升级');
+                    }}
+                  >
+                    {running === 'choose_local'
+                      ? <span class="spinner spinner-12" aria-hidden="true" />
+                      : <Icon name="folder" />}
+                    选择本地文件升级…
                   </button>
                 )}
               </div>
@@ -446,10 +447,7 @@ export function UpdateAppPage({
                     data-action="restore-skipped"
                     disabled={!descriptor?.canClear || running !== null}
                     onClick={() => {
-                      void runAction('clear-skip', async () => {
-                        const result = await ports.runUpdateAction('clear_skipped_versions', null);
-                        return { ok: result.ok, message: result.ok ? '已恢复所有跳过的版本' : result.message };
-                      });
+                      void runAction('clear-skip', () => ports.runUpdateAction('clear_skipped_versions', null), '已恢复所有跳过的版本');
                     }}
                   >
                     <Icon name="rotate-ccw" />
@@ -457,18 +455,14 @@ export function UpdateAppPage({
                   </button>
                 </div>
               )}
-
-              {actionError && (
-                <p class="field-error" role="alert">{actionError}</p>
-              )}
             </>
           )}
         </Card>
 
-        {app && (
+        {app && supported && (
           <Card
             title="更新偏好"
-            sub="这些开关保存在桌面应用里，不写进 Hub 配置；改动会立即请求，下次启动生效。"
+            sub="这些开关保存在桌面应用里，不写进 Hub 配置，下次启动桌面应用时生效。"
           >
             {UPDATE_PREFERENCE_LABELS.map(({ key, label, help }) => (
               <div class="swb-row" key={key}>
@@ -484,7 +478,7 @@ export function UpdateAppPage({
 
             {requiresRestart && (
               <p class="swb-inline-note">
-                已保存的偏好与生效值不一致：保存后需要重启桌面应用才会全部生效
+                已保存的偏好与生效值不一致：重启桌面应用后才会全部生效
                 {effectivePrefs && savedPrefs && (
                   <>（当前生效：{UPDATE_PREFERENCE_LABELS
                     .filter(({ key }) => effectivePrefs[key])
@@ -525,8 +519,8 @@ export function UpdateAppPage({
           </Card>
         )}
 
-        <Card title="日志">
-          {app?.can_open_logs ? (
+        {app?.can_open_logs && (
+          <Card title="日志">
             <div class="swb-row">
               <span class="swb-meta">更新与启动日志由桌面应用写入本地目录。</span>
               <span class="swb-spacer" />
@@ -535,25 +529,14 @@ export function UpdateAppPage({
                 class="btn btn-sm"
                 data-action="open-logs"
                 disabled={running !== null}
-                onClick={() => {
-                  void runAction('open-logs', async () => {
-                    const result = await ports.openLogDir();
-                    return { ok: result.ok, message: result.ok ? '已打开日志目录' : result.message };
-                  });
-                }}
+                onClick={() => { void runAction('open-logs', () => ports.openLogDir(), '已打开日志目录'); }}
               >
                 <Icon name="folder" />
                 打开日志目录
               </button>
             </div>
-          ) : (
-            <p class="field-help">
-              {supported
-                ? '当前外壳没有提供日志目录入口。'
-                : '源码运行：日志输出在启动终端中查看（python server.py 的那个窗口）。'}
-            </p>
-          )}
-        </Card>
+          </Card>
+        )}
 
         {receipts.length > 0 && (
           <Card title="最近动作" sub="桌面应用对每次请求的回执，最新的在最上面。">
@@ -567,7 +550,7 @@ export function UpdateAppPage({
                   <span class="swb-meta">{formatWhen(receipt.at)}</span>
                   <span class="swb-spacer" />
                   <code class="swb-meta">{receipt.request_id.slice(0, 8)}…</code>
-                  {receipt.error_code && <span class="field-error">{receipt.error_code}</span>}
+                  {receipt.error_code && <span class="field-error">{appErrorText(receipt.error_code)}</span>}
                 </div>
               ))}
             </div>
@@ -599,26 +582,19 @@ export function UpdateAppPage({
           </p>
         </Card>
 
-        <Card title="外壳信息" sub="只读：来自 GET /api/hub/desktop-update/status。">
-          <ReadonlyRows
-            rows={[
-              ['mode', app?.mode ?? '—'],
-              ['shell_version', app?.shell_version || '—'],
-              ['bridge_id', app?.bridge_id || '—'],
-              ['schema_version', app ? String(app.schema_version) : '—'],
-            ]}
-          />
-        </Card>
-
-        {!app && supported && (
-          <p class="swb-inline-note">
-            <Pill tone="warn">桌面桥未连接</Pill>
-            {' '}这次请求没有带上 `desktop_app` 块：可能出现版本不匹配，或页面不在桌面外壳里。
-          </p>
+        {app && (
+          <Card title="外壳信息" sub="只读：由桌面应用上报。">
+            <ReadonlyRows
+              rows={[
+                ['mode', app.mode],
+                ['shell_version', app.shell_version || '—'],
+                ['bridge_id', app.bridge_id || '—'],
+                ['schema_version', String(app.schema_version)],
+              ]}
+            />
+          </Card>
         )}
       </div>
-
-      {actionError && !supported && <FormError message={actionError} />}
     </>
   );
 }

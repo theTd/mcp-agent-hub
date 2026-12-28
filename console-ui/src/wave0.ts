@@ -246,7 +246,7 @@ export function createHubTransport(options: Wave0TransportOptions = {}): UpdateT
       const response = await call('POST', '/api/hub/desktop-update/request', body);
       const payload = await readPayload(response);
       if (!response.ok) {
-        const retryAfter = Number(response.headers.get('retry-after'));
+        const retryAfter = Number(response.headers.get('retry-after') ?? NaN);
         throw hubError(
           response.status,
           detailOf(payload) ?? `更新请求失败（${response.status}）`,

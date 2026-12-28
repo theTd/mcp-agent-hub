@@ -38,12 +38,8 @@
       }
       $('retry').textContent = recovery ? '重试恢复控制台窗口' : '重试';
       $('retry').disabled = busy;
-      $('recover').hidden = recovery || !view.can_recover;
-      $('recover').disabled = busy;
       $('open-logs').hidden = recovery || !view.can_open_logs;
       $('open-logs').disabled = busy;
-      $('recovery-detail').hidden = !view.recovery_detail;
-      $('recovery-detail').textContent = view.recovery_detail || '';
     } else {
       ipcError = '';
       $('starting-message').textContent = recovery ? '正在恢复控制台窗口…' : view.message;
@@ -105,7 +101,6 @@
 
   $('retry').addEventListener('click', () =>
     action(view && view.surface === 'webview_recovery' ? 'retry_webview' : 'retry_hub'));
-  $('recover').addEventListener('click', () => action('recover_hub'));
   $('open-logs').addEventListener('click', () => action('open_logs'));
 
   void refresh();

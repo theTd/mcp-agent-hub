@@ -1,3 +1,4 @@
+import { act } from 'preact/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoutingSwitcher } from '../src/RoutingSwitcher';
 import type { PresetState, RoutingPreset } from '../src/settings/types';
@@ -36,8 +37,12 @@ function mountSwitcher(state: PresetState, overrides: {
   host = makeHost();
   const activate = overrides.activate ?? vi.fn(async () => {});
   const manage = overrides.manage ?? vi.fn();
-  mount(host, <RoutingSwitcher state={state} activate={activate} manage={manage}
-    onTemporary={overrides.onTemporary} />);
+  // Preact defers passive effects to a rAF / 35 ms fallback + setTimeout(0) turn; under load that
+  // can land after a fixed sleep. act() flushes the global keydown listener before mount returns.
+  act(() => {
+    mount(host, <RoutingSwitcher state={state} activate={activate} manage={manage}
+      onTemporary={overrides.onTemporary} />);
+  });
   return { activate, manage, onTemporary: overrides.onTemporary };
 }
 
@@ -151,7 +156,6 @@ describe('RoutingSwitcher effective preset', () => {
 describe('RoutingSwitcher keyboard shortcut', () => {
   it('opens on Ctrl+Alt+P, focuses search, and Esc closes and restores focus', async () => {
     mountSwitcher(presetState());
-    await flush();
     const trigger = within(host, '[aria-expanded]');
     trigger.focus();
     const event = keydown(document.body, 'p', { ctrlKey: true, altKey: true });
@@ -167,7 +171,6 @@ describe('RoutingSwitcher keyboard shortcut', () => {
 
   it('ignores conflicting chords, AltGr, and typing surfaces outside the switcher', async () => {
     mountSwitcher(presetState());
-    await flush();
     expect(keydown(document.body, 'p', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
     expect(keydown(document.body, 'p', { ctrlKey: true }).defaultPrevented).toBe(false);
     expect(keydown(document.body, 'p', { altKey: true }).defaultPrevented).toBe(false);

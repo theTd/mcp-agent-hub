@@ -26,6 +26,7 @@ class VersionSyncTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        crates = ("conpty_session", "hub_runtime", "hub_terminal_core", "terminal_stream")
         self.files = {
             "VERSION": "@VERSION@\n",
             "server.py": 'DESCRIPTION = "山"; HUB_VERSION: str = \'@VERSION@\'  # keep this\r\n',
@@ -40,10 +41,10 @@ class VersionSyncTests(unittest.TestCase):
             ),
             "terminal-core/Cargo.lock": "version = 4\r\n\r\n" + "".join(
                 lock_entry(name) + lock_entry(name, "6.6.6", registry=True)
-                for name in ("conpty_session", "hub_terminal_core", "terminal_stream")
+                for name in crates
             ),
         }
-        for name in ("conpty_session", "hub_terminal_core", "terminal_stream"):
+        for name in crates:
             self.files[f"terminal-core/{name}/Cargo.toml"] = cargo_package()
         for filename, contents in self.files.items():
             self.write(filename, contents.replace("@VERSION@", "1.0.0"))
@@ -78,6 +79,17 @@ class VersionSyncTests(unittest.TestCase):
             for name in fields:
                 self.assertIn(f"{relative} [{name}]: expected '1.0.0', found '0.9.1'", errors)
         self.assertEqual(self.snapshot(), before)
+
+    def test_hub_runtime_manifest_and_workspace_lock_drift(self):
+        manifest = "terminal-core/hub_runtime/Cargo.toml"
+        lock = "terminal-core/Cargo.lock"
+        self.write(manifest, cargo_package().replace("@VERSION@", "0.9.1"))
+        contents = self.files[lock].replace(lock_entry("hub_runtime"), lock_entry("hub_runtime", "0.9.2"))
+        self.write(lock, contents.replace("@VERSION@", "1.0.0"))
+        status, errors = self.run_cli("--check")
+        self.assertEqual(status, 1)
+        self.assertIn(f"{manifest} [package.version]: expected '1.0.0', found '0.9.1'", errors)
+        self.assertIn(f"{lock} [hub_runtime]: expected '1.0.0', found '0.9.2'", errors)
 
     def test_missing_and_ambiguous_mirrors_are_reported_together(self):
         (self.root / "desktop/src-tauri/tauri.conf.json").unlink()

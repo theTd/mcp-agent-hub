@@ -1,12 +1,17 @@
 use crate::{
+    config::Config,
     contract::*,
-    omp::Profile,
-    runtime::Runtime,
-    store::{Signals, Store},
+    desktop::{Report, Summary},
+    import,
+    runtime::{
+        link::{self, Pipe},
+        Admission, Runtime,
+    },
+    store::{Filter, Signals, Store},
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request as HttpRequest, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -16,35 +21,26 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
+    future::{pending as never, poll_fn},
     io::Write,
     net::{Ipv4Addr, SocketAddrV4},
-    path::PathBuf,
-    sync::Arc,
+    path::{Component, PathBuf},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    task::Poll as Ready,
     time::Duration,
 };
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 use tokio::{
-    sync::{watch, Mutex, Notify, Semaphore},
+    sync::{mpsc, watch, Mutex, Notify, Semaphore},
     time::{timeout_at, Instant},
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    v: u8,
-    actor: String,
-    token: String,
-    #[serde(default)]
-    clients: Vec<Client>,
-    omp: Profile,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Client {
-    actor: String,
-    token: String,
-}
 #[derive(Clone)]
 struct Hub {
     runtime: Arc<Mutex<Runtime>>,
@@ -55,10 +51,24 @@ struct Hub {
     waiters: Arc<Semaphore>,
     base: String,
     clients: Arc<Vec<(String, [u8; 32])>>,
+    /// The desktop. It alone sees the imported history.
+    owner: Arc<str>,
+    data: Arc<PathBuf>,
+    /// How many sessions were imported. That never changes while the Hub runs.
+    imported: Arc<OnceLock<usize>>,
+    assets: Option<Arc<PathBuf>>,
+    restart: Arc<AtomicBool>,
+    /// The desktop app started this process and takes requests.
+    desktop: bool,
+    /// Bytes that slow terminal clients lost. The history keeps its own count.
+    dropped: Arc<AtomicU64>,
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (StatusCode::from_u16(self.0).unwrap(), Json(self.body())).into_response()
+        let code = StatusCode::from_u16(self.0).unwrap();
+        let mut response = (code, Json(self.body())).into_response();
+        response.extensions_mut().insert(self);
+        response
     }
 }
 // Queue asynchronously. Only the lock holder can enter the blocking pool.
@@ -72,6 +82,20 @@ async fn run<S: Send + 'static, T: Send + 'static>(
         .await
         .map_err(|_| UNAVAILABLE)?
 }
+async fn read<T: Send + 'static>(
+    reader: &Arc<Mutex<Store>>,
+    f: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    run(reader, move |store| store.snapshot(f)).await
+}
+
+async fn pauses(State(h): State<Hub>, Extension(actor): Extension<String>) -> Result<Json<Value>> {
+    let mut body = read(&h.reader, move |store| store.pauses(&actor)).await?;
+    body["actor"] = json!(&*h.owner);
+    body["clients"] = json!(h.clients.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    Ok(Json(body))
+}
+
 impl Hub {
     async fn stopped(&self) {
         let mut rx = self.stopping.subscribe();
@@ -80,23 +104,65 @@ impl Hub {
             let _ = rx.changed().await;
         }
     }
+    /// Every handle in a reply gets its address.
     fn urls(&self, mut v: Value) -> Value {
         if let Some(handle) = v["wait_handle"].as_str() {
             v["wait_url"] = json!(format!("{}/api/wait/{handle}", self.base));
         }
+        for list in ["members", "sessions", "results"] {
+            let items = v.get_mut(list).and_then(Value::as_array_mut);
+            for item in items.into_iter().flatten() {
+                *item = self.urls(item.take());
+            }
+        }
         v
     }
     async fn command(&self, actor: String, c: Command) -> Result<Value> {
+        match c.action.as_str() {
+            "respond_to_subagents" => self.respond_all(actor, c).await,
+            _ => self.submit(actor, c).await,
+        }
+    }
+    async fn submit(&self, actor: String, c: Command) -> Result<Value> {
+        let restart = c.action == "restart";
         let cid = c.command_id.clone();
         let owner = actor.clone();
         let stop = self.stopping.clone();
-        let mut body = run(&self.runtime, move |rt| {
+        let next = run(&self.runtime, move |rt| {
             if *stop.borrow() {
                 return Err(UNAVAILABLE);
             }
-            rt.command(&owner, c)
+            match c.action.as_str() {
+                "spawn_subagent" | "spawn_subagents" => rt.prepare(&owner, c),
+                _ => rt.command(&owner, c).map(Admission::Done),
+            }
         })
         .await?;
+        let body = match next {
+            Admission::Done(body) => body,
+            Admission::Review(plans, batch) => {
+                let checked = tokio::select! {
+                    _ = self.stopped() => return Err(UNAVAILABLE),
+                    v = batch.review() => v,
+                };
+                let stop = self.stopping.clone();
+                run(&self.runtime, move |rt| {
+                    if *stop.borrow() {
+                        return Err(UNAVAILABLE);
+                    }
+                    rt.finish(*plans, checked)
+                })
+                .await?
+            }
+        };
+        if restart && body["state"] == "restarting" {
+            // This reply still leaves: the listener finishes open requests.
+            self.restart.store(true, Ordering::Relaxed);
+            self.stopping.send_replace(true);
+        }
+        self.await_receipt(actor, cid, body).await
+    }
+    async fn await_receipt(&self, actor: String, cid: String, mut body: Value) -> Result<Value> {
         if !pending(&body) {
             return Ok(self.urls(body));
         }
@@ -117,47 +183,261 @@ impl Hub {
                 result=timeout_at(end,rx.changed())=>match result{
                     Ok(Ok(()))=>{},
                     Ok(Err(_))=>signal=None,
-                    Err(_)=>return if body["state"]=="unconfirmed"{Ok(body)}else{Err(UNAVAILABLE)}
+                    // It is committed and goes on. The caller needs the handle to follow it.
+                    Err(_)=>return self.receipt(actor, cid).await,
                 }
             }
         }
     }
+    /// Each answer is a command of its own, so a bad one stops no other and a
+    /// repeated batch finds the receipts of its members.
+    async fn respond_all(&self, actor: String, c: Command) -> Result<Value> {
+        let members = answers(&c)?;
+        let who = actor.clone();
+        let mut batch = run(&self.runtime, move |rt| {
+            rt.respond_batch(&who, &c, &members)
+        })
+        .await?;
+        let mut waiting = vec![];
+        for (i, item) in batch["results"]
+            .as_array()
+            .ok_or(UNAVAILABLE)?
+            .iter()
+            .enumerate()
+        {
+            if pending(item) {
+                let id = item["command_id"].as_str().ok_or(UNAVAILABLE)?.to_owned();
+                let (hub, actor, item) = (self.clone(), actor.clone(), item.clone());
+                waiting.push((
+                    i,
+                    tokio::spawn(async move { hub.await_receipt(actor, id, item).await }),
+                ));
+            }
+        }
+        for (i, job) in waiting {
+            batch["results"][i] = job.await.map_err(|_| UNAVAILABLE)??;
+        }
+        Ok(self.urls(batch))
+    }
+    /// A busy database gets another chance, but it must not hold up the stop.
+    async fn report(&self, report: Report) {
+        let report = Arc::new(report);
+        for _ in 0..3 {
+            let said = report.clone();
+            if run(&self.runtime, move |rt| rt.store.report(&said))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
     async fn receipt(&self, owner: String, id: String) -> Result<Value> {
-        let body = run(&self.reader, move |store| {
+        let body = read(&self.reader, move |store| {
             store.receipt(&owner, &id, None)?.ok_or(UNKNOWN)
         })
         .await?;
         Ok(self.urls(body))
+    }
+    async fn wait_view(&self, owner: &str, handle: &str) -> Result<Value> {
+        let (who, name) = (owner.to_owned(), handle.to_owned());
+        let body = read(&self.reader, move |store| store.waiting(&who, &name)).await?;
+        if body["state"] != "undelivered" {
+            return Ok(body);
+        }
+        let (who, name) = (owner.to_owned(), handle.to_owned());
+        run(&self.runtime, move |rt| rt.store.take_wake(&who, &name)).await
     }
     async fn wait(&self, owner: &str, handle: &str, secs: f64) -> Result<Value> {
         if !key(handle) || !(0.0..=300.0).contains(&secs) {
             return Err(INVALID);
         }
         let _permit = self.waiters.try_acquire().map_err(|_| UNAVAILABLE)?;
-        let mut signal = self.changes.listen(handle);
         let end = Instant::now() + Duration::from_secs_f64(secs);
+        let (who, name) = (owner.to_owned(), handle.to_owned());
+        let handles = read(&self.reader, move |store| store.members(&who, &name)).await?;
         loop {
-            let (who, key) = (owner.to_owned(), handle.to_owned());
-            let body = run(&self.reader, move |store| store.wait(&who, &key)).await?;
-            let Some(rx) = signal.as_mut() else {
-                return Ok(self.urls(body));
-            };
-            if body["state"] != "waiting" || secs == 0.0 {
+            // Listen before reading, so no commit in between is missed.
+            let mut signals = handles
+                .iter()
+                .filter_map(|handle| self.changes.listen(handle))
+                .collect::<Vec<_>>();
+            let body = self.wait_view(owner, handle).await?;
+            if body["state"] != "waiting" || secs == 0.0 || signals.is_empty() {
                 return Ok(self.urls(body));
             }
             tokio::select! {
                 _=self.stopped()=>return Err(UNAVAILABLE),
-                result=timeout_at(end,rx.changed())=>match result {
-                    Ok(Ok(()))=>{},
-                    Ok(Err(_))=>signal=None,
-                    Err(_)=>return Ok(self.urls(body))
+                result=timeout_at(end,any(&mut signals))=>if result.is_err() {
+                    let current = self.wait_view(owner,handle).await?;
+                    return Ok(self.urls(current));
                 }
             }
         }
     }
+    /// Hold a reader until there is more than it knows, or its time is up.
+    async fn news(&self, page: Page) -> Result<()> {
+        let secs = page.timeout.unwrap_or(25.);
+        if !(0.0..=300.0).contains(&secs) {
+            return Err(INVALID);
+        }
+        let Some(after) = page.after else {
+            return Ok(());
+        };
+        let _permit = self.waiters.try_acquire().map_err(|_| UNAVAILABLE)?;
+        let mut seq = self.changes.seq.subscribe();
+        tokio::select! {
+            _=self.stopped()=>Err(UNAVAILABLE),
+            _=tokio::time::timeout(Duration::from_secs_f64(secs),seq.wait_for(|seq| *seq>after))=>Ok(())
+        }
+    }
+    /// The Hub's own sessions, and for the owner the imported ones after them.
+    async fn sessions(&self, actor: String, page: Page, f: Filter) -> Result<Value> {
+        let (limit, offset) = f.page()?;
+        self.news(page).await?;
+        let (who, own) = (actor.clone(), f.clone());
+        let mut body = read(&self.reader, move |store| store.sessions(&who, &own)).await?;
+        if *actor == *self.owner {
+            let (data, all) = (self.data.clone(), self.imported.clone());
+            let own = body["total"].as_u64().unwrap_or(0) as usize;
+            let rows = body["sessions"].as_array_mut().ok_or(UNAVAILABLE)?;
+            let (skip, take) = (offset.saturating_sub(own), limit - rows.len());
+            let (old, count) = blocking(move || history(&data, &f, &all, skip, take)).await?;
+            rows.extend(old);
+            body["total"] = json!(own + count);
+        }
+        Ok(self.urls(body))
+    }
+}
+/// The imported sessions that a filter lets through, newest first, and how many
+/// there are. A plain list reads its own page only.
+fn history(
+    data: &std::path::Path,
+    f: &Filter,
+    all: &OnceLock<usize>,
+    skip: usize,
+    take: usize,
+) -> std::result::Result<(Vec<Value>, usize), String> {
+    const PART: usize = 200;
+    let plain = Filter {
+        limit: f.limit,
+        offset: f.offset,
+        archived: f.archived,
+        ..Default::default()
+    } == *f;
+    if f.archived == Some(false) {
+        return Ok((vec![], 0));
+    }
+    if let (true, Some(&count)) = (plain, all.get()) {
+        let mut rows = vec![];
+        let end = skip.saturating_add(take).min(count);
+        for at in (skip..end).step_by(PART) {
+            rows.extend(import::list(data, at, PART.min(end - at))?);
+        }
+        return Ok((rows, count));
+    }
+    let part = f.q.as_deref().map(str::to_lowercase);
+    let wanted = |v: &Value| {
+        let is = |name: &str, id: &Option<String>| id.as_ref().is_none_or(|id| v[name] == **id);
+        let has = |text: &String| {
+            let said = |name: &str| {
+                v[name]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase().contains(text))
+            };
+            said("title") || said("task")
+        };
+        let at = |name: &str| v[name].as_i64().unwrap_or(0);
+        is("agent_type", &f.agent_type)
+            && is("session_id", &f.session_id)
+            && part.as_ref().is_none_or(has)
+            && f.since
+                .is_none_or(|since| at("ended_at_ms").max(at("created_at_ms")) >= since)
+            && f.until.is_none_or(|until| at("created_at_ms") <= until)
+    };
+    let (mut found, mut count) = (vec![], 0);
+    for page in (0..).step_by(PART) {
+        let rows = import::list(data, page, PART)?;
+        let last = rows.len() < PART;
+        for row in rows.into_iter().filter(wanted) {
+            if count >= skip && found.len() < take {
+                found.push(row);
+            }
+            count += 1;
+        }
+        if last {
+            break;
+        }
+    }
+    if plain {
+        let _ = all.set(count);
+    }
+    Ok((found, count))
+}
+/// Resolves once any of them has changed. Without a sender it never does.
+async fn any(signals: &mut [watch::Receiver<i64>]) {
+    let mut waits = signals
+        .iter_mut()
+        .map(|rx| {
+            Box::pin(rx.changed()) as Pin<Box<dyn std::future::Future<Output = _> + Send + '_>>
+        })
+        .collect::<Vec<_>>();
+    if waits.is_empty() {
+        return never().await;
+    }
+    poll_fn(|cx| {
+        match waits
+            .iter_mut()
+            .any(|wait| wait.as_mut().poll(cx).is_ready())
+        {
+            true => Ready::Ready(()),
+            false => Ready::Pending,
+        }
+    })
+    .await
+}
+const ANSWERS: usize = 50;
+pub(crate) fn answers(c: &Command) -> Result<Vec<Command>> {
+    c.validate()?;
+    let answers = c.payload["answers"].as_array().ok_or(INVALID)?;
+    let last = format!("{}.{ANSWERS}", c.command_id);
+    if !c.target.is_null()
+        || c.payload.as_object().map(|o| o.len()) != Some(1)
+        || !(1..=ANSWERS).contains(&answers.len())
+        || !key(&last)
+    {
+        return Err(INVALID);
+    }
+    let mut running = vec![];
+    for (i, answer) in answers.iter().enumerate() {
+        let mut payload = answer.clone();
+        let mut take = |name: &str| payload.as_object_mut().and_then(|m| m.remove(name));
+        let target = json!({"session_id":take("session_id"),"request_id":take("request_id")});
+        let member = Command {
+            v: 1,
+            command_id: format!("{}.{i}", c.command_id),
+            action: "respond_to_subagent".into(),
+            target,
+            payload,
+        };
+        running.push(member);
+    }
+    Ok(running)
+}
+const GATHER: Duration = Duration::from_millis(15);
+/// The import keeps its own read-only database.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| UNAVAILABLE)
 }
 fn pending(body: &Value) -> bool {
-    matches!(body["state"].as_str(), Some("starting" | "closing"))
+    body["checking_draft"] == true
+        || matches!(body["state"].as_str(), Some("starting" | "closing"))
         || (body["state"] == "unconfirmed"
             && body["archived"] != true
             && body["status"] == "running")
@@ -180,6 +460,9 @@ async fn guard(State(hub): State<Hub>, mut req: HttpRequest, next: Next) -> Resp
         || headers
             .keys()
             .any(|k| k == "forwarded" || k.as_str().starts_with("x-forwarded-"));
+    // The page itself is public. Its bearer comes from the desktop.
+    let page = req.uri().path();
+    let public = hub.assets.is_some() && (page == "/" || page.starts_with("/static/"));
     let token = headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())
@@ -191,6 +474,8 @@ async fn guard(State(hub): State<Hub>, mut req: HttpRequest, next: Next) -> Resp
     }
     let mut response = if forbidden {
         Error(403, "forbidden").into_response()
+    } else if public {
+        next.run(req).await
     } else if headers.get_all("authorization").iter().count() != 1 || selected == u64::MAX {
         Error(401, "unauthorized").into_response()
     } else {
@@ -198,22 +483,65 @@ async fn guard(State(hub): State<Hub>, mut req: HttpRequest, next: Next) -> Resp
             .insert(hub.clients[selected as usize].0.clone());
         next.run(req).await
     };
-    // Map extractor errors too (malformed query/path and the body cap).
-    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        response = Error(413, "payload_too_large").into_response();
-    } else if response.status() == StatusCode::BAD_REQUEST {
-        response = INVALID.into_response();
+    // The extractors refuse a malformed query, path or size in their own words.
+    if response.extensions().get::<Error>().is_none() {
+        if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            response = Error(413, "payload_too_large").into_response();
+        } else if response.status() == StatusCode::BAD_REQUEST {
+            response = INVALID.into_response();
+        }
+    }
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        ("x-content-type-options", "nosniff"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
     }
     response
-        .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    response
+}
+/// The console. Only plain files below the configured directory are served.
+async fn asset(State(h): State<Hub>, uri: Uri) -> Response {
+    let name = match uri.path() {
+        "/" => "index.html",
+        path => path.trim_start_matches("/static/"),
+    };
+    let path = std::path::Path::new(name);
+    let plain = path.components().all(|c| matches!(c, Component::Normal(_)))
+        && !name.contains(['\\', ':', '%']);
+    let kind = match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        _ => return UNKNOWN.into_response(),
+    };
+    let Some(root) = h.assets.filter(|_| plain) else {
+        return UNKNOWN.into_response();
+    };
+    // A link inside the directory must not lead out of it.
+    let read = async {
+        let real = tokio::fs::canonicalize(root.join(path)).await.ok()?;
+        real.starts_with(&*root).then_some(())?;
+        tokio::fs::read(real).await.ok()
+    };
+    match read.await {
+        Some(body) => ([("content-type", kind)], body).into_response(),
+        None => UNKNOWN.into_response(),
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Poll {
     timeout: Option<f64>,
+    #[serde(default)]
+    peek: bool,
 }
 async fn wait(
     State(h): State<Hub>,
@@ -221,6 +549,13 @@ async fn wait(
     Path(handle): Path<String>,
     Query(q): Query<Poll>,
 ) -> Result<Json<Value>> {
+    if q.peek {
+        if q.timeout != Some(0.) || !key(&handle) {
+            return Err(INVALID);
+        }
+        let state = read(&h.reader, move |store| store.wait(&actor, &handle)).await?;
+        return Ok(Json(h.urls(state)));
+    }
     h.wait(&actor, &handle, q.timeout.unwrap_or(25.))
         .await
         .map(Json)
@@ -237,7 +572,243 @@ async fn archive(
     Extension(actor): Extension<String>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    run(&h.reader, move |store| store.archive(&actor, &id))
+    if id.starts_with("legacy_") && *actor == *h.owner {
+        let old = blocking(move || import::detail(&h.data, &id)).await?;
+        return old.map(Json).ok_or(UNKNOWN);
+    }
+    read(&h.reader, move |store| store.archive(&actor, &id))
+        .await
+        .map(Json)
+}
+/// Split what belongs to the poll from what selects the rows.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    after: Option<i64>,
+    timeout: Option<f64>,
+}
+async fn sessions(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Query(mut q): Query<BTreeMap<String, String>>,
+) -> Result<Json<Value>> {
+    let page = Page {
+        after: number(q.remove("after"))?,
+        timeout: number(q.remove("timeout"))?,
+    };
+    h.sessions(actor, page, filter(q)?).await.map(Json)
+}
+async fn summary(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Query(page): Query<Page>,
+) -> Result<Json<Summary>> {
+    if *actor != *h.owner {
+        return Err(Error(403, "owner_only"));
+    }
+    h.news(page).await?;
+    read(&h.reader, |store| store.summary()).await.map(Json)
+}
+async fn health(State(h): State<Hub>, Extension(actor): Extension<String>) -> Json<Value> {
+    let mut body = json!({"ok":true,"v":1});
+    if *actor == *h.owner {
+        body["socket_dropped_bytes"] = json!(h.dropped.load(Ordering::Relaxed));
+        if h.desktop {
+            body["desktop"] = json!(true);
+        }
+    }
+    Json(body)
+}
+fn number<T: std::str::FromStr>(raw: Option<String>) -> Result<Option<T>> {
+    raw.map(|raw| raw.parse().map_err(|_| INVALID)).transpose()
+}
+fn filter(mut q: BTreeMap<String, String>) -> Result<Filter> {
+    let f = Filter {
+        limit: number(q.remove("limit"))?,
+        offset: number(q.remove("offset"))?,
+        archived: number(q.remove("archived"))?,
+        agent_type: q.remove("agent_type"),
+        q: q.remove("q"),
+        since: number(q.remove("since"))?,
+        until: number(q.remove("until"))?,
+        session_id: q.remove("session_id"),
+    };
+    if q.is_empty() {
+        Ok(f)
+    } else {
+        Err(INVALID)
+    }
+}
+async fn decisions(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> Result<Json<Value>> {
+    let f = filter(q)?;
+    if f.archived.is_some() || f.q.is_some() {
+        return Err(INVALID);
+    }
+    read(&h.reader, move |store| store.decisions(&actor, &f))
+        .await
+        .map(Json)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Trace {
+    after: Option<i64>,
+    limit: Option<usize>,
+}
+async fn events(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+    Query(q): Query<Trace>,
+) -> Result<Json<Value>> {
+    let limit = q.limit.unwrap_or(200);
+    if !(1..=1000).contains(&limit) {
+        return Err(INVALID);
+    }
+    let events = read(&h.reader, move |store| {
+        store.events(&actor, &id, q.after.unwrap_or(0), limit)
+    });
+    Ok(Json(json!({"v":1,"events":events.await?})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Place {
+    cwd: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfilesQuery {
+    cwd: Option<String>,
+    view: Option<String>,
+}
+async fn profiles(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Query(q): Query<Place>,
+) -> Result<Json<Value>> {
+    run(&h.runtime, move |rt| rt.profiles(&actor, q.cwd.as_deref()))
+        .await
+        .map(Json)
+}
+async fn settings(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+) -> Result<Json<Value>> {
+    run(&h.runtime, move |rt| rt.settings(&actor))
+        .await
+        .map(Json)
+}
+async fn screen(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    run(&h.runtime, move |rt| rt.screen(&actor, &id))
+        .await
+        .map(Json)
+}
+async fn critic(State(h): State<Hub>, Extension(actor): Extension<String>) -> Result<Json<Value>> {
+    run(&h.runtime, move |rt| rt.gate.settings(&actor))
+        .await
+        .map(Json)
+}
+async fn enable(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>> {
+    let v = parse_object(&body)?;
+    let enabled = v["enabled"].as_bool().ok_or(INVALID)?;
+    if v != json!({"enabled":enabled}) {
+        return Err(INVALID);
+    }
+    run(&h.runtime, move |rt| {
+        rt.store.enable(&mut rt.gate, &actor, enabled)
+    })
+    .await
+    .map(Json)
+}
+async fn probe(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>> {
+    if !body.is_empty() && parse_object(&body)? != json!({}) {
+        return Err(INVALID);
+    }
+    let backend = run(&h.runtime, move |rt| rt.gate.probe(&actor)).await?;
+    Ok(Json(backend.probe().await))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Turn {
+    turn_id: String,
+}
+async fn routing_review(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+    Query(turn): Query<Turn>,
+) -> Result<Json<Option<Value>>> {
+    read(&h.reader, move |store| {
+        store.review(&actor, &id, &turn.turn_id)
+    })
+    .await
+    .map(Json)
+}
+
+async fn transcript(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    read(&h.reader, move |store| {
+        Ok(store.session(&actor, &id)?.transcript())
+    })
+    .await
+    .map(Json)
+}
+
+async fn git(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let (who, sid) = (actor.clone(), id.clone());
+    let (binding, dir) = run(&h.runtime, move |rt| rt.checkout(&who, &sid)).await?;
+    let cwd = dir.clone();
+    let value = tokio::time::timeout(
+        Duration::from_millis(2500),
+        tokio::task::spawn_blocking(move || crate::insights::git(&cwd)),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_else(|| json!({"ok":false,"status":"unknown","changed_files":null}));
+    if run(&h.runtime, move |rt| rt.checkout(&actor, &id)).await? != (binding, dir) {
+        return Err(STALE);
+    }
+    Ok(Json(value))
+}
+async fn approvals(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    read(&h.reader, move |store| store.approvals(&actor, &id))
+        .await
+        .map(Json)
+}
+async fn ticket(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let origin = h.base.clone();
+    run(&h.runtime, move |rt| rt.terminal(&actor, &id, &origin))
         .await
         .map(Json)
 }
@@ -245,34 +816,119 @@ async fn command(
     State(h): State<Hub>,
     Extension(actor): Extension<String>,
     body: axum::body::Bytes,
-) -> Result<Json<Value>> {
-    h.command(
-        actor,
-        serde_json::from_value(parse_object(&body)?).map_err(|_| INVALID)?,
-    )
-    .await
-    .map(Json)
+) -> Result<Response> {
+    let value = h
+        .command(
+            actor,
+            serde_json::from_value(parse_object(&body)?).map_err(|_| INVALID)?,
+        )
+        .await?;
+    let status = if value["error"] == "routing_audit_rejected" {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(value)).into_response())
 }
+#[cfg(test)]
+#[test]
+fn list_schema_accepts_an_exact_session_filter() {
+    let schema = catalog();
+    let list = schema["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "list_subagents")
+        .unwrap();
+    assert_eq!(
+        list["inputSchema"]["properties"]["session_id"]["type"],
+        "string"
+    );
+    let profiles = schema["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "list_agent_profiles")
+        .unwrap();
+    assert_eq!(
+        profiles["inputSchema"]["properties"]["view"]["enum"],
+        json!(["compact", "full"])
+    );
+    assert!(GUIDE.contains("idle timeout") && GUIDE.contains("60m"));
+    let spawn = schema["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "spawn_subagent")
+        .unwrap();
+    let mode = spawn["inputSchema"]["properties"]["approval_mode"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(mode.contains("Kimi") && mode.contains("allow") && mode.contains("bypass_not_allowed"));
+}
+
 fn catalog() -> Value {
     let text = json!({"type":"string"});
+    let number = json!({"type":"number"});
+    let flag = json!({"type":"boolean"});
+    let texts = json!({"type":"array","items":text});
+    let mode = json!({"type":"string","enum":["all","any"]});
     let sid = json!({"session_id":text});
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({"name":name,"description":description,
-        "inputSchema":{"type":"object","properties":properties,"additionalProperties":false,"required":required}})
+    let named = json!({"command_id":text,"session_id":text});
+    let close = json!({"command_id":text,"session_id":text,"wait_handle":text});
+    let say = json!({"command_id":text,"session_id":text,"text":text});
+    let task = json!({"agent_type":text,"task":text,"title":text,"leaf_worker":flag,"cwd":text,"model":text,
+        "brief_markdown":text,"routing_reason":text,"user_directive":text,"review_token":text,"routing_override_reason":text,
+        "thinking_level":text,"approval_mode":{"type":"string","enum":["ask","auto","bypass"],
+            "description":"Defaults to the profile's bypass_approvals setting. Bypass requires profile permission (403 bypass_not_allowed). Only Claude and Codex use native auto, other engines use ask. In ask mode, Kimi user allow rules and trusted projects can skip Hub cards."},
+        "approval_reviewer":flag,"auto_approve_once_prefixes":texts,"extra_roots":texts,
+        "mcp_servers":{"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
+            "properties":{"url":text,"headers":{"type":"object","additionalProperties":text}},"required":["url"]}},
+        "disabled_mcp_servers":texts,"strict_mcp_config":flag,
+        "compaction_threshold":{"type":"object","additionalProperties":false,"required":["unit","value"],
+            "properties":{"unit":{"type":"string","enum":["percent","tokens"]},"value":{"type":"integer","minimum":1}}}});
+    let answer = json!({"session_id":text,"request_id":text,"decision":text,"option_index":number,
+        "answer":text,"custom_input":text,"text":text,"deny_reason":text,"approval_principle":text,
+        "principle_one_off":flag,"principle_group_scope":flag});
+    let object = |properties: &Value, required: &[&str]| json!({"type":"object","properties":properties,"additionalProperties":false,"required":required});
+    let list = |items: Value| json!({"type":"array","minItems":1,"items":items});
+    let with = |fields: &Value| {
+        let mut fields = fields.clone();
+        fields["command_id"] = text.clone();
+        fields
     };
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"name":name,"description":description,"inputSchema":object(&properties,required)});
+    let spawn = ["agent_type", "leaf_worker"];
+    let reply = ["session_id", "request_id"];
     json!({"tools":[
-        tool("list_agent_profiles","List enabled profiles",json!({"cwd":text}),&[]),
-        tool("spawn_subagent","Start OMP. Reuse command_id only for identical retries.",json!({"command_id":text,
-            "agent_type":{"type":"string","enum":["omp"]},"task":text,"leaf_worker":{"type":"boolean"},
-            "cwd":text,"approval_mode":{"type":"string","enum":["ask","auto"]},"approval_reviewer":{"type":"boolean"}}),
-            &["command_id","agent_type","task","leaf_worker"]),
-        tool("wait_for_hub","Wait on a returned handle",json!({"wait_handle":text,"timeout_seconds":{"type":"number"}}),&["wait_handle"]),
-        tool("respond_to_subagent","Answer one pending request",json!({"command_id":text,"session_id":text,"request_id":text,
-            "decision":{"type":"string","enum":["approve","deny"]},"deny_reason":text,"approval_principle":text}),&["command_id","session_id","request_id","decision"]),
+        tool("list_agent_profiles","List active profiles with their models, load and the routing guide for work in cwd (compact by default; pass view=\"full\" for disabled profiles and full concurrency config). Read it before you choose a profile.",json!({"cwd":text,"view":{"type":"string","enum":["compact","full"]}}),&[]),
+        tool("list_subagents","List your sessions, open ones first. q finds text in the title or task, since and until take Unix milliseconds.",
+            json!({"limit":number,"offset":number,"archived":flag,"agent_type":text,"session_id":text,"q":text,"since":number,"until":number}),&[]),
+        tool("spawn_subagent","Start one worker with task or brief_markdown. On a routing warning, use a new command_id, the same specification, review_token and a concrete routing_override_reason. Reuse command_id only for identical retries.",
+            with(&task),&["command_id","agent_type","leaf_worker"]),
+        tool("spawn_subagents","Start up to 32 workers and get one wait handle for all of them",
+            json!({"command_id":text,"tasks":list(object(&task,&spawn)),"mode":mode}),&["command_id","tasks"]),
+        tool("create_wait_group","Combine wait handles. An open approval of any member always comes first.",
+            json!({"command_id":text,"handles":list(text.clone()),"mode":mode}),&["command_id","handles"]),
+        tool("wait_for_hub","Wait on a returned handle",json!({"wait_handle":text,"timeout_seconds":number}),&["wait_handle"]),
+        tool("respond_to_subagent","Answer one pending request by decision, option_index (from 1), answer or custom_input. A denial needs deny_reason. The audit records it. Check feedback for delivery and do not resend an answer if feedback is failed or unconfirmed. approve_session only if the request offers it.",
+            with(&answer),&["command_id","session_id","request_id"]),
+        tool("respond_to_subagents","Answer up to 50 pending requests, each on its own",
+            json!({"command_id":text,"answers":list(object(&answer,&reply))}),&["command_id","answers"]),
+        tool("configure_approvals","Change what is answered without you in one session: rules, prefixes, the reviewer, or revoke principles",
+            json!({"command_id":text,"session_id":text,"approval_reviewer":flag,"gate_mode":text,
+                "rules":{"type":"array","items":{"type":"object"}},"auto_approve_once_prefixes":texts,
+                "revoke_principles":texts}),&["command_id","session_id"]),
+        tool("send_to_subagent","Give a live worker its next message. It runs after the current turn.",say.clone(),&["command_id","session_id","text"]),
+        tool("resume_subagent","Continue the conversation of a worker, also after it was closed",say,&["command_id","session_id","text"]),
+        tool("interrupt_subagent","Stop the current turn and keep the worker",named.clone(),&["command_id","session_id"]),
+        tool("cancel_queue","Cancel a start or messages that have not begun",named,&["command_id","session_id"]),
+        tool("summarize_subagent_transcript","Summarize the current turn and its recorded tool calls. Use wait to verify completion.",sid.clone(),&["session_id"]),
+        tool("get_subagent_status_and_trace","Read status and current turn evidence.",sid.clone(),&["session_id"]),
         tool("read_subagent_screen","Inspect terminal output",sid.clone(),&["session_id"]),
         tool("get_subagent_final_response","Read a live or historical result",sid,&["session_id"]),
-        tool("collect_and_terminate","Collect a settled worker and close it",json!({"command_id":text,"session_id":text,"wait_handle":text}),&["command_id"]),
-        tool("terminate_subagent","Terminate and archive a worker",json!({"command_id":text,"session_id":text,"wait_handle":text}),&["command_id"])
+        tool("collect_and_terminate","Collect a settled worker and close it",close.clone(),&["command_id"]),
+        tool("terminate_subagent","Terminate and archive a worker",close,&["command_id"])
     ]})
 }
 async fn call(h: &Hub, actor: String, params: &Value) -> Result<Value> {
@@ -293,7 +949,24 @@ async fn call(h: &Hub, actor: String, params: &Value) -> Result<Value> {
     }
     match name {
         "list_agent_profiles" => {
-            Ok(json!({"profiles":[{"id":"omp","engine":"omp","enabled":true}]}))
+            let q: ProfilesQuery = serde_json::from_value(args).map_err(|_| INVALID)?;
+            let full = match q.view.as_deref() {
+                None | Some("compact") => false,
+                Some("full") => true,
+                Some(_) => return Err(INVALID),
+            };
+            run(&h.runtime, move |rt| {
+                if full {
+                    rt.profiles(&actor, q.cwd.as_deref())
+                } else {
+                    rt.profiles_compact(&actor, q.cwd.as_deref())
+                }
+            })
+            .await
+        }
+        "list_subagents" => {
+            let q = serde_json::from_value(args).map_err(|_| INVALID)?;
+            h.sessions(actor, Page::default(), q).await
         }
         "wait_for_hub" => {
             h.wait(
@@ -306,14 +979,28 @@ async fn call(h: &Hub, actor: String, params: &Value) -> Result<Value> {
             )
             .await
         }
+        "summarize_subagent_transcript" | "get_subagent_status_and_trace" => {
+            let sid = args["session_id"].as_str().ok_or(INVALID)?.to_owned();
+            let summary = name == "summarize_subagent_transcript";
+            read(&h.reader, move |store| {
+                let s = store.session(&actor, &sid)?;
+                if summary {
+                    return Ok(s.transcript());
+                }
+                let mut v = store.show(&s)?;
+                v["trace"] = s.transcript();
+                Ok(v)
+            })
+            .await
+        }
         "get_subagent_final_response" | "read_subagent_screen" => {
             let sid = args["session_id"].as_str().ok_or(INVALID)?.to_owned();
             let screen = name == "read_subagent_screen";
             if screen {
                 run(&h.runtime, move |rt| rt.screen(&actor, &sid)).await
             } else {
-                run(&h.reader, move |store| {
-                    Ok(store.session(&actor, &sid)?.wait())
+                read(&h.reader, move |store| {
+                    store.show(&store.session(&actor, &sid)?)
                 })
                 .await
             }
@@ -343,6 +1030,8 @@ async fn call(h: &Hub, actor: String, params: &Value) -> Result<Value> {
         }
     }
 }
+/// What a parent has to know before it hands out work.
+const GUIDE: &str = include_str!("cli/parent_guide.md");
 // Stateless Streamable HTTP. JSON replies, no unsolicited server-to-client stream.
 async fn mcp(
     State(h): State<Hub>,
@@ -377,13 +1066,16 @@ async fn mcp(
                 .as_str()
                 .filter(|v| matches!(*v, "2025-03-26" | "2025-06-18" | "2025-11-25"))
                 .unwrap_or("2025-11-25");
-            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"agent-hub","version":env!("CARGO_PKG_VERSION")}})
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},"instructions":GUIDE,
+                "serverInfo":{"name":"agent-hub","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
         "tools/list" => catalog(),
         "tools/call" => {
             let value = call(&h, actor, params).await;
-            let failed = value.is_err();
+            let failed = value
+                .as_ref()
+                .map_or(true, |data| data["error"] == "routing_audit_rejected");
             let data = value.unwrap_or_else(Error::body);
             json!({"isError":failed,"content":[{"type":"text","text":data.to_string()}],"structuredContent":data})
         }
@@ -392,80 +1084,151 @@ async fn mcp(
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-pub async fn serve(args: &[String]) -> std::result::Result<(), String> {
-    const USAGE: &str =
-        "hub serve --listen 127.0.0.1:0 --profile FILE --data-dir DIR [--shutdown-on-stdin-close]";
-    if args == ["--help"] {
-        println!("{USAGE}");
-        return Ok(());
+const USAGE: &str = "hub serve --listen 127.0.0.1:0 --profile FILE --data-dir DIR [--assets DIR] [--supervised] [--shutdown-on-stdin-close] [--desktop]";
+struct Options {
+    addr: SocketAddrV4,
+    profile: PathBuf,
+    data: PathBuf,
+    assets: Option<PathBuf>,
+    supervised: bool,
+    /// The supervisor holds stdin open for as long as it lives.
+    tied: bool,
+    /// That supervisor is the desktop app, and stdin and stdout are its pipe.
+    desktop: bool,
+}
+impl Options {
+    fn parse(args: &[String]) -> Option<Self> {
+        let (mut supervised, mut tied, mut desktop) = (false, false, false);
+        let (mut addr, mut paths) = (None, [None, None, None]);
+        let mut args = args.iter();
+        while let Some(option) = args.next() {
+            let slot = match option.as_str() {
+                "--supervised" if !supervised => {
+                    supervised = true;
+                    continue;
+                }
+                "--shutdown-on-stdin-close" if !tied => {
+                    tied = true;
+                    continue;
+                }
+                "--desktop" if !desktop => {
+                    desktop = true;
+                    continue;
+                }
+                "--listen" if addr.is_none() => {
+                    addr = Some(args.next()?.parse::<SocketAddrV4>().ok()?);
+                    continue;
+                }
+                "--profile" => 0,
+                "--data-dir" => 1,
+                "--assets" => 2,
+                _ => return None,
+            };
+            if paths[slot].replace(PathBuf::from(args.next()?)).is_some() {
+                return None;
+            }
+        }
+        let [profile, data, assets] = paths;
+        let addr = addr.unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        Some(Self {
+            addr,
+            profile: profile?,
+            data: data.filter(|p| p.is_absolute())?,
+            assets,
+            supervised,
+            tied,
+            desktop,
+        })
+        .filter(|o| *o.addr.ip() == Ipv4Addr::LOCALHOST)
+        .filter(|o| !o.desktop || o.supervised && o.tied)
     }
-    let mut profile = None;
-    let mut data = None;
-    let mut addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-    let supervised = args
-        .last()
-        .is_some_and(|s| s == "--shutdown-on-stdin-close");
-    for pair in args[..args.len() - usize::from(supervised)].chunks(2) {
-        let [opt, value] = pair else {
-            return Err(USAGE.into());
-        };
-        match opt.as_str() {
-            "--listen" => addr = value.parse().map_err(|_| USAGE)?,
-            "--profile" => profile = Some(value),
-            "--data-dir" => data = Some(PathBuf::from(value)),
-            _ => return Err(USAGE.into()),
+}
+
+/// Refuse a competing SO_REUSEADDR listener before publishing the port.
+fn listen(addr: SocketAddrV4) -> std::io::Result<tokio::net::TcpListener> {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(socket: usize, level: i32, option: i32, value: *const i32, size: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_EXCLUSIVEADDRUSE: i32 = !4;
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    // SAFETY: the live socket and four-byte BOOL outlive this synchronous call.
+    unsafe {
+        if setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            &1,
+            4,
+        ) != 0
+        {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
         }
     }
-    let data = data.filter(|p| p.is_absolute()).ok_or(USAGE)?;
-    if *addr.ip() != Ipv4Addr::LOCALHOST {
-        return Err(USAGE.into());
+    socket.bind(addr.into())?;
+    socket.listen(1024)
+}
+
+/// True asks the supervisor for a fresh process.
+pub async fn serve(args: &[String]) -> std::result::Result<bool, String> {
+    if args == ["--help"] {
+        println!("{USAGE}");
+        return Ok(false);
     }
-    let raw = fs::read(profile.ok_or(USAGE)?).map_err(|_| "profile unavailable")?;
-    let config: Config = serde_json::from_value(parse_object(&raw).map_err(|_| "invalid profile")?)
-        .map_err(|_| "invalid profile")?;
-    let mut clients = config.clients;
-    clients.push(Client {
-        actor: config.actor,
-        token: config.token,
-    });
-    if config.v != 1
-        || !config.omp.valid()
-        || clients.iter().enumerate().any(|(i, c)| {
-            !key(&c.actor)
-                || c.token.len() < 16
-                || !c.token.bytes().all(|b| b.is_ascii_graphic())
-                || clients[..i]
-                    .iter()
-                    .any(|p| p.token == c.token || p.actor == c.actor)
-        })
-    {
-        return Err("invalid profile".into());
-    }
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|_| "bind failed")?;
+    let options = Options::parse(args).ok_or(USAGE)?;
+    let pipe = options.desktop.then(Pipe::take).transpose();
+    let pipe = pipe.map_err(|_| "desktop pipe unavailable")?;
+    let raw = fs::read(&options.profile).map_err(|_| "profile unavailable")?;
+    let mut config = Config::parse(&raw).map_err(|_| "invalid profile")?;
+    let assets = match &options.assets {
+        Some(dir) => {
+            let dir = dir.canonicalize().map_err(|_| "assets unavailable")?;
+            if !dir.join("index.html").is_file() {
+                return Err("assets unavailable".into());
+            }
+            Some(Arc::new(dir))
+        }
+        None => None,
+    };
+    let (owner, limits) = (config.actor.clone(), config.limits);
+    let clients = config
+        .credentials()
+        .into_iter()
+        .map(|(actor, token)| (actor, Sha256::digest(token).into()))
+        .collect();
+    let listener = listen(options.addr).map_err(|_| "bind failed")?;
     let base = format!(
         "http://{}",
         listener.local_addr().map_err(|_| "listener unavailable")?
     );
     let changes = Signals::default();
     let wake = Arc::new(Notify::new());
-    let rt = Runtime::open(config.omp, &data, wake.clone(), changes.clone()).map_err(|e| e.1)?;
+    let mut rt =
+        Runtime::open(config, &options.data, wake.clone(), changes.clone()).map_err(|e| e.1)?;
+    rt.supervised = options.supervised;
+    rt.secret = options.profile.canonicalize().ok();
+    let (requests, queue) = mpsc::channel(link::WAITING);
+    rt.desktop = options.desktop.then_some(requests);
     let reader = rt.store.reader().map_err(|e| e.1)?;
     let h = Hub {
         reader: Arc::new(Mutex::new(reader)),
         stopping: watch::channel(false).0,
-        requests: Arc::new(Semaphore::new(128)),
-        waiters: Arc::new(Semaphore::new(64)),
+        requests: Arc::new(Semaphore::new(limits.requests)),
+        waiters: Arc::new(Semaphore::new(limits.waiters)),
+        dropped: rt.drops.total.clone(),
         runtime: Arc::new(Mutex::new(rt)),
         changes,
         base: base.clone(),
-        clients: Arc::new(
-            clients
-                .into_iter()
-                .map(|c| (c.actor, Sha256::digest(c.token).into()))
-                .collect(),
-        ),
+        clients: Arc::new(clients),
+        owner: owner.into(),
+        data: Arc::new(options.data),
+        imported: Default::default(),
+        assets,
+        restart: Arc::default(),
+        desktop: options.desktop,
     };
     let pump = h.clone();
     let worker = tokio::spawn(async move {
@@ -486,29 +1249,64 @@ pub async fn serve(args: &[String]) -> std::result::Result<(), String> {
             deadline = run(&pump.runtime, Runtime::pump)
                 .await
                 .unwrap_or(Some(Duration::from_millis(500)));
+            // Edges of many busy terminals arrive together. One pass takes them all.
+            tokio::time::sleep(GATHER).await;
         }
     });
     let router = Router::new()
         .route("/api/commands", post(command))
         .route("/api/commands/{id}", get(receipt))
+        .route("/api/sessions", get(sessions))
+        .route("/api/sessions/{id}/screen", get(screen))
+        .route("/api/sessions/{id}/approvals", get(approvals))
+        .route("/api/sessions/{id}/terminal-ticket", post(ticket))
+        .route("/api/sessions/{id}/events", get(events))
+        .route("/api/sessions/{id}/git", get(git))
+        .route("/api/sessions/{id}/transcript", get(transcript))
+        .route("/api/approvals", get(decisions))
+        .route("/api/dispatch-pauses", get(pauses))
+        .route("/api/routing-critic", get(critic).put(enable))
+        .route("/api/routing-critic/probe", post(probe))
+        .route("/api/sessions/{id}/routing-review", get(routing_review))
+        .route("/api/settings", get(settings))
+        .route("/api/profiles", get(profiles))
         .route("/api/archive/{id}", get(archive))
         .route("/api/wait/{handle}", get(wait))
         .route("/mcp", post(mcp))
-        .route("/health", get(|| async { Json(json!({"ok":true,"v":1})) }))
+        .route("/api/desktop/summary", get(summary))
+        .route("/health", get(health))
+        .route("/", get(asset))
+        .route("/static/{*path}", get(asset))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(h.clone(), guard))
         .with_state(h.clone());
-    println!("{}", json!({"v":1,"base_url":base}));
-    std::io::stdout().flush().map_err(|_| "stdout closed")?;
+    let line = format!("{}\n", json!({"v":1,"base_url":base}));
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if supervised {
-        std::thread::Builder::new()
-            .name("hub-supervisor".into())
-            .spawn(move || {
-                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    match pipe {
+        Some(pipe) => {
+            let mut reports = pipe.start(&line, queue).map_err(|_| "stdout closed")?;
+            let h = h.clone();
+            tokio::spawn(async move {
+                while let Some(report) = reports.recv().await {
+                    h.report(report).await;
+                }
                 let _ = tx.send(());
-            })
-            .map_err(|_| "supervision unavailable")?;
+            });
+        }
+        None => {
+            let mut out = std::io::stdout();
+            let written = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+            written.map_err(|_| "stdout closed")?;
+            if options.tied {
+                std::thread::Builder::new()
+                    .name("hub-supervisor".into())
+                    .spawn(move || {
+                        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                        let _ = tx.send(());
+                    })
+                    .map_err(|_| "supervision unavailable")?;
+            }
+        }
     }
     let server_stop = h.clone();
     let mut server = tokio::spawn(async move {
@@ -516,22 +1314,27 @@ pub async fn serve(args: &[String]) -> std::result::Result<(), String> {
             .with_graceful_shutdown(async move { server_stop.stopped().await })
             .await
     });
+    let mut failed = false;
     tokio::select! {
         _=tokio::signal::ctrl_c()=>{},
-        _=rx,if supervised=>{},
-        _=&mut server=>{h.stopping.send_replace(true);let _=worker.await;
-            let _=run(&h.runtime,Runtime::shutdown).await;return Err("server failed".into())}
+        _=rx,if options.tied=>{},
+        _=h.stopped()=>{},
+        _=&mut server=>failed=true
     }
     h.stopping.send_replace(true);
     let _ = worker.await;
     // Open keep-alives or clients that stopped uploading cannot hold shutdown.
-    if tokio::time::timeout(Duration::from_secs(1), &mut server)
-        .await
-        .is_err()
+    if !failed
+        && tokio::time::timeout(Duration::from_secs(1), &mut server)
+            .await
+            .is_err()
     {
         server.abort();
     }
-    run(&h.runtime, Runtime::shutdown)
-        .await
-        .map_err(|e| e.1.to_owned())
+    let stopped = run(&h.runtime, Runtime::shutdown).await;
+    if failed {
+        return Err("server failed".into());
+    }
+    stopped.map_err(|e| e.1.to_owned())?;
+    Ok(h.restart.load(Ordering::Relaxed))
 }

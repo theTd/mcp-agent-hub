@@ -5,14 +5,13 @@
 // activity groups, questions and approvals with their answers, and the final reply.
 //
 // Live panes poll for updates, so rendering is keyed: an entry's node is created once and only
-// replaced when its content changes. Expanded rows, a reply being typed, a text selection and the
-// reading position therefore survive every poll. UI state lives in a plain object owned by the
-// caller (one per session), so it also survives a pane being re-mounted.
+// replaced when its content changes. Expanded rows, a text selection and the reading position
+// therefore survive every poll. UI state lives in a plain object owned by the caller (one per
+// session), so it also survives a pane being re-mounted.
 //
-// Composing is NOT here: the message box, its four send modes and the delivery strip belong to the
-// Preact `SteerComposer` (console-ui/src/SteerComposer.tsx). This view renders records, answers
-// questions, and draws diffs — tool changes are built as DOM nodes (textContent only), because a
-// diff is engine output and routinely contains markup.
+// Writing is NOT here: messages belong to `SteerComposer` and answers to `ApprovalDeck`
+// (console-ui/src). This view renders records and draws diffs. Tool changes are built as DOM nodes
+// (textContent only), because a diff is engine output and routinely contains markup.
 import { escapeHtml, icon, formatClock, formatWhen, copyText } from './ui-kit.js';
 import { renderMarkdown } from './markdown-lite.js';
 
@@ -34,170 +33,6 @@ const DIFF_CLAMP_TOTAL = 30;
 const DIFF_CLAMP_LINES = 20;
 const DIFF_MAX_LINES = 2000;
 const LCS_CELL_LIMIT = 250_000; // above this an edit renders as one replaced block, not a line diff
-// Context window gauge (renderContextWindowHtml): a 16px ring in a 26px chip beside 发送. The full
-// circle is the model's window, filled clockwise from 12 o'clock; a hairline tick crossing the
-// band marks the auto-compaction threshold.
-const CTX_RING_C = 8; // centre of the 16×16 viewBox
-const CTX_RING_R = 6; // the 2px band spans r 5…7
-const CTX_RING_LEN = 2 * Math.PI * CTX_RING_R;
-const CTX_RING_MIN_ARC = 0.75; // any usage at all stays visible as a sliver
-const CTX_TRACK_SEGMENTS = 16; // an estimated window (AGY) draws its track in segments
-
-export function formatTokenCount(n) {
-  const num = Number(n);
-  if (!Number.isFinite(num) || num < 0) return '0';
-  if (num < 1000) return String(Math.round(num));
-  if (num < 1_000_000) {
-    const k = num / 1000;
-    const text = num >= 100_000 ? Math.round(k).toString() : k.toFixed(1).replace(/\.0$/, '');
-    return `${text}k`;
-  }
-  const m = num / 1_000_000;
-  return `${m.toFixed(2).replace(/\.?0+$/, '')}M`;
-}
-
-const fmtPct = (pct) => `${pct.toFixed(1)}%`;
-const exactTokens = (n) => Math.round(n).toLocaleString('en-US');
-
-// The chip's share: a whole percent that never rounds a sliver to "empty" or 99.6% to "full".
-function chipPct(pct) {
-  if (pct <= 0) return '0%';
-  if (pct < 1) return '<1%';
-  if (pct >= 100) return '100%';
-  return `${Math.min(99, Math.max(1, Math.round(pct)))}%`;
-}
-
-function ringPoint(ratio, radius) {
-  const theta = ratio * 2 * Math.PI - Math.PI / 2;
-  return [CTX_RING_C + radius * Math.cos(theta), CTX_RING_C + radius * Math.sin(theta)];
-}
-
-function contextRingSvg(ratio, markRatio, estimated) {
-  const c = CTX_RING_C;
-  const circle = (cls, extra = '') => `<circle class="${cls}" cx="${c}" cy="${c}" r="${CTX_RING_R}" transform="rotate(-90 ${c} ${c})"${extra}/>`;
-  let trackExtra = '';
-  if (estimated) {
-    const seg = CTX_RING_LEN / CTX_TRACK_SEGMENTS;
-    const dash = seg * 0.6;
-    const gap = seg - dash;
-    // A gap, not a dash, sits at 12 o'clock so the segments read symmetric.
-    trackExtra = ` stroke-dasharray="${dash.toFixed(3)} ${gap.toFixed(3)}" stroke-dashoffset="${(dash + gap / 2).toFixed(3)}"`;
-  }
-  const arcLen = ratio > 0 ? Math.max(CTX_RING_MIN_ARC, ratio * CTX_RING_LEN) : 0;
-  const arc = arcLen > 0
-    ? circle('tx-ctx-arc', ` stroke-dasharray="${arcLen.toFixed(2)} ${CTX_RING_LEN.toFixed(2)}"`)
-    : '';
-  let mark = '';
-  if (markRatio != null) {
-    // A knock-out in the chip's own colour, then a hairline: the tick reads on the track and on
-    // the arc alike and overhangs the 2px band by half a pixel at most.
-    const line = (cls, inner, outer) => {
-      const [x1, y1] = ringPoint(markRatio, inner);
-      const [x2, y2] = ringPoint(markRatio, outer);
-      return `<line class="${cls}" x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}"/>`;
-    };
-    mark = `<g class="tx-ctx-mark">${line('tx-ctx-mark-halo', CTX_RING_R - 1.9, CTX_RING_R + 1.9)}${line('tx-ctx-mark-line', CTX_RING_R - 1.5, CTX_RING_R + 1.5)}</g>`;
-  }
-  return `<svg class="tx-ctx-ring" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">${circle('tx-ctx-track', trackExtra)}${arc}${mark}</svg>`;
-}
-
-/**
- * The context window gauge for the reply / message box: a 26px chip (ring + used share) whose
- * hover or focus opens a details card. `ctx` is the feed's `context_window`; no window (PowerShell,
- * desktop GUI, or nothing measured yet) renders nothing.
- */
-export function renderContextWindowHtml(ctx) {
-  if (!ctx || typeof ctx !== 'object') return '';
-  const win = Number(ctx.window_tokens);
-  if (!Number.isFinite(win) || win <= 0) return '';
-
-  const used = Math.max(0, Number(ctx.used_tokens) || 0);
-  const pct = (used / win) * 100;
-  const ratio = Math.min(1, pct / 100);
-  const compactRaw = Number(ctx.compact_tokens);
-  const compact = Number.isFinite(compactRaw) && compactRaw > 0 ? compactRaw : 0;
-  const estimated = Boolean(ctx.window_estimated);
-  const awaiting = Boolean(ctx.awaiting_post_compact);
-  // The threshold gets a tick only strictly inside the window: at 100% (AGY's estimated window is
-  // its measured compaction point) it would only sit on 12 o'clock and say nothing.
-  const markRatio = compact && compact < win ? compact / win : null;
-  const nearCompact = compact > 0 && used >= compact * 0.85;
-  const reachedCompact = compact > 0 && used >= compact && !estimated;
-
-  let tone = 'normal';
-  if (awaiting) tone = 'compact';
-  else if (reachedCompact || ratio >= 0.9) tone = 'danger';
-  else if (nearCompact || ratio >= 0.75) tone = 'warn';
-
-  let state = '余量充足';
-  if (tone === 'compact') state = '压缩后待校准';
-  else if (tone === 'danger') state = reachedCompact ? '已达压缩线' : nearCompact ? '即将自动压缩' : '接近窗口上限';
-  else if (tone === 'warn') state = nearCompact ? '接近压缩线' : '用量偏高';
-
-  const approx = estimated ? '~' : '';
-  const rows = [];
-  const row = (label, value, aside = '', attrs = '') => {
-    rows.push(`<dt>${label}</dt><dd${attrs}>${escapeHtml(value)}${aside ? `<small>${escapeHtml(aside)}</small>` : ''}</dd>`);
-  };
-  row(awaiting ? '已用（压缩前）' : '已用', formatTokenCount(used), used >= 1000 ? exactTokens(used) : '');
-  row(estimated ? '估算上限' : '物理窗口', approx + formatTokenCount(win), win >= 1000 ? approx + exactTokens(win) : '');
-  if (markRatio != null) row('自动压缩线', formatTokenCount(compact), `${(markRatio * 100).toFixed(1).replace(/\.0$/, '')}%`);
-  // Headroom derived from a reading taken before the compaction would be wrong: wait for the next.
-  if (!awaiting) {
-    if (markRatio != null) {
-      const headroom = compact - used;
-      row('距压缩线', headroom >= 0 ? formatTokenCount(headroom) : `已超 ${formatTokenCount(-headroom)}`, '',
-        headroom < 0 ? ' data-tone="over"' : '');
-    }
-    row(estimated ? '估算剩余' : '剩余可用', approx + formatTokenCount(Math.max(0, win - used)));
-  }
-  const model = String(ctx.model || '').trim();
-  if (model) row('模型', model, '', ` title="${escapeHtml(model)}"`);
-
-  const notes = [];
-  if (awaiting) notes.push(['compact', '刚完成自动压缩：圆环暂为压缩前用量，下一轮回复后校准']);
-  else if (ctx.compacted) notes.push(['history', '本会话已发生过自动压缩']);
-  if (ctx.estimated_note) notes.push(['estimated', String(ctx.estimated_note)]);
-
-  const aria = [`上下文窗口${estimated ? '（估算）' : ''}已用 ${fmtPct(pct)}`, `${formatTokenCount(used)} / ${approx}${formatTokenCount(win)}`];
-  if (markRatio != null) aria.push(`自动压缩线 ${formatTokenCount(compact)}`);
-  aria.push(state);
-  const meterFill = used > 0 ? Math.max(1, ratio * 100) : 0;
-
-  return `<div class="tx-ctx-wrap" data-tone="${tone}"${estimated ? ' data-estimated="true"' : ''}>`
-    + `<button type="button" class="tx-ctx-trigger" aria-label="${escapeHtml(aria.join('，'))}">`
-    + `${contextRingSvg(ratio, markRatio, estimated)}<span class="tx-ctx-pct">${escapeHtml(chipPct(pct))}</span></button>`
-    + '<div class="tx-ctx-pop" role="tooltip">'
-    + '<header class="tx-ctx-pop-head"><div class="tx-ctx-pop-heading">'
-    + `<p class="tx-ctx-pop-title">上下文窗口${estimated ? '<span class="tx-ctx-pop-badge">估算</span>' : ''}</p>`
-    + `<p class="tx-ctx-pop-state">${state}</p></div>`
-    + `<strong class="tx-ctx-pop-pct">${approx}${fmtPct(pct)}</strong></header>`
-    + `<div class="tx-ctx-meter"><span class="tx-ctx-meter-fill" style="width:${meterFill.toFixed(2)}%"></span>`
-    + `${markRatio != null ? `<span class="tx-ctx-meter-mark" style="left:${(markRatio * 100).toFixed(2)}%"></span>` : ''}</div>`
-    + `<dl class="tx-ctx-pop-rows">${rows.join('')}</dl>`
-    + (notes.length
-      ? `<div class="tx-ctx-pop-notes">${notes.map(([kind, text]) => `<p class="tx-ctx-pop-note" data-kind="${kind}">${escapeHtml(text)}</p>`).join('')}</div>`
-      : '')
-    + '</div></div>';
-}
-
-// Bring `node` in line with `next` (same tag) while keeping every element whose place in the tree
-// did not change, so focus, :hover and running transitions survive a new reading.
-function morphElement(node, next) {
-  for (const { name } of [...node.attributes]) if (!next.hasAttribute(name)) node.removeAttribute(name);
-  for (const { name, value } of [...next.attributes]) if (node.getAttribute(name) !== value) node.setAttribute(name, value);
-  const have = [...node.childNodes];
-  const want = [...next.childNodes];
-  if (have.length !== want.length || have.some((child, index) => child.nodeName !== want[index].nodeName)) {
-    node.replaceChildren(...want);
-    return;
-  }
-  have.forEach((child, index) => {
-    if (child.nodeType === Node.ELEMENT_NODE) morphElement(child, want[index]);
-    else if (child.nodeValue !== want[index].nodeValue) child.nodeValue = want[index].nodeValue;
-  });
-}
-
 const ROLE_LABELS = {
   task: '任务',
   parent: '主 Agent',
@@ -223,7 +58,6 @@ export function createTranscriptUiState() {
     followPaused: false,
     scrollTop: null,
     unseen: 0,
-    draft: { requestId: '', text: '' },
   };
 }
 
@@ -778,9 +612,17 @@ function thinkingHtml(entry, ui) {
   </div>`;
 }
 
+// Archive resolutions spell the decision out: `已拒绝` / `已拒绝：原因` is a denial, `已批准…` a pass.
+function isDeniedResolution(resolution) {
+  return /^已拒绝/.test(String(resolution?.text || '').trim());
+}
+
 function interactionState(entry) {
   if (entry.pending) return { state: 'pending', text: '等待回复' };
   const r = entry.resolution;
+  // A denial is neither a pass nor a neutral answer: it gets its own state, so the row shows a ✕
+  // in the danger tone instead of the green check that was used for every resolved request.
+  if (isDeniedResolution(r)) return { state: 'denied', text: firstLine(r.text, 80) };
   if (r?.by === 'auto') return { state: 'auto', text: r.text || '已自动批准' };
   if (r) return { state: 'answered', text: firstLine(r.text, 80) };
   return { state: 'closed', text: '已结束' };
@@ -798,7 +640,7 @@ function interactionHtml(entry, ui) {
   const open = ui.open.has(entry.id);
   const options = (view.options || []).map((option) => `<li>${escapeHtml(option)}</li>`).join('');
   const glyph = state === 'closed' ? '<span class="tx-dot" aria-hidden="true"></span>'
-    : icon(state === 'pending' ? (approval ? 'alert' : 'message') : 'check', 'icon-xs');
+    : icon(state === 'pending' ? (approval ? 'alert' : 'message') : state === 'denied' ? 'x' : 'check', 'icon-xs');
   return `<div class="tx-ask" data-state="${state}">
     <button type="button" class="tx-ask-head" data-tx="row" data-id="${escapeHtml(entry.id)}" aria-expanded="${open}"
       title="${escapeHtml(view.title || '')}">
@@ -1038,15 +880,7 @@ function reconcile(container, items, { key, sig, render, patch }) {
 }
 
 // ------------------------------------------------------------------ the view
-/**
- * `onSend` is accepted for compatibility with the legacy caller, but composing moved out of this
- * module: the Preact `SteerComposer` (console-ui/src/SteerComposer.tsx) owns the message box, the
- * four send modes and the delivery strip now, so nothing here builds a `form.tx-compose`.
- */
-export function createTranscriptView(host, ui, {
-  onRespond, onLoadMore, onRetry, pendingMode = 'inline',
-}) {
-  const externalPending = pendingMode === 'external';
+export function createTranscriptView(host, ui, { onLoadMore, onRetry }) {
   host.innerHTML = `
     <div class="tx">
       <div class="tx-list">
@@ -1057,18 +891,14 @@ export function createTranscriptView(host, ui, {
       </div>
       <div class="tx-dock" data-ref="dock">
         <button type="button" class="tx-jump" data-tx="jump" hidden><svg class="icon icon-xs" aria-hidden="true"><use href="#i-chevron-down" /></svg><span class="tx-jump-note">已暂停跟随</span><span data-ref="jump-text">回到最新</span></button>
-        <div data-ref="pending"></div>
       </div>
     </div>`;
   const ref = (name) => host.querySelector(`[data-ref="${name}"]`);
   const els = {
     top: ref('top'), blocks: ref('blocks'), live: ref('live'), liveText: ref('live-text'),
     empty: ref('empty'), jump: ref('jump-text').parentElement, jumpText: ref('jump-text'),
-    jumpNote: ref('jump-text').parentElement.querySelector('.tx-jump-note'), pending: ref('pending'),
+    jumpNote: ref('jump-text').parentElement.querySelector('.tx-jump-note'),
   };
-  let composeLock = null; // { hint } while the caller knows a send cannot succeed (see setCompose)
-  let snapshotPending;
-  let transcriptPending = false;
   const byId = new Map();
   let data = null;
   let lastEntryIds = new Set();
@@ -1331,89 +1161,6 @@ export function createTranscriptView(host, ui, {
     }
   }
 
-  function renderPending(entries) {
-    // The response's pending_interaction is authoritative: its entry may lie before the loaded window.
-    const pending = [...entries].reverse().find((entry) => entry.kind === 'interaction' && entry.pending);
-    const view = data?.pending_interaction || pending?.interaction;
-    transcriptPending = Boolean(view || pending);
-    if (externalPending) return;
-    if (!view) {
-      els.pending.replaceChildren();
-      els.pending.dataset.sig = '';
-      return;
-    }
-    const sig = `${view.request_id}|${view.waiting_on || ''}|${shortSig(view.prompt)}|${(view.options || []).join('\u0001')}`;
-    if (els.pending.dataset.sig === sig) return; // keep the reply being typed
-    els.pending.dataset.sig = sig;
-    const approval = view.kind === 'approval_request';
-    const reviewing = view.waiting_on === 'reviewer';
-    const awaitingConfirmation = view.waiting_on === 'confirmation';
-    if (ui.draft.requestId !== view.request_id) ui.draft = { requestId: view.request_id, text: '' };
-    const buttons = (view.options || []).map((option, index) => `<button type="button" class="tx-choice${approval && /reject|deny|拒绝/i.test(option) ? ' is-danger' : ''}" data-tx="option" data-index="${index + 1}">${escapeHtml(option)}</button>`).join('');
-    els.pending.innerHTML = `<section class="tx-pending" data-request-id="${escapeHtml(view.request_id || '')}" data-kind="${approval ? 'approval' : 'question'}">
-      <header class="tx-pending-head">
-        <span class="tx-pending-dot"></span>
-        <span class="tx-pending-kind">${reviewing ? '审批代理评审中 · 可直接接管' : awaitingConfirmation ? '等待终端确认' : approval ? '需要审批' : '需要回答'}</span>
-        <strong>${escapeHtml(view.title || '')}</strong>
-        ${fmtTime(pending?.timestamp)}
-      </header>
-      ${view.prompt ? `<div class="tx-md tx-pending-prompt">${renderMarkdown(view.prompt)}</div>` : ''}
-      ${view.review?.summary ? `<p>模型生成，请以原始命令为准：${escapeHtml(view.review.summary)}</p>` : ''}
-      ${!awaitingConfirmation && buttons ? `<div class="tx-choices">${buttons}</div>` : ''}
-      <div class="tx-reply" ${awaitingConfirmation ? 'hidden' : ''}>
-        <input class="tx-reply-input" type="text" data-ref="reply" placeholder="${buttons ? '或输入自定义回复…' : '输入回复…'}" value="${escapeHtml(ui.draft.text)}" />
-        <div class="tx-ctx" data-ref="pending-ctx" hidden></div>
-        <button type="button" class="btn btn-sm btn-primary" data-tx="submit">发送</button>
-      </div>
-    </section>`;
-  }
-
-  function isExternallyLocked() {
-    return externalPending && (snapshotPending ?? transcriptPending);
-  }
-
-  // The gauge sits in the reply card (whose markup is only rebuilt for a new question, so its slot
-  // is filled here on every poll). Unchanged markup is left alone; changed markup is patched in
-  // place so an open details card stays open.
-  function paintContextWindow(slot, html) {
-    if (!slot) return;
-    if (slot.hidden !== !html) slot.hidden = !html;
-    if ((slot.dataset.html ?? '') === html) return;
-    slot.dataset.html = html;
-    const current = slot.firstElementChild;
-    const template = document.createElement('template');
-    template.innerHTML = html;
-    const next = template.content.firstElementChild;
-    if (current && next && current.nodeName === next.nodeName && slot.childElementCount === 1) morphElement(current, next);
-    else slot.innerHTML = html;
-  }
-
-  function renderContextWindow() {
-    const html = renderContextWindowHtml(data?.context_window);
-    paintContextWindow(els.pending.querySelector('[data-ref="pending-ctx"]'), html);
-  }
-
-  /**
-   * The message box moved to the Preact `SteerComposer` (console-ui/src/SteerComposer.tsx). What is
-   * still this view's is the reply card for a pending question: a lock the caller already knows
-   * about (an archive record that cannot be resumed) says why instead of accepting a dead send.
-   */
-  function renderReplyLock() {
-    const card = els.pending.querySelector('.tx-pending');
-    if (!card) return;
-    const hint = isExternallyLocked() ? '请先处理待回复请求' : composeLock?.hint || '';
-    card.dataset.locked = hint ? 'true' : 'false';
-    const input = card.querySelector('[data-ref="reply"]');
-    if (input && input.dataset.hint !== hint) {
-      input.dataset.hint = hint;
-      input.placeholder = hint || (card.querySelector('[data-tx="option"]') ? '或输入自定义回复…' : '输入回复…');
-      input.disabled = Boolean(hint);
-    }
-    const submit = card.querySelector('[data-tx="submit"]');
-    if (submit) submit.disabled = Boolean(hint);
-    for (const button of card.querySelectorAll('[data-tx="option"]')) button.disabled = Boolean(hint);
-  }
-
   function renderEmpty(entries) {
     let text = '';
     if (!entries.length) {
@@ -1462,9 +1209,6 @@ export function createTranscriptView(host, ui, {
     lastEntryIds = new Set(entries.map((entry) => entry.id));
 
     renderTop();
-    renderPending(entries);
-    renderContextWindow();
-    renderReplyLock();
     renderEmpty(entries);
     const live = LIVE_STATUSES.has(String(next?.status || '')) && !next?.pending_interaction
       && !entries.some((e) => e.kind === 'interaction' && e.pending);
@@ -1570,29 +1314,6 @@ export function createTranscriptView(host, ui, {
     return entry.text || '';
   }
 
-  async function submit(trigger, optionIndex) {
-    const card = els.pending.querySelector('.tx-pending');
-    if (!card) return;
-    const input = card.querySelector('[data-ref="reply"]');
-    const custom = input?.value?.trim() || '';
-    if (!optionIndex && !custom) {
-      input?.focus();
-      input?.classList.add('is-invalid');
-      setTimeout(() => input?.classList.remove('is-invalid'), 900);
-      return;
-    }
-    const buttons = [...card.querySelectorAll('button')];
-    buttons.forEach((button) => { button.disabled = true; });
-    const ok = await onRespond({
-      request_id: card.dataset.requestId || undefined,
-      ...(optionIndex ? { option_index: optionIndex } : { custom_input: custom }),
-    }, trigger);
-    if (ok) {
-      ui.draft = { requestId: '', text: '' };
-      els.pending.dataset.sig = '';
-    } else buttons.forEach((button) => { button.disabled = false; });
-  }
-
   function onClick(ev) {
     const target = ev.target.closest('[data-tx]');
     if (!target || !host.contains(target)) return;
@@ -1676,35 +1397,12 @@ export function createTranscriptView(host, ui, {
       case 'retry':
         onRetry();
         break;
-      case 'option':
-        submit(target, Number(target.dataset.index));
-        break;
-      case 'submit':
-        submit(target, null);
-        break;
       default:
         break;
     }
   }
 
-  function onKeydown(ev) {
-    // Enter sends; Shift+Enter is a new line; Enter that confirms an IME composition is neither.
-    const plainEnter = ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229;
-    if (ev.key === 'Escape' && ev.target.matches?.('.tx-ctx-trigger')) {
-      ev.target.blur(); // closes the context window details opened by focus
-    } else if (ev.target.matches?.('[data-ref="reply"]') && plainEnter) {
-      ev.preventDefault();
-      submit(els.pending.querySelector('[data-tx="submit"]'), null);
-    }
-  }
-
-  function onInput(ev) {
-    if (ev.target.matches?.('[data-ref="reply"]')) ui.draft.text = ev.target.value;
-  }
-
   host.addEventListener('click', onClick);
-  host.addEventListener('keydown', onKeydown);
-  host.addEventListener('input', onInput);
 
   return {
     update,
@@ -1726,18 +1424,6 @@ export function createTranscriptView(host, ui, {
         host.scrollTop = ui.scrollTop;
       }
     },
-    /**
-     * `{ disabled: true, hint }` says a send cannot succeed and why; null clears it. The message box
-     * itself now lives in `SteerComposer`, so this only annotates the pending reply card.
-     */
-    setCompose(lock) {
-      composeLock = lock?.disabled ? { hint: String(lock.hint || '') } : null;
-      renderReplyLock();
-    },
-    setPendingInteraction(pending) {
-      snapshotPending = Boolean(pending);
-      renderReplyLock();
-    },
     dispose() {
       resizeObserver?.disconnect();
       for (const timer of flashTimers.values()) clearTimeout(timer);
@@ -1751,8 +1437,6 @@ export function createTranscriptView(host, ui, {
       window.removeEventListener('pointerup', endScrollDrag);
       window.removeEventListener('pointercancel', endScrollDrag);
       host.removeEventListener('click', onClick);
-      host.removeEventListener('keydown', onKeydown);
-      host.removeEventListener('input', onInput);
     },
   };
 }

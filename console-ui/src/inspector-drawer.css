@@ -90,8 +90,21 @@
 .insp-timeline [data-verdict="denied"] { color: var(--danger-text); background: var(--danger-soft); }
 .insp-timeline [data-verdict="escalated"] { color: var(--warning-text); background: var(--warning-soft); }
 .insp-timeline [data-verdict="passed"] { color: var(--run-text); background: var(--run-soft); }
+.insp-prefixes { display: grid; gap: var(--sp-1); justify-items: start; padding-block: var(--sp-2); }
+.insp-prefixes textarea { width: 100%; font-family: var(--font-mono); font-size: var(--fs-dense); }
 .insp-review-detail summary { cursor: pointer; }
 .insp-review-detail pre { margin: 0; white-space: pre-wrap; }
 .insp-activity-bar { position: sticky; top: 0; padding: var(--sp-1) 0; background: var(--bg-elevated); }
 .insp-events button { display: grid; width: 100%; }
 .history-footer { flex: none; }
+
+/* Who is in charge, and readings that are taken on request. */
+.insp-control, .insp-on-demand { display: grid; gap: var(--sp-1); }
+.insp-on-demand { margin-block-start: var(--sp-2); justify-items: start; }
+.insp-on-demand > div { width: 100%; min-width: 0; }
+.insp-on-demand p, .insp-on-demand dl { margin-block: var(--sp-1) 0; }
+.insp-on-demand dd { overflow-wrap: anywhere; }
+.insp-control-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.insp-control-actions:empty { display: none; }
+.insp-control-client { flex: 1; min-width: 120px; max-width: 100%; }
+.insp-git-status { white-space: pre; }

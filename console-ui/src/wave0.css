@@ -224,6 +224,7 @@
   font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-ui);
   color: var(--text-3);
 }
+.upd-pop > .upd-secondary { margin-top: var(--sp-2); }
 
 .upd-callout {
   padding: var(--sp-2);
@@ -422,48 +423,6 @@
 /* The mount point is a flex item of the flush tab panel: let it fill the panel instead of shrinking
    to its text, so the pane below can own the 680px reading width. */
 #updateSettingsIsland { display: flex; flex: 1 1 auto; min-width: 0; }
-
-/* The Settings tab body is flush (`padding: 0`): without this the island pinned itself to the modal
-   edge and every heading read as stray text. The island owns its breathing room and its width.
-   The selector is the island itself — `index.html` puts `settings-update` on the mount point too, and
-   padding both the host and the island would double every inset. */
-.settings-pane.settings-update {
-  padding: var(--sp-4) var(--sp-5);
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  gap: var(--sp-4);
-  max-width: 680px;
-  min-width: 0;
-  overflow-y: auto;
-}
-/* Each section is one L0 card: a surface with a line, so `外观主题`, `桌面更新` and `已跳过的版本`
-   read as three things instead of one wall of labels. */
-.settings-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  min-width: 0;
-  padding: var(--sp-4);
-  border: 1px solid var(--line-1);
-  border-radius: var(--r-3);
-  background: var(--bg-1);
-}
-.settings-card .settings-skipped { margin: 0; }
-
-.settings-subtitle { font: var(--fw-strong) var(--fs-dense)/var(--lh-dense) var(--font-ui); color: var(--text-2); }
-.settings-hint { font: var(--fw-regular) var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--text-3); }
-.settings-error { font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-ui); color: var(--danger-text); }
-.settings-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
-.settings-kv { margin: 0; }
-.settings-skipped {
-  margin: 0;
-  padding-left: var(--sp-4);
-  color: var(--text-2);
-  font: var(--fw-regular) var(--fs-dense)/var(--lh-dense) var(--font-mono);
-}
-.settings-update .segmented button[data-preference="dark"] .icon { color: var(--run-text); }
-.settings-update .segmented button[data-preference="light"] .icon { color: var(--warning-text); }
 
 .engine-badge { min-width: 22px; text-align: center; text-transform: lowercase; }
 

@@ -2,13 +2,13 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::update_store::{
@@ -19,40 +19,20 @@ use crate::update_store::{
 };
 use crate::windows_process::{self, ProcessIdentity};
 
-/// Legacy plan version for Hub-only restarts.
-pub const PLAN_VERSION: u32 = 1;
-/// The plan authorization window shared with the Python CLI.
+/// How long a written plan authorizes the replacement.
 pub const RESTART_PLAN_TTL_SECS: f64 = 600.0;
 const OLD_PROCESS_WAIT: Duration = Duration::from_secs(30);
 const APPLY_LOCK_WAIT: Duration = Duration::from_secs(10);
 const REPLACE_RETRY_WINDOW: Duration = Duration::from_secs(30);
 const HUB_READY_WAIT: Duration = Duration::from_secs(120);
-/// A live new app that has not answered yet may still be building its first venv.
-const HUB_READY_WAIT_WHILE_BOOTSTRAPPING: Duration = Duration::from_secs(300);
-/// `progress.json` written this recently proves the bootstrap is still moving.
-const PROGRESS_FRESH_WINDOW: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_millis(2500);
 const CMD_POLL: Duration = Duration::from_millis(500);
-const HELPER_STALE_AGE: Duration = Duration::from_secs(60 * 60);
-const HELPER_PREFIX: &str = "hub-update-helper-";
 const STAGED_PREFIX: &str = ".hub-update-";
-
-/// A 32-hex-character identifier from the system RNG.
-#[cfg(feature = "portable")]
-pub fn random_nonce() -> Result<String, String> {
-    update_store::new_update_id()
-}
 
 /// `<target dir>\.hub-update-<nonce>.exe` — same volume and directory as the EXE it will replace.
 #[cfg(feature = "portable")]
 pub fn staged_exe_path(target: &Path, nonce: &str) -> PathBuf {
     target.with_file_name(format!("{STAGED_PREFIX}{nonce}.exe"))
-}
-
-/// `%TEMP%\hub-update-helper-<nonce>.exe` — a copy of this program, outside the exiting app's tree.
-#[cfg(feature = "portable")]
-pub fn helper_exe_path(nonce: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("{HELPER_PREFIX}{nonce}.exe"))
 }
 
 /// `<target>.bak` next to the target, so `ReplaceFileW` can rename the old bytes beside it.
@@ -65,70 +45,6 @@ pub fn backup_exe_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.bak"))
 }
 
-/// What the shell asks the helper (or itself) to do, and what both sides must agree on before
-/// touching an EXE.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RestartPlan {
-    pub version: u32,
-    pub restart_id: String,
-    /// `"hub"` (in-place graceful restart).
-    pub mode: String,
-    pub requested_at: f64,
-    pub expires_at: f64,
-    #[serde(default)]
-    pub port: u16,
-    #[serde(default)]
-    pub app_pid: u32,
-    #[serde(default)]
-    pub app_creation_time: u64,
-    #[serde(default)]
-    pub hub_pid: u32,
-    #[serde(default)]
-    pub hub_creation_time: u64,
-    #[serde(default)]
-    pub data_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub target_exe: Option<PathBuf>,
-    #[serde(default)]
-    pub old_exe_sha256: Option<String>,
-    #[serde(default)]
-    pub new_exe: Option<PathBuf>,
-    #[serde(default)]
-    pub new_exe_sha256: Option<String>,
-    #[serde(default)]
-    pub staged_exe: Option<PathBuf>,
-    #[serde(default)]
-    pub backup_exe: Option<PathBuf>,
-}
-
-impl RestartPlan {
-    /// A plan at or past its deadline, or one with no deadline at all, must never move an EXE.
-    pub fn is_expired(&self, now: f64) -> bool {
-        self.expires_at <= 0.0 || now >= self.expires_at
-    }
-
-    /// The exact desktop-app instance this plan belongs to, when the plan names one.
-    pub fn app_identity(&self) -> Option<ProcessIdentity> {
-        if self.app_pid == 0 || self.app_creation_time == 0 {
-            return None;
-        }
-        Some(ProcessIdentity {
-            pid: self.app_pid,
-            creation_time: self.app_creation_time,
-        })
-    }
-
-    pub fn hub_identity(&self) -> Option<ProcessIdentity> {
-        if self.hub_pid == 0 || self.hub_creation_time == 0 {
-            return None;
-        }
-        Some(ProcessIdentity {
-            pid: self.hub_pid,
-            creation_time: self.hub_creation_time,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateSource {
@@ -136,11 +52,14 @@ pub enum UpdateSource {
     Tray,
     Toast,
     Console,
+    /// The owner's `hub restart` command.
     Cli,
 }
 
 pub const UPDATE_PLAN_VERSION: u32 = 2;
-pub const UPDATE_BOOT_PROTOCOL: u32 = 1;
+/// 2: the trial runs the Rust hub. Protocol 1 checked the Python hub, and neither edition can verify
+/// or roll back the other, so each refuses the other's EXE before anything is replaced.
+pub const UPDATE_BOOT_PROTOCOL: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,38 +125,6 @@ pub fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// `restart_plan.json`: `<portable_root>/restart_plan.json`. An installed (non-portable) build has
-/// no portable root, so its development runs keep the file next to the logs.
-pub fn restart_plan_path() -> PathBuf {
-    #[cfg(feature = "portable")]
-    {
-        crate::hub_config::portable_root().join("restart_plan.json")
-    }
-    #[cfg(not(feature = "portable"))]
-    {
-        crate::hub_config::log_dir().join("restart_plan.json")
-    }
-}
-
-/// `None` for a missing, unreadable or malformed plan: a broken plan must only ever be ignored.
-pub fn read_restart_plan(path: &Path) -> Option<RestartPlan> {
-    let text = fs::read_to_string(path).ok()?;
-    let plan: RestartPlan = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    (plan.version == PLAN_VERSION && plan.mode == "hub").then_some(plan)
-}
-
-/// Written before the hub is asked to stop, so a second window or a restarted shell can tell a
-/// planned stop from a crash. Atomic: a reader sees the previous plan or the whole new one.
-pub fn write_restart_plan(path: &Path, plan: &RestartPlan) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(plan)
-        .map_err(|e| format!("restart_plan.json 无法序列化：{e}"))?;
-    update_store::write_atomic(path, &bytes)
-}
-
-pub fn remove_restart_plan(path: &Path) {
-    let _ = fs::remove_file(path);
-}
-
 #[cfg(any(feature = "portable", test))]
 pub fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -256,6 +143,66 @@ pub(crate) fn sha256_regular(file: fs::File) -> Result<String, String> {
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
     sha256_regular(file).map_err(|e| format!("无法读取 {}：{e}", path.display()))
+}
+
+/// An EXE that no program can change, move or delete while this is held. Hold it from the check
+/// until Windows created the process or the copy is done: what was hashed is what runs.
+pub struct PinnedExe {
+    path: PathBuf,
+    #[cfg_attr(not(feature = "portable"), allow(dead_code))]
+    file: fs::File,
+    sha256: String,
+}
+
+impl PinnedExe {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = update_store::open_unchanging(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            sha256: sha256_reader(&file).map_err(|_| "update_hash_read_failed")?,
+            file,
+        })
+    }
+
+    /// Fails with `mismatch` unless the file is exactly the expected one.
+    pub fn expect(path: &Path, sha256: &str, mismatch: &str) -> Result<Self, String> {
+        let exe = Self::open(path)?;
+        if exe.sha256 != sha256 {
+            return Err(mismatch.into());
+        }
+        Ok(exe)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    #[cfg(feature = "portable")]
+    pub fn bytes(&self) -> Result<u64, String> {
+        let meta = self.file.metadata();
+        Ok(meta.map_err(|_| "missing_update_exe")?.len())
+    }
+
+    /// Copy it to a new file and check the copy.
+    #[cfg(feature = "portable")]
+    pub fn copy_to(&self, target: &Path) -> Result<(), String> {
+        use std::io::Seek;
+        let mut input = &self.file;
+        input.rewind().map_err(|_| "update_copy_failed")?;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(|_| "update_copy_create_failed")?;
+        std::io::copy(&mut input, &mut output).map_err(|_| "update_copy_failed")?;
+        output.sync_all().map_err(|_| "update_copy_flush_failed")?;
+        drop(output);
+        Self::expect(target, &self.sha256, "update_copy_sha256_mismatch").map(drop)
+    }
 }
 
 fn payload_id() -> Option<&'static str> {
@@ -317,39 +264,44 @@ fn com_apartment() {
     }
 }
 
-/// Starts `helper_exe --apply-update "<plan>"` outside this process tree. ShellExecuteW delegates
-/// the start to the shell, so the helper is not a child of the exiting app and survives it.
+/// Starts `helper --apply-update "<plan>"` outside this process tree: the shell starts it, so it is
+/// not a child of the exiting app and survives it. Returns once the process exists, so the pinned
+/// file is the image it runs.
 #[cfg(feature = "portable")]
-pub fn launch_detached_helper(helper_exe: &Path, plan_path: &Path) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+pub fn launch_detached_helper(helper: &PinnedExe, plan_path: &Path) -> Result<(), String> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+        SHELLEXECUTEINFOW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    if !helper_exe.is_file() {
-        return Err(format!("升级助手不存在：{}", helper_exe.display()));
-    }
     com_apartment();
+    let helper_exe = helper.path();
     let verb = wide("open");
     let file = wide_path(helper_exe);
     let params = wide(&format!("--apply-update \"{}\"", plan_path.display()));
     let directory = wide_path(helper_exe.parent().unwrap_or_else(|| Path::new(".")));
-    // SAFETY: NUL-terminated buffers outlive the call; a null owner window is allowed.
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            directory.as_ptr(),
-            SW_SHOWNORMAL,
-        )
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: directory.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
     };
-    if (result as isize) <= 32 {
-        return Err(format!(
-            "无法启动升级助手：ShellExecuteW 返回 {}（错误码 {}）",
-            result as isize,
-            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-        ));
+    // SAFETY: NUL-terminated buffers outlive the call; a null owner window is allowed.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(format!("无法启动升级助手：{error}"));
     }
+    if info.hProcess.is_null() {
+        return Err("无法启动升级助手：Windows 没有报告它的进程".into());
+    }
+    // SAFETY: the call above handed this handle over.
+    drop(unsafe { OwnedHandle::from_raw_handle(info.hProcess) });
     Ok(())
 }
 
@@ -542,30 +494,6 @@ where
     }
 }
 
-/// The `webview2_wait` block of `restart_plan.result.json`.
-pub fn webview_wait_report(wait: Option<&ProfileWait>) -> serde_json::Value {
-    match wait {
-        Some(wait) => json!({
-            "processes": wait.processes,
-            "waited_ms": wait.waited_ms,
-            "timed_out": wait.timed_out,
-            "snapshot_errors": wait.snapshot_errors,
-            "uninspectable_count": wait.uninspectable_count,
-            "inspection_incomplete": wait.inspection_incomplete,
-            "last_snapshot_error": wait.last_snapshot_error,
-        }),
-        None => json!({
-            "processes": 0,
-            "waited_ms": 0,
-            "timed_out": false,
-            "snapshot_errors": 0,
-            "uninspectable_count": 0,
-            "inspection_incomplete": false,
-            "last_snapshot_error": serde_json::Value::Null,
-        }),
-    }
-}
-
 /// `wait_for_webview_exit` against the profile this build actually uses, logging the outcome. Returns
 /// `None` when the profile directory cannot be resolved (nothing to wait for, nothing to report).
 fn release_webview_profile() -> Option<ProfileWait> {
@@ -613,149 +541,26 @@ fn release_webview_profile() -> Option<ProfileWait> {
     Some(report)
 }
 
-/// Best-effort cleanup of `%TEMP%\hub-update-helper-*.exe` older than an hour. A running helper
-/// cannot be deleted on Windows, so an in-flight upgrade is never disturbed.
-pub fn cleanup_stale_helpers() {
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
-        return;
-    };
-    let own = std::env::current_exe().ok();
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(HELPER_PREFIX) || !name.ends_with(".exe") {
-            continue;
-        }
-        let path = entry.path();
-        if own.as_deref() == Some(path.as_path()) {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .map(|age| age > HELPER_STALE_AGE)
-            .unwrap_or(false);
-        if old {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
 // ============================================================================
 // Minimal blocking HTTP (the helper runs before the Tauri runtime exists)
 // ============================================================================
 
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    loop {
-        let Some(line_end) = body[at..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .map(|i| at + i)
-        else {
-            return Err("chunked 响应缺少长度行".into());
-        };
-        let size_text = std::str::from_utf8(&body[at..line_end])
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| format!("chunked 长度无法解析：{size_text}"))?;
-        at = line_end + 2;
-        if size == 0 {
-            return Ok(out);
-        }
-        if size > body.len() - at {
-            return Err("chunked 响应被截断".into());
-        }
-        out.extend_from_slice(&body[at..at + size]);
-        at += size;
-        if !body[at..].starts_with(b"\r\n") {
-            return Err("chunked 响应缺少结束标记".into());
-        }
-        at += 2;
-    }
-}
-
-fn parse_http_json(raw: &[u8]) -> Result<Value, String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "响应缺少头部结束标记".to_string())?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|e| e.to_string())?;
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "无法解析 HTTP 状态行".to_string())?;
-    let body = if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        decode_chunked(&raw[split + 4..])?
-    } else {
-        raw[split + 4..].to_vec()
+/// The hub answers, and refuses a caller without its token. The helper holds no credential, so this
+/// is the whole of what it may see; who the listener is was settled by identity and job.
+fn refuses_anonymous(port: u16, timeout: Duration) -> bool {
+    let ask = || -> std::io::Result<bool> {
+        let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        // One write: a peer that answers and closes between two would reset the connection.
+        let request =
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes())?;
+        let mut status = [0u8; 12];
+        stream.read_exact(&mut status)?;
+        Ok(status == *b"HTTP/1.1 401")
     };
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "HTTP {status} {}",
-            String::from_utf8_lossy(&body).trim()
-        ));
-    }
-    serde_json::from_slice(&body).map_err(|e| format!("响应不是 JSON：{e}"))
-}
-
-fn http_get_json(port: u16, path: &str, timeout: Duration) -> Result<Value, String> {
-    let deadline = Instant::now() + timeout;
-    let addr = SocketAddr::from(([127u8, 0, 0, 1], port));
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("连接失败：{e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("写入失败：{e}"))?;
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("update_hub_http_timeout".into());
-        }
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|e| e.to_string())?;
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if raw.len() > 4 * 1024 * 1024 {
-                    break;
-                }
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    || error.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if raw.is_empty() {
-                    return Err(error.to_string());
-                }
-                break;
-            }
-            Err(error) => {
-                if raw.is_empty() {
-                    return Err(error.to_string());
-                }
-                break;
-            }
-        }
-    }
-    parse_http_json(&raw)
+    ask().unwrap_or(false)
 }
 
 // ============================================================================
@@ -1087,13 +892,15 @@ struct TrialProcess {
 }
 
 impl TrialProcess {
-    fn spawn(exe: &Path, restart_id: &str) -> Result<Self, String> {
+    /// The process exists, suspended, when this returns.
+    fn spawn(exe: &PinnedExe, restart_id: &str) -> Result<Self, String> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
         use windows_sys::Win32::System::Threading::{
             CreateProcessW, TerminateProcess, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
             PROCESS_INFORMATION, STARTUPINFOW,
         };
+        let exe = exe.path();
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
             return Err("update_trial_job_failed".into());
@@ -1222,10 +1029,6 @@ impl TrialProcess {
     }
 }
 
-pub fn trial_progress_path(store: &UpdateStore, id: &str) -> Result<PathBuf, String> {
-    Ok(store.attempt_dir(id)?.join("bootstrap-progress.json"))
-}
-
 fn ready_matches(plan: &RestartPlanV2, trial: ProcessIdentity, receipt: &ReadyReceipt) -> bool {
     receipt.schema_version == 1
         && receipt.restart_id == plan.restart_id
@@ -1238,18 +1041,6 @@ fn ready_matches(plan: &RestartPlanV2, trial: ProcessIdentity, receipt: &ReadyRe
         && receipt.hub.pid != 0
         && receipt.hub.creation_time != 0
         && timestamp_seconds(&receipt.ready_at).is_some()
-}
-
-fn hub_matches(receipt: &ReadyReceipt, info: &Value) -> bool {
-    info["service"] == "mcp-agent-hub"
-        && info["pid"].as_u64() == Some(u64::from(receipt.hub.pid))
-        && info["port"].as_u64() == Some(u64::from(receipt.port))
-        && info["version"] == receipt.version
-}
-
-fn restart_matches(plan: &RestartPlanV2, status: Option<&Value>) -> bool {
-    plan.source == UpdateSource::Cold
-        || status.is_some_and(|status| status["restart_id"] == plan.restart_id)
 }
 
 fn verify_ready(
@@ -1269,25 +1060,7 @@ fn verify_ready(
     {
         return false;
     }
-    let started = Instant::now();
-    let Ok(info) = http_get_json(plan.port, "/api/hub/info", timeout.min(HTTP_TIMEOUT)) else {
-        return false;
-    };
-    if !hub_matches(&receipt, &info) {
-        return false;
-    }
-    let remaining = timeout.saturating_sub(started.elapsed());
-    let status = if plan.source == UpdateSource::Cold || remaining.is_zero() {
-        None
-    } else {
-        http_get_json(
-            plan.port,
-            "/api/hub/restart-status",
-            remaining.min(HTTP_TIMEOUT),
-        )
-        .ok()
-    };
-    restart_matches(plan, status.as_ref())
+    refuses_anonymous(plan.port, timeout.min(HTTP_TIMEOUT))
         && listener() == Some(receipt.hub)
         && windows_process::process_is_alive(trial.identity)
 }
@@ -1296,30 +1069,17 @@ fn wait_for_ready(
     store: &UpdateStore,
     plan: &RestartPlanV2,
     trial: &TrialProcess,
-    boot_started: SystemTime,
 ) -> Result<(), String> {
-    let started = Instant::now();
-    let progress = trial_progress_path(store, &plan.restart_id)?;
-    let mut deadline = started + HUB_READY_WAIT;
-    let cap = started + HUB_READY_WAIT_WHILE_BOOTSTRAPPING;
+    let deadline = Instant::now() + HUB_READY_WAIT;
     while windows_process::process_is_alive(trial.identity) {
-        let now = Instant::now();
-        if now >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("update_trial_ready_timeout".into());
         }
-        if let Some(modified) = safe_metadata(&progress)?.and_then(|meta| meta.modified().ok()) {
-            if modified >= boot_started {
-                if let Ok(age) = modified.elapsed() {
-                    if age <= PROGRESS_FRESH_WINDOW {
-                        deadline = deadline.max((now + PROGRESS_FRESH_WINDOW - age).min(cap));
-                    }
-                }
-            }
-        }
-        if verify_ready(store, plan, trial, deadline.saturating_duration_since(now)) {
+        if verify_ready(store, plan, trial, remaining) {
             return Ok(());
         }
-        std::thread::sleep(CMD_POLL.min(deadline.saturating_duration_since(Instant::now())));
+        std::thread::sleep(CMD_POLL.min(remaining));
     }
     Err("update_trial_exited".into())
 }
@@ -1434,10 +1194,10 @@ fn clear_attempt(
     })
 }
 
-fn launch_rollback(exe: &Path, restart_id: &str) -> Result<(), String> {
+fn launch_rollback(exe: &PinnedExe, restart_id: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
-    let mut child = Command::new(exe);
+    let mut child = Command::new(exe.path());
     child
         .args(["--update-rollback", restart_id])
         .creation_flags(CREATE_NEW_PROCESS_GROUP);
@@ -1499,7 +1259,22 @@ fn rollback(
         return Err(error);
     }
     clear_attempt(store, &journal.plan, candidate_failed)?;
-    launch_rollback(&paths.target, &journal.restart_id)
+    launch_rollback(
+        &old_build(&paths.target, &journal.plan)?,
+        &journal.restart_id,
+    )
+}
+
+fn old_build(target: &Path, plan: &RestartPlanV2) -> Result<PinnedExe, String> {
+    PinnedExe::expect(target, plan.old_hash(), "old_exe_sha256_mismatch")
+}
+
+const TRIAL_MISMATCH: &str = "trial_exe_sha256_mismatch";
+
+/// The swap checked the new build, and then its name was free for others again until here.
+fn launch_trial(target: &Path, plan: &RestartPlanV2) -> Result<TrialProcess, String> {
+    let exe = PinnedExe::expect(target, plan.new_hash(), TRIAL_MISMATCH)?;
+    TrialProcess::spawn(&exe, &plan.restart_id)
 }
 
 fn authorized_attempt(
@@ -1581,7 +1356,7 @@ fn recover_before_swap(
     store: &UpdateStore,
     journal: &mut AttemptJournal,
     code: &str,
-    launch: impl FnOnce(&Path, &str) -> Result<(), String>,
+    launch: impl FnOnce(&PinnedExe, &str) -> Result<(), String>,
 ) -> Result<(), String> {
     let exited = wait_for_old_processes(&journal.plan);
     let candidate_failed = code == "staged_exe_mismatch";
@@ -1597,11 +1372,8 @@ fn recover_before_swap(
         if !exited {
             return Err("old_process_exit_timeout".into());
         }
-        let target = target_exe(&journal.plan)?;
-        if digest_at(target)?.as_deref() != Some(journal.plan.old_hash()) {
-            return Err("old_exe_sha256_mismatch".into());
-        }
-        launch(target, &journal.restart_id)
+        let old = old_build(target_exe(&journal.plan)?, &journal.plan)?;
+        launch(&old, &journal.restart_id)
     })();
     recorded.and(relaunched)
 }
@@ -1610,7 +1382,7 @@ fn apply_v2(
     store: &UpdateStore,
     plan_path: &Path,
     plan: RestartPlanV2,
-    relaunch_old: impl FnOnce(&Path, &str) -> Result<(), String>,
+    relaunch_old: impl FnOnce(&PinnedExe, &str) -> Result<(), String>,
 ) -> Result<(), String> {
     let _apply = store.lock_apply_for(APPLY_LOCK_WAIT)?;
     let (mut journal, _) = authorized_attempt(store, &plan)?;
@@ -1640,21 +1412,21 @@ fn apply_v2(
         rollback(store, &mut journal, &paths, &error, false)?;
         return Err(error);
     }
-    let trial = match TrialProcess::spawn(&paths.target, &plan.restart_id) {
+    let trial = match launch_trial(&paths.target, &plan) {
         Ok(trial) => trial,
         Err(error) => {
-            rollback(store, &mut journal, &paths, &error, true)?;
+            // Somebody else's file at that name says nothing about the release.
+            rollback(store, &mut journal, &paths, &error, error != TRIAL_MISMATCH)?;
             return Err(error);
         }
     };
     journal.replacement = Some(trial.identity);
-    let boot_started = SystemTime::now();
     let mut candidate_failed = false;
     let commit = (|| {
         store.write_journal(&journal)?;
         candidate_failed = true;
         trial.resume()?;
-        wait_for_ready(store, &plan, &trial, boot_started)?;
+        wait_for_ready(store, &plan, &trial)?;
         candidate_failed = false;
         if digest_at(&paths.target)?.as_deref() != Some(plan.new_hash()) {
             candidate_failed = true;
@@ -1694,13 +1466,14 @@ fn remove_owned_backup(plan: &RestartPlanV2, paths: &UpdatePaths) {
 pub fn recover_update(restart_id: &str) -> i32 {
     let result = crate::hub_config::resolved_portable_root()
         .and_then(|root| recover_v2(&UpdateStore::from_resolved_root(&root), restart_id));
-    match result {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("recover-update: {error}");
-            1
-        }
-    }
+    let line = match &result {
+        Ok(()) => "recover-update: done".to_owned(),
+        Err(error) => format!("recover-update: {error}"),
+    };
+    // A release build started by double-click has no console to print to.
+    eprintln!("{line}");
+    crate::hub_log::desktop_log(&crate::hub_config::log_dir(), &line);
+    i32::from(result.is_err())
 }
 
 fn recover_v2(store: &UpdateStore, restart_id: &str) -> Result<(), String> {
@@ -1756,26 +1529,12 @@ fn recover_v2(store: &UpdateStore, restart_id: &str) -> Result<(), String> {
         return Err("update_recovery_not_authorized".into());
     }
     let candidate_failed = already_failed || journal.phase == AttemptPhase::Booting;
-    rollback(
-        store,
-        &mut journal,
-        &paths,
-        "interrupted_update",
-        candidate_failed,
-    )
+    let cause = journal.error.clone();
+    let cause = cause.as_deref().unwrap_or("interrupted_update");
+    rollback(store, &mut journal, &paths, cause, candidate_failed)
 }
 
 pub fn apply_update(plan_path: &Path) -> i32 {
-    // The current main routes --apply-update early. Also accept the recovery operation through
-    // this entry point until Wave 2A wires the direct --recover-update switch.
-    if plan_path == Path::new("--recover-update") {
-        let args: Vec<String> = std::env::args().collect();
-        return args
-            .iter()
-            .position(|arg| arg == "--apply-update")
-            .and_then(|i| args.get(i + 2))
-            .map_or(2, |id| recover_update(id));
-    }
     let result = (|| {
         validate_local_path_syntax(plan_path)?;
         let root = crate::hub_config::resolved_portable_root()?;
@@ -2005,34 +1764,6 @@ mod tests {
     }
 
     #[test]
-    fn the_wait_report_carries_the_inspection_diagnostics() {
-        let wait = ProfileWait {
-            processes: 2,
-            waited_ms: 400,
-            timed_out: true,
-            snapshot_errors: 3,
-            uninspectable_count: 1,
-            inspection_incomplete: true,
-            last_snapshot_error: Some("snapshot failed".into()),
-        };
-        let report = webview_wait_report(Some(&wait));
-        assert_eq!(report["processes"], 2);
-        assert_eq!(report["waited_ms"], 400);
-        assert_eq!(report["timed_out"], true);
-        assert_eq!(report["snapshot_errors"], 3);
-        assert_eq!(report["uninspectable_count"], 1);
-        assert_eq!(report["inspection_incomplete"], true);
-        assert_eq!(report["last_snapshot_error"], "snapshot failed");
-
-        // No profile to resolve still writes the block, and it never claims a verified exit.
-        let absent = webview_wait_report(None);
-        assert_eq!(absent["processes"], 0);
-        assert_eq!(absent["timed_out"], false);
-        assert_eq!(absent["inspection_incomplete"], false);
-        assert!(absent["last_snapshot_error"].is_null());
-    }
-
-    #[test]
     fn sha256_matches_the_fips_vectors() {
         assert_eq!(
             sha256_hex(b""),
@@ -2063,7 +1794,7 @@ mod tests {
     fn build_info_is_one_line_json_with_a_real_hash() {
         let text = build_info_json().unwrap();
         assert!(!text.contains('\n'), "{text}");
-        let value: Value = serde_json::from_str(&text).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         let sha = value["exe_sha256"].as_str().unwrap();
         assert_eq!(sha.len(), 64, "{sha}");
         assert!(sha.chars().all(|c| c.is_ascii_hexdigit()), "{sha}");
@@ -2077,7 +1808,7 @@ mod tests {
         if cfg!(feature = "portable") {
             assert!(value["payload_id"].is_string(), "{text}");
             assert_eq!(value["update_plan_versions"], json!([2]));
-            assert_eq!(value["update_boot_protocol"], 1);
+            assert_eq!(value["update_boot_protocol"], 2);
         } else {
             assert!(value["payload_id"].is_null(), "{text}");
         }
@@ -2257,11 +1988,10 @@ mod tests {
         let dir = temp_dir();
         let mut plan = plan_in(dir.path());
         plan.version = 1;
-        let path = dir.path().join("restart_plan.json");
-        write_restart_plan_v2(&path, &plan).unwrap();
-        assert!(read_restart_plan(&path).is_none());
-        assert_eq!(apply_update(&path), 1);
-        assert_eq!(fs::read(plan.target_exe.unwrap()).unwrap(), b"OLD");
+        assert_eq!(
+            validate_update_plan(&plan, now_secs()).err().unwrap(),
+            "unsupported_update_plan"
+        );
     }
 
     #[test]
@@ -2372,7 +2102,7 @@ mod tests {
         let mut relaunched = false;
         let result = apply_v2(&store, &dir.path().join("plan.json"), plan, |exe, id| {
             assert!(!windows_process::process_is_alive(identity));
-            assert_eq!(exe, target);
+            assert_eq!(exe.path(), target);
             assert_eq!(id, RESTART_ID);
             relaunched = true;
             Ok(())
@@ -2393,7 +2123,7 @@ mod tests {
         fs::create_dir(store.portable_root().join("data.lock")).unwrap();
         let mut relaunched = false;
         let error = apply_v2(&store, &dir.path().join("plan.json"), plan, |exe, _| {
-            assert_eq!(exe, target);
+            assert_eq!(exe.path(), target);
             relaunched = true;
             Ok(())
         })
@@ -2412,7 +2142,7 @@ mod tests {
         let previous = store.load_state().unwrap();
         update_phase(&store, &mut journal, AttemptPhase::Swapping, None).unwrap();
         recover_before_swap(&store, &mut journal, "replace_exe_failed", |exe, id| {
-            assert_eq!(fs::read(exe).unwrap(), b"OLD");
+            assert_eq!(fs::read(exe.path()).unwrap(), b"OLD");
             assert_eq!(id, RESTART_ID);
             let state = store.load_state().unwrap();
             assert_eq!(state.last_error.unwrap().code, "replace_exe_failed");
@@ -2435,7 +2165,7 @@ mod tests {
         stage_attempt(&store, &mut plan);
         write(plan.staged_exe.as_ref().unwrap(), b"BAD");
         let error = apply_v2(&store, &dir.path().join("plan.json"), plan, |exe, _| {
-            assert_eq!(fs::read(exe).unwrap(), b"OLD");
+            assert_eq!(fs::read(exe.path()).unwrap(), b"OLD");
             Ok(())
         })
         .unwrap_err();
@@ -2444,6 +2174,85 @@ mod tests {
         assert_eq!(state.failed_versions["2.0.0"].code, error);
         assert!(state.staged.is_none());
         assert!(state.active_attempt.is_none());
+    }
+
+    /// `System32\where.exe` exits at once and stands in for a build.
+    fn real_program() -> Vec<u8> {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        fs::read(system.join("System32").join("where.exe")).unwrap()
+    }
+
+    #[test]
+    fn a_pinned_exe_stays_what_was_hashed_until_its_process_exists() {
+        let dir = temp_dir();
+        let exe = dir.path().join("app.exe");
+        write(&exe, b"OLD");
+        let writer = fs::OpenOptions::new().write(true).open(&exe).unwrap();
+        assert!(PinnedExe::open(&exe).is_err(), "somebody may still write");
+        drop(writer);
+        assert_eq!(
+            PinnedExe::expect(&exe, &sha256_hex(b"NEW"), "other").err(),
+            Some("other".into())
+        );
+        write(&exe, &real_program());
+        let pinned = PinnedExe::open(&exe).unwrap();
+        for changed in [
+            fs::write(&exe, b"BAD"),
+            fs::remove_file(&exe),
+            fs::rename(&exe, dir.path().join("moved.exe")),
+            fs::rename(dir.path(), dir.path().with_extension("moved")),
+            fs::copy(std::env::current_exe().unwrap(), &exe).map(drop),
+        ] {
+            assert!(changed.is_err());
+        }
+        // Windows can still load it.
+        let trial = TrialProcess::spawn(&pinned, RESTART_ID).unwrap();
+        assert_eq!(
+            windows_process::process_image_path(trial.identity.pid),
+            Some(exe.clone())
+        );
+        assert!(trial.owns(trial.identity.pid));
+        trial.terminate().unwrap();
+        assert_eq!(sha256_file(&exe).unwrap(), pinned.sha256());
+    }
+
+    #[test]
+    fn a_file_swapped_in_before_the_trial_never_runs_and_the_old_build_returns() {
+        let dir = temp_dir();
+        let store = UpdateStore::new(dir.path()).unwrap();
+        let mut plan = plan_in(store.portable_root());
+        let (mut journal, _) = stage_attempt(&store, &mut plan);
+        let paths = validate_update_plan(&plan, now_secs()).unwrap();
+        swap(&plan, &paths).unwrap();
+        update_phase(&store, &mut journal, AttemptPhase::Booting, None).unwrap();
+        write(&paths.target, &real_program());
+        // A process of it would run, so only the check can be what stops it.
+        let other = PinnedExe::open(&paths.target).unwrap();
+        let runs = TrialProcess::spawn(&other, RESTART_ID).unwrap();
+        runs.terminate().unwrap();
+        drop(other);
+        let error = launch_trial(&paths.target, &plan).err().unwrap();
+        assert_eq!(error, TRIAL_MISMATCH);
+        // OLD is no program, so only its relaunch fails.
+        let relaunch = rollback(&store, &mut journal, &paths, &error, false).unwrap_err();
+        assert_eq!(relaunch, "update_rollback_launch_failed");
+        assert_eq!(fs::read(&paths.target).unwrap(), b"OLD");
+        let state = store.load_state().unwrap();
+        assert_eq!(state.last_error.unwrap().code, TRIAL_MISMATCH);
+        assert!(state.failed_versions.is_empty() && state.active_attempt.is_none());
+    }
+
+    #[test]
+    fn a_swapped_old_build_is_not_relaunched() {
+        let dir = temp_dir();
+        let store = UpdateStore::new(dir.path()).unwrap();
+        let mut plan = plan_in(store.portable_root());
+        let (mut journal, _) = stage_attempt(&store, &mut plan);
+        write(plan.target_exe.as_ref().unwrap(), b"BAD");
+        let launched = recover_before_swap(&store, &mut journal, "replace_exe_failed", |_, _| {
+            panic!("started an unknown file")
+        });
+        assert_eq!(launched.unwrap_err(), "old_exe_sha256_mismatch");
     }
 
     #[test]
@@ -2545,10 +2354,9 @@ mod tests {
     }
 
     #[test]
-    fn ready_and_restart_correlation_require_the_exact_trial_and_hub() {
+    fn a_ready_receipt_must_name_the_exact_trial() {
         let dir = temp_dir();
-        let mut plan = plan_in(dir.path());
-        plan.source = UpdateSource::Tray;
+        let plan = plan_in(dir.path());
         let trial = ProcessIdentity {
             pid: 10,
             creation_time: 11,
@@ -2571,22 +2379,6 @@ mod tests {
         store.write_ready(&receipt).unwrap();
         let found = store.read_ready(&plan.restart_id).unwrap().unwrap();
         assert!(ready_matches(&plan, trial, &found));
-        assert!(hub_matches(
-            &receipt,
-            &json!({"service":"mcp-agent-hub","pid":20,"port":plan.port,"version":plan.to_version})
-        ));
-        assert!(!hub_matches(
-            &receipt,
-            &json!({"service":"mcp-agent-hub","pid":21,"port":plan.port,"version":plan.to_version})
-        ));
-        assert!(!restart_matches(
-            &plan,
-            Some(&json!({"restart_id":"other"}))
-        ));
-        assert!(restart_matches(
-            &plan,
-            Some(&json!({"restart_id":RESTART_ID,"state":"resuming"}))
-        ));
         receipt.app.creation_time += 1;
         assert!(!ready_matches(&plan, trial, &receipt));
         receipt.app = trial;
@@ -2601,39 +2393,26 @@ mod tests {
     }
 
     #[test]
-    fn restart_plan_round_trips_and_reports_expiry() {
-        let dir = temp_dir();
-        let path = dir.path().join("restart_plan.json");
-        let plan = RestartPlan {
-            version: PLAN_VERSION,
-            restart_id: "abc".into(),
-            mode: "hub".into(),
-            requested_at: 1795470000.0,
-            expires_at: 1795470600.0,
-            port: 4444,
-            app_pid: 11648,
-            app_creation_time: 134399000000000000,
-            hub_pid: 73584,
-            hub_creation_time: 134399000000000000,
-            data_dir: Some(PathBuf::from(r"C:\hub\portable\data")),
-            target_exe: None,
-            old_exe_sha256: None,
-            new_exe: None,
-            new_exe_sha256: None,
-            staged_exe: None,
-            backup_exe: None,
+    fn the_trial_hub_must_refuse_an_anonymous_caller() {
+        let answer = |response: &'static [u8]| {
+            let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = server.local_addr().unwrap().port();
+            let peer = std::thread::spawn(move || {
+                let (mut connection, _) = server.accept().unwrap();
+                let mut request = [0u8; 512];
+                let read = connection.read(&mut request).unwrap();
+                connection.write_all(response).unwrap();
+                String::from_utf8_lossy(&request[..read]).into_owned()
+            });
+            let refused = refuses_anonymous(port, Duration::from_secs(5));
+            let request = peer.join().unwrap();
+            assert!(request.starts_with("GET /health ") && !request.contains("uthorization"));
+            refused
         };
-        write_restart_plan(&path, &plan).unwrap();
-        let read = read_restart_plan(&path).unwrap();
-        assert_eq!(read, plan);
-        assert!(!read.is_expired(1795470500.0));
-        assert!(read.is_expired(1795470600.0));
-        assert_eq!(read.app_identity().map(|i| i.pid), Some(11648));
-        assert_eq!(
-            read.hub_identity().map(|i| i.creation_time),
-            Some(134399000000000000)
-        );
-        remove_restart_plan(&path);
-        assert!(read_restart_plan(&path).is_none());
+        assert!(answer(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(!answer(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+        assert!(!answer(b"HTTP/1.1 4"));
     }
 }

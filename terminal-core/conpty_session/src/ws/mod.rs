@@ -11,6 +11,6 @@ mod connection;
 mod entropy;
 mod input;
 mod listener;
-mod ticket;
+pub(crate) mod ticket;
 
 pub use listener::WsServer;

@@ -1,5 +1,5 @@
 /**
- * Page 6 — `update`: an honest source-mode sentence instead of a disabled button wall, the desktop
+ * Page 6 — `update`: an honest sentence without a desktop shell instead of a disabled button wall, the desktop
  * bridge's own actions, write-through preferences and the theme segmented control.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,11 +28,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function sourceModeSnapshot(): UpdateSnapshot {
+/** The installed edition: the shell is there, its updates are not. */
+function installedSnapshot(): UpdateSnapshot {
   const base = updateSnapshot();
   return {
     ...base,
-    status: { ...base.status, supported: false, desktop_app: null },
+    status: { ...base.status, supported: false, desktop_app: { ...base.status!.desktop_app!, mode: 'installed' } },
+  };
+}
+
+type Phase = 'started' | 'completed' | 'cancelled' | 'rejected' | 'failed';
+
+/** The shell's answer to an update action or to an app request. */
+function answered(id: string, phase: Phase, error_code: string | null = null, app = false): UpdateSnapshot {
+  const base = updateSnapshot();
+  const entry = { request_id: id, phase, error_code, at: '2026-12-13T03:00:00Z' };
+  const desktop = base.status!.desktop_app!;
+  return {
+    ...base,
+    status: {
+      ...base.status,
+      ...(app ? { desktop_app: { ...desktop, receipts: [{ ...entry, action: 'open_logs' } as DesktopAppReceipt] } }
+        : { console_results: [{ ...entry, action: 'choose_local' }] }),
+    },
   };
 }
 
@@ -136,17 +154,29 @@ function mountUpdateLive(options: { update?: UpdateSnapshot } = {}) {
   return { ...h, bridge, push: (next: UpdateSnapshot) => api.push(next) };
 }
 
-describe('UpdateAppPage · source mode', () => {
-  it('states that git owns updates instead of faking an update channel', async () => {
-    mountUpdate({ update: sourceModeSnapshot() });
-    await flush();
+describe('UpdateAppPage · without updates', () => {
+  const offered = () => [...host.querySelectorAll('[data-action]')].map((node) => (node as HTMLElement).dataset.action)
+    .filter((name) => name !== 'refresh-update');
 
-    expect(bodyText(host)).toContain('源码运行：更新由 git 管理');
-    expect(bodyText(host)).toContain('python server.py');
-    expect(host.querySelector('[data-action="update-download"]')).toBeNull();
-    // No desktop bridge → no preferences card, and the log card explains where the logs went.
-    expect(host.querySelector('[data-action="save-update-preferences"]')).toBeNull();
-    expect(bodyText(host)).toContain('日志输出在启动终端中查看');
+  it('keeps only the theme in a browser', async () => {
+    mountUpdate({ update: { status: null, descriptor: null, answered: true } });
+    await flush();
+    expect(bodyText(host)).toContain('当前页面不在桌面应用里');
+    expect(offered()).toEqual([]);
+    expect(within(host, '.segmented').textContent).toContain('跟随系统');
+  });
+
+  it('does not call silence a browser', async () => {
+    mountUpdate({ update: { status: null, descriptor: null, answered: false } });
+    await flush();
+    expect(bodyText(host)).toContain('还没有读到更新状态');
+  });
+
+  it('opens the logs of the installed edition and offers no updates or preferences', async () => {
+    mountUpdate({ update: installedSnapshot() });
+    await flush();
+    expect(bodyText(host)).toContain('安装版不支持应用内更新');
+    expect(offered()).toEqual(['open-logs']);
   });
 });
 
@@ -165,15 +195,44 @@ describe('UpdateAppPage · actions', () => {
     expect(h.onRefreshUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it('opens the log directory through the bridge', async () => {
-    const h = mountUpdate();
+  it.each([
+    ['completed', null, '已打开日志目录'],
+    ['failed', 'open_logs_failed', '无法打开日志目录'],
+    ['started', null, '等待桌面应用处理'],
+  ] as const)('says what became of the log directory: %s', async (phase, code, message) => {
+    const h = mountUpdate({ update: answered('req-3', phase, code, true) });
     await flush();
 
     click(action(host, 'open-logs'));
     await flush();
 
     expect(h.calls.openLogDir).toHaveBeenCalledTimes(1);
-    expect(bodyText(host)).toContain('已打开日志目录');
+    expect(bodyText(host)).toContain(message);
+  });
+
+  it.each([
+    ['started', null, '请在系统窗口中选择文件并确认升级'],
+    ['cancelled', null, '已取消，没有任何改动'],
+    ['rejected', 'update_busy', '正在处理另一个更新操作'],
+  ] as const)('follows a local file to its receipt: %s', async (phase, code, message) => {
+    const h = mountUpdate({ update: answered('req-2', phase, code) });
+    await flush();
+
+    click(action(host, 'update-choose-local'));
+    click(action(host, 'update-choose-local'));
+    await flush();
+
+    expect(h.calls.runUpdateAction.mock.calls).toEqual([['choose_local', null]]);
+    expect(bodyText(host)).toContain(message);
+    expect(action(host, 'update-choose-local').disabled).toBe(phase === 'started');
+  });
+
+  it('shows a refusal of the request itself', async () => {
+    mountUpdate({ overrides: { runUpdateAction: vi.fn(async () => ({ ok: false, message: '操作过于频繁，请稍后再试' })) as never } });
+    await flush();
+    click(action(host, 'update-check'));
+    await flush();
+    expect(text(host, '[role="alert"]')).toBe('操作过于频繁，请稍后再试');
   });
 });
 
@@ -196,7 +255,7 @@ describe('UpdateAppPage · preferences', () => {
       auto_download: true,
       auto_apply_on_restart: false,
     });
-    expect(bodyText(host)).toContain('已保存更新偏好（req-abcd…）');
+    expect(bodyText(host)).toContain('已保存更新偏好');
     expect(h.bridge.announce).toHaveBeenCalledWith('更新偏好已保存');
   });
 
@@ -204,7 +263,7 @@ describe('UpdateAppPage · preferences', () => {
     mountUpdate();
     await flush();
 
-    expect(bodyText(host)).toContain('保存后需要重启桌面应用才会全部生效');
+    expect(bodyText(host)).toContain('重启桌面应用后才会全部生效');
     expect(bodyText(host)).toContain('当前生效：自动检查更新、自动下载更新');
   });
 

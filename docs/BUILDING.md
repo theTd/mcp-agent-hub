@@ -10,9 +10,20 @@ pnpm install --frozen-lockfile
 pnpm build:portable
 ```
 
-便携版构建还会编译 Rust 终端核心（缓存在 `terminal-core/target`，与 `desktop/src-tauri/target` 分开），并把
-`hub_terminal_core.pyd` 放到 `desktop/portable/` 再打进 EXE；核心与 EXE 使用同样的路径重映射，因为只设
-`strip = "symbols"` 时 `.pyd` 里仍会留下 Cargo registry 路径。
+构建分两步：先把 `terminal-core` 的 `hub.exe` 编译到 `terminal-core/target/x86_64-pc-windows-msvc/release`，再连同控制台页面嵌入桌面壳。
+两者使用同样的路径重映射，并用 `-Ctarget-feature=+crt-static` 静态链接 C 运行库，因此目标机器不需要 VC++ 运行库。编译都带 `--target`，这些参数不影响构建脚本和过程宏。
+
+嵌入的文件以 `desktop/portable/payload.txt` 为准，`hub.exe` 是其中唯一的程序，
+门禁会拒绝任何 Python 文件、安装引导或启动 Python 的入口。
+
+已有可信的 release `hub.exe` 时，可以用绝对路径指定，跳过第一步。它也必须经过路径重映射并静态链接 C 运行库，否则通不过隐私门禁：
+
+```powershell
+$env:HUB_DESKTOP_HUB_EXE = "W:\build\hub.exe"
+pnpm build:portable
+```
+
+构建脚本本身会用 Python 检查版本号和生成发布清单，成品不包含也不需要 Python。
 
 需要 Node.js、pnpm、Rust MSVC 工具链和 Windows WebView2 开发环境。首次构建会编译 Rust 依赖，后续构建会使用 `desktop/src-tauri/target` 的增量缓存。
 
@@ -32,7 +43,23 @@ pnpm build:portable
 - 同名 `.privacy.json` 隐私门禁报告
 - 同名 `.zip`（EXE、中文说明和示例配置）
 
-构建会先扫描源码资源，完成后再扫描 EXE 中的构建路径、用户名、机器名、凭据和 PE 调试记录。任一检查失败都不会发布成品。
+构建会先扫描源码资源和 `hub.exe`，完成后再扫描 EXE：构建路径、用户名、机器名、凭据、PE 调试记录，以及导入表里是否还有外部 C 运行库。任一检查失败都不会发布成品。
+
+检查成品（无窗口、独立目录和端口，不碰正在使用的 Hub）：
+
+```powershell
+python -B desktop/scripts/test-portable-payload.py --exe desktop/dist/mcp-agent-hub-<version>-windows-x64-portable.exe
+```
+
+在断网的干净 Windows Sandbox 里检查首次启动、首屏、鉴权、终端、单实例、重启、托盘和退出：
+
+```powershell
+desktop/scripts/start-portable-sandbox.ps1
+```
+
+脚本会打开一个沙箱窗口，最多等 15 分钟（`-TimeoutMinutes`），检查完沙箱自行关机。全部通过时退出码为 0，有失败为 1，超时为 2。已有沙箱打开时拒绝运行，不会动它。加 `-PrepareOnly` 只生成配置，加 `-KeepOpen` 检查后保留沙箱。
+
+候选包以只读方式映射，结果和截图写入 `desktop/src-tauri/target/sandbox-<编号>/output`。检查期间不要操作沙箱窗口，托盘检查会使用沙箱内的鼠标。
 
 ## 普通安装版
 

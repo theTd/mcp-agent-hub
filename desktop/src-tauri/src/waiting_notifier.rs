@@ -1,121 +1,51 @@
-//! Coalesce desktop wait events into counts-only notifications.
+//! Follow the hub's session summary: counts for the tray, and one counts-only notification for the
+//! user's own sessions that started waiting. The hub decides which waits are the user's to answer
+//! and sends nothing about what a session is doing.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
 use tauri::AppHandle;
 use tokio::time::Instant;
 
 use crate::desktop_toast;
 use crate::hub_supervisor::{HubShell, ReadyTarget};
+use crate::hub_wire::{Wait, WaitKind};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const COALESCE: Duration = Duration::from_secs(2);
-const DEDUP_CAPACITY: usize = 2000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaitKind {
-    Approval,
-    Principle,
-    Question,
-}
+type RequestKey = (String, String);
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum RequestKey {
-    Id(String),
-    Seq(u64),
-}
-
-type WaitKey = (String, RequestKey);
-
-fn wait_event(event: &Value) -> Option<(WaitKey, WaitKind)> {
-    if event["launch_source"] == "agent" {
-        return None;
-    }
-    let principle = [
-        &event["principle_required"],
-        &event["interaction"]["principle_required"],
-        &event["interaction"]["metadata"]["review_view"]["principle_required"],
-        &event["data"]["escalation"]["principle_required"],
-    ]
-    .iter()
-    .any(|value| value.as_bool() == Some(true));
-    let kind = match event["kind"]
-        .as_str()
-        .or_else(|| event["category"].as_str())?
-    {
-        "approval" | "approval_waiting_reply" if principle => WaitKind::Principle,
-        "principle_required" => WaitKind::Principle,
-        "approval" | "approval_waiting_reply" => WaitKind::Approval,
-        "question" | "question_waiting_reply" => WaitKind::Question,
-        _ => return None,
-    };
-    let session = event["session_id"].as_str().filter(|id| !id.is_empty())?;
-    let request = match event["request_id"].as_str().filter(|id| !id.is_empty()) {
-        Some(id) => RequestKey::Id(id.into()),
-        None => RequestKey::Seq(event["seq"].as_u64()?),
-    };
-    Some(((session.into(), request), kind))
-}
-
-pub(crate) struct ToastDeduper {
-    seen: HashSet<WaitKey>,
-    order: VecDeque<WaitKey>,
-    capacity: usize,
-}
-
-impl Default for ToastDeduper {
-    fn default() -> Self {
-        Self::new(DEDUP_CAPACITY)
-    }
-}
-
-impl ToastDeduper {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            seen: HashSet::new(),
-            order: VecDeque::new(),
-            capacity: capacity.max(1),
-        }
-    }
-
-    fn first_time(&mut self, key: &WaitKey) -> bool {
-        if !self.seen.insert(key.clone()) {
-            return false;
-        }
-        self.order.push_back(key.clone());
-        if self.order.len() > self.capacity {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
-            }
-        }
-        true
-    }
-}
-
+/// New requests within one window become one notification.
 #[derive(Default)]
 struct WaitBatch {
     deadline: Option<Instant>,
-    pending: HashMap<WaitKey, WaitKind>,
-    deduper: ToastDeduper,
+    /// The requests that are open now, so each is announced once.
+    open: HashSet<RequestKey>,
+    /// Announced at the deadline.
+    pending: HashMap<RequestKey, WaitKind>,
 }
 
 impl WaitBatch {
-    fn observe(&mut self, now: Instant, events: &[Value]) {
-        for (key, kind) in events.iter().filter_map(wait_event) {
-            if let Some(pending) = self.pending.get_mut(&key) {
-                if *pending == WaitKind::Approval && kind == WaitKind::Principle {
-                    *pending = WaitKind::Principle;
-                }
-                continue;
+    fn observe(&mut self, now: Instant, waits: &[Wait], announce: bool) {
+        let mut open = HashSet::new();
+        for wait in waits {
+            let key = (wait.session_id.clone(), wait.request_id.clone());
+            if announce && !self.open.contains(&key) {
+                self.pending.insert(key.clone(), wait.kind);
             }
-            if !self.deduper.first_time(&key) {
-                continue;
-            }
+            open.insert(key);
+        }
+        // Answered before the deadline: nothing is left to announce.
+        self.pending.retain(|key, _| open.contains(key));
+        self.open = open;
+        if self.pending.is_empty() {
+            self.deadline = None;
+        } else {
             self.deadline.get_or_insert(now + COALESCE);
-            self.pending.insert(key, kind);
         }
     }
 
@@ -130,7 +60,7 @@ impl WaitBatch {
         }
         let body = counts
             .into_iter()
-            .zip(["等待审批", "审批代理升级·需原则", "提问"])
+            .zip(["等待审批", "审批代理升级·需原则", "提问"]) // In the order of WaitKind.
             .filter(|(count, _)| *count != 0)
             .map(|(count, label)| format!("{count} 个{label}"))
             .collect::<Vec<_>>()
@@ -160,154 +90,86 @@ async fn watch_generation(
     changes: &mut tokio::sync::watch::Receiver<u64>,
     target: ReadyTarget,
 ) {
+    let api = &target.api;
     let mut batch = WaitBatch::default();
     let mut cursor = None;
     let mut next_poll = Instant::now();
     loop {
-        let api = &target.api;
-        let read = async move {
-            tokio::time::sleep_until(next_poll).await;
-            api.desktop_telemetry(cursor.unwrap_or(0)).await
-        };
-        tokio::pin!(read);
-        let reply = loop {
-            let deadline = batch.deadline;
-            tokio::select! {
-                biased;
-                _ = changes.changed() => return,
-                _ = async {
-                    match deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => batch.flush(Instant::now(), |body| {
-                    desktop_toast::show_counts_if_away(app, body);
-                }),
-                reply = &mut read => break reply,
+        let reply = {
+            let read = async {
+                tokio::time::sleep_until(next_poll).await;
+                api.summary(cursor).await
+            };
+            tokio::pin!(read);
+            loop {
+                let deadline = batch.deadline;
+                tokio::select! {
+                    biased;
+                    _ = changes.changed() => return,
+                    _ = async {
+                        match deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => batch.flush(Instant::now(), |body| {
+                        desktop_toast::show_counts_if_away(app, body);
+                    }),
+                    reply = &mut read => break reply,
+                }
             }
         };
+        let Ok(summary) = reply else {
+            next_poll = Instant::now() + RETRY_INTERVAL;
+            continue;
+        };
         next_poll = Instant::now() + POLL_INTERVAL;
-        let Ok(reply) = reply else { continue };
-        if let Some(counts) = reply.counts {
-            shell.publish_counts(app, target.generation, counts);
-        }
-        if cursor.is_some_and(|after| reply.global_seq >= after) {
-            batch.observe(Instant::now(), &reply.events);
-        } else {
-            // Baseline a fresh Hub or a legacy external Hub whose sequence rolled back.
-            batch = WaitBatch::default();
-        }
-        cursor = Some(reply.global_seq);
+        shell.publish_counts(app, target.generation, summary.counts);
+        // What was already open when this hub became ready is shown in the console, not announced.
+        batch.observe(Instant::now(), &summary.waits, cursor.is_some());
+        cursor = Some(summary.seq);
     }
-}
-
-// The existing native transcript integration test also checks its legacy prompt projection.
-#[cfg(test)]
-pub(crate) struct LegacyWaitEvent {
-    pub session_id: String,
-    pub kind: WaitKind,
-    pub prompt_line: String,
-}
-
-#[cfg(test)]
-pub(crate) fn toasts_for_events(
-    events: &[Value],
-    deduper: &mut ToastDeduper,
-) -> Vec<LegacyWaitEvent> {
-    events
-        .iter()
-        .filter_map(|event| {
-            let (key, kind) = wait_event(event)?;
-            deduper.first_time(&key).then(|| LegacyWaitEvent {
-                session_id: key.0,
-                kind,
-                prompt_line: event["interaction"]["prompt"]
-                    .as_str()
-                    .or_else(|| event["content"].as_str())
-                    .unwrap_or("")
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .unwrap_or("")
-                    .into(),
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn event(session: &str, id: &str, kind: &str) -> Value {
-        json!({"session_id":session,"request_id":id,"kind":kind,
-            "prompt":"private prompt","title":"private title","path":"private path"})
+    fn wait(session: &str, request: &str, kind: WaitKind) -> Wait {
+        Wait {
+            session_id: session.into(),
+            request_id: request.into(),
+            kind,
+        }
     }
 
     #[test]
-    fn ten_approvals_flush_once_at_the_fixed_deadline() {
+    fn new_requests_are_announced_once_at_the_fixed_deadline() {
         let t = Instant::now();
         let mut batch = WaitBatch::default();
-        let events: Vec<_> = (0..10)
-            .map(|i| event(&format!("private-{i}"), "same-id", "approval"))
-            .collect();
-        batch.observe(t, &events[..1]);
-        batch.observe(t + Duration::from_millis(1999), &events[1..]);
+        let mut open = vec![wait("private-0", "same-id", WaitKind::Approval)];
+        batch.observe(t, &open, true);
+        open.push(wait("private-1", "same-id", WaitKind::PrincipleRequired));
+        open.push(wait("private-2", "same-id", WaitKind::Question));
+        batch.observe(t + Duration::from_millis(1999), &open, true);
         batch.flush(t + Duration::from_millis(1999), |_| panic!("early"));
-        batch.flush(t + COALESCE, |body| assert_eq!(body, "10 个等待审批"));
-        batch.flush(t + COALESCE * 2, |_| panic!("second toast"));
-    }
-
-    #[test]
-    fn mixed_batch_reclassifies_and_never_includes_event_metadata() {
-        let t = Instant::now();
-        let mut batch = WaitBatch::default();
-        batch.observe(
-            t,
-            &[
-                event("private-session", "a", "approval"),
-                event("private-session", "b", "approval"),
-                event("private-session", "q", "question"),
-                event("private-session", "a", "principle_required"),
-                event("private-session", "a", "approval"),
-            ],
-        );
         batch.flush(t + COALESCE, |body| {
-            assert_eq!(body, "1 个等待审批 · 1 个审批代理升级·需原则 · 1 个提问");
+            assert_eq!(body, "1 个等待审批 · 1 个审批代理升级·需原则 · 1 个提问")
         });
+        batch.observe(t + COALESCE, &open, true);
+        batch.flush(t + COALESCE * 3, |_| panic!("announced twice"));
     }
 
     #[test]
-    fn suppressed_batch_is_consumed_and_new_generation_starts_clean() {
+    fn an_answer_before_the_deadline_and_a_baseline_stay_silent() {
         let t = Instant::now();
-        let events = [event("s", "a", "approval")];
         let mut batch = WaitBatch::default();
-        batch.observe(t, &events);
-        batch.flush(t + COALESCE, |_| {}); // Foreground policy suppresses delivery.
-        batch.observe(t + COALESCE, &events);
-        batch.flush(t + COALESCE * 2, |_| panic!("replayed a suppressed batch"));
-        batch.observe(t + COALESCE * 2, &[event("s", "pending", "question")]);
-        let mut next_generation = WaitBatch::default();
-        next_generation.observe(t + COALESCE * 2, &events);
-        next_generation.flush(t + COALESCE * 3, |body| assert_eq!(body, "1 个等待审批"));
-    }
+        batch.observe(t, &[wait("s", "a", WaitKind::Approval)], true);
+        batch.observe(t, &[], true);
+        batch.flush(t + COALESCE, |_| panic!("already answered"));
 
-    #[test]
-    fn legacy_events_use_session_and_seq_and_skip_agent_launches() {
-        let t = Instant::now();
-        let mut batch = WaitBatch::default();
-        let legacy = |seq, launch_source| {
-            json!({"session_id":"s","seq":seq,
-            "launch_source":launch_source,"category":"approval_waiting_reply",
-            "data":{"escalation":{"principle_required":true}}})
-        };
-        batch.observe(
-            t,
-            &[legacy(1, "user"), legacy(1, "user"), legacy(2, "agent")],
-        );
-        batch.flush(t + COALESCE, |body| {
-            assert_eq!(body, "1 个审批代理升级·需原则")
-        });
+        let old = [wait("s", "old", WaitKind::Approval)];
+        batch.observe(t, &old, false);
+        batch.observe(t, &old, true);
+        batch.flush(t + COALESCE, |_| panic!("open before this hub was watched"));
     }
 }

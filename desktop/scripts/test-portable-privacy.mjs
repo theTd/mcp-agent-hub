@@ -12,6 +12,11 @@ import {
   assertSplashTokensMirror,
   assertWave0BundleListed,
   readPayloadNames,
+  assertNoPythonEntry,
+  assertStaticRuntime,
+  assertModuleImportsListed,
+  payloadFile,
+  HUB_MEMBER,
 } from './check-portable-privacy.mjs';
 
 function repoFixture(files) {
@@ -50,10 +55,50 @@ test('rejects reviewer secret files and atomic temp files even with fake ciphert
   ]) {
     assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);
   }
-  assert.doesNotThrow(() => assertPayloadMemberAllowed('approval_reviewer_secrets.py'));
-  assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic_config.py'));
-  assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic_secrets.py'));
-  assert.doesNotThrow(() => assertPayloadMemberAllowed('routing_critic.py'));
+});
+
+test('allows exactly one program and nothing of Python', () => {
+  assert.doesNotThrow(() => assertPayloadMemberAllowed(HUB_MEMBER));
+  for (const name of [
+    'server.py', 'x.PYD', 'x.pyc', 'x.pyw', 'a.whl', 'desktop/portable/bootstrap.ps1', 'run.cmd', 'x.dll',
+    'desktop/portable/requirements.lock', 'desktop/portable/runtime.json', '.venv/pyvenv.cfg',
+    'Lib/site-packages/a.txt', 'hub.exe', 'terminal-core/target/debug/hub.exe', 'static/hub.exe',
+  ]) {
+    assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);
+  }
+  for (const encoding of ['utf8', 'utf16le']) {
+    for (const text of ['\\Scripts\\python.exe', 'pythonw.exe', 'python3.exe -c pass', 'python3.14.exe', 'py.exe -3 script.py', 'py -3 -B script.py',
+      'python tools/hook.py', 'python3 -u "D:/x/hook.py"', '"command": "python engine_policies/claude_pre_tool_hook.py"',
+      'python -m ensurepip', 'pip install x', 'hub_terminal_core.pyd', 'native.pyd']) {
+      assert.throws(() => assertNoPythonEntry(Buffer.from(` ${text}\0`, encoding)), /must not install or start Python/, text);
+    }
+  }
+  for (const text of ['PYTHONPATH .py python syntax', 'a happy.executor', 'copy hook.py to disk', 'Python files (*.py)', 'numpy script.py']) {
+    assert.doesNotThrow(() => assertNoPythonEntry(Buffer.from(text)), text);
+  }
+});
+
+test('takes hub.exe from an explicit absolute path only', () => {
+  const file = path.resolve('candidate', 'hub.exe');
+  assert.equal(payloadFile(HUB_MEMBER, 'base', file), file);
+  assert.equal(payloadFile(HUB_MEMBER, 'base', ''), path.join('base', HUB_MEMBER));
+  assert.equal(payloadFile('static/index.html', 'base', file), path.join('base', 'static/index.html'));
+  assert.throws(() => payloadFile(HUB_MEMBER, 'base', 'hub.exe'), /absolute path/);
+});
+
+test('every imported console module must be packaged', () => {
+  const sources = { 'static/js/a.js': "import { x } from './b.js';\nimport('../dist/c.mjs')", 'static/js/b.js': '' };
+  const read = name => sources[name];
+  assert.doesNotThrow(() => assertModuleImportsListed(['static/js/a.js', 'static/js/b.js', 'static/dist/c.mjs'], read));
+  assert.throws(() => assertModuleImportsListed(['static/js/a.js', 'static/dist/c.mjs'], read), /imports static\/js\/b\.js/);
+  assert.throws(() => assertModuleImportsListed(['static/js/a.js', 'static/js/b.js'], read), /imports static\/dist\/c\.mjs/);
+  assert.doesNotThrow(() => assertModuleImportsListed(readPayloadNames()));
+});
+
+test('the committed payload manifest passes the member gate', () => {
+  const names = readPayloadNames();
+  assert.ok(names.includes(HUB_MEMBER));
+  for (const name of names) assert.doesNotThrow(() => assertPayloadMemberAllowed(name), name);
 });
 
 test('rejects private paths in UTF-8 and either UTF-16 alignment', () => {
@@ -122,6 +167,27 @@ function peFixture(sections, size = 0x800) {
   return bytes;
 }
 
+test('refuses a program that needs a C runtime from the machine', () => {
+  // One directory entry per DLL, then the names, in a section that is mapped elsewhere than stored.
+  function program(names, directory = 1) {
+    const [entry, field] = directory === 1 ? [20, 12] : [32, 4];
+    const bytes = peFixture([{ name: '.rdata', offset: 0x400, size: 0x400 }]);
+    bytes.writeUInt32LE(0x1000, 0x98 + 112 + directory * 8);
+    names.forEach((name, i) => {
+      bytes.writeUInt32LE(0x1200 + i * 0x40, 0x400 + i * entry + field);
+      bytes.write(name, 0x600 + i * 0x40, 'latin1');
+    });
+    return bytes;
+  }
+  const system = ['KERNEL32.dll', 'api-ms-win-core-synch-l1-2-0.dll', 'bcryptprimitives.dll'];
+  assert.doesNotThrow(() => assertStaticRuntime(program(system)));
+  for (const name of ['VCRUNTIME140.dll', 'vcruntime140_1.dll', 'MSVCP140.dll', 'ucrtbase.dll', 'api-ms-win-crt-heap-l1-1-0.dll', 'VCRUNTIME140D.dll']) {
+    assert.throws(() => assertStaticRuntime(program([...system, name])), /external C runtime/, name);
+  }
+  assert.throws(() => assertStaticRuntime(program(['VCRUNTIME140.dll'], 13)), /external C runtime/, 'loaded late');
+  assert.throws(() => assertStaticRuntime(program([])), /imports were not read/);
+});
+
 const textSection = { name: '.text', offset: 0x200, size: 0x100, characteristics: 0x60000020 };
 const rdataSection = { name: '.rdata', offset: 0x300, size: 0x100, characteristics: 0x40000040 };
 const cui = [['build username', 'cui', true]];
@@ -131,6 +197,29 @@ test('ignores short word markers inside executable code', () => {
   Buffer.from([0x4c, 0x8d, 0x0d, 0x63, 0x75, 0x69, 0x00]).copy(bytes, 0x200);
   assert.doesNotThrow(() => checkPe(bytes));
   assert.doesNotThrow(() => scanPeContent(bytes, cui));
+});
+
+test('uses the checked hub section layout only for the exact embedded program', () => {
+  const hub = peFixture([textSection, rdataSection]);
+  const app = peFixture([{ name: '.rdata', offset: 0x300, size: 0x1100 }], 0x1400);
+  hub.write('cui', 0x201, 'latin1'); // call displacement inside the nested .text
+  hub.copy(app, 0x400);
+  assert.throws(() => scanPeContent(app, cui), /build username/);
+  assert.doesNotThrow(() => scanPeContent(app, cui, hub));
+  const other = Buffer.from(hub);
+  other[0x280] = 1;
+  assert.throws(() => scanPeContent(app, [], other), /embedded hub/);
+  hub.copy(app, 0xc00);
+  assert.throws(() => scanPeContent(app, [], hub), /embedded hub/);
+  app.fill(0, 0xc00);
+  for (const offset of [0x304, 0x400 + 0x300, 0xc00]) {
+    const copy = Buffer.from(app);
+    copy.write('cui', offset, 'utf16le');
+    assert.throws(() => scanPeContent(copy, cui, copy.subarray(0x400, 0xc00)), /build username/);
+  }
+  hub.write('built-by-builduser', 0x250);
+  hub.copy(app, 0x400);
+  assert.throws(() => scanPeContent(app, [['username', 'builduser', true]], hub), /username/);
 });
 
 test('ignores short word markers inside .pdata and .reloc tables', () => {
@@ -184,7 +273,6 @@ test('refuses runtime desktop app status, requests and atomic write artifacts', 
   ]) {
     assert.throws(() => assertPayloadMemberAllowed(name), /Forbidden payload member/, name);
   }
-  assert.doesNotThrow(() => assertPayloadMemberAllowed('desktop_update_bridge.py'));
 });
 
 test('refuses source maps in the payload manifest', () => {
@@ -215,25 +303,25 @@ test('keeps static/dist to exactly the wave0 bundle', () => {
 test('requires the wave0 bundle to be listed in the payload manifest unconditionally', () => {
   withFixture(WAVE0_BUNDLE, dir => {
     assert.deepEqual(
-      assertWave0BundleListed(['server.py', 'static/dist/wave0.mjs', 'static/dist/wave0.css'], dir),
+      assertWave0BundleListed(['static/index.html', 'static/dist/wave0.mjs', 'static/dist/wave0.css'], dir),
       ['static/dist/wave0.mjs', 'static/dist/wave0.css'],
     );
   });
   withFixture(WAVE0_BUNDLE, dir => {
     assert.throws(
-      () => assertWave0BundleListed(['server.py', 'static/dist/wave0.css'], dir),
+      () => assertWave0BundleListed(['static/index.html', 'static/dist/wave0.css'], dir),
       /payload\.txt must list static\/dist\/wave0\.mjs/,
     );
   });
   withFixture(WAVE0_BUNDLE, dir => {
     assert.throws(
-      () => assertWave0BundleListed(['server.py'], dir),
+      () => assertWave0BundleListed(['static/index.html'], dir),
       /payload\.txt must list static\/dist\/wave0\.mjs, static\/dist\/wave0\.css/,
     );
   });
   // No build at all is a hard release error, not a silent skip.
-  withFixture({ 'server.py': '' }, dir => {
-    assert.throws(() => assertWave0BundleListed(['server.py'], dir), /static\/dist is missing; run the console-ui build first/);
+  withFixture({ 'static/index.html': '' }, dir => {
+    assert.throws(() => assertWave0BundleListed(['static/index.html'], dir), /static\/dist is missing; run the console-ui build first/);
   });
 });
 
@@ -260,7 +348,7 @@ test('scans the mirrored splash tokens like any other payload resource', () => {
 });
 
 test('reads the payload manifest without blank lines', () => {
-  withFixture({ 'desktop/portable/payload.txt': 'server.py\r\n\r\nstatic/dist/wave0.mjs\n  static/dist/wave0.css  \n' }, dir => {
-    assert.deepEqual(readPayloadNames(dir), ['server.py', 'static/dist/wave0.mjs', 'static/dist/wave0.css']);
+  withFixture({ 'desktop/portable/payload.txt': 'static/index.html\r\n\r\nstatic/dist/wave0.mjs\n  static/dist/wave0.css  \n' }, dir => {
+    assert.deepEqual(readPayloadNames(dir), ['static/index.html', 'static/dist/wave0.mjs', 'static/dist/wave0.css']);
   });
 });

@@ -12,6 +12,7 @@
  * Everything else in this module is a pure derivation (validation, parsing, formatting, snippets):
  * no DOM, no React, no I/O — which is what makes the pages testable without a network.
  */
+import type { DispatchApi } from '../dispatch-pauses';
 import type { ResolvedTheme, ThemePreference } from '../theme-types';
 import type {
   DesktopUpdateStatus,
@@ -56,8 +57,6 @@ export const SETTINGS_PAGES: readonly SettingsPageMeta[] = [
 
 /** Last opened page, so reopening the workbench lands where the person left it. */
 export const SETTINGS_PAGE_STORAGE_KEY = 'subAgentHub.settings.page.v1';
-/** Which engine accordions are open, keyed by engine id. */
-export const SETTINGS_ENGINE_OPEN_KEY = 'subAgentHub.settings.engines.open.v1';
 
 export function isSettingsPageId(value: unknown): value is SettingsPageId {
   return SETTINGS_PAGES.some((page) => page.id === value);
@@ -67,34 +66,10 @@ export function settingsPageMeta(id: SettingsPageId): SettingsPageMeta {
   return SETTINGS_PAGES.find((page) => page.id === id) ?? SETTINGS_PAGES[0];
 }
 
-export function settingsPageLabel(id: SettingsPageId): string {
-  return settingsPageMeta(id).label;
-}
-
 // ------------------------------------------------------------------------------- engines
 
 /** Console order, most-used first; an unknown engine sorts last but is always listed. */
 export const ENGINE_ORDER: readonly string[] = ['omp', 'kimi', 'agy', 'codex', 'claude', 'doubao', 'pwsh'];
-
-/** Launch command a brand-new profile of an engine starts with when discovery knows no binary. */
-export const FALLBACK_COMMANDS: Readonly<Record<string, string>> = {
-  omp: 'omp.exe',
-  kimi: 'kimi.exe',
-  agy: 'agy.exe',
-  codex: 'codex.cmd',
-  claude: 'claude.exe',
-  doubao: 'doubao.exe',
-  pwsh: 'pwsh.exe',
-};
-
-/** Engines whose launch the Hub injects approval flags into; `bypass_approvals` is inert elsewhere. */
-export const APPROVAL_ENGINES: readonly string[] = ['omp', 'kimi', 'codex', 'claude', 'agy', 'doubao'];
-
-export const BYPASS_HELP =
-  '打开后递归删除、强推、发布等高风险操作会直接执行，不再交给主 Agent 审批；'
-  + '已归档会话恢复时也按此开关的当前值启动。';
-
-export const KIND_ONLY_TUI_HELP = '会话形式目前只支持 tui：Hub 的终端复用、审批与消息注入都建立在 TUI 之上。';
 
 export interface EngineModel {
   id: string;
@@ -259,27 +234,12 @@ export function collectModelGroups(
   return groups;
 }
 
-export function engineEnabledCount(models: readonly EngineModel[]): number {
-  return models.filter((model) => model.enabled !== false).length;
-}
-
 /**
  * The groups that own a real concurrency cap. The switchless "其他模型" bucket carries the empty
  * name, so it must never become an editable cap key: the Hub would receive `""` as a group.
  */
 export function capGroups(groups: readonly ModelGroupView[]): ModelGroupView[] {
   return groups.filter((group) => !group.switchless && Boolean(group.name.trim()));
-}
-
-export function engineThinkingLevels(
-  engine: string,
-  model: string,
-  engines: Readonly<Record<string, EngineInfo>>,
-): string[] {
-  const info = engines[engine];
-  const chosen = model ? engineModels(engine, engines).find((entry) => entry.id === model) : null;
-  const levels = chosen ? chosen.thinking_levels ?? [] : info?.available_thinking_levels ?? [];
-  return [...new Set(levels.filter((level): level is string => Boolean(level)))];
 }
 
 export function engineDefaultModel(
@@ -301,456 +261,102 @@ export function discoveredModelIds(info: EngineInfo | undefined): string[] {
 
 // ------------------------------------------------------------------------------ profiles
 
-/**
- * One stored profile recipe (`agent_profiles.json` → `profiles[id]`).
- *
- * The index signature is deliberate: the Hub may carry keys this UI does not render (a hand edit, a
- * future field). They are preserved verbatim on write and listed read-only in 高级.
- */
+/** One profile as the settings show it. The engine, command and approval mode live in the trusted file. */
 export interface ProfileRecipe {
   id: string;
   engine: string;
   name?: string | null;
-  kind?: string | null;
   enabled?: boolean;
   when_to_use?: string | null;
   description?: string | null;
   default_model?: string | null;
   default_thinking_level?: string | null;
-  default_model_source?: string | null;
-  default_thinking_source?: string | null;
-  command?: string | null;
-  config_dir?: string | null;
-  args?: readonly string[] | null;
-  env?: Readonly<Record<string, string>> | null;
-  task_mode?: string | null;
-  startup_delay_sec?: number | null;
-  submit_key?: string | null;
   bypass_approvals?: boolean;
-  /** Engine-computed launch view; never written back. */
-  model_details?: unknown;
-  available_models?: readonly string[] | null;
-  available_thinking_levels?: readonly string[] | null;
-  all_discovered_models?: readonly string[] | null;
-  disabled_models?: readonly string[] | null;
+  /** Why it cannot start now. */
+  unavailable?: string | null;
+  /** The trusted profile that this one was made from here. Only such a profile can be deleted here. */
+  template?: string | null;
   [key: string]: unknown;
 }
-
-/** Keys the editor owns. Everything else is a read-only advanced row. */
-export const PROFILE_EDITOR_KEYS: ReadonlySet<string> = new Set([
-  'id', 'name', 'engine', 'kind', 'command', 'config_dir', 'args', 'env', 'default_model',
-  'default_thinking_level', 'task_mode', 'startup_delay_sec', 'submit_key', 'enabled',
-  'when_to_use', 'description', 'bypass_approvals',
-]);
-
-/** Values the Hub computes on the way out: showing them as "stored" would be a lie. */
-export const PROFILE_COMPUTED_KEYS: ReadonlySet<string> = new Set([
-  'model_details', 'available_models', 'available_thinking_levels', 'all_discovered_models',
-  'disabled_models', 'model_notes',
-]);
-
-export const TASK_MODES: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '', label: '未设置（默认 pty_input）' },
-  { value: 'omp_positional', label: 'omp_positional · OMP 位置参数 + 会话目录' },
-  { value: 'claude_positional', label: 'claude_positional · Claude 位置参数 + 系统提示词' },
-  { value: 'codex_positional', label: 'codex_positional · Codex 位置参数' },
-  { value: 'agy_interactive_flag', label: 'agy_interactive_flag · AGY -i 交互参数' },
-  { value: 'pty_input', label: 'pty_input · 进入 TUI 后自动注入' },
-];
 
 export interface ProfileDraft {
   isNew: boolean;
   id: string;
   name: string;
+  /** Only a new profile chooses one; it brings the engine, the command and the approval mode. */
+  template: string;
   engine: string;
   enabled: boolean;
   whenToUse: string;
   description: string;
   defaultModel: string;
   defaultThinking: string;
-  command: string;
-  configDir: string;
-  argsText: string;
-  envText: string;
-  taskMode: string;
-  delayText: string;
-  submitKeyText: string;
-  bypassApprovals: boolean;
-  /** The record the draft was opened from; `null` for a brand-new draft. */
-  base: ProfileRecipe | null;
 }
 
 export interface ProfileSavePayload {
   id: string;
-  name: string;
-  engine: string;
-  kind: 'tui';
+  template?: string;
   enabled: boolean;
-  when_to_use: string | null;
-  description: string | null;
-  default_model: string | null;
-  default_thinking_level: string | null;
-  command: string;
-  config_dir: string | null;
-  args: string[];
-  env: Record<string, string> | null;
-  task_mode: string | null;
-  startup_delay_sec: number | null;
-  submit_key?: string | null;
-  bypass_approvals: boolean;
+  name: string;
+  when_to_use: string;
+  description: string;
+  default_model: string;
+  default_thinking_level: string;
 }
 
 export interface ProfileSaveOptions {
-  /** `POST /api/profiles` with `createOnly`: an existing id answers 409 `profile_exists`. */
+  /** Make a new profile. An id that was ever used answers 409 `profile_exists`. */
   createOnly?: boolean;
 }
 
-export interface ProfileFieldErrors {
-  id?: string;
-  name?: string;
-  engine?: string;
-  command?: string;
-  args?: string;
-  env?: string;
-  delay?: string;
-  model?: string;
-  thinking?: string;
-  submitKey?: string;
-}
-
-export interface ProfileValidation {
-  errors: ProfileFieldErrors;
-  /** Summary above the sticky foot; `null` when the draft is saveable. */
-  formError: string | null;
-  payload: ProfileSavePayload | null;
-}
-
-export interface DeletedProfileSnapshot {
-  id: string;
-  name: string;
-  recipe: ProfileRecipe;
-}
-
-export function formatArgsText(args: readonly string[] | null | undefined): string {
-  return (Array.isArray(args) ? args : []).join('\n');
-}
-
-/** One argument per line; blank lines are dropped exactly like the console editor does. */
-export function parseArgsText(text: string): string[] {
-  return String(text ?? '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-
-export function formatEnvText(env: Readonly<Record<string, string>> | null | undefined): string {
-  if (!env || typeof env !== 'object') return '';
-  return Object.entries(env)
-    .filter(([key]) => Boolean(key))
-    .map(([key, value]) => `${key}=${value ?? ''}`)
-    .join('\n');
-}
-
-export interface ParsedEnv {
-  env: Record<string, string>;
-  error: string | null;
-}
-
-/** `KEY=VALUE` per line, `#` comments and blank lines ignored; the first bad line wins. */
-export function parseEnvText(text: string): ParsedEnv {
-  const env: Record<string, string> = {};
-  for (const raw of String(text ?? '').split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
-    if (eq <= 0) {
-      return { env, error: `环境变量格式无效（缺少 '='，应为 KEY=VALUE）：${line}` };
-    }
-    const key = line.slice(0, eq).trim();
-    const value = line.slice(eq + 1).trim();
-    if (!key || /[\s=]/.test(key)) {
-      return { env, error: `环境变量名「${key}」不能包含空格或等号。` };
-    }
-    env[key] = value;
-  }
-  return { env, error: null };
-}
-
-/**
- * The model / thinking flag a profile must not hand-write, because the Hub injects its own at launch.
- * Identical to the console editor's rule, engine by engine.
- */
-export function injectedFlag(engine: string, args: readonly string[]): string {
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (engine === 'omp') {
-      if (arg.startsWith('--model=')) return '--model=';
-      if (arg.startsWith('--thinking=')) return '--thinking=';
-    } else if (engine === 'kimi') {
-      if (arg === '-m' || arg === '--model') return arg;
-      if (arg.startsWith('--model=')) return '--model';
-    } else if (engine === 'agy' || engine === 'claude') {
-      if (arg === '--model' || arg === '--effort') return arg;
-      if (arg.startsWith('--model=')) return '--model';
-      if (arg.startsWith('--effort=')) return '--effort';
-    } else if (engine === 'doubao') {
-      if (arg === '--model' || arg === '--effort') return arg;
-      if (arg.startsWith('--model=')) return '--model';
-      if (arg.startsWith('--effort=')) return '--effort';
-      if (arg === '--permission-mode' || arg.startsWith('--permission-mode=')) return '--permission-mode';
-      if (arg === '--dangerously-bypass-approvals-and-sandbox') return arg;
-    } else if (engine === 'codex') {
-      if (arg === '-m' || arg === '--model') return arg;
-      if (arg.startsWith('--model=')) return '--model';
-      if (arg === '-c') {
-        const next = String(args[index + 1] ?? '').trim();
-        if (next.startsWith('model_reasoning_effort')) return '-c model_reasoning_effort';
-        if (next.startsWith('model=')) return '-c model=';
-      }
-    }
-  }
-  return '';
-}
-
-/** A control key such as `\r` is stored as one character; the input shows `\r` (two characters). */
-export function escapeSubmitKey(value: string | null | undefined): string {
-  return String(value ?? '').replace(/[\\\r\n\t]/g, (char) => {
-    if (char === '\\') return '\\\\';
-    if (char === '\r') return '\\r';
-    if (char === '\n') return '\\n';
-    return '\\t';
-  });
-}
-
-export function parseSubmitKeyText(text: string): string {
-  let out = '';
-  const source = String(text ?? '');
-  for (let index = 0; index < source.length; index += 1) {
-    const char = source[index];
-    if (char !== '\\' || index === source.length - 1) {
-      out += char;
-      continue;
-    }
-    const next = source[index + 1];
-    if (next === 'r') out += '\r';
-    else if (next === 'n') out += '\n';
-    else if (next === 't') out += '\t';
-    else if (next === '\\') out += '\\';
-    else out += `\\${next}`;
-    index += 1;
-  }
-  return out;
-}
+export type ProfileFieldErrors = Partial<Record<'id' | 'template', string>>;
 
 export function profileDraftFromRecipe(id: string, recipe: ProfileRecipe): ProfileDraft {
-  // `default_model_source === 'engine'` means the value was filled in from the catalog on the way
-  // out: it is an inherited default, not an override. Seeding it into the select would make any
-  // unrelated edit (a rename, a description) pin it as an explicit profile value on save.
   return {
     isNew: false,
     id,
     name: String(recipe.name ?? ''),
-    engine: String(recipe.engine ?? ''),
+    template: recipe.template ?? '',
+    engine: recipe.engine,
     enabled: recipe.enabled !== false,
     whenToUse: String(recipe.when_to_use ?? ''),
     description: String(recipe.description ?? ''),
-    defaultModel: recipe.default_model_source === 'engine' ? '' : String(recipe.default_model ?? ''),
-    defaultThinking: recipe.default_thinking_source === 'engine'
-      ? ''
-      : String(recipe.default_thinking_level ?? ''),
-    command: String(recipe.command ?? ''),
-    configDir: String(recipe.config_dir ?? ''),
-    argsText: formatArgsText(recipe.args),
-    envText: formatEnvText(recipe.env),
-    taskMode: String(recipe.task_mode ?? ''),
-    delayText: recipe.startup_delay_sec === null || recipe.startup_delay_sec === undefined
-      ? ''
-      : String(recipe.startup_delay_sec),
-    submitKeyText: escapeSubmitKey(recipe.submit_key ?? '\r'),
-    bypassApprovals: recipe.bypass_approvals === true,
-    base: recipe,
+    defaultModel: String(recipe.default_model ?? ''),
+    defaultThinking: String(recipe.default_thinking_level ?? ''),
   };
 }
 
-/**
- * A new, empty draft. `engine` may come from the master column's filter, and the launch command
- * starts from the same engine's most common command so "新建" never lands on a blank command.
- */
-export function newProfileDraft(
-  engine = '',
-  recipes: Readonly<Record<string, ProfileRecipe>> = {},
-  engines: Readonly<Record<string, EngineInfo>> = {},
-): ProfileDraft {
-  const sameEngine = Object.values(recipes).filter((recipe) => String(recipe.engine ?? '') === engine);
-  const mostCommon = (pick: (recipe: ProfileRecipe) => string): string => {
-    const counts = new Map<string, number>();
-    for (const recipe of sameEngine) {
-      const value = pick(recipe);
-      if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
-    }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '';
-  };
-  const delay = sameEngine
-    .map((recipe) => recipe.startup_delay_sec)
-    .find((value) => typeof value === 'number');
+/** The profiles that a new one can be made from: enabled, and written in the trusted file. */
+export function profileTemplates(recipes: Readonly<Record<string, ProfileRecipe>>): Array<[string, ProfileRecipe]> {
+  return sortProfileEntries(recipes).filter(([, recipe]) => !recipe.template && recipe.enabled !== false);
+}
+
+export function newProfileDraft(template: string, recipes: Readonly<Record<string, ProfileRecipe>>): ProfileDraft {
   return {
-    isNew: true,
-    id: '',
-    name: '',
-    engine,
-    enabled: true,
-    whenToUse: '',
-    description: '',
-    defaultModel: '',
-    defaultThinking: '',
-    command: mostCommon((recipe) => String(recipe.command ?? ''))
-      || String(engines[engine]?.binary ?? '')
-      || FALLBACK_COMMANDS[engine]
-      || '',
-    configDir: mostCommon((recipe) => String(recipe.config_dir ?? '')),
-    argsText: mostCommon((recipe) => formatArgsText(recipe.args)),
-    envText: mostCommon((recipe) => formatEnvText(recipe.env)),
-    taskMode: mostCommon((recipe) => String(recipe.task_mode ?? '')),
-    delayText: String(typeof delay === 'number' ? delay : 2.5),
-    submitKeyText: '\\r',
-    bypassApprovals: false,
-    base: null,
+    isNew: true, id: '', name: '', template, engine: recipes[template]?.engine ?? '', enabled: true,
+    whenToUse: '', description: '', defaultModel: '', defaultThinking: '',
   };
 }
 
-function optionalText(value: string): string | null {
-  const trimmed = String(value ?? '').trim();
-  return trimmed ? trimmed : null;
-}
-
-/**
- * The semantic identity of a draft: two drafts with the same canonical text are "the same recipe",
- * whatever whitespace or blank lines the person typed. Dirty detection compares this string.
- */
-export function canonicalProfileDraft(draft: ProfileDraft): string {
-  const parsedEnv = parseEnvText(draft.envText);
-  const env = parsedEnv.env;
-  const delay = Number.parseFloat(draft.delayText);
-  return JSON.stringify({
+export function profilePayload(draft: ProfileDraft): ProfileSavePayload {
+  return {
     id: draft.id.trim(),
-    name: draft.name.trim(),
-    engine: draft.engine,
+    ...(draft.isNew ? { template: draft.template } : {}),
     enabled: draft.enabled,
+    name: draft.name.trim(),
     when_to_use: draft.whenToUse.trim(),
     description: draft.description.trim(),
     default_model: draft.defaultModel,
-    default_thinking_level: draft.defaultThinking,
-    command: draft.command.trim(),
-    config_dir: draft.engine === 'claude' ? draft.configDir.trim() : '',
-    args: parseArgsText(draft.argsText),
-    env: Object.keys(env).length ? Object.fromEntries(Object.entries(env).sort()) : null,
-    task_mode: draft.taskMode,
-    startup_delay_sec: Number.isFinite(delay) ? delay : null,
-    submit_key: parseSubmitKeyText(draft.submitKeyText),
-    bypass_approvals: draft.bypassApprovals === true,
-  });
+    default_thinking_level: draft.defaultThinking.trim(),
+  };
 }
 
-export interface ProfileValidationContext {
-  existingIds: readonly string[];
-  engines: Readonly<Record<string, EngineInfo>>;
-}
-
-/**
- * Local validation, matching the Hub's own rules so a save rarely has to travel to be refused:
- * engine + id + command are required, args must not carry injected flags, env must parse, the model
- * and thinking level must exist for the engine, and a new id must not collide.
- */
-export function validateProfileDraft(
-  draft: ProfileDraft,
-  context: ProfileValidationContext,
-): ProfileValidation {
-  const errors: ProfileFieldErrors = {};
+export function validateNewProfile(draft: ProfileDraft, recipes: Readonly<Record<string, ProfileRecipe>>): ProfileFieldErrors {
   const id = draft.id.trim();
-  const command = draft.command.trim();
-  const name = draft.name.trim() || id;
-  const engine = draft.engine.trim();
-
-  if (!engine) errors.engine = '请先选择引擎';
-  if (!id) errors.id = '请填写 Profile ID';
-  else if (/\s/.test(id)) errors.id = 'ID 不能包含空格';
-  else if (draft.isNew && context.existingIds.includes(id)) errors.id = `ID「${id}」已存在，请换一个`;
-
-  if (!command) errors.command = '请填写命令';
-
-  const args = parseArgsText(draft.argsText);
-  const flag = injectedFlag(engine, args);
-  if (flag) errors.args = `参数里不要写模型或思考等级（${flag}）：Hub 会按启动时的选择自动注入。`;
-
-  const parsedEnv = parseEnvText(draft.envText);
-  if (parsedEnv.error) errors.env = parsedEnv.error;
-
-  const delay = Number.parseFloat(draft.delayText);
-  if (draft.delayText.trim() && (!Number.isFinite(delay) || delay < 0)) {
-    errors.delay = '启动等待必须是不小于 0 的数字（秒）';
-  }
-
-  const models = engineModels(engine, context.engines);
-  if (draft.defaultModel && models.length && !models.some((model) => model.id === draft.defaultModel)) {
-    errors.model = `模型「${draft.defaultModel}」不在 ${engine} 的模型列表里`;
-  }
-  if (draft.defaultThinking) {
-    const levels = engineThinkingLevels(engine, draft.defaultModel, context.engines);
-    if (levels.length && !levels.includes(draft.defaultThinking)) {
-      errors.thinking = `思考等级「${draft.defaultThinking}」不在该模型的可用等级里`;
-    }
-  }
-
-  const submitKey = parseSubmitKeyText(draft.submitKeyText);
-  if (!submitKey) errors.submitKey = '提交键不能为空（Enter 是 \\r）';
-
-  const firstError = Object.values(errors).find(Boolean) ?? null;
-  const ok = firstError === null;
-  const payload: ProfileSavePayload | null = ok
-    ? {
-      id,
-      name,
-      engine,
-      kind: 'tui',
-      enabled: draft.enabled,
-      when_to_use: optionalText(draft.whenToUse),
-      description: optionalText(draft.description),
-      default_model: draft.defaultModel || null,
-      default_thinking_level: draft.defaultThinking || null,
-      command,
-      config_dir: engine === 'claude' ? optionalText(draft.configDir) : null,
-      args,
-      env: Object.keys(parsedEnv.env).length ? parsedEnv.env : null,
-      task_mode: draft.taskMode || null,
-      startup_delay_sec: Number.isFinite(delay) ? delay : null,
-      ...(draft.isNew || draft.submitKeyText !== escapeSubmitKey(draft.base?.submit_key ?? '\r')
-        ? { submit_key: submitKey }
-        : {}),
-      bypass_approvals: draft.bypassApprovals === true,
-    }
-    : null;
-
-  return { errors, formError: firstError, payload };
-}
-
-/** Advanced read-only rows: everything stored that the editor does not own. */
-export function extraProfileEntries(recipe: ProfileRecipe | null): Array<[string, unknown]> {
-  if (!recipe) return [];
-  return Object.entries(recipe).filter(([key]) => {
-    if (PROFILE_EDITOR_KEYS.has(key) || PROFILE_COMPUTED_KEYS.has(key)) return false;
-    return !key.endsWith('_source');
-  });
-}
-
-export function formatValue(value: unknown): string {
-  if (value === null || value === undefined || value === '') return '—';
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+  const idError = !id ? '请填写 Profile ID'
+    : !/^[A-Za-z0-9._:-]{1,128}$/.test(id) ? 'ID 只能用英文字母、数字和 . _ : -，最多 128 个字符'
+      : recipes[id] ? `ID「${id}」已存在，请换一个` : undefined;
+  return { ...(draft.template ? {} : { template: '请选择一个模板' }), ...(idError ? { id: idError } : {}) };
 }
 
 /** The `默认` badge on a model row: the engine default, or any profile's explicit default. */
@@ -979,26 +585,7 @@ export function parseTimeoutInput(raw: string): NumericParse {
 
 // ----------------------------------------------------------------------------- reviewer
 
-export type ReviewerProtocol = 'chat_completions' | 'responses';
 export type ReviewerGateMode = 'legacy' | 'shadow' | 'layered';
-export type ReviewerKeySource = 'env' | 'saved' | 'none';
-
-export const REVIEWER_PROTOCOLS: ReadonlyArray<{ value: ReviewerProtocol; label: string }> = [
-  { value: 'chat_completions', label: 'chat_completions' },
-  { value: 'responses', label: 'responses' },
-];
-
-export const REVIEWER_EFFORTS: readonly string[] = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
-
-export interface ReviewerBackend {
-  protocol: ReviewerProtocol;
-  base_url: string;
-  model: string;
-  api_key_env: string;
-  extra_headers: Readonly<Record<string, unknown>>;
-  reasoning_effort: string | null;
-  use_env_proxy: boolean;
-}
 
 /** Gate fields the settings page never edits — carried through untouched on every PUT. */
 export interface ReviewerGateFields {
@@ -1009,25 +596,14 @@ export interface ReviewerGateFields {
 
 export interface ReviewerConfig extends ReviewerGateFields {
   enabled: boolean;
-  default_enabled: boolean;
+  /** The profile whose model reviews; empty while none is chosen. */
+  agent: string;
   engines: Readonly<Record<string, boolean>>;
-  backend: ReviewerBackend;
   review_timeout_sec: number;
   queue_wait_sec: number;
   max_inflight_total: number;
   max_auto_approvals_per_session: number;
   min_confidence: number;
-}
-
-export interface ReviewerSecretStatus {
-  storage_supported: boolean;
-  has_saved_key: boolean;
-  saved_key_unreadable: boolean;
-  saved_key_endpoint_mismatch: boolean;
-  saved_key_hint: string | null;
-  env_key_set: boolean;
-  env_key_invalid?: boolean;
-  active_key_source: ReviewerKeySource;
 }
 
 export interface ReviewerEngineMeta {
@@ -1039,118 +615,29 @@ export interface ReviewerEngineMeta {
 
 export interface ReviewerPayload {
   config: ReviewerConfig;
-  secret_status: ReviewerSecretStatus;
   engines_meta: readonly ReviewerEngineMeta[];
-}
-
-export interface ReviewerTestResult {
-  ok: boolean;
-  latency_ms?: number | null;
-  protocol?: string | null;
-  model?: string | null;
-  error_code?: string | null;
-}
-
-export const REVIEWER_TEST_LABELS: Readonly<Record<string, string>> = {
-  ok: '连通',
-  missing_credentials: '缺少密钥',
-  auth_failed: '鉴权失败',
-  connection_failed: '无法连接',
-  timeout: '超时',
-  upstream_error: '上游拒绝或响应异常',
-  not_configured: '尚未配置端点或模型',
-  unsupported: '当前版本不支持探测',
-  invalid_request: '请先保存配置',
-};
-
-export type ReviewerKeyTone = 'success' | 'run' | 'warning' | 'danger' | 'done';
-
-export interface ReviewerKeyState {
-  label: string;
-  tone: ReviewerKeyTone;
-  title: string;
-}
-
-/**
- * The one pill that answers "which key is in charge?" — the exact table the brief pins:
- * mismatch / unreadable are danger, a DPAPI copy is success, a live env var is run, an env-only
- * setup is a warning, nothing is done.
- */
-export function reviewerKeyState(status: ReviewerSecretStatus | null | undefined): ReviewerKeyState {
-  if (!status) return { label: '未保存', tone: 'done', title: '尚未读取密钥状态' };
-  if (status.env_key_invalid) {
-    return { label: '环境变量含控制字符', tone: 'danger', title: '环境变量含控制字符，密钥已停用，请修复环境变量值。' };
-  }
-  if (status.saved_key_endpoint_mismatch) {
-    return {
-      label: '密钥绑定其他地址',
-      tone: 'danger',
-      title: '已保存的密钥绑定的是另一个 base_url，Hub 已拒绝使用；改回原地址或重新录入。',
-    };
-  }
-  if (status.has_saved_key && status.saved_key_unreadable) {
-    return {
-      label: '无法解密，请重新录入',
-      tone: 'danger',
-      title: '换账户或换机后 Windows DPAPI 无法解密这份密钥；请重新录入或清除。',
-    };
-  }
-  if (status.has_saved_key) {
-    const hint = status.saved_key_hint ? `（${status.saved_key_hint}）` : '';
-    return {
-      label: '已保存（DPAPI）',
-      tone: 'success',
-      title: `密钥以 Windows DPAPI 当前用户作用域加密保存${hint}，绝不写入配置文件。`,
-    };
-  }
-  if (status.env_key_set && status.active_key_source === 'env') {
-    return { label: '环境变量生效', tone: 'run', title: '进程环境变量非空时总是优先于已保存密钥。' };
-  }
-  if (status.env_key_set) {
-    return { label: '仅环境变量', tone: 'warning', title: '当前平台只能在环境变量里配置密钥。' };
-  }
-  return { label: '未保存', tone: 'done', title: '尚无已保存密钥，也读不到环境变量。' };
+  /** The profiles that can review. */
+  agents: ReadonlyArray<{ id: string; name: string; model: string | null }>;
 }
 
 export interface ReviewerDraft {
   enabled: boolean;
-  defaultEnabled: boolean;
+  agent: string;
   engines: Record<string, boolean>;
-  protocol: ReviewerProtocol;
-  baseUrl: string;
-  model: string;
-  apiKeyEnv: string;
-  reasoningEffort: string;
-  useEnvProxy: boolean;
   reviewTimeoutSec: string;
   queueWaitSec: string;
   maxInflightTotal: string;
   maxAutoApprovalsPerSession: string;
   minConfidence: string;
-  apiKey: string;
   gateMode: ReviewerGateMode;
   requireParentPrinciple: boolean;
   maxLowRiskAutoPerSession: number;
-  extraHeaders: Readonly<Record<string, unknown>>;
 }
 
-export interface ReviewerConfigUpdate extends ReviewerGateFields {
-  enabled: boolean;
-  default_enabled: boolean;
-  engines: Record<string, boolean>;
-  backend: ReviewerBackend;
-  review_timeout_sec: number;
-  queue_wait_sec: number;
-  max_inflight_total: number;
-  max_auto_approvals_per_session: number;
-  min_confidence: number;
-  api_key?: string;
-}
+export type ReviewerConfigUpdate = Omit<ReviewerConfig, keyof ReviewerGateFields>;
 
 export interface ReviewerFieldErrors {
-  baseUrl?: string;
-  model?: string;
-  apiKeyEnv?: string;
+  agent?: string;
   reviewTimeoutSec?: string;
   queueWaitSec?: string;
   maxInflightTotal?: string;
@@ -1165,48 +652,32 @@ export interface ReviewerValidation {
 }
 
 export function reviewerDraftFromPayload(payload: ReviewerPayload): ReviewerDraft {
-  const config = payload.config;
-  const backend = config.backend;
+  const { config } = payload;
   return {
     enabled: config.enabled === true,
-    defaultEnabled: config.default_enabled === true,
+    agent: config.agent,
     engines: { ...(config.engines ?? {}) },
-    protocol: backend.protocol === 'responses' ? 'responses' : 'chat_completions',
-    baseUrl: String(backend.base_url ?? ''),
-    model: String(backend.model ?? ''),
-    apiKeyEnv: String(backend.api_key_env ?? ''),
-    reasoningEffort: String(backend.reasoning_effort ?? ''),
-    useEnvProxy: backend.use_env_proxy === true,
     reviewTimeoutSec: String(config.review_timeout_sec ?? 45),
     queueWaitSec: String(config.queue_wait_sec ?? 20),
     maxInflightTotal: String(config.max_inflight_total ?? 4),
     maxAutoApprovalsPerSession: String(config.max_auto_approvals_per_session ?? 30),
     minConfidence: String(config.min_confidence ?? 0.8),
-    apiKey: '',
     gateMode: config.gate_mode ?? 'legacy',
     requireParentPrinciple: config.require_parent_principle === true,
     maxLowRiskAutoPerSession: Number(config.max_low_risk_auto_per_session ?? 0),
-    extraHeaders: { ...(backend.extra_headers ?? {}) },
   };
 }
 
 export function canonicalReviewerDraft(draft: ReviewerDraft): string {
   return JSON.stringify({
     enabled: draft.enabled,
-    default_enabled: draft.defaultEnabled,
+    agent: draft.agent,
     engines: Object.fromEntries(Object.entries(draft.engines).sort(([a], [b]) => a.localeCompare(b))),
-    protocol: draft.protocol,
-    base_url: draft.baseUrl.trim(),
-    model: draft.model.trim(),
-    api_key_env: draft.apiKeyEnv.trim(),
-    reasoning_effort: draft.reasoningEffort || null,
-    use_env_proxy: draft.useEnvProxy,
     review_timeout_sec: draft.reviewTimeoutSec.trim(),
     queue_wait_sec: draft.queueWaitSec.trim(),
     max_inflight_total: draft.maxInflightTotal.trim(),
     max_auto_approvals_per_session: draft.maxAutoApprovalsPerSession.trim(),
     min_confidence: draft.minConfidence.trim(),
-    api_key: draft.apiKey,
   });
 }
 
@@ -1223,46 +694,9 @@ function numberInRange(
   return { value, error: null };
 }
 
-/** One endpoint, two spellings: the key binding and the draft are compared without a trailing slash. */
-export function normalizeEndpoint(value: string | null | undefined): string {
-  return String(value ?? '').trim().replace(/\/+$/, '').toLowerCase();
-}
-
-/**
- * Whether the saved key's endpoint mismatch is *live for this draft*. The Hub computes the flag
- * against the saved config's `base_url`, so once the draft points somewhere else the flag describes
- * a URL the person is already leaving — blocking the save there would trap them (they cannot fix the
- * endpoint because the page refuses to save the endpoint). Entering a new key resolves it anyway.
- */
-export function reviewerEndpointMismatch(
-  draft: ReviewerDraft,
-  secret: ReviewerSecretStatus | null | undefined,
-  savedBaseUrl: string,
-): boolean {
-  if (!secret?.saved_key_endpoint_mismatch) return false;
-  if (draft.apiKey.trim()) return false;
-  return normalizeEndpoint(draft.baseUrl) === normalizeEndpoint(savedBaseUrl);
-}
-
-export function validateReviewerDraft(
-  draft: ReviewerDraft,
-  secret: ReviewerSecretStatus | null | undefined,
-  savedBaseUrl = '',
-): ReviewerValidation {
+export function validateReviewerDraft(draft: ReviewerDraft): ReviewerValidation {
   const errors: ReviewerFieldErrors = {};
-  const baseUrl = draft.baseUrl.trim();
-  const model = draft.model.trim();
-
-  if (draft.enabled && !/^https?:\/\/\S+$/i.test(baseUrl)) {
-    errors.baseUrl = '启用审批代理时必须填写 http(s) 端点';
-  }
-  if (draft.enabled && !model) errors.model = '启用审批代理时必须填写模型名';
-  if (draft.apiKeyEnv.trim() && /\s/.test(draft.apiKeyEnv.trim())) {
-    errors.apiKeyEnv = '环境变量名不能包含空格';
-  }
-  if (!errors.baseUrl && reviewerEndpointMismatch(draft, secret, savedBaseUrl)) {
-    errors.baseUrl = '已保存的密钥绑定的是当前的 base_url：录入新密钥，或改到另一个端点后再保存';
-  }
+  if (draft.enabled && !draft.agent) errors.agent = '启用审批代理时必须选择评审用的 Profile';
 
   const timeout = numberInRange(draft.reviewTimeoutSec, 0.01, 300, '单次超时必须在 0.01–300 秒之间');
   if (timeout.error) errors.reviewTimeoutSec = timeout.error;
@@ -1282,246 +716,38 @@ export function validateReviewerDraft(
     && queue.value !== null && inflight.value !== null && cap.value !== null && confidence.value !== null
     ? {
       enabled: draft.enabled,
-      default_enabled: draft.defaultEnabled,
+      agent: draft.agent,
       engines: { ...draft.engines },
-      backend: {
-        protocol: draft.protocol,
-        base_url: baseUrl,
-        model,
-        api_key_env: draft.apiKeyEnv.trim(),
-        extra_headers: { ...draft.extraHeaders },
-        reasoning_effort: draft.reasoningEffort || null,
-        use_env_proxy: draft.useEnvProxy,
-      },
       review_timeout_sec: timeout.value,
       queue_wait_sec: queue.value,
       max_inflight_total: inflight.value,
       max_auto_approvals_per_session: cap.value,
       min_confidence: confidence.value,
-      gate_mode: draft.gateMode,
-      require_parent_principle: draft.requireParentPrinciple,
-      max_low_risk_auto_per_session: draft.maxLowRiskAutoPerSession,
-      ...(draft.apiKey.trim() ? { api_key: draft.apiKey.trim() } : {}),
     }
     : null;
 
   return { errors, formError: firstError, payload };
 }
 
-export function reviewerTestLabel(result: ReviewerTestResult | null | undefined): string {
-  if (!result) return '';
-  if (result.ok) {
-    const latency = typeof result.latency_ms === 'number' ? `${Math.round(result.latency_ms)} ms` : '';
-    return latency ? `连通 · ${latency}` : '连通';
-  }
-  const code = String(result.error_code ?? '');
-  return REVIEWER_TEST_LABELS[code] ?? (code || '测试失败');
-}
-
 // ----------------------------------------------------------------------------- routing critic
 
-export const ROUTING_CRITIC_EFFORTS = ['', 'none', 'minimal', 'low', 'medium', 'high'] as const;
-export const ROUTING_CRITIC_TEST_LABELS: Readonly<Record<string, string>> = {
-  ...REVIEWER_TEST_LABELS, missing_header: '缺少请求头环境变量', quota_exhausted: '额度不足或请求过多',
-};
-
-export interface RoutingCriticConfig {
-  enabled: boolean;
-  protocol: ReviewerProtocol;
-  base_url: string;
-  model: string;
-  api_key_env: string;
-  extra_headers: Record<string, { env: string }>;
-  reasoning_effort: string | null;
-  use_env_proxy: boolean;
-  timeout_sec: number;
-  max_concurrency: number;
-  max_input_chars: number;
-  max_output_tokens: number;
-}
-
+/** `GET /api/routing-critic`. Only the switch can change here; the rest lives in the trusted file. */
 export interface RoutingCriticPayload {
-  routing_critic: RoutingCriticConfig;
   configured: boolean;
-  credential_available: boolean;
-  secret_status: ReviewerSecretStatus;
-}
-
-export interface RoutingCriticDraft {
   enabled: boolean;
-  protocol: ReviewerProtocol;
-  baseUrl: string;
-  model: string;
-  apiKeyEnv: string;
-  apiKey: string;
-  extraHeaders: RoutingCriticConfig['extra_headers'];
-  reasoningEffort: string;
-  useEnvProxy: boolean;
-  timeoutSec: string;
-  maxConcurrency: string;
-  maxInputChars: string;
-  maxOutputTokens: string;
+  protocol?: 'chat_completions' | 'responses';
+  model?: string;
+  reasoning_effort?: string | null;
+  timeout_sec?: number;
+  max_concurrency?: number;
+  max_input_chars?: number;
+  max_output_tokens?: number;
+  has_key?: boolean;
 }
 
-export type RoutingCriticConfigUpdate = RoutingCriticConfig & { api_key?: string; clear_saved_key?: boolean };
-export type RoutingCriticFieldErrors = Partial<Record<keyof RoutingCriticDraft, string>>;
-export interface RoutingCriticValidation {
-  errors: RoutingCriticFieldErrors;
-  formError: string | null;
-  payload: RoutingCriticConfigUpdate | null;
-}
-export type RoutingCriticTestResult = ReviewerTestResult;
-
-export function routingCriticDraftFromPayload({ routing_critic: cfg }: RoutingCriticPayload): RoutingCriticDraft {
-  return {
-    enabled: cfg.enabled, protocol: cfg.protocol, baseUrl: cfg.base_url, model: cfg.model,
-    apiKeyEnv: cfg.api_key_env, apiKey: '', extraHeaders: cfg.extra_headers,
-    reasoningEffort: cfg.reasoning_effort ?? '', useEnvProxy: cfg.use_env_proxy,
-    timeoutSec: String(cfg.timeout_sec), maxConcurrency: String(cfg.max_concurrency),
-    maxInputChars: String(cfg.max_input_chars), maxOutputTokens: String(cfg.max_output_tokens),
-  };
-}
-
-export function canonicalRoutingCriticDraft(draft: RoutingCriticDraft): string {
-  return JSON.stringify({ ...draft, apiKey: Boolean(draft.apiKey) });
-}
-
-// Host names ignore case and default ports. Paths are case-sensitive in the DPAPI binding.
-function criticBinding(value: string): string {
-  try {
-    const url = new URL(value.trim());
-    const path = value.trim().replace(/^https?:\/\/[^/]*/i, '').replace(/\/+$/, '');
-    return normalizeEndpoint(url.origin) + path;
-  } catch {
-    return '';
-  }
-}
-
-export function routingCriticEndpointMismatch(
-  draft: RoutingCriticDraft, secret: ReviewerSecretStatus | null | undefined, savedBaseUrl: string,
-): boolean {
-  return !draft.apiKey.trim() && !!secret && (secret.saved_key_endpoint_mismatch ||
-    (secret.has_saved_key && criticBinding(draft.baseUrl) !== criticBinding(savedBaseUrl)));
-}
-
-export const ROUTING_CRITIC_LIMITS = [
-  ['timeoutSec', '单次超时（秒）', 'timeout_sec', 0.5, 30],
-  ['maxConcurrency', '最大并发', 'max_concurrency', 1, 16],
-  ['maxInputChars', '最大输入字符数', 'max_input_chars', 4096, 65536],
-  ['maxOutputTokens', '最大输出 Token 数', 'max_output_tokens', 128, 8192],
-] as const;
-
-export function validateRoutingCriticDraft(
-  draft: RoutingCriticDraft, secret: ReviewerSecretStatus | null | undefined, savedBaseUrl: string,
-): RoutingCriticValidation {
-  const errors: RoutingCriticFieldErrors = {};
-  const base = draft.baseUrl.trim();
-  const model = draft.model.trim();
-  const env = draft.apiKeyEnv.trim();
-  const controls = /[\x00-\x1f\x7f]/;
-  if (!base && (draft.enabled || draft.apiKey)) errors.baseUrl = '启用路由审查或录入密钥时必须填写 http(s) 端点';
-  if (base) {
-    try {
-      const url = new URL(base);
-      if (!/^https?:\/\/[^/]/i.test(base) || /^https?:\/\/[^/]*@/i.test(base) ||
-          /[\s\\?#]/.test(base) || controls.test(base) || [...base].length > 512 || url.port === '0') {
-        errors.baseUrl = '请输入有效的端点地址，不能包含用户信息、查询或片段';
-      } else if (url.protocol === 'http:' && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(base)) {
-        errors.baseUrl = '非本机端点必须使用 HTTPS';
-      }
-    } catch {
-      errors.baseUrl = '请输入有效的 http(s) 端点';
-    }
-  }
-  if (!errors.baseUrl && routingCriticEndpointMismatch(draft, secret, savedBaseUrl)) {
-    errors.baseUrl = '端点与已保存密钥不匹配，请重新录入或清除已保存的密钥';
-  }
-  if ((draft.enabled && !model) || [...model].length > 160 || controls.test(model)) errors.model = '启用时请填写模型，最多 160 个字符';
-  if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(env) || env.toUpperCase() === 'HUB_REVIEWER_API_KEY') {
-    errors.apiKeyEnv = '请填写独立的密钥环境变量名，最多 128 个字符';
-  }
-  if (draft.apiKey && (draft.apiKey !== draft.apiKey.trim() || controls.test(draft.apiKey) || [...draft.apiKey].length > 4096)) {
-    errors.apiKey = '密钥格式无效';
-  }
-  for (const [field, label, , min, max] of ROUTING_CRITIC_LIMITS) {
-    const n = Number(draft[field]);
-    if (!Number.isFinite(n) || n < min || n > max || (field !== 'timeoutSec' && !Number.isInteger(n))) {
-      errors[field] = label + '应在 ' + min + '–' + max + ' 之间' + (field === 'timeoutSec' ? '' : '，且为整数');
-    }
-  }
-  const formError = Object.values(errors)[0] ?? null;
-  return { errors, formError, payload: formError ? null : {
-    enabled: draft.enabled, protocol: draft.protocol, base_url: base, model, api_key_env: env,
-    extra_headers: draft.extraHeaders, reasoning_effort: draft.reasoningEffort || null,
-    use_env_proxy: draft.useEnvProxy, timeout_sec: Number(draft.timeoutSec),
-    max_concurrency: Number(draft.maxConcurrency), max_input_chars: Number(draft.maxInputChars),
-    max_output_tokens: Number(draft.maxOutputTokens), ...(draft.apiKey ? { api_key: draft.apiKey } : {}),
-  } };
-}
-
-/** `GET /api/routing-critic/recent`: the window summary plus the newest refused launches. */
-export interface RoutingCriticRecentSummary {
-  window_hours: number;
-  total: number;
-  complete: number;
-  unreviewed: number;
-  /** `null` when the window holds no review at all. */
-  coverage_rate: number | null;
-  timeout_count: number;
-  timeout_rate: number | null;
-  verdicts: Record<string, number>;
-  intercepted_count: number;
-  overridden_count: number;
-  unoverridden_count: number;
-}
-
-export interface RoutingCriticRecentItem {
-  review_id: string;
-  turn_id: string;
-  created_at: number | null;
-  finished_at: number | null;
-  agent_type: string | null;
-  engine: string | null;
-  effective_model: string | null;
-  effective_thinking_level: string | null;
-  verdict: 'WARNING' | 'HIGH_RISK' | string;
-  reason: string | null;
-  recommendation: string | null;
-  disposition: string | null;
-  disposition_reason: string | null;
-  disposition_at: number | null;
-  launched_session_id: string | null;
-  overridden: boolean;
-}
-
-export interface RoutingCriticRecentPayload {
-  summary: RoutingCriticRecentSummary;
-  items: RoutingCriticRecentItem[];
-}
-
-export interface RoutingCriticRecentQuery {
-  limit: number;
-  window_hours: number;
-}
-
-/** A 0..1 ratio as a percentage with at most one decimal (`96.7%`, `2.5%`, `95%`); `—` when there is nothing to divide. */
-export function formatRatio(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return `${Math.round(value * 1000) / 10}%`;
-}
-
-/** Epoch seconds as local `MM-DD HH:mm`; `—` when unknown. */
-export function formatAuditTime(epochSec: number | null | undefined): string {
-  if (epochSec === null || epochSec === undefined || !Number.isFinite(epochSec)) return '—';
-  const date = new Date(epochSec * 1000);
-  const pad = (value: number): string => String(value).padStart(2, '0');
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-export function routingCriticTestLabel(result: RoutingCriticTestResult | null | undefined): string {
-  if (!result) return '';
-  if (result.ok) return reviewerTestLabel(result);
-  return ROUTING_CRITIC_TEST_LABELS[result.error_code ?? ''] ?? '测试失败';
+export interface RoutingCriticTestResult {
+  ok: boolean;
+  reason_code?: string;
 }
 
 // ------------------------------------------------------------------------------- update
@@ -1568,6 +794,8 @@ export interface SettingsUpdateStatus extends DesktopUpdateStatus {
 export interface UpdateSnapshot {
   status: SettingsUpdateStatus | null;
   descriptor: UpdateButtonDescriptor | null;
+  /** Whether anything answered yet: only then does a missing status mean "not in the desktop app". */
+  answered: boolean;
 }
 
 export interface UpdateActionResult {
@@ -1590,19 +818,20 @@ export const UPDATE_PREFERENCE_LABELS: ReadonlyArray<{
   { key: 'auto_apply_on_restart', label: '重启时自动安装', help: '下次启动桌面应用时直接装好已下载的版本。' },
 ];
 
-export function appModeLabel(status: SettingsUpdateStatus | null): string {
-  if (!status || status.supported !== true) return '源码运行';
-  return status.desktop_app?.mode === 'portable' ? '便携版' : '安装版';
+export function appModeLabel(app: DesktopAppInfo): string {
+  return app.mode === 'portable' ? '便携版' : '安装版';
 }
 
-export function appModeDetail(status: SettingsUpdateStatus | null): string {
-  if (!status || status.supported !== true) {
-    return '源码运行：更新由 git 管理，日志输出在启动终端中查看';
-  }
-  const version = status.desktop_app?.shell_version || status.current_version || '';
-  return status.desktop_app?.mode === 'portable'
-    ? `便携版：随应用目录一起移动${version ? `，外壳 ${version}` : ''}`
-    : `安装版：装在系统目录，按用户级更新${version ? `，外壳 ${version}` : ''}`;
+const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
+  invalid_updater_config: '更新设置文件格式不正确',
+  read_updater_config_failed: '无法读取更新设置文件',
+  create_logs_failed: '无法创建日志目录',
+  open_logs_failed: '无法打开日志目录',
+};
+
+/** Why the desktop app did not do what it was asked. A code without a sentence is shown as it is. */
+export function appErrorText(code: string | null | undefined): string {
+  return code ? (Object.hasOwn(APP_ERROR_TEXT, code) ? APP_ERROR_TEXT[code]! : code) : '';
 }
 
 export function preferencesRequireRestart(block: UpdatePreferencesBlock | null | undefined): boolean {
@@ -1636,10 +865,10 @@ export interface McpClientTab {
 }
 
 export const MCP_CLIENTS: readonly McpClientTab[] = [
-  { id: 'codex', label: 'Codex', where: '粘贴到 ~/.codex/config.toml，重启 Codex 后生效。' },
-  { id: 'claude', label: 'Claude', where: '粘贴到项目根的 .mcp.json（或用户级 ~/.claude.json 的 mcpServers）。' },
-  { id: 'cursor', label: 'Cursor', where: '粘贴到 ~/.cursor/mcp.json（项目级用 <repo>/.cursor/mcp.json）。' },
-  { id: 'json', label: '通用 JSON', where: '任何支持 Streamable HTTP 的宿主：把这段 JSON 加进它的 mcpServers。' },
+  { id: 'codex', label: 'Codex', where: '粘贴到 ~/.codex/config.toml，再从设好变量的终端启动 Codex。' },
+  { id: 'claude', label: 'Claude', where: '粘贴到项目根的 .mcp.json，再从设好变量的终端启动 Claude。' },
+  { id: 'cursor', label: 'Cursor', where: '粘贴到 ~/.cursor/mcp.json，再从设好变量的终端启动 Cursor。' },
+  { id: 'json', label: '通用 JSON', where: '任何支持 Streamable HTTP 的宿主：把这段 JSON 加进它的 mcpServers。占位内容优先换成宿主自己的环境变量写法，不要提交到仓库。' },
 ];
 
 function tomlString(value: string): string {
@@ -1650,41 +879,47 @@ function tomlString(value: string): string {
 export function mcpSnippet(tab: McpClientTab['id'], endpointUrl: string): string {
   const url = String(endpointUrl ?? '').trim();
   if (tab === 'codex') {
-    return ['[mcp_servers.sub-agent-hub]', `url = ${tomlString(url)}`, 'startup_timeout_sec = 30'].join('\n');
+    return ['[mcp_servers.agent-hub]', `url = ${tomlString(url)}`, 'bearer_token_env_var = "HUB_TOKEN"', 'startup_timeout_sec = 30'].join('\n');
   }
+  const headers = { Authorization: `Bearer ${tab === 'cursor' ? '${env:HUB_TOKEN}' : tab === 'claude' ? '${HUB_TOKEN}' : '<访问凭据>'}` };
   const server = tab === 'cursor'
-    ? { url }
-    : tab === 'claude'
-      ? { type: 'http', url }
-      : { type: 'streamable-http', url };
-  return JSON.stringify({ mcpServers: { 'sub-agent-hub': server } }, null, 2);
+    ? { url, headers }
+    : { type: tab === 'claude' ? 'http' : 'streamable-http', url, headers };
+  return JSON.stringify({ mcpServers: { 'agent-hub': server } }, null, 2);
+}
+
+/** Both names are the ones `hub guide` uses. The prompt keeps the token out of the shell history. */
+export function hubEnvSnippet(endpointUrl: string): string {
+  return [`$env:HUB_API_URL = "${endpointUrl.replace(/\/mcp$/, '')}"`, '$env:HUB_TOKEN = Read-Host "Hub 访问凭据" -MaskInput'].join('\n');
 }
 
 export const MCP_CALL_SAMPLE = `spawn_subagent(
+  command_id="review-module-1",
   agent_type="omp",
   task="分析并重构模块",
-  model="kimi-code/k3.1-pro",
-  thinking_level="max",
-  env={"CUSTOM_FLAG": "1"}
+  leaf_worker=True,
+  approval_mode="ask"
 )`;
 
-/** The exact tool list advertised by the Hub, kept 1:1 with `static/index.html` `#mcpModal`. */
+/** The tools of the v1 Hub (`catalog` in `api.rs`), in its order. */
 export const MCP_TOOLS: ReadonlyArray<{ name: string; description: string }> = [
-  { name: 'list_agent_profiles', description: '列出所有可调用的 Profile、路由指南与模型开关状态。' },
-  { name: 'discover_agent_models_and_thinking_levels', description: '重新扫描本机引擎的模型与思考等级，并返回可用列表。' },
-  { name: 'spawn_subagent', description: '按指定 Profile、模型与思考等级启动一个 Sub-Agent 会话。' },
-  { name: 'spawn_subagents', description: '批量启动多个会话并返回一个 all_settled wait URL。' },
-  { name: 'get_subagent_status_and_trace', description: '查询会话执行到第几步、调用了哪些工具与当前活动。' },
-  { name: 'get_subagent_final_response', description: '读取会话的最终回复与任务总结，进程结束后仍可查询。' },
-  { name: 'send_to_subagent', description: '向运行中的 Sub-Agent 发送消息或补充指令。' },
-  { name: 'respond_to_subagent', description: '使用 request_id 幂等回复问题、审批或拒绝反馈。' },
-  { name: 'GET wait_url', description: '重复同一个 URL 等待 waiting、ask、done 或 failed。' },
-  { name: 'summarize_subagent_transcript', description: '解析引擎原生日志，返回高信噪比的执行摘要。' },
-  { name: 'read_subagent_screen', description: '读取 Sub-Agent 的终端画面，可选择附带原始 TUI 文本。' },
-  { name: 'list_active_sessions', description: '列出正在运行的会话，以及持久化的历史会话。' },
-  { name: 'resume_subagent', description: '恢复已结束或已归档的会话（沿用同一个 session_id），可顺带送入一条消息。' },
-  { name: 'list_archived_sessions', description: '列出归档会话：结束原因、结束时间、是否可恢复与不可恢复的原因。' },
-  { name: 'terminate_subagent', description: '终止指定会话，并持久化它的最终回复。' },
+  { name: 'list_agent_profiles', description: '列出可用的 Profile，以及模型、能力和占用。' },
+  { name: 'list_subagents', description: '列出自己的会话，未结束的在前。' },
+  { name: 'spawn_subagent', description: '按 Profile 启动一个会话，引擎满时排队。同一 command_id 只用于重试同样的内容。' },
+  { name: 'spawn_subagents', description: '一次启动最多 32 个会话，共用一个等待句柄。' },
+  { name: 'create_wait_group', description: '把多个等待句柄合成一个。' },
+  { name: 'wait_for_hub', description: '等待一个句柄，直到有审批、完成或失败。' },
+  { name: 'respond_to_subagent', description: '答复一个待处理请求。拒绝时必须写明原因。' },
+  { name: 'respond_to_subagents', description: '一次答复最多 50 个请求，逐项返回结果。' },
+  { name: 'configure_approvals', description: '修改一个会话的规则、放行前缀和审批代理，或撤销原则。' },
+  { name: 'send_to_subagent', description: '给会话发下一条消息，在当前轮次之后执行。' },
+  { name: 'resume_subagent', description: '继续一个会话，关闭之后也可以。' },
+  { name: 'interrupt_subagent', description: '停止当前轮次，保留会话。' },
+  { name: 'cancel_queue', description: '取消还没开始的启动或消息。' },
+  { name: 'read_subagent_screen', description: '读取终端画面。' },
+  { name: 'get_subagent_final_response', description: '读取最终回复，会话关闭后仍可查。' },
+  { name: 'collect_and_terminate', description: '收取已结束会话的结果并关闭它。' },
+  { name: 'terminate_subagent', description: '终止并归档一个会话。' },
 ];
 
 export const MCP_STATE_LABELS: Readonly<Record<McpConnectionState, string>> = {
@@ -1695,21 +930,33 @@ export const MCP_STATE_LABELS: Readonly<Record<McpConnectionState, string>> = {
 
 // -------------------------------------------------------------------------------- ports
 
+/** What this Hub cannot do on one page. `blocked`: nothing on it works, so only the note is shown. */
+export interface SettingsLimit { note: string; blocked?: boolean }
+
 export interface SettingsSnapshot {
   profiles: Record<string, ProfileRecipe>;
+  /** Whether the Hub can make and delete profiles. */
+  canDeriveProfiles: boolean;
   engines: Record<string, EngineInfo>;
   concurrency: ConcurrencyDocument;
   routing: RoutingGuideState;
-  routingCritic: RoutingCriticPayload;
+  /** `null`: this Hub has no routing review. */
+  routingCritic: RoutingCriticPayload | null;
   reviewer: ReviewerPayload;
   defaultCwd: string | null;
   hubPort: number | null;
 }
 
+/** A Hub without the approval reviewer leaves it out; its page is then `blocked`. */
+export type LoadedSettings = Omit<SettingsSnapshot, 'reviewer'> & {
+  reviewer?: ReviewerPayload | null;
+};
+
 /** `GET /api/profiles` — the one payload every data page starts from. */
 export interface ProfilesPayload {
   presets?: PresetState;
   profiles?: Record<string, ProfileRecipe> | null;
+  can_derive_profiles?: boolean;
   engines_catalog?: Record<string, EngineInfo> | null;
   global_routing_instructions?: string | null;
   subagent_idle_timeout_minutes?: number | null;
@@ -1719,18 +966,14 @@ export interface ProfilesPayload {
   concurrency?: ConcurrencyDocument | null;
 }
 
-export interface ReviewerPayloadWire {
-  config?: Partial<ReviewerConfig> | null;
-  secret_status?: Partial<ReviewerSecretStatus> | null;
-  engines_meta?: readonly ReviewerEngineMeta[] | null;
-}
-
 export type AccountEngine = 'agy' | 'codex';
 export interface EngineAccount {
   id: string;
   engine: AccountEngine;
   name: string;
-  status: 'new' | 'ready' | 'pending' | 'failed' | 'disabled' | 'missing';
+  status: 'new' | 'ready' | 'disabled' | 'missing' | 'undeclared' | 'unsafe';
+  /** The Hub made its folder, so its command line can log it in. */
+  managed?: boolean;
 }
 /**
  * How a model spreads new sessions over the engine's account pool: `round_robin` takes members in
@@ -1745,33 +988,30 @@ export const DEFAULT_POOL_MEMBER = 'default';
 export const DEFAULT_ACCOUNT_WEIGHT = 1;
 export const MAX_ACCOUNT_WEIGHT = 100;
 /**
- * One pool member's recent usage, read-only telemetry the Hub gathers from the engine's own
- * transcripts. Times are epoch seconds; a missing reading is `null`, never 0.
+ * One pool member's load and recent usage. Times are epoch seconds. A reading that the Hub has no
+ * evidence for is absent or `null`, never 0.
  */
 export interface AccountUsageSummary {
-  /** Tokens counted in the last 5 hours, over `window_sessions` sessions. */
-  window_tokens: number;
-  window_sessions: number;
-  avg_session_tokens: number;
   /** Sessions running, starting or queued on this member now. */
   inflight: number;
-  observed_at: number | null;
-  /** Codex 5-hour (primary) and weekly (secondary) rate-limit windows. */
-  primary_used_pct: number | null;
-  primary_resets_at: number | null;
-  secondary_used_pct: number | null;
-  secondary_resets_at: number | null;
-  rate_limit_observed_at: number | null;
-  /** Whether `usage_balanced` may trust this reading; otherwise it falls back to round robin. */
-  fresh: boolean;
-  stale_reason: string | null;
   /** Set while a used-up quota keeps every pool policy away from this member. */
   cooldown_until: number | null;
-  cooldown_reason: string | null;
+  /** Tokens counted in the last 5 hours. */
+  window_tokens?: number;
+  observed_at?: number | null;
+  /** Codex 5-hour (primary) and weekly (secondary) rate-limit windows. */
+  primary_used_pct?: number | null;
+  primary_resets_at?: number | null;
+  secondary_used_pct?: number | null;
+  secondary_resets_at?: number | null;
+  /** Whether `usage_balanced` may trust this reading; otherwise it falls back to round robin. */
+  fresh?: boolean;
 }
 /** What the Hub sends. An older Hub (or fixture) has no pools, policies or weights: read them as empty. */
 export interface AccountState {
   accounts: EngineAccount[];
+  /** Whether logins can be added and cooldowns cleared here. */
+  manageable?: boolean;
   bindings: Record<AccountEngine, Record<string, string>>;
   /** Ordered pool members per engine: account ids and `DEFAULT_POOL_MEMBER`. */
   pools?: Record<AccountEngine, string[]>;
@@ -1786,7 +1026,7 @@ export interface AccountState {
 export type LoadedAccountState = Required<AccountState>;
 export interface AccountRequest {
   action:
-    | 'add' | 'rename' | 'bind' | 'login' | 'disable' | 'enable' | 'pool' | 'policy' | 'weight'
+    | 'add' | 'rename' | 'bind' | 'disable' | 'enable' | 'pool' | 'policy' | 'weight'
     | 'clear_cooldown';
   engine: AccountEngine;
   account?: string;
@@ -1823,17 +1063,16 @@ export function clearCooldownRequest(engine: AccountEngine, member: string): Acc
  * `saveGlobalConcurrency` → `PATCH /api/concurrency`, … Ports reject with an `Error` whose `message`
  * is what the page shows inline; a 409 from `saveProfile` must reach the page as a profile-id error.
  */
-export interface SettingsPorts {
+export interface SettingsPorts extends Partial<DispatchApi> {
+  limits?: Partial<Record<SettingsPageId, SettingsLimit>>;
   accounts?(op?: AccountRequest): Promise<AccountState>;
   /** `GET /api/profiles` (+ concurrency document). */
-  load(): Promise<SettingsSnapshot>;
+  load(): Promise<LoadedSettings>;
   /** `GET /api/profiles?refresh=true`. */
-  rescanEngines(): Promise<SettingsSnapshot>;
+  rescanEngines(): Promise<LoadedSettings>;
 
   saveProfile(payload: ProfileSavePayload, options?: ProfileSaveOptions): Promise<ProfileRecipe>;
   deleteProfile(id: string): Promise<void>;
-  /** L3 undo hook: the shell raises the deleted recipe in a snackbar with 撤销. */
-  onUndoDeleteProfile?(snapshot: DeletedProfileSnapshot): void;
 
   setEngineEnabled(engine: string, enabled: boolean): Promise<void>;
   setModelEnabled(engine: string, model: string, enabled: boolean): Promise<void>;
@@ -1850,17 +1089,14 @@ export interface SettingsPorts {
 
   saveRoutingGuide(payload: RoutingGuideUpdate): Promise<void>;
 
-  saveRoutingCriticConfig(payload: RoutingCriticConfigUpdate): Promise<RoutingCriticPayload>;
-  clearRoutingCriticKey(): Promise<RoutingCriticPayload>;
+  saveRoutingCriticConfig(payload: { enabled: boolean }): Promise<RoutingCriticPayload | null>;
   testRoutingCriticConfig(): Promise<RoutingCriticTestResult>;
-  /** `GET /api/routing-critic/recent`: audit stats and the newest refused launches (read-only). */
-  readRoutingCriticRecent(query: RoutingCriticRecentQuery): Promise<RoutingCriticRecentPayload>;
   saveReviewerConfig(payload: ReviewerConfigUpdate): Promise<ReviewerPayload>;
-  clearReviewerKey(): Promise<ReviewerPayload>;
-  testReviewerConfig(): Promise<ReviewerTestResult>;
 
-  /** `GET /api/hub/desktop-update/status`. */
+  /** `GET /api/hub/desktop-update/status`, now. */
   readUpdate(): Promise<UpdateSnapshot>;
+  /** Every later answer to the page's one update poll. Returns the unsubscribe function. */
+  watchUpdate(listener: (update: UpdateSnapshot) => void): () => void;
   runUpdateAction(action: UpdateActionName, control: UpdateControl | null): Promise<UpdateActionResult>;
   saveUpdatePreferences(preferences: UpdatePreferences): Promise<UpdateRequestAck>;
   openLogDir(): Promise<UpdateActionResult>;

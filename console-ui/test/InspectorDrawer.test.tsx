@@ -43,6 +43,7 @@ it('loads an archived overview once, copies identifiers, and opens the archived 
     effective_model: '9', effective_model_label: '豆包 2.1 Lite',
   });
   app = harness([old], ({ url }) => {
+    if (url.pathname === '/api/archive/old') return json(old);
     if (url.pathname === '/api/sessions/old') return json({ ...old, turn_id: 't1',
       conversation_ref: { thread_id: 'native-thread' }, files_changed: ['src/file.ts'] });
     if (url.pathname.endsWith('/transcript')) return json({ entries: [

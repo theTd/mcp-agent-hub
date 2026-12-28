@@ -531,3 +531,47 @@ describe('follow-pause', () => {
     expect(host.querySelector<HTMLElement>('.tx-jump')!.hidden).toBe(true);
   });
 });
+
+describe('resolved interactions', () => {
+  const interaction = (id: string, resolution: Record<string, unknown> | undefined, pending = false) => ({
+    id,
+    kind: 'interaction',
+    timestamp: 1_700_000_000,
+    pending,
+    interaction: { kind: 'approval_request', summary: 'echo HUB_OK', title: '审批 echo HUB_OK' },
+    resolution,
+  });
+
+  it('shows a denied approval with the deny glyph and danger state, not the green check', () => {
+    const view = mount();
+    view.update({
+      status: 'completed',
+      entries: [interaction('i1', { by: 'auto', text: '已拒绝：Do not run this command', timestamp: 1_700_000_010 })],
+    });
+    const row = host.querySelector('.tx-ask')!;
+    expect(row.getAttribute('data-state')).toBe('denied');
+    expect(row.querySelector('.tx-row-icon use')?.getAttribute('href')).toBe('#i-x');
+    expect(row.querySelector('.tx-ask-state')?.textContent).toBe('已拒绝：Do not run this command');
+    // The bare refusal (no reason recorded) is a denial too.
+    view.update({ status: 'completed', entries: [interaction('i2', { by: 'auto', text: '已拒绝', timestamp: 1_700_000_011 })] });
+    expect(host.querySelector('.tx-ask')!.getAttribute('data-state')).toBe('denied');
+    expect(host.querySelector('.tx-row-icon use')?.getAttribute('href')).toBe('#i-x');
+  });
+
+  it('keeps the check for an automatic pass and the one-line answer for a parent reply', () => {
+    const view = mount();
+    view.update({
+      status: 'completed',
+      entries: [
+        interaction('a1', { by: 'auto', text: '已按自动批准规则放行', timestamp: 1_700_000_010 }),
+        interaction('a2', { by: 'parent', text: '第一次回答\n补充说明', timestamp: 1_700_000_011 }),
+      ],
+    });
+    const rows = [...host.querySelectorAll('.tx-ask')];
+    expect(rows.map((row) => row.getAttribute('data-state'))).toEqual(['auto', 'answered']);
+    expect(rows[0].querySelector('.tx-row-icon use')?.getAttribute('href')).toBe('#i-check');
+    expect(rows[0].querySelector('.tx-ask-state')?.textContent).toBe('已按自动批准规则放行');
+    expect(rows[1].querySelector('.tx-row-icon use')?.getAttribute('href')).toBe('#i-check');
+    expect(rows[1].querySelector('.tx-ask-state')?.textContent).toBe('第一次回答');
+  });
+});

@@ -1,191 +1,871 @@
-// REST / WebSocket client for the hub's console API (server.py, section 4).
+// The console's one client for the Rust Hub's v1 interface (docs/rust-runtime.md, 阶段 3A 共享接口).
+//
+// Every request goes through `authorized`: same origin, Bearer in a header, no redirects. The token
+// lives in this module's memory only. Everything that changes the Hub is a command with a stable id,
+// so a lost answer is looked up instead of being sent twice.
+import {
+  archiveEntries, closeAction, codeText, groupOf, isAlive, isShell, liveEntries, needsWait, scopeText, toAccounts,
+  toApprovals, toCatalog, toDelivery, toInteraction, toReviewer, toSession,
+} from './hub-view.js';
 
-async function request(method, url, body, { timeoutMs, signal } = {}) {
-  const init = { method, headers: {} };
-  if (timeoutMs) {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    init.signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  } else if (signal) init.signal = signal;
+const PAGE = 200;
+const MAX_ROWS = 5000;
+const MAX_EVENTS = 1000;
+const RECENT = 50; // the archived rows that the session list itself shows
+const REQUEST_MS = 10_000;
+const COMMAND_MS = 30_000;
+const WATCH_SEC = 25;
+const CLOSE_MS = 10_000;
+
+// ------------------------------------------------------------------------------- transport
+
+let token = '';
+let expiredToken = ''; // an injected token the Hub turned down: it belongs to a Hub that is gone
+
+/** The desktop shell injects its runtime only on this page's own local origin; check it anyway. */
+function injectedToken() {
+  const runtime = globalThis.__HUB_RUNTIME__;
+  if (runtime?.v !== 1 || typeof runtime.token !== 'string') return '';
+  try {
+    return new URL(runtime.base_url).origin === location.origin ? runtime.token : '';
+  } catch {
+    return '';
+  }
+}
+
+export function setHubToken(value) {
+  token = String(value ?? '').trim();
+  dispatch = null; // whether pauses may be read depends on who asks
+  dispatchAt = 0;
+}
+
+function hubError(message, fields) {
+  return Object.assign(new Error(message), fields);
+}
+
+/**
+ * The desktop shell gives each run of the Hub its own token, so a window that outlived a restart is
+ * refused for good: only loading the page again brings it the new one.
+ */
+function unauthorized(message) {
+  return expiredToken && expiredToken === injectedToken()
+    ? hubError('Hub 已经重启，这个窗口的连接已失效', { status: 401, code: 'window_expired', data: null })
+    : hubError(message, { status: 401, code: 'unauthorized', data: null });
+}
+
+/** True for the failures only a new token can fix. */
+export function needsHubToken(error) {
+  return error?.status === 401;
+}
+
+function currentToken() {
+  const injected = injectedToken();
+  return token ||= injected === expiredToken ? '' : injected;
+}
+
+/** Without a token nothing is sent at all. */
+async function authorized(path, init = {}, bearer = currentToken()) {
+  const url = new URL(path, location.origin);
+  if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) throw new Error('只允许访问本机 Hub');
+  if (!bearer) throw unauthorized('需要访问凭据');
+  return fetch(url.pathname + url.search, {
+    ...init, headers: { ...init.headers, Authorization: `Bearer ${bearer}` },
+    cache: 'no-store', credentials: 'omit', redirect: 'error',
+  });
+}
+
+async function hubFetch(path, init) {
+  const bearer = currentToken();
+  const res = await authorized(path, init, bearer);
+  if (res.status === 401) {
+    if (token === bearer) token = '';
+    if (bearer === injectedToken()) expiredToken = bearer;
+    throw unauthorized('访问凭据无效');
+  }
+  return res;
+}
+
+/**
+ * The paths that the desktop shell answers in its own window; everywhere else they are the Hub's
+ * 404. Whether the token is still good is for the Hub's own answers to say, so a 401 keeps it.
+ */
+export async function desktopFetch(path, init) {
+  if (!/^\/api\/hub\/(desktop-update\/[a-z-]+|ui-theme)$/.test(path)) throw new Error('不是桌面接口');
+  return authorized(path, init);
+}
+
+async function request(method, path, body, { timeoutMs = REQUEST_MS, signal, via = hubFetch, nullable = false } = {}) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const init = { method, headers: { Accept: 'application/json' }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  const res = await fetch(url, init);
-  const text = await res.text();
-  let data = null;
-  if (text) {
-    try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  }
+  const res = await via(path, init).catch((error) => {
+    // The browser words its own network failure in English; the cause stays with the error.
+    throw error instanceof TypeError ? Object.assign(new Error('连不上 Hub', { cause: error }), { name: error.name }) : error;
+  });
+  let data;
+  try { data = await res.json(); } catch { /* reported below */ }
   if (!res.ok) {
-    // FastAPI puts actionable text in `detail`, while typed refusals (400/403) put the
-    // human-readable sentence in `message` and may leave `detail` empty or a machine code.
-    const firstText = [data?.message, data?.detail, data?.error]
-      .find((value) => typeof value === 'string' && value.trim() !== '');
-    const detail = firstText ?? data?.detail ?? data?.error ?? `${res.status} ${res.statusText}`;
-    const err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
-    err.status = res.status;
-    err.code = data?.code ?? data?.error;
-    err.detail = data?.detail;
-    // The payload rides along: a 409's `capacity` block has to reach whoever explains the refusal.
-    err.data = data ?? null;
-    // Desktop-update throttling answers 429 with Retry-After; the caller has to say how long.
-    const retryAfterHeader = res.headers?.get?.('Retry-After');
-    const retryAfter = retryAfterHeader === null || retryAfterHeader === undefined || retryAfterHeader === ''
-      ? Number.NaN : Number(retryAfterHeader);
-    if (Number.isFinite(retryAfter) && retryAfter >= 0) err.retryAfter = retryAfter;
-    throw err;
+    const code = data?.code ?? data?.error;
+    const known = codeText(code);
+    const message = (known !== code && known) || data?.message || code || `${res.status} ${res.statusText}`;
+    throw hubError(message, { status: res.status, code, data: { ...data, message }, retryable: data?.retryable === true });
   }
-  return data ?? {};
+  if (nullable && data === null) return null;
+  if (!data || typeof data !== 'object') throw hubError('Hub 返回了无法识别的内容', { status: res.status });
+  return data;
 }
 
 const enc = encodeURIComponent;
+const get = (path, options) => request('GET', path, undefined, options);
 
-/** `3` / `null` as text, for the capacity sentences below. */
-function limitText(limit) {
-  return Number.isFinite(limit) ? String(limit) : '不限';
+// -------------------------------------------------------------------------------- commands
+
+/** Ids of commands without a definite answer, keyed by their content: repeating one reuses its id. */
+const undecided = new Map();
+
+const definitive = (error) => error.status >= 400 && error.status < 500 && error.status !== 401;
+
+async function receiptFor(body, options) {
+  try {
+    return await request('POST', '/api/commands', body, options);
+  } catch (error) {
+    // A gateway that lost the Hub says no more than a broken connection. `hub_unverified` does: nothing was sent.
+    if (error.status && (error.status !== 502 || error.code === 'hub_unverified')) throw error;
+    // The connection broke, so the command may have landed. Its receipt knows; only a Hub that
+    // never saw this id gets it again, and the id keeps even that from running twice.
+    try {
+      return await get(`/api/commands/${enc(body.command_id)}`, options);
+    } catch (lookup) {
+      if (needsHubToken(lookup)) {
+        throw hubError('没有收到 Hub 的回执，结果未知。请重新连接后先核对会话，再决定是否重发。', { status: 0, code: 'unconfirmed' });
+      }
+      if (lookup.status !== 404) throw hubError(lookup.message);
+      return request('POST', '/api/commands', body, options);
+    }
+  }
 }
 
-function countText(value) {
-  return Number.isFinite(value) ? String(value) : '?';
+async function command(action, target, payload) {
+  const content = JSON.stringify([action, target, payload]);
+  const id = undecided.get(content) ?? `web-${crypto.randomUUID()}`;
+  undecided.set(content, id);
+  let receipt;
+  try {
+    receipt = await receiptFor(
+      { v: 1, command_id: id, action, ...(target ? { target } : {}), payload }, { timeoutMs: COMMAND_MS });
+  } catch (error) {
+    if (definitive(error)) undecided.delete(content);
+    if (error.status || error.code === 'unconfirmed') throw error;
+    throw hubError('没有收到 Hub 的回执，结果未知。再次提交同样的内容会沿用原命令，不会重复执行。',
+      { status: 0, code: 'unconfirmed' });
+  }
+  undecided.delete(content);
+  if (receipt.state === 'failed') {
+    const message = codeText(receipt.error) || '命令执行失败';
+    throw hubError(message, { status: 409, code: receipt.error ?? 'failed', data: { error: 'failed', message }, receipt });
+  }
+  return receipt;
 }
 
-/** `引擎 omp：活跃 3 / 3，排队 2；分组 google：活跃 2 / 2` — the capacity block as one sentence. */
-export function capacityFactsText(capacity) {
-  if (!capacity || typeof capacity !== 'object') return '';
-  const bits = [];
-  if (capacity.engine) {
-    const queued = Number.isFinite(capacity.engine_queued) && capacity.engine_queued > 0
-      ? `，排队 ${capacity.engine_queued}` : '';
-    bits.push(`引擎 ${capacity.engine}：活跃 ${countText(capacity.engine_active)} / ${limitText(capacity.engine_limit)}${queued}`);
+/** Read a receipt again until it leaves `state`, which only says that the Hub has begun. */
+async function settle(receipt, state, limitMs) {
+  const end = Date.now() + limitMs;
+  let current = receipt;
+  while (current.state === state && Date.now() < end) {
+    await new Promise((resolve) => { setTimeout(resolve, 250); });
+    try { current = await get(`/api/commands/${enc(receipt.command_id)}`); } catch { /* still under way as far as we know */ }
   }
-  if (capacity.group) {
-    const queued = Number.isFinite(capacity.group_queued) && capacity.group_queued > 0
-      ? `，排队 ${capacity.group_queued}` : '';
-    bits.push(`分组 ${capacity.group}：活跃 ${countText(capacity.group_active)} / ${limitText(capacity.group_limit)}${queued}`);
+  return current;
+}
+
+/** A feature this interface does not have. It says so instead of pretending to work. */
+function unsupported(feature) {
+  return () => Promise.reject(hubError(`当前 Hub 接口不支持${feature}`, { status: 501, code: 'unsupported' }));
+}
+
+// ------------------------------------------------------------------------------- live state
+
+let rows = new Map();
+let seq = null;
+const waits = new Map(); // session id → { revision, interaction }
+const requests = new Map(); // request id → { request, seenAt }
+const messages = new Map(); // session id → [{ receipt, text, at }]
+const reviewers = new Map(); // session id → its reviewer switch, once its approval settings were read
+const progress = new Map(); // session id → the Hub events of a session that is still open
+const PAUSES_MS = 10_000;
+let dispatch = null; // the last `/api/dispatch-pauses`, `false` once this Hub or token has none
+let dispatchAt = 0;
+
+function remember(row) {
+  rows.set(row.session_id, { ...rows.get(row.session_id), ...row });
+}
+
+function page(query, signal) {
+  return get(`/api/sessions?${new URLSearchParams(query)}`, { signal });
+}
+
+function interactionOf(row, wait) {
+  if (wait.state === 'ask') {
+    const [asked] = wait.requests ?? [];
+    if (!asked) return null;
+    const seenAt = requests.get(asked.request_id)?.seenAt ?? Date.now() / 1000;
+    requests.set(asked.request_id, { request: asked, seenAt });
+    return toInteraction(asked, { seenAt, engine: row.engine });
   }
-  return bits.join('；');
+  if (wait.state === 'unconfirmed') {
+    const known = requests.get(wait.request_id);
+    return toInteraction(known?.request ?? { request_id: wait.request_id, session_id: row.session_id },
+      { waitingOn: 'confirmation', seenAt: known?.seenAt ?? Date.now() / 1000, engine: row.engine });
+  }
+  return null;
+}
+
+async function refreshWait(row) {
+  const known = waits.get(row.session_id);
+  if (known && known.revision === row.revision && known.instance === row.session_instance) return;
+  let wait = row;
+  if (needsWait(row)) {
+    try {
+      wait = await get(`/api/wait/${enc(row.wait_handle)}?timeout=0`);
+    } catch (error) {
+      if (needsHubToken(error)) throw error;
+      return; // Keep what was known; the unchanged revision makes the next poll ask again.
+    }
+  } else if (Array.isArray(row.requests)) {
+    wait = { ...row, state: row.state ?? (row.requests.length ? 'ask' : 'waiting') };
+  }
+  waits.set(row.session_id, {
+    revision: wait.revision ?? row.revision, instance: row.session_instance, interaction: interactionOf(row, wait),
+  });
+}
+
+/** Messages the Hub accepted for later: ask for their receipts until each has an outcome. */
+async function refreshMessages(id) {
+  await Promise.all((messages.get(id) ?? []).map(async (entry) => {
+    if (!['pending', 'unconfirmed'].includes(toDelivery(entry.receipt).state)) return;
+    try { entry.receipt = await get(`/api/commands/${enc(entry.receipt.command_id)}`); } catch { /* next poll */ }
+  }));
+}
+
+/** Who may take a session over and what is paused, or `null` where that is not on offer. */
+async function dispatchPauses({ signal } = {}) {
+  if (dispatch === false) return null;
+  try {
+    const { actor = null, clients = [], pauses } = await get('/api/dispatch-pauses', { signal });
+    dispatch = { actor, clients, pauses: pauses.map((pause) => ({ ...pause, label: scopeText(pause) })) };
+    dispatchAt = Date.now();
+  } catch (error) {
+    if (error.status !== 404 && error.status !== 403) throw error;
+    dispatch = false;
+    return null;
+  }
+  return dispatch;
+}
+
+/** A pause raises no session event, so the list looks for one now and then. */
+async function refreshPauses() {
+  if (dispatch === false || Date.now() - dispatchAt < PAUSES_MS) return;
+  try { await dispatchPauses(); } catch { /* the list itself reports an outage */ }
+}
+
+async function pauseDispatch({ scope_kind, scope_id }, paused, revision) {
+  await command(paused ? 'pause_dispatch' : 'resume_dispatch', { scope_kind, scope_id }, { expected_revision: revision });
+  return dispatchPauses();
+}
+
+const interactionFor = (id) => (rows.get(id)?.archived ? null : waits.get(id)?.interaction ?? null);
+
+function session(id) {
+  const row = rows.get(id);
+  return row && toSession(row, {
+    interaction: interactionFor(id), reviewer: reviewers.get(id), pauses: dispatch?.pauses,
+    deliveries: (messages.get(id) ?? []).map(({ receipt, text, at }) => toDelivery(receipt, text, at)),
+  });
+}
+
+/** Every open session, however many there are. */
+async function openSessions() {
+  const found = [];
+  let first = null;
+  for (let offset = 0; offset < MAX_ROWS; offset += PAGE) {
+    const data = await page({ archived: false, limit: PAGE, offset });
+    first ??= data;
+    found.push(...data.sessions);
+    if (data.sessions.length < PAGE) break;
+  }
+  return { seq: first.seq, live: found };
+}
+
+async function listSessions() {
+  const [open, archive] = await Promise.all([openSessions(), page({ archived: true, limit: RECENT }), refreshPauses()]);
+  const { live } = open;
+  // A session that closed between the two answers is in both. The archive is final.
+  rows = new Map([...live, ...archive.sessions].map((row) => [row.session_id, row]));
+  seq = open.seq;
+  await Promise.all(live.flatMap((row) => [refreshWait(row), refreshMessages(row.session_id)]));
+  for (const kept of [waits, progress]) for (const id of kept.keys()) if (rows.get(id)?.archived !== false) kept.delete(id);
+  const asked = new Set([...waits.values()].map((wait) => wait.interaction?.request_id));
+  for (const id of requests.keys()) if (!asked.has(id)) requests.delete(id);
+  return {
+    global_seq: seq ?? 0,
+    sessions: live.filter((row) => !rows.get(row.session_id).archived).map((row) => session(row.session_id)),
+    persisted_sessions: archive.sessions.map((row) => toSession(row)),
+    archive_total: archive.total,
+    hub_port: Number(location.port) || null,
+  };
 }
 
 /**
- * A refusal (409 when an engine or model group is full) turned into one readable sentence:
- * the hub's own `detail` / `message`, followed by the capacity it reported. `capacity` may be
- * absent, in which case the hub's text is already the whole answer.
+ * Wakes the console on the next event instead of the next poll. Returns the stop function. A hidden
+ * page does not hurry: the slow poll serves it, and coming back reads the list at once.
  */
-export function capacityErrorText(err) {
-  const payload = err?.data && typeof err.data === 'object' ? err.data : {};
-  const capacity = payload.capacity && typeof payload.capacity === 'object' ? payload.capacity : null;
-  const raw = payload.detail ?? payload.message;
-  let text = '';
-  if (typeof raw === 'string') text = raw.trim();
-  else if (raw && typeof raw === 'object') text = String(raw.message || raw.detail || '').trim();
-  if (!text) text = String(err?.message || '').trim() || '并发已满';
-  const facts = capacityFactsText(capacity);
-  return facts ? `${text}（${facts}）` : text;
+export function watchSessions(onChange) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  const shown = () => new Promise((resolve) => { document.addEventListener('visibilitychange', resolve, { once: true }); });
+  void (async () => {
+    let seen = null;
+    let failures = 0;
+    while (!signal.aborted) {
+      if (document.hidden) { await shown(); continue; }
+      seen ??= seq;
+      if (seen === null) { await pause(1000); continue; }
+      try {
+        const data = await get(`/api/sessions?limit=1&after=${seen}&timeout=${WATCH_SEC}`,
+          { signal, timeoutMs: (WATCH_SEC + 10) * 1000 });
+        if (signal.aborted) return;
+        failures = 0;
+        const changed = Number.isFinite(data.seq) && data.seq !== seen;
+        if (changed) {
+          seen = data.seq;
+          onChange();
+        }
+        await pause(changed ? 200 : 50);
+      } catch {
+        // The regular poll reports the outage; this only stops hurrying it.
+        await pause(Math.min(60_000, 5000 * 2 ** failures));
+        failures += 1;
+      }
+    }
+  })();
+  return () => controller.abort();
 }
 
-/** A concurrency refusal is worth explaining, anything else is just its message. */
-export function errorText(err) {
-  return err?.status === 409 ? capacityErrorText(err) : String(err?.message || err || '');
+// --------------------------------------------------------------------------------- history
+
+async function listArchive({ limit = 50, offset = 0, q = '' } = {}, { signal } = {}) {
+  const text = q.trim();
+  const { sessions, total } = await page({ archived: true, limit, offset, ...(text ? { q: text } : {}) }, signal);
+  return { sessions: sessions.map((row) => toSession(row)), total };
+}
+
+const records = new Map(); // a record only changes by going on, so one read serves every view of it
+
+async function archive(id, signal) {
+  if (records.get(id)?.revision < rows.get(id)?.revision) records.delete(id);
+  if (!records.has(id)) {
+    const record = await get(`/api/archive/${enc(id)}`, { signal });
+    if (records.size >= 20) records.delete(records.keys().next().value);
+    records.set(id, record);
+  }
+  return records.get(id);
+}
+
+async function archiveRecord(id, signal) {
+  if (rows.get(id)?.archived === false) return session(id);
+  const record = await archive(id, signal);
+  const events = record.events ?? [];
+  const at = (event) => (Number.isFinite(event?.at_ms) ? event.at_ms / 1000 : null);
+  const row = toSession(record);
+  return {
+    ...row,
+    created_at: row.created_at ?? at(events[0]),
+    ended_at: row.ended_at ?? at(events.findLast((event) => event.kind === 'turn_ended') ?? events.at(-1)),
+  };
+}
+
+/** What the Hub recorded of an open session. Each call reads only what was added since. */
+async function eventsOf(id, signal) {
+  for (;;) {
+    const known = progress.get(id) ?? [];
+    const { events } = await get(
+      `/api/sessions/${enc(id)}/events?after=${known.at(-1)?.seq ?? 0}&limit=${MAX_EVENTS}`, { signal });
+    if (events.length) progress.set(id, [...known, ...events]);
+    if (events.length < MAX_EVENTS) return progress.get(id) ?? [];
+  }
+}
+
+async function transcript(id, limit = 80, since = '', signal) {
+  const row = rows.get(id);
+  const live = Boolean(row) && !row.archived;
+  const record = live ? row : await archive(id, signal);
+  const events = live ? await eventsOf(id, signal) : record.events;
+  const interaction = live ? interactionFor(id) : null;
+  const deliveries = live ? session(id).steer_deliveries : [];
+  const version = JSON.stringify([record.session_instance, record.revision, events?.at(-1)?.seq, interaction?.request_id,
+    interaction?.waiting_on, deliveries.map((item) => item.state)]);
+  if (since === version) return { unchanged: true, version };
+  const entries = live ? liveEntries(row, interaction, events) : archiveEntries(record);
+  return {
+    version,
+    status: live && isShell(row) ? 'idle' : toSession(record, { interaction }).status,
+    pending_interaction: interaction,
+    entries: entries.slice(-limit),
+    hidden_count: Math.max(0, entries.length - limit),
+    has_more: entries.length > limit,
+    limit,
+    steer_deliveries: deliveries,
+  };
+}
+
+/** `plain` text has lost its control sequences on purpose and must not be read as a terminal stream. */
+async function archiveScrollback(id, signal) {
+  const row = rows.get(id);
+  if (row && !row.archived) return { text: (await get(`/api/sessions/${enc(id)}/screen`, { signal })).screen ?? '' };
+  const { terminal, terminal_text: old } = await archive(id, signal);
+  if (typeof terminal?.text === 'string') return { text: terminal.text, plain: true, truncated: terminal.truncated === true };
+  if (typeof old === 'string') return { text: old };
+  if (terminal === null) return { text: '', plain: true };
+  throw hubError('当前 Hub 接口不提供这个会话的终端历史', { status: 501, code: 'unsupported' });
+}
+
+// ------------------------------------------------------------------------------- operations
+
+async function terminateSession(id, { archiveOnly = false } = {}) {
+  const row = rows.get(id);
+  const action = archiveOnly ? 'collect_and_terminate' : row ? closeAction(row) : 'terminate_subagent';
+  if (!action) return { ok: true };
+  // Stopping the process takes a moment, and the row stays open until the receipt says `closed`.
+  const receipt = await settle(await command(action, { session_id: id }, {}), 'closing', CLOSE_MS);
+  return { ok: true, state: receipt.state };
+}
+
+/** The revision that the page last showed. The Hub refuses the change when it has moved on. */
+const shownRevision = (id) => ({ expected_revision: (rows.get(id) ?? records.get(id))?.revision });
+
+const releaseControl = (id) => command('release_control', { session_id: id }, shownRevision(id));
+const handOff = (id, owner) => command('handoff', { session_id: id }, { ...shownRevision(id), owner });
+
+async function deleteArchive(id) {
+  await command('delete_archive', { session_id: id }, { expected_revision: (records.get(id) ?? rows.get(id))?.revision });
+  for (const kept of [records, rows, messages, reviewers]) kept.delete(id);
+}
+
+async function clearSessionDraft(id) {
+  const { state } = await command('clear_session_draft', { session_id: id }, shownRevision(id));
+  return { ok: state === 'cleared', ...(state === 'cleared' ? {} : { code: 'clear_unconfirmed' }) };
+}
+
+async function sendMessage(id, text) {
+  const row = rows.get(id);
+  const receipt = await command(row && isAlive(row) ? 'send_to_subagent' : 'resume_subagent', { session_id: id }, { text });
+  const entry = { receipt, text, at: Date.now() / 1000 };
+  messages.set(id, [...(messages.get(id) ?? []), entry].slice(-10));
+  return { ok: true, steer_delivery: toDelivery(receipt, text, entry.at) };
+}
+
+/** One line of plain text: the Hub refuses control characters, line breaks included. */
+const oneLine = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+
+async function respondInteraction(id, body) {
+  const known = requests.get(body.request_id)?.request;
+  const picked = body.option_index ? toInteraction(known ?? {}).options[body.option_index - 1] : null;
+  const decision = body.decision ?? picked ?? (body.custom_input ? 'answer' : null);
+  if (!decision) throw hubError('这个选项已不在当前请求里，请按新内容处理', { status: 409, code: 'stale' });
+  const receipt = await command('respond_to_subagent', { session_id: id, request_id: body.request_id }, {
+    decision,
+    ...(decision === 'deny' ? { deny_reason: oneLine(body.deny_reason ?? body.custom_input) } : {}),
+    ...(decision === 'answer' ? { text: body.custom_input.trim() } : {}),
+    ...(body.approval_principle ? { approval_principle: oneLine(body.approval_principle) } : {}),
+    ...(body.principle_one_off ? { principle_one_off: true } : {}),
+  });
+  waits.delete(id); // The card has moved on: read it again rather than trusting the old revision.
+  if (receipt.delivery === 'failed') throw hubError('终端没有接受这次答复，请按当前请求重新处理', { status: 409, code: 'failed' });
+  return {
+    accepted: true,
+    response: { approval_action: ['approve', 'approve_session', 'deny'].includes(decision) ? decision : 'answer',
+      response_state: receipt.delivery ?? receipt.state },
+  };
+}
+
+// ------------------------------------------------------------------------------- approvals
+
+const approvalReads = new Map(); // session id → the read under way, shared by every view of it
+
+async function readApprovals(id) {
+  const known = rows.get(id) ?? await archive(id).catch(() => null);
+  // The old Hub's reviews came with its record. Its principles hold for nothing any more.
+  if (known?.read_only) return { principles: [], reviews: (await archive(id)).records?.approval_reviews ?? [] };
+  const read = toApprovals({ ...await get(`/api/sessions/${enc(id)}/approvals`), engine: known?.engine });
+  reviewers.set(id, read.reviewer);
+  return read;
+}
+
+function approvals(id) {
+  if (!approvalReads.has(id)) approvalReads.set(id, readApprovals(id).finally(() => approvalReads.delete(id)));
+  return approvalReads.get(id);
+}
+
+async function configureApprovals(id, change) {
+  await command('configure_approvals', { session_id: id }, change);
+  approvalReads.delete(id); // A read that began earlier shows the old settings.
+  return approvals(id);
+}
+
+/** v1 takes the rules only as a whole list. A fresh one keeps a use that was just spent from coming back. */
+async function removeApprovalRule(id, ruleId) {
+  const { settings } = await readApprovals(id);
+  return configureApprovals(id, { rules: settings.rules.filter((rule) => rule.rule_id !== ruleId) });
+}
+
+// ---------------------------------------------------------------------------------- launch
+
+function capacityOf(profile, model, { concurrency = {}, load = [] }) {
+  const { engine } = profile;
+  const group = model ? groupOf(model) : null;
+  const used = (name) => load.find((item) => item.engine === engine && item.group === name) ?? { running: 0, queued: 0 };
+  const shared = concurrency.engines?.[engine] ?? concurrency.default ?? null;
+  // A profile may have a lower limit of its own. Whichever is reached first is the one to name.
+  const own = shared !== null && profile.limit < shared && profile.running >= profile.limit;
+  const limit = own ? profile.limit : shared;
+  const active = own ? profile.running : used(null).running;
+  const cap = concurrency.model_groups?.[engine]?.[group] ?? null;
+  const members = used(group).running;
+  return {
+    engine, engine_limit: limit, engine_active: active, engine_queued: used(null).queued,
+    ...(cap === null ? { group: null } : { group, group_limit: cap, group_active: members }),
+    at_capacity: (limit !== null && active >= limit) || (cap !== null && members >= cap),
+    queue_depth: load.reduce((sum, item) => sum + (item.group ? 0 : item.queued), 0), max_queue: concurrency.max_queue ?? 0,
+  };
+}
+
+async function launchFacts({ profile_id: id, model }, signal) {
+  const facts = await get('/api/profiles', { signal });
+  const profile = facts.profiles?.find((item) => item.id === id);
+  if (!profile) throw hubError('找不到这个 Profile', { status: 404, code: 'unknown', data: { message: '找不到这个 Profile' } });
+  return { profile, capacity: capacityOf(profile, model || profile.model, facts) };
+}
+
+/** Launch fields v1 has no place for. A filled one is refused, never dropped. */
+const UNSENT = { env: '环境变量', extra_args: '启动参数' };
+const filled = (value) => (value && typeof value === 'object' ? Object.keys(value).length > 0 : Boolean(value));
+
+function refuseLaunch(message) {
+  throw hubError(message, { status: 400, code: 'unsupported', data: { message } });
+}
+
+/** `70%`, `200000` or `200k`, as the form lets it be written. */
+function compaction(text) {
+  const [, number, unit = ''] = /^(\d+)([%k]?)$/i.exec(text) ?? refuseLaunch('自动压缩阈值格式不对');
+  return unit === '%' ? { unit: 'percent', value: Number(number) } : { unit: 'tokens', value: Number(number) * (unit ? 1000 : 1) };
+}
+
+function launchPayload(body) {
+  const { notes, max_auto_approvals: max, enabled } = body.approval_reviewer ?? {};
+  const extra = Object.keys(UNSENT).filter((key) => filled(body[key])).map((key) => UNSENT[key]);
+  if (filled(notes) || filled(max)) extra.push('审批代理的备注和上限');
+  if (extra.length) refuseLaunch(`当前 Hub 接口不支持：${extra.join('、')}`);
+  const local = Object.entries(body.mcp_servers ?? {}).find(([, server]) => !server.url);
+  if (local) refuseLaunch(`MCP ${local[0]} 只能用 url 接入，启动命令要写在受信配置里`);
+  const optional = {
+    title: body.title, cwd: body.cwd, model: body.model, thinking_level: body.thinking_level, approval_mode: body.approval_mode,
+    approval_reviewer: enabled, mcp_servers: body.mcp_servers, disabled_mcp_servers: body.disabled_mcp_servers,
+    strict_mcp_config: body.strict_mcp_config, extra_roots: body.extra_roots,
+    auto_approve_once_prefixes: body.auto_approve_once_prefixes,
+    compaction_threshold: body.compaction_threshold && compaction(body.compaction_threshold),
+  };
+  return {
+    agent_type: body.profile_id, leaf_worker: false, task: body.task ?? '',
+    ...Object.fromEntries(Object.entries(optional).filter(([, value]) => filled(value))),
+  };
+}
+
+async function createSession({ queue_if_full: queueIfFull = false, ...body }) {
+  const payload = launchPayload(body);
+  const { profile, capacity } = await launchFacts(body);
+  // v1 queues a launch by itself when the engine is full. The person is asked first, as before.
+  if (capacity.at_capacity && !queueIfFull) {
+    const message = '引擎并发已满';
+    throw hubError(message, { status: 409, code: 'capacity_full', data: { error: 'capacity_full', message, capacity } });
+  }
+  const receipt = await command('spawn_subagent', null, payload);
+  const row = {
+    ...receipt, engine: receipt.engine ?? profile.engine, model: receipt.model ?? body.model ?? profile.model,
+    title: body.title, task: body.task ?? '', status: receipt.state === 'queued' ? 'queued' : receipt.status ?? 'starting',
+  };
+  remember(row);
+  return { session: session(row.session_id) };
+}
+
+async function launchPreview(body, signal) {
+  const { profile, capacity } = await launchFacts(body, signal);
+  if (profile.available === false) return { ok: false, error: `这个 Profile 当前不可用：${codeText(profile.reason) || '原因未知'}` };
+  try { launchPayload(body); } catch (error) { return { ok: false, error: error.message }; }
+  return {
+    ok: true, cwd: body.cwd, model: body.model || profile.model || null, thinking_level: body.thinking_level,
+    approval_mode: body.approval_mode, approval_source: body.approval_mode ? 'session' : 'profile', concurrency: capacity,
+    mcp_servers: body.mcp_servers, disabled_mcp_servers: body.disabled_mcp_servers, strict_mcp_config: body.strict_mcp_config,
+  };
+}
+
+// -------------------------------------------------------------------------------- settings
+
+let catalog = null;
+
+const readSettings = async () => (await get('/api/settings')).settings;
+
+/** Only the owner may read the settings. Another client sees the profiles without them. */
+const ownerOnly = (read) => read.catch((error) => {
+  if (error.code !== 'owner_only') throw error;
+  return null;
+});
+
+async function listProfiles() {
+  const [profiles, settings] = await Promise.all([get('/api/profiles'), ownerOnly(readSettings())]);
+  catalog = profiles;
+  return toCatalog(profiles, settings, [...rows.values()]);
+}
+
+const configure = (payload) => command('configure', null, payload);
+
+async function change(payload) {
+  await configure(payload);
+  return listProfiles();
+}
+
+/** Objects are merged by field on the Hub, so what `next` leaves out has to be sent as `null`. */
+const replacing = (old, next) => ({ ...Object.fromEntries(Object.keys(old ?? {}).map((key) => [key, null])), ...next });
+
+/** Sends what was edited. An empty model or level falls back to the configuration file. */
+async function saveProfile(recipe, { createOnly } = {}) {
+  const { id, template } = recipe;
+  const known = catalog?.profiles.find((profile) => profile.id === id) ?? {};
+  const next = {
+    enabled: recipe.enabled !== false, name: recipe.name ?? '', description: recipe.description ?? '',
+    when_to_use: recipe.when_to_use ?? '', model: recipe.default_model || null, thinking_level: recipe.default_thinking_level || null,
+  };
+  if (createOnly) {
+    const filledIn = Object.entries(next).filter(([, value]) => value !== null && value !== '');
+    const data = await change({ create_profile: { id, template, ...Object.fromEntries(filledIn) } });
+    return { ...data, profile: data.profiles[id] };
+  }
+  const edited = Object.entries(next).filter(([key, value]) => (value || null) !== (known[key] || null));
+  const data = edited.length ? await change({ profiles: { [id]: Object.fromEntries(edited) } }) : await listProfiles();
+  return { ...data, profile: data.profiles[id] };
+}
+
+const without = (list, gone) => (list ?? []).filter((item) => !gone.includes(item));
+const joined = (list, more) => [...new Set([...(list ?? []), ...more])];
+
+async function editEngine(engine, edit) {
+  const { engines } = await readSettings();
+  return change({ engines: { [engine]: edit(engines?.[engine] ?? {}) } });
+}
+
+/** A model whose group is off is offered only when it is named in `enabled_models`. */
+function toggleModels(engine, models, enabled) {
+  return editEngine(engine, ({ disabled_models: off, enabled_models: kept, disabled_model_groups: groups }) => {
+    const grouped = models.filter((model) => groups?.includes(groupOf(model)));
+    return enabled
+      ? { disabled_models: without(off, models), enabled_models: joined(kept, grouped) }
+      : { disabled_models: joined(off, models), enabled_models: without(kept, models) };
+  });
+}
+
+/** The switch of a group overrules what was set for its models before. */
+function toggleGroup(engine, group, enabled) {
+  return editEngine(engine, ({ disabled_models: off, enabled_models: kept, disabled_model_groups: groups }) => {
+    const others = (list) => (list ?? []).filter((model) => groupOf(model) !== group);
+    return {
+      disabled_models: others(off), enabled_models: others(kept),
+      disabled_model_groups: enabled ? without(groups, [group]) : joined(groups, [group]),
+    };
+  });
+}
+
+function setEngineConcurrency(engine, { max_concurrency: limit, model_group_limits: groups }) {
+  const next = replacing(catalog?.concurrency?.model_groups?.[engine], groups);
+  return change({ concurrency: {
+    engines: { [engine]: limit },
+    ...(Object.keys(next).length ? { model_groups: { [engine]: next } } : {}),
+  } });
+}
+
+// -------------------------------------------------------------------------------- accounts
+
+const refused = (message) => hubError(message, { status: 409, code: 'conflict' });
+
+function accountChange({ action, engine, account, name, model, policy, member, members, weight }, now) {
+  const of = (part, value) => ({ [part]: { [engine]: value } });
+  switch (action) {
+    case 'rename': return { accounts: { [account]: { name } } };
+    case 'enable': case 'disable': return { accounts: { [account]: { enabled: action === 'enable' } } };
+    case 'add': return { add: { engine, name } };
+    case 'clear_cooldown': return { clear_cooldown: { engine, member } };
+    // A model has one fixed login or takes from the pool, never both.
+    case 'bind': return { ...of('bindings', { [model]: account || null }), ...of('policies', { [model]: null }) };
+    case 'policy': return { ...of('policies', { [model]: policy || null }), ...of('bindings', { [model]: null }) };
+    case 'weight': return of('weights', { [member]: weight });
+    case 'pool': {
+      if (!members.length && Object.keys(now.policies?.[engine] ?? {}).length) throw refused('还有模型在使用账号池，请先取消');
+      const left = without(Object.keys(now.weights?.[engine] ?? {}), members);
+      return { ...of('pools', members), ...(left.length ? of('weights', Object.fromEntries(left.map((id) => [id, null]))) : {}) };
+    }
+    default: return null;
+  }
+}
+
+async function engineAccounts(op) {
+  let { accounts } = await readSettings();
+  if (op) {
+    const edit = accountChange(op, accounts);
+    if (!edit) return unsupported('这个账号操作')();
+    await configure({ accounts: edit });
+    ({ accounts } = await readSettings());
+  }
+  return toAccounts(accounts, [...rows.values()]);
+}
+
+// --------------------------------------------------------------------------------- routing
+
+/** `change` of the presets, or an error when they are no longer the ones that the page showed. */
+function routingChange(action, { routing: now, idle_timeout_minutes: idle }, { instructions, minutes }) {
+  const items = now.items ?? [];
+  const current = action.op === 'save'
+    ? (items.find((item) => item.id === action.id)?.version ?? 0) === action.expected && (!action.activate || action.revision === now.revision)
+      && (minutes === action.expected_timeout || idle === action.expected_timeout)
+    : action.version === now.revision;
+  if (!current) throw hubError(codeText('revision_conflict'), { status: 409, code: 'revision_conflict' });
+  switch (action.op) {
+    case 'save': {
+      const { name, description } = action;
+      if (items.some((item) => item.id !== action.id && item.name === name)) throw refused(`已有名为「${name}」的预设`);
+      const id = action.id || crypto.randomUUID().replaceAll('-', '');
+      const saved = { id, name, description, instructions, version: action.expected + 1 };
+      return {
+        items: action.id ? items.map((item) => (item.id === id ? saved : item)) : [...items, saved],
+        ...(action.activate || !now.active ? { active: id } : {}),
+      };
+    }
+    case 'activate': return { active: action.id };
+    case 'delete': return { items: items.filter((item) => item.id !== action.id) };
+    case 'order': return { items: action.ids.map((id) => items.find((item) => item.id === id)) };
+    case 'temporary': return { temporary: action.id ? { id: action.id, minutes: action.minutes } : null };
+    case 'policy': return { policy: {
+      projects: replacing(now.policy?.projects, action.policy.projects),
+      fallbacks: replacing(now.policy?.fallbacks, action.policy.fallbacks),
+      fallback_minutes: action.policy.fallback_minutes,
+    } };
+    default: return null;
+  }
+}
+
+async function saveRoutingGuide({ preset_action: action, global_routing_instructions: instructions, subagent_idle_timeout_minutes: minutes }) {
+  const settings = await readSettings();
+  const edit = routingChange(action, settings, { instructions, minutes });
+  if (!edit) return unsupported('提前恢复备用路由')();
+  return change({
+    routing: { revision: settings.routing.revision, ...edit },
+    ...(action.op === 'save' && minutes !== action.expected_timeout ? { idle_timeout_minutes: minutes } : {}),
+  });
+}
+
+// -------------------------------------------------------------------------------- reviewer
+
+const getApprovalReviewerConfig = async () => {
+  const settings = await ownerOnly(readSettings());
+  return settings && toReviewer(settings);
+};
+
+async function saveApprovalReviewerConfig({ agent, ...review }) {
+  await configure({ approval: { agent: agent || null, review } });
+  return getApprovalReviewerConfig();
+}
+
+// --------------------------------------------------------------------------- routing critic
+
+/** `null` where the Hub has no routing review, or keeps it from this client. */
+const getRoutingCriticConfig = () => get('/api/routing-critic').catch((error) => {
+  if (error.status !== 404 && error.status !== 403) throw error;
+  return null;
+});
+
+async function saveRoutingCriticConfig({ enabled }) {
+  await request('PUT', '/api/routing-critic', { enabled });
+  return getRoutingCriticConfig();
+}
+
+/** A read that not every Hub has. A bare 404 is a missing feature, one with a code a missing session. */
+const optional = (path, signal) => request('GET', path, undefined, { signal, nullable: true }).catch((error) => {
+  if (error.status !== 404 || error.code) throw error;
+  throw hubError('当前 Hub 还没有提供这项查询', { status: 404, code: 'unsupported' });
+});
+
+/** What the settings and launch forms must lock, and why. Kept beside the calls it describes. */
+export const consoleLimits = {
+  settings: {
+    profiles: { note: '引擎、启动命令、审批和高级项写在受信配置文件里，这里不能改。模型和思考等级留空会恢复配置文件里的值。' },
+    concurrency: { note: '上限留空会恢复配置文件里的值。配置文件也没有写时，全局为 4，引擎跟随全局。' },
+    routing: { note: '只有 Hub 所有者可以查看和修改路由总则。' },
+    reviewer: { note: '只有 Hub 所有者可以查看和修改审批代理。' },
+    mcp: { note: '这个端点需要访问凭据。下面的配置从环境变量 HUB_TOKEN 读取它，页面不会显示凭据。' },
+  },
+  launch: { note: '环境变量和启动参数还不能在这里设置，请写在受信配置里。', taskRequired: true },
+};
+
+export function errorText(error) {
+  return String(error?.message || error || '');
 }
 
 export const hubApi = {
-  engineAccounts: (op) => request(op ? 'POST' : 'GET', '/api/engine-accounts', op),
-  listProfiles: (refresh = false) => request('GET', refresh ? '/api/profiles?refresh=true' : '/api/profiles'),
-  saveProfile: (profile, { createOnly } = {}) =>
-    request('POST', '/api/profiles', createOnly ? { ...profile, create_only: true } : profile),
-  deleteProfile: (id) => request('DELETE', `/api/profiles/${enc(id)}`),
-  toggleEngine: (engine, enabled) =>
-    request('POST', `/api/engines/${enc(engine)}/toggle`, { enabled }),
-  toggleEngineModel: (engine, model, enabled) =>
-    request('POST', `/api/engines/${enc(engine)}/models/toggle`, { model, enabled }),
-  // One request for "全部启用" / "只保留默认" instead of one request per model.
-  toggleEngineModelsBatch: (engine, models, enabled) =>
-    request('POST', `/api/engines/${enc(engine)}/models/toggle-batch`, { models, enabled }),
-  // Aggregator channels (`google`, `ollama-cloud`, …): one switch for a whole group of models.
-  toggleEngineModelGroup: (engine, group, enabled) =>
-    request('POST', `/api/engines/${enc(engine)}/model-groups/toggle`, { group, enabled }),
-  // Engine and per-channel concurrency caps, counted in active turns; `null` means unlimited.
-  setEngineConcurrency: (engine, payload) =>
-    request('POST', `/api/engines/${enc(engine)}/concurrency`, payload),
-  setModelNote: (engine, model, note, enabled) =>
-    request('POST', `/api/engines/${enc(engine)}/models/toggle`,
-      { model, note, ...(enabled === undefined ? {} : { enabled }) }),
-  saveGlobalConcurrency: (body) => request('PATCH', '/api/concurrency', body),
-  routingStatus: (signal) => request('GET', '/api/routing-guide/status', undefined, { signal, timeoutMs: 5000 }),
-  saveRoutingGuide: (body) => request('POST', '/api/routing-guide', body),
-
-  requestDesktopApp: (body) => request('POST', '/api/hub/desktop-update/app-request', body),
-
-  // Hub approval reviewer: the saved document, key status and the fixed-error probe.
-  getRoutingCriticConfig: () => request('GET', '/api/routing-critic'),
-  saveRoutingCriticConfig: (payload) => request('PUT', '/api/routing-critic', payload),
-  testRoutingCriticConfig: () => request('POST', '/api/routing-critic/test', {}),
-  // Pre-launch audit gate: window stats plus the newest refused launches (local-only, read-only).
-  getRoutingCriticRecent: ({ limit = 30, window_hours: windowHours = 168 } = {}) =>
-    request('GET', `/api/routing-critic/recent?limit=${enc(limit)}&window_hours=${enc(windowHours)}`),
-  getApprovalReviewerConfig: () => request('GET', '/api/approval-reviewer'),
-  saveApprovalReviewerConfig: (payload) => request('PUT', '/api/approval-reviewer', payload),
-  testApprovalReviewerConfig: () => request('POST', '/api/approval-reviewer/test', {}),
-  setSessionApprovalReviewer: (id, payload) =>
-    request('PUT', `/api/sessions/${enc(id)}/approval-reviewer`, payload),
-  getSessionApprovalReviews: (id, limit = 50, signal) =>
-    request('GET', `/api/sessions/${enc(id)}/approval-reviews?limit=${encodeURIComponent(limit)}`, undefined, { signal }),
-  getSessionDetail: (id, signal) => request('GET', `/api/sessions/${enc(id)}`, undefined, { signal }),
-
-  ackRestartResult: (restartId) => request('POST', '/api/hub/restart-result/ack', { restart_id: restartId }),
-  listSessions: () => request('GET', '/api/sessions', undefined, { timeoutMs: 10000 }),
-  // Archive spec §6: the 归档 list, one record, its raw scrollback, revive and delete. `signal` lets
-  // a superseded search abort the request it replaced instead of leaving two answers racing.
-  listArchive: ({ limit = 50, offset = 0, q = '' } = {}, { signal } = {}) => {
-    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-    if (q) params.set('q', q);
-    return request('GET', `/api/archive?${params.toString()}`, undefined, { signal });
+  listSessions, listArchive, archiveRecord, archiveScrollback, transcript,
+  sessionFinal: async (id, signal) => {
+    const row = rows.get(id);
+    return { final_response: (row && !row.archived ? row : await archive(id, signal)).final_response ?? '' };
   },
-  archiveRecord: (id, signal) => request('GET', `/api/archive/${enc(id)}`, undefined, { signal }),
-  archiveScrollback: async (id, signal) => {
-    const res = await fetch(`/api/archive/${enc(id)}/scrollback`, { headers: { Accept: 'text/plain' }, signal });
-    const text = await res.text();
-    if (!res.ok) {
-      let detail = `${res.status} ${res.statusText}`;
-      try { detail = JSON.parse(text).detail || detail; } catch { /* not JSON */ }
-      throw new Error(detail);
-    }
-    return text;
+  getSessionDetail: async (id, signal) => session(id) ?? archiveRecord(id, signal),
+  terminateSession, sendMessage,
+  resumeSession: sendMessage,
+  respondInteraction, createSession, launchPreview,
+  // The ticket names a loopback socket of this Hub's terminal core. Anything else is not opened.
+  terminalTicket: async (id, signal) => {
+    const ticket = await request('POST', `/api/sessions/${enc(id)}/terminal-ticket`, {}, { timeoutMs: 5000, signal });
+    const { protocol, hostname } = new URL(ticket.url);
+    if (protocol !== 'ws:' || !['127.0.0.1', 'localhost', '[::1]'].includes(hostname)) throw new Error('终端地址不在本机');
+    return ticket;
   },
-  resumeSession: (id, text) =>
-    request('POST', `/api/sessions/${enc(id)}/resume`, text === undefined ? {} : { text }),
-  deleteArchive: (id) => request('DELETE', `/api/archive/${enc(id)}`),
-  createSession: (body) => request('POST', '/api/sessions', body),
-  launchPreview: (body, signal) => request('POST', '/api/launch-preview', body, { signal }),
-  sendInput: (id, text) => request('POST', `/api/sessions/${enc(id)}/input`, { text }),
-  // The transcript's message box: delivered to a live session, or resumes an ended one with it.
-  sendMessage: (id, text, { intent } = {}) => request('POST', `/api/sessions/${enc(id)}/message`, { text, intent }),
-  clearSessionDraft: (id) => request('POST', `/api/sessions/${enc(id)}/input`, { text: '', clear_input: true }),
-  respondInteraction: (id, {
-    request_id, decision, option_index, custom_input, deny_reason, approval_principle,
-    principle_one_off, principle_group_scope,
-  }) => request('POST', `/api/sessions/${enc(id)}/respond`, {
-    request_id, decision, option_index, custom_input, deny_reason, approval_principle,
-    principle_one_off, principle_group_scope,
-  }),
-  listApprovalPrinciples: (id, signal) =>
-    request('GET', `/api/sessions/${enc(id)}/approval-principles`, undefined, { signal }),
-  revokeApprovalPrinciple: (id, principleId) =>
-    request('DELETE', `/api/sessions/${enc(id)}/approval-principles/${enc(principleId)}`),
-  // `archiveOnly` files a finished session away without killing anything: the hub answers 409 if the
-  // session started running again, so an archive can never take a live process down by accident.
-  terminateSession: (id, { archiveOnly = false } = {}) =>
-    request('DELETE', `/api/sessions/${enc(id)}${archiveOnly ? '?archive_only=true' : ''}`),
-  archiveSession: (id) => request('DELETE', `/api/sessions/${enc(id)}?archive_only=true`),
-  sessionFinal: (id, signal) => request('GET', `/api/sessions/${enc(id)}/final`, undefined, { signal }),
-  // Bounded like listSessions: a hung request would otherwise stop this pane's refresh for good.
-  // `since` (the last full answer's version) turns an unchanged transcript into { unchanged: true }.
-  transcript: (id, limit = 80, since = '', signal) => request('GET', `/api/sessions/${enc(id)}/transcript?limit=${encodeURIComponent(limit)}${since ? `&since=${encodeURIComponent(since)}` : ''}`, undefined, { timeoutMs: 10000, signal }),
 
+  listProfiles, saveProfile, setEngineConcurrency,
+  toggleEngine: (engine, enabled) => change({ engines: { [engine]: { enabled } } }),
+  toggleEngineModel: (engine, model, enabled) => toggleModels(engine, [model], enabled),
+  toggleEngineModelsBatch: toggleModels,
+  toggleEngineModelGroup: toggleGroup,
+  setModelNote: (engine, model, note) => change({ engines: { [engine]: { model_notes: { [model]: note.trim() || null } } } }),
+  saveGlobalConcurrency: (concurrency) => change({ concurrency }),
+  engineAccounts, saveRoutingGuide, getApprovalReviewerConfig, saveApprovalReviewerConfig,
+  routingStatus: async (signal) => {
+    const { routing } = await get('/api/profiles', { signal });
+    return { version: routing?.revision ?? 0, id: routing?.id ?? '', source: routing?.source ?? '' };
+  },
 
-  // The console's terminal socket is served by the terminal core, not by the hub, so the hub only
-  // hands out a one-use ticket (§6.4). Bounded like listSessions: a hung ticket must reach the
-  // pane's reconnect path instead of stalling the pane forever.
-  terminalTicket: (id, signal) => request('GET', `/api/sessions/${enc(id)}/terminal-ticket`, undefined, { timeoutMs: 5000, signal }),
+  listApprovalPrinciples: approvals,
+  revokeApprovalPrinciple: (id, principleId) => configureApprovals(id, { revoke_principles: [principleId] }),
+  getSessionApprovalReviews: approvals,
+  configureSessionApprovals: configureApprovals,
+  removeSessionApprovalRule: removeApprovalRule,
+  setSessionApprovalReviewer: async (id, { enabled }) => (await configureApprovals(id, { approval_reviewer: enabled })).reviewer,
+  deleteArchive, clearSessionDraft, dispatchPauses, pauseDispatch, releaseControl, handOff,
+  gitStatus: (id, signal) => optional(`/api/sessions/${enc(id)}/git`, signal),
+  routingReview: (id, turnId, signal) => optional(
+    `/api/sessions/${enc(id)}/routing-review${turnId ? `?turn_id=${enc(turnId)}` : ''}`, signal),
+  deleteProfile: (id) => change({ remove_profile: id }),
+  getRoutingCriticConfig, saveRoutingCriticConfig,
+  testRoutingCriticConfig: () => request('POST', '/api/routing-critic/probe', undefined, { timeoutMs: COMMAND_MS }),
+  requestDesktopApp: (body) => request('POST', '/api/hub/desktop-update/app-request', body, { via: desktopFetch }),
+
   mcpEndpointUrl: () => `${location.origin}/mcp`,
 };

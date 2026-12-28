@@ -72,7 +72,7 @@ describe('legacy modules', () => {
 
   it('reads the whole legacy surface', () => {
     expect(files.sort()).toEqual([
-      'console-state.js', 'hub-api.js', 'hub-console.js', 'markdown-lite.js',
+      'console-state.js', 'hub-api.js', 'hub-console.js', 'hub-view.js', 'markdown-lite.js',
       'session-card-fields.js', 'session-status-text.js', 'session-workspace.js',
       'transcript-view.js', 'ui-kit.js',
     ]);

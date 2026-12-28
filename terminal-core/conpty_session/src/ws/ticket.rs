@@ -12,7 +12,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,6 +21,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use super::entropy;
+use crate::session::Session;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -47,6 +48,41 @@ const MAX_TTL: Duration = Duration::from_secs(300);
 pub struct Minted {
     pub token: String,
     pub expires_at_unix: u64,
+}
+
+/// What the socket behind a ticket may do. It is kept with the nonce, never in the token. The default is
+/// the console's own ticket: input allowed, no origin named, and the socket follows its id into a resume.
+#[derive(Clone, Debug)]
+pub struct Access {
+    pub input: bool,
+    /// The one `Origin` the handshake must carry.
+    pub origin: Option<String>,
+    /// The incarnation the ticket was issued for: another one under the same id is refused.
+    pub(crate) session: Option<Weak<Session>>,
+    pub(crate) epoch: u64,
+}
+
+impl Access {
+    // A dropped incarnation keeps the existing attach-time close (1000).
+    // socket_session checks the identity separately, before any replay.
+    pub(crate) fn current(&self) -> bool {
+        self.session.as_ref().is_none_or(|s| {
+            s.upgrade().is_none_or(|s| {
+                s.viewer_epoch.load(std::sync::atomic::Ordering::Acquire) == self.epoch
+            })
+        })
+    }
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            input: true,
+            origin: None,
+            session: None,
+            epoch: 0,
+        }
+    }
 }
 
 /// Why a token was refused. The handshake maps each onto an HTTP status; the console then takes its
@@ -93,6 +129,7 @@ struct Issued {
     session_id: String,
     expires_at_unix: u64,
     used: bool,
+    access: Access,
 }
 
 /// The nonces the store remembers, with their expiries ordered so pruning and the cap are a pop, not
@@ -156,7 +193,7 @@ impl Tickets {
 
     /// Mints one ticket for `session_id`, valid for `ttl` (capped at [`MAX_TTL`]). The expiry is
     /// rounded up to a whole unix second, so a `ttl` below 1 s still produces a usable token.
-    pub fn mint(&self, session_id: &str, ttl: Duration) -> Result<Minted, String> {
+    pub fn mint(&self, session_id: &str, ttl: Duration, access: Access) -> Result<Minted, String> {
         let ttl = ttl.min(MAX_TTL);
         let now = now_unix();
         let expires_at_unix = now + ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
@@ -180,6 +217,7 @@ impl Tickets {
                 session_id: session_id.to_string(),
                 expires_at_unix,
                 used: false,
+                access,
             },
         );
         Ok(Minted {
@@ -190,8 +228,8 @@ impl Tickets {
 
     /// Verifies a handshake token for the path's `session_id` and consumes it: `Ok` at most once per
     /// mint. Every check the design names is here — the MAC (constant time), the expiry, the ticket's
-    /// id against the path's, and the single use.
-    pub fn consume(&self, session_id: &str, token: &str) -> Result<(), Refusal> {
+    /// id against the path's, and the single use. The caller enforces the returned access.
+    pub fn consume(&self, session_id: &str, token: &str) -> Result<Access, Refusal> {
         if token.len() != TOKEN_CHARS {
             return Err(Refusal::Unknown);
         }
@@ -229,7 +267,7 @@ impl Tickets {
             return Err(Refusal::Reused);
         }
         entry.used = true;
-        Ok(())
+        Ok(entry.access.clone())
     }
 
     fn mac(&self, session_id: &str, expires_at_unix: u64, nonce: &[u8]) -> HmacSha256 {
@@ -269,88 +307,92 @@ mod tests {
         Tickets::new().expect("key")
     }
 
+    fn accept(tickets: &Tickets, id: &str, token: &str) -> Result<(), Refusal> {
+        tickets.consume(id, token).map(|_| ())
+    }
+
     #[test]
     fn a_minted_ticket_verifies_once_and_is_then_reused() {
         let tickets = tickets();
-        let minted = tickets.mint("session-a", Duration::from_secs(30)).expect("mint");
+        let minted = tickets.mint("session-a", Duration::from_secs(30), Access::default()).expect("mint");
         assert_eq!(minted.token.len(), TOKEN_CHARS);
         assert!(minted.token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-        assert_eq!(tickets.consume("session-a", &minted.token), Ok(()));
-        assert_eq!(tickets.consume("session-a", &minted.token), Err(Refusal::Reused));
+        assert_eq!(accept(&tickets, "session-a", &minted.token), Ok(()));
+        assert_eq!(accept(&tickets, "session-a", &minted.token), Err(Refusal::Reused));
     }
 
     #[test]
     fn every_token_is_different() {
         let tickets = tickets();
-        let first = tickets.mint("session-a", Duration::from_secs(30)).expect("mint");
-        let second = tickets.mint("session-a", Duration::from_secs(30)).expect("mint");
+        let first = tickets.mint("session-a", Duration::from_secs(30), Access::default()).expect("mint");
+        let second = tickets.mint("session-a", Duration::from_secs(30), Access::default()).expect("mint");
         assert_ne!(first.token, second.token, "the nonce did not change");
     }
 
     #[test]
     fn an_expired_ticket_is_refused() {
         let tickets = tickets();
-        let minted = tickets.mint("session-a", Duration::ZERO).expect("mint");
+        let minted = tickets.mint("session-a", Duration::ZERO, Access::default()).expect("mint");
         // `mint` rounds up to the next second, so wait for the one it was minted in to end.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while now_unix() <= minted.expires_at_unix {
             assert!(std::time::Instant::now() < deadline, "the clock never passed the expiry");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(tickets.consume("session-a", &minted.token), Err(Refusal::Expired));
+        assert_eq!(accept(&tickets, "session-a", &minted.token), Err(Refusal::Expired));
     }
 
     #[test]
     fn a_ticket_of_one_session_is_refused_for_another() {
         let tickets = tickets();
-        let minted = tickets.mint("session-a", Duration::from_secs(30)).expect("mint");
+        let minted = tickets.mint("session-a", Duration::from_secs(30), Access::default()).expect("mint");
         assert_eq!(
-            tickets.consume("session-b", &minted.token),
+            accept(&tickets, "session-b", &minted.token),
             Err(Refusal::WrongSession)
         );
         // The refusal must not have consumed it: the right id still works.
-        assert_eq!(tickets.consume("session-a", &minted.token), Ok(()));
+        assert_eq!(accept(&tickets, "session-a", &minted.token), Ok(()));
     }
 
     #[test]
     fn a_flipped_mac_byte_is_refused() {
         let tickets = tickets();
-        let minted = tickets.mint("session-a", Duration::from_secs(30)).expect("mint");
+        let minted = tickets.mint("session-a", Duration::from_secs(30), Access::default()).expect("mint");
         // Flip one bit of one MAC byte, re-encoded so the tampering survives base64's padding bits.
         let (nonce_text, mac_text) = minted.token.split_at(NONCE_TEXT_CHARS);
         let mut mac = URL_SAFE_NO_PAD.decode(mac_text).expect("mac");
         mac[0] ^= 0x80;
         let tampered = format!("{nonce_text}{}", URL_SAFE_NO_PAD.encode(&mac));
-        assert_eq!(tickets.consume("session-a", &tampered), Err(Refusal::BadMac));
+        assert_eq!(accept(&tickets, "session-a", &tampered), Err(Refusal::BadMac));
         // A tampered token must stay unconsumed so an honest retry still works.
-        assert_eq!(tickets.consume("session-a", &minted.token), Ok(()));
+        assert_eq!(accept(&tickets, "session-a", &minted.token), Ok(()));
     }
 
     #[test]
     fn a_token_this_core_never_minted_is_unknown_and_malformed_ones_too() {
         let tickets = tickets();
-        assert_eq!(tickets.consume("session-a", ""), Err(Refusal::Unknown));
-        assert_eq!(tickets.consume("session-a", "short"), Err(Refusal::Unknown));
+        assert_eq!(accept(&tickets, "session-a", ""), Err(Refusal::Unknown));
+        assert_eq!(accept(&tickets, "session-a", "short"), Err(Refusal::Unknown));
         // A well-formed but foreign token: another core's nonce is not in this table.
         let other = Tickets::new().expect("key");
-        let foreign = other.mint("session-a", Duration::from_secs(30)).expect("mint");
-        assert_eq!(tickets.consume("session-a", &foreign.token), Err(Refusal::Unknown));
+        let foreign = other.mint("session-a", Duration::from_secs(30), Access::default()).expect("mint");
+        assert_eq!(accept(&tickets, "session-a", &foreign.token), Err(Refusal::Unknown));
         // Padding characters are not ours either.
         let padded = format!("{}=", foreign.token);
-        assert_eq!(tickets.consume("session-a", &padded), Err(Refusal::Unknown));
+        assert_eq!(accept(&tickets, "session-a", &padded), Err(Refusal::Unknown));
     }
 
     #[test]
     fn expired_nonces_are_pruned_by_the_next_mint() {
         let tickets = tickets();
-        let minted = tickets.mint("session-a", Duration::ZERO).expect("mint");
+        let minted = tickets.mint("session-a", Duration::ZERO, Access::default()).expect("mint");
         assert_eq!(tickets.tracked(), 1);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while now_unix() <= minted.expires_at_unix {
             assert!(std::time::Instant::now() < deadline, "the clock never passed the expiry");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _fresh = tickets.mint("session-b", Duration::from_secs(30)).expect("mint");
+        let _fresh = tickets.mint("session-b", Duration::from_secs(30), Access::default()).expect("mint");
         assert_eq!(tickets.tracked(), 1, "the expired nonce was kept");
     }
 
@@ -358,7 +400,7 @@ mod tests {
     #[test]
     fn expired_nonces_are_pruned_by_a_consume_too() {
         let store = tickets();
-        let minted = store.mint("session-a", Duration::ZERO).expect("mint");
+        let minted = store.mint("session-a", Duration::ZERO, Access::default()).expect("mint");
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while now_unix() <= minted.expires_at_unix {
             assert!(std::time::Instant::now() < deadline, "the clock never passed the expiry");
@@ -366,8 +408,8 @@ mod tests {
         }
         // A well-formed token this core never minted reaches the table, and the prune runs first.
         let elsewhere = tickets();
-        let elsewhere = elsewhere.mint("session-a", Duration::from_secs(30)).expect("mint");
-        assert_eq!(store.consume("session-a", &elsewhere.token), Err(Refusal::Unknown));
+        let elsewhere = elsewhere.mint("session-a", Duration::from_secs(30), Access::default()).expect("mint");
+        assert_eq!(accept(&store, "session-a", &elsewhere.token), Err(Refusal::Unknown));
         assert_eq!(store.tracked(), 0, "the expired nonce outlived a consume");
     }
 
@@ -376,27 +418,27 @@ mod tests {
     #[test]
     fn the_ticket_table_is_capped_and_evicts_the_soonest_expiry() {
         let tickets = tickets();
-        let doomed = tickets.mint("session-a", Duration::from_secs(2)).expect("mint");
+        let doomed = tickets.mint("session-a", Duration::from_secs(2), Access::default()).expect("mint");
         assert_eq!(tickets.tracked(), 1);
         let mut last = doomed.clone();
         for _ in 0..(MAX_TRACKED + 16) {
-            last = tickets.mint("session-a", MAX_TTL).expect("mint");
+            last = tickets.mint("session-a", MAX_TTL, Access::default()).expect("mint");
         }
         assert_eq!(tickets.tracked(), MAX_TRACKED, "the store grew past its cap");
         assert_eq!(
-            tickets.consume("session-a", &doomed.token),
+            accept(&tickets, "session-a", &doomed.token),
             Err(Refusal::Unknown),
             "the soonest-expiring nonce was not the one evicted"
         );
-        assert_eq!(tickets.consume("session-a", &last.token), Ok(()));
-        assert_eq!(tickets.consume("session-a", &last.token), Err(Refusal::Reused));
+        assert_eq!(accept(&tickets, "session-a", &last.token), Ok(()));
+        assert_eq!(accept(&tickets, "session-a", &last.token), Err(Refusal::Reused));
     }
 
     /// `ttl_ms` is caller-controlled, so an unbounded one would pin a nonce for as long as it liked.
     #[test]
     fn a_tickets_lifetime_is_capped() {
         let tickets = tickets();
-        let minted = tickets.mint("session-a", Duration::from_secs(86_400)).expect("mint");
+        let minted = tickets.mint("session-a", Duration::from_secs(86_400), Access::default()).expect("mint");
         let longest = now_unix() + MAX_TTL.as_secs() + 1;
         assert!(
             minted.expires_at_unix <= longest,

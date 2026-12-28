@@ -5,6 +5,34 @@
 #workspaceMount { display: flex; flex: 1; min-height: 0; min-width: 0; }
 #inspectorDrawerMount { position: absolute; inset: var(--tabbar-h) 0 0 auto; z-index: var(--z-drawer); pointer-events: none; }
 
+/* Desktop: the Inspector docks beside the workspace instead of covering it. When it opens at
+   >= 1100px the workspace column shrinks to the remaining width (1360px: 320 fleet + 680 workspace
+   + 360 inspector) and the approval deck's 批准一次 / 拒绝 buttons stay visible and clickable.
+   Narrower viewports keep the overlay drawer anchored at the top-right above. */
+@media (min-width: 1100px) {
+  .workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 0;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .workspace:has(> #inspectorDrawerMount > .insp[data-open="true"]) {
+    grid-template-columns: minmax(0, 1fr) var(--inspector-w);
+  }
+  .workspace > .conn-banner { grid-column: 1 / -1; grid-row: 1; }
+  #workspaceMount { grid-column: 1; grid-row: 2; }
+  #inspectorDrawerMount {
+    position: relative;
+    inset: auto;
+    z-index: auto;
+    grid-column: 2;
+    grid-row: 2;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  #inspectorDrawerMount > .insp { width: 100%; max-width: 100%; }
+}
+
 .ws-shell { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
 .ws-tabs {
   display: flex;
@@ -165,6 +193,12 @@
 .ws-terminal { position: absolute; inset: 0; overflow: hidden; }
 .ws-terminal .term-host { position: absolute; inset: 6px 4px 4px 10px; overflow: hidden; }
 .ws-terminal .xterm { width: 100%; height: 100%; }
+.ws-terminal .term-fixed-grid { overflow: auto; }
+.ws-terminal .term-fixed-grid .xterm {
+  width: max-content;
+  height: max-content;
+  padding-right: 16px;
+}
 .ws-empty, .ws-placeholder { align-items: center; justify-content: center; color: var(--text-3); }
 .ws-placeholder { display: flex; flex: 1; flex-direction: column; gap: var(--sp-2); padding: var(--sp-4); text-align: center; }
 .ws-placeholder strong { color: var(--text-1); }
@@ -180,7 +214,6 @@
 }
 @media (max-width: 820px) {
   .ws-pane-status, .tb-view button span { display: none; }
-  .topbar .endpoint-chip code { display: none; }
 }
 @media (max-width: 640px) {
   .topbar { gap: var(--sp-1); }
@@ -188,6 +221,22 @@
   .ws-tab-wrap { min-width: 85px; }
 }
 @media (max-width: 560px) {
+  .topbar .brand { display: none; }
   #fleetRailMount { position: absolute; inset: 0 auto 0 0; z-index: 8; }
   .app-body { position: relative; }
 }
+
+/* Why the next turn of this session will not start. */
+.ws-notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  border-bottom: 1px solid var(--warning-line);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: var(--fs-dense);
+}
+.ws-notice .btn { flex: none; }

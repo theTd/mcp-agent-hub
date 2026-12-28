@@ -21,7 +21,7 @@ let startArchiveGet;
 let historyRecordId = null;
 let historyRec = null;
 let historyRead = null;
-let historyScrollbackText = null;
+let historyScrollback = null;
 let historyScrollbackLoading = false;
 let historyTerm = null;
 let historyView = 'transcript';
@@ -38,7 +38,7 @@ export function initSessionWorkspace(onRecord = () => {}, get = (_signal, start)
       historyRead?.abort();
       historyRead = null;
       historyRecordId = null;
-      historyScrollbackText = null;
+      historyScrollback = null;
       historyScrollbackLoading = false;
       historyFinalText = '';
       disposeHistoryTranscript();
@@ -76,7 +76,7 @@ export async function clearSessionDraft(id) {
   try {
     const result = await hubApi.clearSessionDraft(id);
     emit('sessions:refresh-request');
-    return { ok: result.ok, code: result.delivery?.reason, error: result.delivery?.note };
+    return { ok: result.ok, code: result.code };
   } catch (error) {
     return { ok: false, code: error.data?.error, error: errorText(error) };
   }
@@ -87,13 +87,13 @@ export function closeArchive() {
 }
 
 export function mountTranscript(host, ui, { onLoadMore, onRetry }) {
-  return createTranscriptView(host, ui, { pendingMode: 'external', onLoadMore, onRetry });
+  return createTranscriptView(host, ui, { onLoadMore, onRetry });
 }
 
 function findHistoryRecord(id) {
   return state.persistedSessions.find((r) => r.session_id === id)
     || state.sessions.find((s) => s.session_id === id)
-    || { session_id: id };
+    || { session_id: id, read_only: true }; // nothing to continue until the Hub says what it is
 }
 
 export function openArchive(id, path) {
@@ -102,7 +102,7 @@ export function openArchive(id, path) {
   historyRead = new AbortController();
   historyRecordId = id;
   historyScrollbackLoading = false;
-  historyScrollbackText = null;
+  historyScrollback = null;
   historyRec = findHistoryRecord(id);
   historyFinalText = '';
   disposeHistoryTerminal();
@@ -127,7 +127,7 @@ async function loadHistoryRecord(id, rec, signal) {
   historyFinalText = String(final.final_response || '').trim();
   // The archive record carries 结束原因 / 可恢复 / 不可恢复原因; a live ended session has them too.
   historyRec = recRes.status === 'fulfilled'
-    ? { ...(rec || {}), ...(recRes.value || {}) }
+    ? { ...(rec || {}), read_only: false, ...(recRes.value || {}) }
     : { ...(rec || {}) };
   renderHistoryMeta(historyRec, final);
   updateHistoryActions(historyRec);
@@ -156,7 +156,6 @@ function mountHistoryTranscript(id, path) {
   disposeHistoryTranscript();
   const entry = { id, ui: createTranscriptUiState(), controller: null, data: null, path, limit: TRANSCRIPT_PAGE, loading: false };
   entry.controller = createTranscriptView($('#historyTranscriptHost'), entry.ui, {
-    pendingMode: 'external',
     onLoadMore: () => {
       entry.limit = Math.min(TRANSCRIPT_MAX, entry.limit + TRANSCRIPT_PAGE_STEP);
       loadHistoryTranscript(entry);
@@ -225,22 +224,25 @@ function renderHistoryMeta(rec, final) {
     ['退出码', exitCode === null || exitCode === undefined ? '' : String(exitCode)],
     ['恢复次数', rec.resume_count ? `${rec.resume_count} 次` : ''],
     ['状态', status ? statusLabel(status) : ''],
+    ['说明', rec.read_only ? rec.resume_block_reason : ''],
   ].filter(([, value]) => value !== '' && value !== null && value !== undefined);
   $('#historyMeta').innerHTML = `<dl class="kv-list">${rows
     .map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${key === '工作目录' ? `<code>${escapeHtml(String(value))}</code>` : escapeHtml(String(value))}</dd>`)
     .join('')}</dl>`;
 }
 
-/** 恢复会话 is disabled with the 不可恢复 reason; 删除记录 exists only for an archived record. */
+/** 恢复会话 is disabled with the 不可恢复 reason, and absent from a record that is only for reading. */
 function updateHistoryActions(rec) {
   const resumeBtn = $('#historyResumeBtn');
   const deleteBtn = $('#historyDeleteBtn');
   if (!resumeBtn || !deleteBtn) return;
   const resumable = rec?.resumable === true;
+  resumeBtn.hidden = rec?.read_only === true;
   const reason = rec?.resume_block_reason || '该会话不可恢复';
   resumeBtn.disabled = !resumable;
   resumeBtn.title = resumable ? '恢复该会话（沿用同一个会话 ID）' : reason;
-  deleteBtn.hidden = rec?.archived !== true;
+  // A Hub that can delete a record also says who is in charge of it.
+  deleteBtn.hidden = rec?.archived !== true || rec.read_only === true || typeof rec.needs_takeover !== 'boolean';
   const copyBtn = $('#historyCopyFinalBtn');
   if (copyBtn) copyBtn.disabled = !historyFinalText;
 }
@@ -250,18 +252,18 @@ async function loadHistoryScrollback() {
   const id = historyRecordId;
   const signal = historyRead?.signal;
   if (!id || !signal || signal.aborted || historyScrollbackLoading) return;
-  if (historyScrollbackText !== null) {
-    renderHistoryScrollback(historyScrollbackText);
+  if (historyScrollback) {
+    renderHistoryScrollback(historyScrollback);
     return;
   }
   const host = $('#historyTermHost');
   host.innerHTML = '<div class="term-loading"><span class="spinner"></span>正在加载终端记录…</div>';
   try {
     historyScrollbackLoading = true;
-    const text = await startArchiveGet(signal, () => hubApi.archiveScrollback(id, signal));
+    const record = await startArchiveGet(signal, () => hubApi.archiveScrollback(id, signal));
     if (signal.aborted || historyRecordId !== id) return;
-    historyScrollbackText = text;
-    if (historyView === 'terminal') renderHistoryScrollback(text);
+    historyScrollback = record;
+    if (historyView === 'terminal') renderHistoryScrollback(record);
   } catch (err) {
     if (signal.aborted || historyRecordId !== id || historyView !== 'terminal') return;
     host.innerHTML = `<div class="history-pre is-error">加载失败：${escapeHtml(err.message)}</div>`;
@@ -304,11 +306,12 @@ function ensureHistoryTerminal() {
   return historyTerm;
 }
 
-function renderHistoryScrollback(text) {
-  const t = ensureHistoryTerminal();
+function renderHistoryScrollback({ text, plain, truncated }) {
+  // Plain text has no control sequences left to replay. Without xterm the raw text is still readable.
+  const t = plain ? null : ensureHistoryTerminal();
   if (!t) {
-    // xterm is a CDN script; without it the raw text is still readable.
-    $('#historyTermHost').innerHTML = `<pre class="history-pre">${escapeHtml(text || '（没有终端记录）')}</pre>`;
+    const note = truncated ? '（只保留了最后一部分终端内容）\n\n' : '';
+    $('#historyTermHost').innerHTML = `<pre class="history-pre" tabindex="0" aria-label="终端记录">${escapeHtml(note + (text || '（没有终端记录）'))}</pre>`;
     return;
   }
   t.term.reset();
@@ -318,7 +321,14 @@ function renderHistoryScrollback(text) {
 
 // ------------------------------------------------------------- record actions
 async function resumeSession(id, button) {
-  if (!id) return;
+  if (!id || historyRec?.read_only) return;
+  // Resuming starts a turn, and a turn needs something to do: send the reader to the message box.
+  const box = $('#historyComposerMount textarea');
+  if (box) {
+    box.focus();
+    snackbar({ message: '写下要继续做什么，发送后会恢复这个会话' });
+    return;
+  }
   setBusy(button, true);
   try {
     const res = await hubApi.resumeSession(id);

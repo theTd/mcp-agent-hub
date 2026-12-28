@@ -8,6 +8,7 @@ from contextlib import closing
 from unittest.mock import patch
 
 from approval_reviewer_config import normalize_opt_in
+from legacy_payload import legacy_payload_entries
 from native_session_launch import strip_legacy_worker_bridge_args
 from hub_persistence import PersistenceRecordTooLarge
 from session_manager import AgentSession, HubSessionManager, approval_launch_flags
@@ -54,7 +55,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_portable_payload_excludes_bridge(self):
         root = Path(__file__).parent
-        payload = (root / "desktop/portable/payload.txt").read_text(encoding="utf-8").splitlines()
+        payload = legacy_payload_entries()
         self.assertIn("native_session_launch.py", payload)
         self.assertIn("engine_accounts.py", payload)
         self.assertIn("doubao_session_record.py", payload)

@@ -198,10 +198,10 @@ const MODE_COPY: Record<SteerMode, ModeCopy> = {
     primary: false,
   },
   interject: {
-    pill: '插话',
-    placeholder: '插话：补充给正在进行的这一轮',
-    hint: 'Enter 插话，Shift+Enter 换行',
-    send: '插话',
+    pill: '追加',
+    placeholder: '追加：这一轮结束后发送',
+    hint: 'Enter 追加，Shift+Enter 换行',
+    send: '追加',
     primary: true,
   },
   followup: {
@@ -219,10 +219,6 @@ const MODE_COPY: Record<SteerMode, ModeCopy> = {
     primary: true,
   },
 };
-
-export function steerModeCopy(mode: SteerMode): ModeCopy {
-  return MODE_COPY[mode];
-}
 
 /** 409s and refusals mean different things to the person who typed; say which one happened. */
 function failureText(result: SteerSendResult): string {
@@ -250,84 +246,8 @@ function sameDeliveries(a: readonly SteerDelivery[], b: readonly SteerDelivery[]
   });
 }
 
-function obj(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function receiptFromBody(body: unknown, text: string): SteerDelivery | null {
-  const row = obj(body);
-  if (!row) return null;
-  const explicit = normalizeSteerDelivery(row.steer_delivery ?? row.delivery ?? row.receipt);
-  if (explicit) return explicit;
-  const submitId = typeof row.submit_id === 'string' ? row.submit_id : '';
-  if (!submitId) return null;
-  return normalizeSteerDelivery({
-    submit_id: submitId,
-    state: row.state ?? 'pending',
-    at: row.at,
-    reason: row.reason,
-    retryable: row.retryable,
-    recovery_required: row.recovery_required,
-    text,
-  });
-}
-
-/** Default transport: `POST /api/sessions/{id}/message`. Replaceable for hosts with their own API. */
-export async function defaultSteerSend(
-  sessionId: string, payload: SteerSendPayload,
-): Promise<SteerSendResult> {
-  let response: Response;
-  try {
-    response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/message`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(payload),
-    });
-  } catch (error) {
-    return { ok: false, code: 'network', error: error instanceof Error ? error.message : String(error) };
-  }
-  const body = await response.json().catch(() => null);
-  const row = obj(body);
-  if (!response.ok) {
-    const code = typeof row?.code === 'string' ? row.code : typeof row?.error_code === 'string' ? row.error_code : undefined;
-    const message = typeof row?.message === 'string' ? row.message : typeof row?.error === 'string' ? row.error : '';
-    return { ok: false, status: response.status, code, error: message };
-  }
-  const delivery = receiptFromBody(body, payload.text);
-  return { ok: true, delivery: delivery ?? undefined, submit_id: delivery?.submit_id };
-}
-
-/** Default transport for the 清空终端草稿 flow: clear the engine's input line, resend nothing. */
-export async function defaultClearDraft(sessionId: string): Promise<ClearDraftResult> {
-  let response: Response;
-  try {
-    response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/input`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ text: '', clear_input: true }),
-    });
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
-  const body = await response.json().catch(() => null);
-  const row = obj(body);
-  const delivery = obj(row?.delivery);
-  const reason = typeof delivery?.reason === 'string' ? delivery.reason : typeof row?.reason === 'string' ? row.reason : '';
-  const code = reason || (typeof row?.code === 'string' ? row.code : '');
-  const note = typeof delivery?.note === 'string' ? delivery.note
-    : typeof row?.message === 'string' ? row.message
-      : typeof row?.error === 'string' ? row.error : '';
-  if (!response.ok) {
-    return { ok: false, code: code || undefined, error: note || `HTTP ${response.status}` };
-  }
-  // The same reading the wired console adapter gives the body: `ok` is the hub's verdict, and the
-  // reason can sit one level down in `delivery`. `clear_unconfirmed` is never 已清空.
-  if (row?.ok === false) return { ok: false, code: code || undefined, error: note || undefined };
-  if (code === 'clear_unconfirmed') return { ok: false, code, error: note || undefined };
-  return { ok: true, code: code || undefined };
-}
+/** A composer without a transport says so; it never guesses an endpoint. */
+const NO_TRANSPORT = { ok: false, code: 'no_transport', error: '当前页面没有连接到 Hub' } as const;
 
 const STATE_LABEL: Record<SteerDeliveryState, string> = {
   pending: '发送中…',
@@ -349,7 +269,7 @@ export async function clearTerminalDraft(
   if (!request || (clearedThrough.get(sessionId) ?? 0) >= request) return null;
   clearedThrough.set(sessionId, request);
   try {
-    return await (onClearDraft ?? defaultClearDraft)(sessionId);
+    return await (onClearDraft ? onClearDraft(sessionId) : NO_TRANSPORT);
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -563,7 +483,7 @@ export function SteerComposer({
     setError(null);
     let result: SteerSendResult;
     try {
-      result = await (onSend ?? defaultSteerSend)(sessionId, { text: sent, intent: 'steer' });
+      result = await (onSend ? onSend(sessionId, { text: sent, intent: 'steer' }) : NO_TRANSPORT);
     } catch (thrown) {
       result = { ok: false, error: thrown instanceof Error ? thrown.message : String(thrown) };
     }
@@ -608,7 +528,7 @@ export function SteerComposer({
     setClearError(null);
     let result: ClearDraftResult;
     try {
-      result = await (onClearDraft ?? defaultClearDraft)(sessionId);
+      result = await (onClearDraft ? onClearDraft(sessionId) : NO_TRANSPORT);
     } catch (thrown) {
       result = { ok: false, error: thrown instanceof Error ? thrown.message : String(thrown) };
     }
@@ -727,13 +647,13 @@ export function SteerComposer({
             rows={1}
             value={value}
             placeholder={mode === 'disabled' || resumeBlocked ? hint : copy.placeholder}
-            aria-label={mode === 'interject' ? '插话给正在进行的这一轮' : '发送消息给 Agent'}
+            aria-label={mode === 'interject' ? '追加一条消息，这一轮结束后发送' : '发送消息给 Agent'}
             disabled={mode === 'disabled' || resumeBlocked}
             readOnly={busy}
             onInput={(event) => updateValue((event.target as HTMLTextAreaElement).value)}
             onKeyDown={onKeydown}
           />
-          {/* The gauge sits at the right, immediately left of the send button: `[ring 23%] [插话]`. */}
+          {/* The gauge sits at the right, immediately left of the send button: `[ring 23%] [追加]`. */}
           <ContextWindowChip contextWindow={windowInfo} />
           <button
             type="submit"

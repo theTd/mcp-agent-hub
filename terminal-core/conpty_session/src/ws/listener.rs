@@ -35,7 +35,7 @@ use super::connection::{
     QueuedSink, SocketConnection, TrackedStream, NORMAL_CLOSE, TRY_AGAIN_CLOSE,
     UNKNOWN_SESSION_CLOSE,
 };
-use super::ticket::{Minted, Tickets};
+use super::ticket::{Access, Minted, Tickets};
 use crate::core::{Core, CoreError, SocketAttach};
 use crate::frame_queue::FrameQueue;
 
@@ -334,8 +334,15 @@ impl WsServer {
     }
 
     /// The URL for `session_id` and its expiry. The hub exposes it and nothing else about the ticket.
-    pub fn ticket(&self, session_id: &str, ttl: Duration) -> Result<Minted, CoreError> {
-        self.tickets.mint(session_id, ttl).map_err(CoreError::Internal)
+    pub fn ticket(
+        &self,
+        session_id: &str,
+        ttl: Duration,
+        access: Access,
+    ) -> Result<Minted, CoreError> {
+        self.tickets
+            .mint(session_id, ttl, access)
+            .map_err(CoreError::Internal)
     }
 
     /// The URL a console connects to, with the token in the query (`?ticket=`).
@@ -347,6 +354,14 @@ impl WsServer {
             encode_path_segment(session_id),
             minted.token
         )
+    }
+
+    pub fn revoke_viewers(&self, id: &str) {
+        let all = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        for socket in all.values().filter(|s| s.session_id == id) {
+            socket.request_close(NORMAL_CLOSE);
+            socket.abort();
+        }
     }
 
     /// Asks every socket of `id` to close with 1000 and reports how many it asked (§5.2).
@@ -671,13 +686,13 @@ impl WsServer {
             .map_err(|error| Refused::new(400, format!("socket clone: {error}")))?;
         // The read timeout above bounds one read, not the request; this bounds the handshake.
         let cutoff = HandshakeCutoff::start(stream.stream(), deadline);
-        let mut authorized: Option<String> = None;
+        let mut authorized: Option<(String, Access)> = None;
         let config = WebSocketConfig::default().max_message_size(Some(MAX_INBOUND_MESSAGE));
         let handshake = tungstenite::accept_hdr_with_config(
             stream,
             |request: &Request, response: Response| match self.authorize(request) {
-                Ok(id) => {
-                    authorized = Some(id);
+                Ok(grant) => {
+                    authorized = Some(grant);
                     Ok(response)
                 }
                 Err(refusal) => Err(refusal.into_response()),
@@ -699,7 +714,7 @@ impl WsServer {
                 Refused::from_handshake(error)
             }
         })?;
-        let Some(session_id) = authorized else {
+        let Some((session_id, access)) = authorized else {
             // `authorize` returns the id whenever the handshake is accepted; this is unreachable and
             // refusing is still better than panicking on the handshake thread.
             return Err(Refused::new(400, "handshake carried no session id".to_string()));
@@ -715,7 +730,7 @@ impl WsServer {
             queue: Arc::clone(&queue),
             pending: Arc::clone(&pending),
         });
-        let (session, replay, handle) = match core.attach_socket(&session_id, sink) {
+        let (session, replay, handle) = match core.attach_socket(&session_id, &access, sink) {
             SocketAttach::Attached {
                 session,
                 replay,
@@ -749,9 +764,16 @@ impl WsServer {
                 }
             }),
         };
+        // A consumed handshake may still be attaching when control changes.
+        // Either registration observes revocation or revoke_viewers sees us.
+        let mut all = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        if !access.current() {
+            return Err(Refused::new(403, "viewer revoked"));
+        }
         let connection = Arc::new(SocketConnection::new(
             seq,
             session_id.clone(),
+            access,
             session.fanout(),
             handle,
             queue,
@@ -764,10 +786,8 @@ impl WsServer {
             self.epoch,
             Arc::clone(&self.log),
         ));
-        self.connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(seq, Arc::clone(&connection));
+        all.insert(seq, Arc::clone(&connection));
+        drop(all);
         let started = {
             let connection = Arc::clone(&connection);
             thread::Builder::new()
@@ -823,8 +843,9 @@ impl WsServer {
     }
 
     /// The ticket check the handshake performs: the path names the id, the query carries the token, and
-    /// only a ticket this core minted for that id, unexpired and unused, passes (§6.4).
-    fn authorize(&self, request: &Request) -> Result<String, Refused> {
+    /// only a ticket this core minted for that id, unexpired and unused, passes (§6.4). A ticket that
+    /// names an origin is spent by a handshake from anywhere else.
+    fn authorize(&self, request: &Request) -> Result<(String, Access), Refused> {
         let path = request.uri().path();
         let Some(raw_id) = path.strip_prefix(PATH_PREFIX) else {
             return Err(Refused::new(404, format!("no such path: {path}")));
@@ -838,10 +859,22 @@ impl WsServer {
         let Some(token) = query_ticket(request.uri().query()) else {
             return Err(Refused::new(401, "no ticket in the query".to_string()));
         };
-        self.tickets
+        let access = self
+            .tickets
             .consume(&session_id, token)
             .map_err(|refusal| Refused::new(refusal.status(), refusal.to_string()))?;
-        Ok(session_id)
+        if !access.current() {
+            return Err(Refused::new(403, "viewer revoked"));
+        }
+        if let Some(origin) = &access.origin {
+            let mut sent = request.headers().get_all("origin").iter();
+            if sent.next().map(|value| value.as_bytes()) != Some(origin.as_bytes())
+                || sent.next().is_some()
+            {
+                return Err(Refused::new(403, "origin not allowed".to_string()));
+            }
+        }
+        Ok((session_id, access))
     }
 
     #[cfg(feature = "test-hooks")]

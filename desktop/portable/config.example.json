@@ -1,6 +1,6 @@
 {
-  "auto_update": true,
-  "auto_download": true,
+  "auto_update": false,
+  "auto_download": false,
   "auto_apply_on_restart": true,
   "update_channel": "stable",
   "update_check_interval_minutes": 360,

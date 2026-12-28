@@ -10,6 +10,7 @@ import {
   bridgeChanged,
   deriveUpdateButton,
   findReceipt,
+  requestStarted,
   type DesktopUpdateStatus,
   type UpdateActionName,
   type UpdateButtonDescriptor,
@@ -71,6 +72,8 @@ export interface UpdateViewState {
   receipt: UpdateReceipt | null;
   checking: boolean;
   checkOutcome: UpdateCheckOutcome | null;
+  /** Whether anything answered yet. A `null` status afterwards means there is no desktop shell here. */
+  answered: boolean;
 }
 
 export interface ActOutcome {
@@ -110,10 +113,11 @@ export const UPDATE_FAST_POLL_MS = 500;
 export const UPDATE_FAST_POLL_WINDOW_MS = 30_000;
 export const UPDATE_JUST_UPDATED_MS = 8_000;
 export const UPDATE_CONFLICT_MS = 2_000;
+/** The longest wait between passive polls that keep failing. */
+export const UPDATE_BACKOFF_MAX_MS = 60_000;
 export const UPDATE_SEEN_RESULT_KEY = 'subAgentHub.console.seenUpdateResult.v1';
 
 const DEFAULT_RETRY_AFTER_S = 5;
-const APPLY_CONFIRM_LIMIT_MS = 10_000;
 
 function defaultVisibility(): UpdateVisibility {
   const read = (): boolean => {
@@ -153,11 +157,13 @@ function httpStatusOf(error: unknown): number | null {
 
 function retryAfterOf(error: unknown): number {
   const raw = (error as { retryAfter?: unknown })?.retryAfter;
-  const value = Number(raw);
+  const value = Number(raw ?? NaN);
   return Number.isFinite(value) && value >= 0 ? value : DEFAULT_RETRY_AFTER_S;
 }
 
 function messageOf(error: unknown): string {
+  // No status, no answer: the request may still have arrived, so the reader looks before repeating it.
+  if (!httpStatusOf(error)) return '没有收到桌面应用的答复，请先看更新状态再重试';
   if (error instanceof Error && error.message) return error.message;
   const text = String(error ?? '').trim();
   return text || '更新请求失败';
@@ -202,6 +208,13 @@ export function createUpdateController(options: UpdateControllerOptions): Update
   let inFlightPoll: Promise<void> | null = null;
   let pollTimer: unknown = null;
   let fastUntil = 0;
+  /** When a click without any further sign from the shell counts as lost. */
+  let expiresAt = 0;
+  let started = false;
+  /** The page has no desktop shell behind it (404), or one without updates: nothing to poll for. */
+  let absent = false;
+  let answered = false;
+  let failures = 0;
   let deadlineTimer: unknown = null;
   let countdownTimer: unknown = null;
   let conflictTimer: unknown = null;
@@ -248,6 +261,7 @@ export function createUpdateController(options: UpdateControllerOptions): Update
       receipt,
       checking,
       checkOutcome,
+      answered,
     };
   }
 
@@ -278,12 +292,13 @@ export function createUpdateController(options: UpdateControllerOptions): Update
     pending = null;
     pendingOwner = null;
     fastUntil = 0;
+    expiresAt = 0;
+    started = false;
     clearTimer('deadline');
   }
 
-  function expireFastWindow(): void {
-    if (!pending) return;
-    if (timers.now() < fastUntil) return;
+  function expirePending(): void {
+    if (!pending || visibility.hidden() || timers.now() < expiresAt) return;
     // The click never produced a terminal receipt inside the window: say so once, stop fast polling,
     // and let the person start over instead of leaving a button disabled forever.
     clearPending();
@@ -294,19 +309,21 @@ export function createUpdateController(options: UpdateControllerOptions): Update
 
   /**
    * The 30 s deadline is its own timer, not a side effect of a successful poll: a bridge that stops
-   * answering must still expire the pending action and say `暂未确认操作结果`.
+   * answering must still expire the pending action and say `暂未确认操作结果`. It moves on while the
+   * shell reports the request as begun, and stands still while the page is hidden and reads nothing.
    */
   function armDeadline(): void {
     clearTimer('deadline');
-    const delay = Math.max(0, fastUntil - timers.now());
+    if (visibility.hidden()) return;
+    const delay = Math.max(0, expiresAt - timers.now());
     deadlineTimer = timers.setTimeout(() => {
       deadlineTimer = null;
-      if (!pending) return;
-      if (timers.now() < fastUntil) {
+      if (!pending || visibility.hidden()) return;
+      if (timers.now() < expiresAt) {
         armDeadline();
         return;
       }
-      expireFastWindow();
+      expirePending();
       if (running) scheduleNext();
     }, delay);
   }
@@ -314,8 +331,10 @@ export function createUpdateController(options: UpdateControllerOptions): Update
   function scheduleNext(): void {
     if (!running || visibility.hidden()) return;
     clearTimer('poll');
-    expireFastWindow();
-    const delay = fastWindowOpen() ? fastPollMs : pollMs;
+    expirePending();
+    if (absent && !pending) return;
+    const delay = failures ? Math.min(UPDATE_BACKOFF_MAX_MS, pollMs * 2 ** (failures - 1))
+      : fastWindowOpen() ? fastPollMs : pollMs;
     pollTimer = timers.setTimeout(() => {
       pollTimer = null;
       void poll();
@@ -358,11 +377,18 @@ export function createUpdateController(options: UpdateControllerOptions): Update
   function noteStatus(next: DesktopUpdateStatus | null): void {
     const previous = status;
     status = next;
+    absent = next?.supported !== true;
+    answered = true;
 
     if (bridgeChanged(previous, next)) {
       // A restarted shell is a new bridge: nothing queued against the old one can still be pending.
       clearPending();
     }
+
+    // `choose_local` and `apply` wait for a system dialog as long as the person does. The shell drops
+    // the `started` entry after two minutes, but stays busy until the dialog has its answer.
+    started = pending !== null && (requestStarted(next, pending.requestId) || (started && next?.busy === true));
+    if (started) expiresAt = Math.max(expiresAt, timers.now() + fastPollWindowMs);
 
     const terminal = findReceipt(next, pending?.requestId ?? null);
     if (terminal) {
@@ -403,7 +429,7 @@ export function createUpdateController(options: UpdateControllerOptions): Update
 
     checking = false;
     button = deriveUpdateButton(next, client, { nowMs: timers.now() });
-    expireFastWindow();
+    expirePending();
     publish();
   }
 
@@ -417,9 +443,11 @@ export function createUpdateController(options: UpdateControllerOptions): Update
         const next = await transport.status();
         // A poll that lands after `stop()` must not publish, re-arm a timer, or touch the state.
         if (origin !== runId) return;
+        failures = 0;
         noteStatus(next ?? null);
       } catch {
-        // A passive poll that fails is not news: keep the last valid view and try again on cadence.
+        // A passive poll that fails is not news: keep the last valid view and ask again, less often.
+        if (origin === runId) failures += 1;
       }
     })();
     inFlightPoll = run;
@@ -473,6 +501,8 @@ export function createUpdateController(options: UpdateControllerOptions): Update
 
   function markUnsupported(attempt: number | null): void {
     status = { supported: false, activity: 'unsupported', enabled_actions: [] };
+    absent = true;
+    answered = true;
     button = deriveUpdateButton(status, client, { nowMs: timers.now() });
     if (attempt === null || pendingOwner === attempt) clearPending();
     publish();
@@ -519,6 +549,8 @@ export function createUpdateController(options: UpdateControllerOptions): Update
       if (!button.canClear && !button.skippedVersions.length) {
         return { ok: false, requestId: null, code: 'unavailable' };
       }
+    } else if (action === 'choose_local') {
+      if (!button.canChooseLocal) return { ok: false, requestId: null, code: 'unavailable' };
     } else if (action === 'check') {
       if (!button.canCheck && button.state !== 'idle' && button.state !== 'up_to_date') {
         return { ok: false, requestId: null, code: 'unavailable' };
@@ -534,6 +566,8 @@ export function createUpdateController(options: UpdateControllerOptions): Update
     pending = { action, requestId: null, since: timers.now() };
     pendingOwner = attempt;
     fastUntil = timers.now() + fastPollWindowMs;
+    expiresAt = fastUntil;
+    started = false;
     armDeadline();
     publish();
     if (running) scheduleNext();
@@ -595,7 +629,12 @@ export function createUpdateController(options: UpdateControllerOptions): Update
         clearTimer('poll');
         return;
       }
-      void poll();
+      if (pending) {
+        // Nothing was read while the page was hidden: give the next answers a moment to arrive.
+        expiresAt = Math.max(expiresAt, timers.now() + pollMs * 2);
+        armDeadline();
+      }
+      if (!absent || pending) void poll();
     });
     // A remount keeps whatever the click had already queued; the deadline is re-armed, never lost.
     if (pending) armDeadline();
@@ -643,18 +682,5 @@ export function createUpdateController(options: UpdateControllerOptions): Update
     clearReceipt,
   };
 }
-
-/** The staged pair the apply button is allowed to send, or `null` when the stage is half reported. */
-export function applyBinding(
-  status: DesktopUpdateStatus | null,
-): { version: string; stage_id: string } | null {
-  const version = status?.staged_version;
-  const stageId = status?.stage_id;
-  if (typeof version !== 'string' || !version || typeof stageId !== 'string' || !stageId) return null;
-  return { version, stage_id: stageId };
-}
-
-/** `等待你在系统对话框中确认…` may only stand for this long before the console offers a retry. */
-export const APPLY_CONFIRM_TIMEOUT_MS = APPLY_CONFIRM_LIMIT_MS;
 
 export type { UpdateConsoleResult };

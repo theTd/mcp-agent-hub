@@ -425,7 +425,8 @@ function RoutingPresetsPage({
   const nameRef = useRef<HTMLInputElement | null>(null);
 
   const canonicalNow = canonicalPresetDraft(draft);
-  const dirty = draft.isNew ? true : canonicalNow !== baseline;
+  // An empty draft on a Hub without presets is nothing to lose.
+  const dirty = draft.isNew ? Boolean(presets.items.length || draft.name || draft.instructions) : canonicalNow !== baseline;
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
 

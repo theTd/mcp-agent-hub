@@ -94,5 +94,9 @@ describe('approval deck model', () => {
     state.draft('session', 'req').principle = 'keep it';
     expect(state.draft('session', 'req').principle).toBe('keep it');
     expect(state.draft('session', 'new').principle).toBe('');
+    // The same id over other content is another request.
+    state.draft('session', 'new', 'rm a').principle = 'only a';
+    expect(state.draft('session', 'new', 'rm a').principle).toBe('only a');
+    expect(state.draft('session', 'new', 'rm b')).toMatchObject({ principle: '', error: '请求内容已更新，请重新核对' });
   });
 });

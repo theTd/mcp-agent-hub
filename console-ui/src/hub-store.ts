@@ -1438,6 +1438,10 @@ export function createHubStore(options: HubStoreOptions): HubStore {
    */
   async function batchArchiveCompleted(): Promise<void> {
     const targets = snapshot.sessions.filter(archivableNow).map((session) => session.session_id);
+    if (!targets.length) {
+      notify.snackbar?.({ message: '没有可归档的会话。进程仍在的会话请先终止', tone: 'warning', durationMs: 4_000 });
+      return;
+    }
     await runBatch('archive', targets);
   }
 

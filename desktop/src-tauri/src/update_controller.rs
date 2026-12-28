@@ -1,32 +1,40 @@
 //! Coordinates the portable shell, its owned Hub, and the detached update helper.
 
-use std::fs::{self, File, OpenOptions};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use semver::Version;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::DialogExt;
 
+use crate::console_desktop_api::{Reply, UpdateRequest};
 use crate::desktop_toast;
-use crate::hub_api::{HubApi, HubInfo, RestartError, RestartRequest};
+use crate::hub_api::{HubApi, HubInfo, RestartError};
 use crate::hub_config::{self, FileConfig};
-use crate::hub_supervisor::{confirm, show_restart_error, HubShell};
+use crate::hub_supervisor::{confirm, show_restart_error, HubShell, Settled};
+use crate::owned_hub::{port_occupier, RestartRequest, StopReport};
 use crate::tray_menu::{self, UpdateMenuState};
 use crate::update_feed::{self, BuildInfo, FeedPolicy, UpdateFeed};
-use crate::update_helper::{self, RestartPlanV2, UpdateSource};
+use crate::update_helper::{self, PinnedExe, RestartPlanV2, UpdateSource};
 use crate::update_store::{
     self as store, AttemptJournal, AttemptPhase, ManifestV1, ReadyReceipt, StagedUpdate,
     UpdateActivity, UpdateErrorRecord, UpdateOutcome, UpdateOutcomeRecord, UpdateState,
     UpdateStore,
 };
-use crate::windows_process::{self, HubJob, ProcessIdentity};
+use crate::windows_process::{self, ProcessIdentity};
+
+pub(crate) mod requests;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// How `productName` starts in both tauri*.conf.json files. Windows shows it as the EXE's product.
+const PRODUCT_NAME: &str = "MCP Agent Hub";
 const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const FIRST_CHECK: Duration = Duration::from_secs(30);
@@ -86,7 +94,7 @@ fn active_helper(store: &UpdateStore) -> bool {
 pub struct UpdateHub {
     pub bridge_id: String,
     pub port: u16,
-    pub token: String,
+    pub api: HubApi,
     pub process: ProcessIdentity,
 }
 
@@ -120,7 +128,8 @@ impl From<&StagedUpdate> for StageRef {
 
 struct TrialBoot {
     ready: ReadyReceipt,
-    progress: PathBuf,
+    /// The upgrade stopped a running hub, so this trial has a restart to carry through.
+    restarts_hub: bool,
     reported: AtomicBool,
 }
 
@@ -141,13 +150,12 @@ impl TrialBoot {
         {
             return Err("invalid_trial_journal".into());
         }
-        let progress = update_helper::trial_progress_path(store, id)?;
-        store::write_json(&progress, &store::now_timestamp())?;
         let exe_sha256 = update_helper::sha256_file(&current)?;
         if plan.new_exe_sha256.as_deref() != Some(&exe_sha256) {
             return Err("trial_exe_sha256_mismatch".into());
         }
         Ok(Self {
+            restarts_hub: plan.hub_pid != 0,
             ready: ReadyReceipt {
                 schema_version: 1,
                 restart_id: id.into(),
@@ -159,7 +167,6 @@ impl TrialBoot {
                 port: plan.port,
                 ready_at: String::new(),
             },
-            progress,
             reported: AtomicBool::new(false),
         })
     }
@@ -172,7 +179,9 @@ pub struct UpdateController {
     feed: Option<UpdateFeed>,
     admission: Mutex<Option<Admission>>,
     projection: Mutex<Projection>,
+    console: Mutex<Console>,
     trial: Option<TrialBoot>,
+    requests: Mutex<requests::Requests>,
 }
 
 pub fn controller(app: &AppHandle) -> Option<Arc<UpdateController>> {
@@ -185,7 +194,6 @@ enum Admission {
     Discovery,
     Download,
     NativeConfirmation,
-    Cli,
     Skip,
     Clear,
 }
@@ -202,8 +210,15 @@ impl Drop for Flight {
 #[derive(Default)]
 struct Projection {
     bridge_id: String,
-    last_written: Option<serde_json::Value>,
     console_results: Vec<ConsoleResult>,
+}
+
+/// What the window's thread may use. Nothing holds this lock while it changes a menu or a dialog,
+/// because those wait for that same thread.
+#[derive(Default)]
+struct Console {
+    status: Option<serde_json::Value>,
+    last_requests: HashMap<&'static str, Instant>,
 }
 
 impl Projection {
@@ -256,6 +271,7 @@ impl Action {
         match self {
             Self::Check { .. } => "check",
             Self::Download(_) => "download",
+            Self::Apply(Selection::Pick, _) => "choose_local",
             Self::Apply(..) => "apply",
             Self::Skip { .. } => "skip_version",
             Self::Clear => "clear_skipped_versions",
@@ -291,14 +307,6 @@ impl From<&'static str> for OperationError {
     }
 }
 
-impl OperationError {
-    fn code(&self) -> &'static str {
-        match self {
-            Self::Rejected(code) | Self::Failed(code, _) => code,
-        }
-    }
-}
-
 fn require_idle(state: &UpdateState) -> Result<(), &'static str> {
     if state.activity == UpdateActivity::RecoveryRequired {
         return Err("update_recovery_required");
@@ -317,10 +325,6 @@ fn require_bridge(shell: &HubShell, bridge: &str) -> Result<(), &'static str> {
 }
 
 impl UpdateController {
-    pub(crate) fn effective_preferences(&self) -> crate::desktop_app_bridge::UpdatePreferences {
-        (&self.config.updater).into()
-    }
-
     pub fn new(shell: &HubShell, boot: &Boot) -> Result<Arc<Self>, String> {
         let root = hub_config::resolved_portable_root()?;
         let store = UpdateStore::from_resolved_root(&root);
@@ -349,6 +353,7 @@ impl UpdateController {
             })
             .ok();
         Ok(Arc::new(Self {
+            requests: Mutex::new(requests::Requests::load(&store)),
             store,
             config,
             feed,
@@ -356,6 +361,7 @@ impl UpdateController {
             current: Version::parse(CURRENT).expect("Cargo package SemVer"),
             admission: Mutex::new(None),
             projection: Mutex::new(Projection::default()),
+            console: Mutex::new(Console::default()),
         }))
     }
 
@@ -363,26 +369,11 @@ impl UpdateController {
         let (updater, app_handle, hub_shell) = (self.clone(), app.clone(), shell.clone());
         tauri::async_runtime::spawn(async move { updater.watch(app_handle, hub_shell).await });
         let (updater, app_handle, hub_shell) = (self.clone(), app.clone(), shell.clone());
-        tauri::async_runtime::spawn(async move { updater.watch_cli(app_handle, hub_shell).await });
-        let (updater, app_handle, hub_shell) = (self.clone(), app.clone(), shell.clone());
         tauri::async_runtime::spawn(
             async move { updater.watch_results(app_handle, hub_shell).await },
         );
-        if let Some(trial) = &self.trial {
-            let updater = self.clone();
-            let path = trial.progress.clone();
-            tauri::async_runtime::spawn(async move {
-                let trial = updater.trial.as_ref().expect("trial boot");
-                while !trial.reported.load(Ordering::Acquire) {
-                    if !path.exists() {
-                        let _ = store::write_json(&path, &store::now_timestamp());
-                    } else if let Ok(file) = store::open_regular(&path, true) {
-                        let _ = file.set_modified(std::time::SystemTime::now());
-                    }
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            });
-        }
+        let (updater, app_handle, hub_shell) = (self.clone(), app.clone(), shell.clone());
+        tauri::async_runtime::spawn(async move { updater.serve(app_handle, hub_shell).await });
     }
 
     pub fn allow_hub_start(&self) -> Result<(), String> {
@@ -402,7 +393,9 @@ impl UpdateController {
         Ok(())
     }
 
-    pub fn trial_ready(&self, info: &HubInfo) -> Result<(), String> {
+    /// Tell the helper that this trial works. A healthy hub alone does not show that: one that was
+    /// stopped for this upgrade must have come back with its restart settled.
+    pub async fn trial_ready(&self, info: &HubInfo, api: &HubApi) -> Result<(), String> {
         let Some(trial) = &self.trial else {
             return Ok(());
         };
@@ -410,11 +403,11 @@ impl UpdateController {
             return Ok(());
         }
         let mut ready = trial.ready.clone();
-        if info.version.as_deref() != Some(CURRENT)
-            || info.port != ready.port
-            || windows_process::listening_pid(info.port) != Some(info.pid)
-        {
-            return Err("试运行 Hub 的版本或监听端口不匹配".into());
+        if info.port != ready.port || windows_process::listening_pid(info.port) != Some(info.pid) {
+            return Err("试运行 Hub 的监听端口不匹配".into());
+        }
+        if trial.restarts_hub && settled(api, &ready.restart_id).await.is_none() {
+            return Err("试运行 Hub 没有确认本次重启".into());
         }
         ready.hub =
             windows_process::process_identity(info.pid).ok_or("missing_trial_hub_identity")?;
@@ -515,6 +508,7 @@ impl UpdateController {
                 enabled_actions.push("skip_version".into());
             }
             enabled_actions.push("clear_skipped_versions".into());
+            enabled_actions.push("choose_local".into());
         }
         let activity = match (state.activity, admission) {
             (UpdateActivity::RecoveryRequired, _) => UpdateActivity::RecoveryRequired,
@@ -581,9 +575,9 @@ impl UpdateController {
         state: &UpdateState,
         stage: Option<&StagedUpdate>,
         view: &UpdateMenuState,
-    ) -> Result<(), String> {
+    ) {
         if !projection.owns_bridge(shell, bridge) {
-            return Ok(());
+            return;
         }
         projection.use_bridge(bridge);
         projection.prune_results(epoch_now());
@@ -598,18 +592,71 @@ impl UpdateController {
         status["busy"] = view.busy.into();
         status["enabled_actions"] = serde_json::json!(view.enabled_actions);
         status["console_results"] = serde_json::json!(projection.console_results);
-        status["resume_failed_count"] =
-            serde_json::json!(state.last_result.as_ref().and_then(|result| {
-                let seen = Notifications::load(&self.store);
-                (seen.resume.as_deref() == Some(result.restart_id.as_str()))
-                    .then_some(seen.resume_failed_count)
-                    .flatten()
-            }));
-        if projection.last_written.as_ref() != Some(&status) {
-            self.store.write_status(&status)?;
-            projection.last_written = Some(status);
+        self.console().status = Some(status);
+    }
+
+    fn console(&self) -> std::sync::MutexGuard<'_, Console> {
+        self.console.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The newest projection. Safe on the window's thread.
+    pub fn console_status(&self) -> serde_json::Value {
+        self.console().status.clone().unwrap_or_else(|| {
+            let mut status = UpdateState::default().status_fields("", CURRENT, None, None, false);
+            status["busy"] = true.into();
+            status["enabled_actions"] = serde_json::json!([]);
+            status["console_results"] = serde_json::json!([]);
+            status
+        })
+    }
+
+    /// Accept one action of the page and answer with its receipt ID. Safe on the window's thread:
+    /// the live state is compared, and the work done, in a task.
+    pub fn console_request(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        shell: &Arc<HubShell>,
+        request: UpdateRequest,
+    ) -> Result<String, Reply> {
+        let action = console_action(request)
+            .ok_or_else(|| Reply::error(400, "invalid_request", "更新请求无效"))?;
+        let id = self.admit_console(&action, Instant::now())?;
+        let (updater, app, shell, request_id) =
+            (self.clone(), app.clone(), shell.clone(), id.clone());
+        tauri::async_runtime::spawn(async move {
+            updater.handle_console(&app, &shell, action, &request_id);
+        });
+        Ok(id)
+    }
+
+    fn admit_console(&self, action: &Action, now: Instant) -> Result<String, Reply> {
+        let name = action.name();
+        let mut console = self.console();
+        let enabled = console.status.as_ref().is_some_and(|status| {
+            status["enabled_actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|action| action == name))
+        });
+        if !enabled {
+            return Err(Reply::error(
+                409,
+                "update_unavailable",
+                "当前不能执行这个更新操作",
+            ));
         }
-        Ok(())
+        let interval = Duration::from_secs(if name == "check" { 30 } else { 5 });
+        if let Some(wait) = console
+            .last_requests
+            .get(name)
+            .and_then(|last| interval.checked_sub(now.saturating_duration_since(*last)))
+            .filter(|wait| !wait.is_zero())
+        {
+            return Err(Reply::rate_limited(wait.as_millis().div_ceil(1000) as u64));
+        }
+        let id =
+            store::new_update_id().map_err(|code| Reply::error(503, &code, "无法生成请求编号"))?;
+        console.last_requests.insert(name, now);
+        Ok(id)
     }
 
     fn record_console(
@@ -643,10 +690,7 @@ impl UpdateController {
     }
 
     fn publish(&self, app: &AppHandle, shell: &HubShell, bridge: &str) {
-        let (_, _, result) = self.refresh_status(app, shell, Some(bridge), false);
-        if let Err(error) = result {
-            shell.log(&format!("update status: {error}"));
-        }
+        self.refresh_status(app, shell, Some(bridge), false);
         tray_menu::refresh_tooltip(app);
     }
 
@@ -656,7 +700,7 @@ impl UpdateController {
         shell: &HubShell,
         bridge: Option<&str>,
         poll_autostart: bool,
-    ) -> (UpdateState, Option<i64>, Result<(), String>) {
+    ) -> (UpdateState, Option<i64>) {
         let mut projection = self.projection.lock().unwrap();
         let state = self.store.status_state();
         let (stage, available) = self.menu_candidates(&state);
@@ -665,30 +709,23 @@ impl UpdateController {
             stage,
             available.as_ref().map(|m| m.version.as_str()),
         );
-        let result = bridge.map_or(Ok(()), |bridge| {
-            self.project(&mut projection, shell, bridge, &state, stage, &view)
-        });
+        if let Some(bridge) = bridge {
+            self.project(&mut projection, shell, bridge, &state, stage, &view);
+        }
         let label_expiry = view.up_to_date_expiry(tray_menu::now_millis());
         tray_menu::refresh_update_menu(app, view, poll_autostart);
-        (state, label_expiry, result)
+        (state, label_expiry)
     }
 
     async fn watch(self: Arc<Self>, app: AppHandle, shell: Arc<HubShell>) {
         let mut first_due = None;
         let mut first_check = true;
-        let mut status_error = None;
         let mut next_poll = Instant::now();
         let mut label_expiry = None;
         let mut last_revision = self.store.revision();
         loop {
             let hub = shell.update_hub();
-            if let Some(hub) = &hub {
-                if let Ok(Some(request)) =
-                    claim::<ConsoleRequest>(&self.store, "console-request.json")
-                {
-                    self.handle_console(&app, &shell, hub, request);
-                }
-            } else if first_check {
+            if hub.is_none() && first_check {
                 first_due = None;
             }
             let now = Instant::now();
@@ -701,7 +738,7 @@ impl UpdateController {
                 if periodic {
                     next_poll = now + STATUS_POLL_INTERVAL;
                 }
-                let (state, expiry, result) = self.refresh_status(
+                let (state, expiry) = self.refresh_status(
                     &app,
                     &shell,
                     hub.as_ref().map(|hub| hub.bridge_id.as_str()),
@@ -709,14 +746,6 @@ impl UpdateController {
                 );
                 label_expiry = expiry;
                 last_revision = revision;
-                match result {
-                    Ok(()) => status_error = None,
-                    Err(error) if status_error.as_ref() != Some(&error) => {
-                        shell.log(&format!("update status: {error}"));
-                        status_error = Some(error);
-                    }
-                    Err(_) => {}
-                }
                 if let Some(hub) = hub {
                     let due = *first_due.get_or_insert_with(|| Instant::now() + FIRST_CHECK);
                     let scheduled = if first_check {
@@ -749,22 +778,19 @@ impl UpdateController {
         self: &Arc<Self>,
         app: &AppHandle,
         shell: &Arc<HubShell>,
-        hub: &UpdateHub,
-        request: ConsoleRequest,
+        action: Action,
+        request_id: &str,
     ) {
-        let name = request.canonical_name().unwrap_or("unknown");
-        // Only correlate a receipt with IDs that are valid for this bridge.
-        let request_id = (request.envelope.bridge_id == hub.bridge_id
-            && request_id_valid(&request.envelope.request_id))
-        .then(|| request.envelope.request_id.clone());
-        let result = request
-            .validated_action(&hub.bridge_id, epoch_now())
-            .and_then(|action| self.start_action(app, shell, hub, action, request_id.as_deref()));
-        if let Err(code) = result {
+        // Without a hub the page has been replaced by the splash, so nobody waits for a receipt.
+        let Some(hub) = shell.update_hub() else {
+            return;
+        };
+        let name = action.name();
+        if let Err(code) = self.start_action(app, shell, &hub, action, Some(request_id)) {
             self.record_console(
                 shell,
                 &hub.bridge_id,
-                request_id.as_deref(),
+                Some(request_id),
                 name,
                 "rejected",
                 Some(code),
@@ -895,7 +921,7 @@ impl UpdateController {
                     .confirm_and_apply(app, shell, hub, selection, source)
                     .await;
                 if let Err(OperationError::Failed(_, detail)) = &result {
-                    show_restart_error(app, "升级已中止", detail);
+                    show_restart_error(app, "升级已中止", explain(detail));
                 }
                 return result;
             }
@@ -1176,10 +1202,10 @@ impl UpdateController {
                 // Show an outstanding rollback warning before another attempt can replace it.
                 return Ok(());
             }
-            let port = hub_config::select_port(&self.config)?;
+            let port = hub_config::configured_port(&self.config)?;
             let _data = cold_endpoint(self.store.portable_root(), port)?;
-            let candidate =
-                self.verify_candidate(&Selection::Stage(StageRef::from(&stage)), None)?;
+            let found = self.inspect(&Selection::Stage(StageRef::from(&stage)))?;
+            let candidate = self.examine(found, probe)?;
             let mut attempt =
                 Prepared::new(&self.store, candidate, port, None, UpdateSource::Cold)?;
             attempt.reserve()?;
@@ -1195,6 +1221,18 @@ impl UpdateController {
             shell.log(&format!("cold-launch update deferred: {error}"));
         }
     }
+}
+
+/// What the hub says about the restart `id` it came up from, or `None` when it did not carry that
+/// one through. It settles its restart before it answers anything.
+async fn settled(api: &HubApi, id: &str) -> Option<Settled> {
+    for _ in 0..5 {
+        match api.receipt(id).await {
+            Ok(receipt) => return Settled::read(&receipt),
+            Err(_) => tokio::time::sleep(WATCH_INTERVAL).await,
+        }
+    }
+    None
 }
 
 fn busy_activity(activity: UpdateActivity) -> bool {
@@ -1256,54 +1294,16 @@ fn backoff_pending(state: &UpdateState) -> bool {
             .is_some_and(|at| at > epoch_now())
 }
 
+/// Claim the data directory and check that nobody uses the port. The hub of another copy, or one
+/// that an earlier run left behind, holds at least one of the two.
 fn cold_endpoint(root: &Path, port: u16) -> Result<File, String> {
-    cold_endpoint_with_peer_probe(root, port, same_image_peer)
-}
-
-fn cold_endpoint_with_peer_probe(
-    root: &Path,
-    port: u16,
-    peer_running: impl FnOnce() -> Result<bool, String>,
-) -> Result<File, String> {
-    let record = hub_config::recover_launch_record(&root.join("launch.json"))?;
-    if record
-        .as_ref()
-        .and_then(|record| record.owner_app_identity())
-        .is_some_and(|id| id.pid != std::process::id() && windows_process::process_is_alive(id))
-    {
-        return Err("portable_peer_running".into());
-    }
-    if peer_running()? {
-        return Err("portable_peer_running".into());
-    }
     let lock = store::lock_exclusive(&root.join("data.lock"), Duration::ZERO)?;
-    hub_config::require_free_port(port)?;
-    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-        .map_err(|_| "update_port_busy")?;
-    Ok(lock)
-}
-
-fn same_image_peer() -> Result<bool, String> {
-    let exe = current_exe()?;
-    let basename = exe.file_name().ok_or("invalid_update_exe_path")?;
-    Ok(windows_process::list_processes()
-        .map_err(|_| "portable_peer_probe_failed")?
-        .into_iter()
-        .filter(|entry| {
-            entry.pid != std::process::id()
-                && basename.eq_ignore_ascii_case(std::ffi::OsStr::new(&entry.exe))
+    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|_| {
+        port_occupier(port).map_or("update_port_busy".into(), |occupier| {
+            format!("端口 {port} 已被{occupier}占用")
         })
-        .any(|entry| {
-            let same_image = windows_process::process_image_path(entry.pid)
-                .and_then(|path| canonical_local(&path).ok())
-                .is_some_and(|path| path.as_os_str().eq_ignore_ascii_case(exe.as_os_str()));
-            same_image
-                && !windows_process::process_command_line(entry.pid).is_some_and(|command| {
-                    command
-                        .split_whitespace()
-                        .any(|arg| arg == "--portable-prepare-only")
-                })
-        }))
+    })?;
+    Ok(lock)
 }
 
 fn canonical_local(path: &Path) -> Result<PathBuf, String> {
@@ -1371,19 +1371,57 @@ fn is_dist(path: &Path) -> bool {
 #[derive(Clone)]
 enum Selection {
     Stage(StageRef),
+    /// Ask for a file in a dialog this process opens.
+    Pick,
     Local {
         path: PathBuf,
         sha256: Option<String>,
     },
 }
 
+enum Origin {
+    /// Downloaded and checked against a release manifest.
+    Staged(StageRef),
+    /// Named by the user. `digest_checked`: a digest came with it and matched.
+    Local { digest_checked: bool },
+}
+
+/// Everything known about an EXE without running it. It cannot change while this exists.
+struct Inspected {
+    exe: PinnedExe,
+    bytes: u64,
+    target: PathBuf,
+    old_sha: String,
+    /// What the file says about itself, for a person to read.
+    file_version: String,
+    origin: Origin,
+}
+
+/// An EXE that ran once and answered as a build this app can hand over to. Still the same bytes.
 struct VerifiedCandidate {
-    path: PathBuf,
+    exe: PinnedExe,
+    bytes: u64,
     target: PathBuf,
     old_sha: String,
     build: BuildInfo,
-    bytes: u64,
     stage_id: Option<String>,
+}
+
+type Probe = fn(&PinnedExe, Option<&str>) -> Result<BuildInfo, String>;
+
+fn probe(exe: &PinnedExe, version: Option<&str>) -> Result<BuildInfo, String> {
+    update_feed::probe_build_info(exe, version).map_err(|error| error.to_string())
+}
+
+/// What the common refusals of a candidate mean to the user.
+fn explain(code: &str) -> &str {
+    match code {
+        "not_a_hub_exe" => "所选文件不是 MCP Agent Hub 便携版，没有运行它",
+        "update_sha256_mismatch" => "文件的 SHA-256 与给出的摘要不符，没有运行它",
+        "same_update_exe" => "所选文件与当前程序相同",
+        "failed_update_version" => "这个版本上次升级失败，不会再次使用",
+        other => other,
+    }
 }
 
 /// An explicitly selected local EXE bypasses skipped versions and still honors failed versions.
@@ -1405,22 +1443,14 @@ fn validate_candidate_version(
 }
 
 impl UpdateController {
-    fn verify_candidate(
-        &self,
-        selection: &Selection,
-        requested_target: Option<&Path>,
-    ) -> Result<VerifiedCandidate, String> {
+    /// Find the EXE and look at it. Nothing runs it here.
+    fn inspect(&self, selection: &Selection) -> Result<Inspected, String> {
         let target = current_exe()?;
         validate_exe_name(&target)?;
         if is_dist(&target) {
             return Err("update_target_in_desktop_dist".into());
         }
         let target_identity = store::file_identity(&target)?;
-        if let Some(requested) = requested_target {
-            if store::file_identity(&canonical_local(requested)?)? != target_identity {
-                return Err("update_target_mismatch".into());
-            }
-        }
         let metadata = store::safe_metadata(&target)?.ok_or("current_exe_unavailable")?;
         if metadata.permissions().readonly() {
             return Err("update_target_read_only".into());
@@ -1432,25 +1462,15 @@ impl UpdateController {
         if state.active_attempt.is_some() || state.activity == UpdateActivity::RecoveryRequired {
             return Err("update_attempt_in_progress".into());
         }
-        let (path, expected_version, expected_size, expected_sha, stage_id) = match selection {
+        let (path, stage, expected_sha) = match selection {
             Selection::Stage(reference) => {
                 let stage = match_stage(self.stage(&state), reference)?;
                 let (_, path) = self.store.download_paths(&stage.id)?;
-                (
-                    path,
-                    Some(stage.manifest.version),
-                    Some(stage.manifest.exe.bytes),
-                    Some(stage.manifest.exe.sha256),
-                    Some(stage.id),
-                )
+                let sha = stage.manifest.exe.sha256.clone();
+                (path, Some(stage), Some(sha))
             }
-            Selection::Local { path, sha256 } => (
-                path.clone(),
-                None,
-                None,
-                sha256.as_ref().map(|sha| sha.to_ascii_lowercase()),
-                None,
-            ),
+            Selection::Local { path, sha256 } => (path.clone(), None, sha256.clone()),
+            Selection::Pick => return Err("missing_update_exe".into()),
         };
         let path = canonical_local(&path)?;
         validate_exe_name(&path)?;
@@ -1460,61 +1480,108 @@ impl UpdateController {
         if store::file_identity(&path)? == target_identity {
             return Err("same_update_exe".into());
         }
-        let bytes = store::safe_metadata(&path)?
-            .ok_or("missing_update_exe")?
-            .len();
-        if !(1..=store::MAX_EXE_BYTES).contains(&bytes)
-            || expected_size.is_some_and(|size| size != bytes)
+        let size = store::safe_metadata(&path)?.map_or(0, |meta| meta.len());
+        if !(1..=store::MAX_EXE_BYTES).contains(&size) {
+            return Err("invalid_update_exe_size".into());
+        }
+        let exe = PinnedExe::open(&path)?;
+        let bytes = exe.bytes()?;
+        if stage
+            .as_ref()
+            .map_or(size, |stage| stage.manifest.exe.bytes)
+            != bytes
         {
             return Err("invalid_update_exe_size".into());
         }
-        let sha = update_helper::sha256_file(&path)?;
-        let expected_sha = if stage_id.is_none() && expected_sha.is_none() {
-            local_sidecar_digest(&path)?
-        } else {
-            expected_sha
+        let expected_sha = match expected_sha {
+            None => local_sidecar_digest(&path)?,
+            given => given,
         };
         if expected_sha
             .as_deref()
-            .is_some_and(|expected| expected != sha)
+            .is_some_and(|expected| expected != exe.sha256())
         {
             return Err("update_sha256_mismatch".into());
         }
+        let (origin, file_version) = match &stage {
+            Some(stage) => (
+                Origin::Staged(StageRef::from(stage)),
+                stage.manifest.version.clone(),
+            ),
+            None => {
+                let info = windows_process::version_info(&path)
+                    .filter(|info| info.product.starts_with(PRODUCT_NAME))
+                    .ok_or("not_a_hub_exe")?;
+                let digest_checked = expected_sha.is_some();
+                (Origin::Local { digest_checked }, info.file_version)
+            }
+        };
         let old_sha = update_helper::sha256_file(&target)?;
-        if sha == old_sha {
+        if exe.sha256() == old_sha {
             return Err("same_update_exe".into());
         }
-        let build = if let Some(version) = expected_version {
-            update_feed::probe_build_info(&path, &version, &sha)
-                .map_err(|error| error.to_string())?
-        } else {
-            probe_selected_exe(&path, &sha)?
-        };
-        let version = Version::parse(&build.version).map_err(|_| "invalid_update_version")?;
-        validate_candidate_version(&state, &version, stage_id.is_some())?;
-        if build.payload_id.len() > 512 {
-            return Err("build_info_mismatch".into());
-        }
-        Ok(VerifiedCandidate {
-            path,
+        Ok(Inspected {
+            exe,
+            bytes,
             target,
             old_sha,
-            build,
-            bytes,
-            stage_id,
+            file_version,
+            origin,
         })
     }
 
-    async fn verify(
+    /// Run the EXE to learn what it is. The caller answers for its origin.
+    fn examine(&self, found: Inspected, probe: Probe) -> Result<VerifiedCandidate, String> {
+        let stage = match found.origin {
+            Origin::Staged(stage) => Some(stage),
+            Origin::Local { .. } => None,
+        };
+        let build = probe(&found.exe, stage.as_ref().map(|s| s.version.as_str()))?;
+        let version = Version::parse(&build.version).map_err(|_| "invalid_update_version")?;
+        validate_candidate_version(&self.store.load_state()?, &version, stage.is_some())?;
+        Ok(VerifiedCandidate {
+            exe: found.exe,
+            bytes: found.bytes,
+            target: found.target,
+            old_sha: found.old_sha,
+            build,
+            stage_id: stage.map(|stage| stage.stage_id),
+        })
+    }
+
+    /// The only way to an EXE from outside a release: look, ask, and only then run it. `Ok(None)`
+    /// when the user declined.
+    async fn admit<F: Future<Output = Result<bool, OperationError>>>(
         self: &Arc<Self>,
         selection: Selection,
-        target: Option<PathBuf>,
-    ) -> Result<VerifiedCandidate, String> {
+        ask: impl FnOnce(&Inspected) -> F,
+        probe: Probe,
+    ) -> Result<Option<VerifiedCandidate>, OperationError> {
         let updater = self.clone();
-        tokio::task::spawn_blocking(move || updater.verify_candidate(&selection, target.as_deref()))
+        let found = blocking(move || updater.inspect(&selection)).await?;
+        if !ask(&found).await? {
+            return Ok(None);
+        }
+        let updater = self.clone();
+        blocking(move || updater.examine(found, probe))
             .await
-            .map_err(|_| "update_preflight_failed")?
+            .map(Some)
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, OperationError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| Err("update_preflight_failed".into()))
+        .map_err(|detail| match detail.as_str() {
+            "stale_stage" => OperationError::Rejected("stale_stage"),
+            "update_lock_busy" | "update_attempt_in_progress" => {
+                OperationError::Rejected("update_busy")
+            }
+            _ => OperationError::Failed("update_prepare_failed", detail),
+        })
 }
 
 fn local_sidecar_digest(path: &Path) -> Result<Option<String>, String> {
@@ -1543,57 +1610,6 @@ fn local_sidecar_digest(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(digest))
 }
 
-/// An explicitly selected EXE has no release manifest supplying its expected version.
-fn probe_selected_exe(path: &Path, sha: &str) -> Result<BuildInfo, String> {
-    let job = HubJob::new_kill_on_close().map_err(|_| "build_info_probe_failed")?;
-    let mut command = Command::new(path);
-    command
-        .arg("--print-build-info")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = windows_process::spawn_in_job(&mut command, &job)
-        .map_err(|_| "build_info_launch_failed")?;
-    let stdout = child.stdout.take().ok_or("build_info_probe_failed")?;
-    let (send, received) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout.take(8193).read_to_end(&mut bytes).map(|_| bytes);
-        let _ = send.send(result);
-    });
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let success = loop {
-        if let Some(status) = child.try_wait().map_err(|_| "build_info_probe_failed")? {
-            break status.success();
-        }
-        if Instant::now() >= deadline {
-            return Err("build_info_timeout".into());
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    drop(job);
-    let bytes = received
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| "build_info_timeout")?
-        .map_err(|_| "build_info_probe_failed")?;
-    if !success || bytes.len() > 8192 {
-        return Err("build_info_probe_failed".into());
-    }
-    let info: BuildInfo = serde_json::from_slice(&bytes).map_err(|_| "build_info_probe_failed")?;
-    if !info.portable
-        || info.exe_sha256 != sha
-        || !info
-            .update_plan_versions
-            .contains(&update_helper::UPDATE_PLAN_VERSION)
-        || info.update_boot_protocol != update_helper::UPDATE_BOOT_PROTOCOL
-        || info.payload_id.trim().is_empty()
-        || info.payload_id.len() > 512
-    {
-        return Err("build_info_mismatch".into());
-    }
-    Ok(info)
-}
-
 struct Prepared {
     store: UpdateStore,
     journal: AttemptJournal,
@@ -1602,28 +1618,6 @@ struct Prepared {
     helper: PathBuf,
     files: Vec<PathBuf>,
     locks: Option<(File, File)>,
-}
-
-fn checked_copy(
-    source: &Path,
-    target: &Path,
-    sha: &str,
-    owned: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    let mut input = store::open_regular(source, false)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)
-        .map_err(|_| "update_copy_create_failed")?;
-    owned.push(target.to_path_buf());
-    std::io::copy(&mut input, &mut output).map_err(|_| "update_copy_failed")?;
-    output.sync_all().map_err(|_| "update_copy_flush_failed")?;
-    drop(output);
-    if update_helper::sha256_file(target)? != sha {
-        return Err("update_copy_sha256_mismatch".into());
-    }
-    Ok(())
 }
 
 impl Prepared {
@@ -1680,7 +1674,7 @@ impl Prepared {
             data_dir: Some(store.portable_root().join("data")),
             target_exe: Some(target.clone()),
             old_exe_sha256: Some(candidate.old_sha.clone()),
-            new_exe: Some(candidate.path.clone()),
+            new_exe: Some(candidate.exe.path().to_owned()),
             new_exe_sha256: Some(candidate.build.exe_sha256.clone()),
             staged_exe: Some(staged.clone()),
             backup_exe: Some(backup.clone()),
@@ -1712,19 +1706,19 @@ impl Prepared {
         if store::safe_metadata(&backup)?.is_some() {
             return Err("unowned_update_backup".into());
         }
-        checked_copy(
-            &candidate.path,
-            &staged,
-            &candidate.build.exe_sha256,
-            &mut attempt.files,
-        )?;
-        checked_copy(
-            &target,
-            &attempt.helper,
-            &candidate.old_sha,
-            &mut attempt.files,
-        )?;
+        attempt.copy(&candidate.exe, staged)?;
+        let running = PinnedExe::expect(&target, &candidate.old_sha, "old_exe_sha256_mismatch")?;
+        attempt.copy(&running, attempt.helper.clone())?;
         Ok(attempt)
+    }
+
+    fn copy(&mut self, exe: &PinnedExe, to: PathBuf) -> Result<(), String> {
+        // Only a file made here is ours to remove: the copy fails when one already exists.
+        let copied = exe.copy_to(&to);
+        if copied != Err("update_copy_create_failed".into()) {
+            self.files.push(to);
+        }
+        copied
     }
 
     fn reserve(&mut self) -> Result<(), String> {
@@ -1759,9 +1753,18 @@ impl Prepared {
     }
 
     fn launch(&mut self) -> Result<(), String> {
+        let helper = PinnedExe::expect(
+            &self.helper,
+            self.journal
+                .plan
+                .old_exe_sha256
+                .as_deref()
+                .unwrap_or_default(),
+            "update_helper_sha256_mismatch",
+        )?;
         // The detached helper acquires apply.lock as soon as it starts.
         self.locks.take();
-        update_helper::launch_detached_helper(&self.helper, &self.plan_path)?;
+        update_helper::launch_detached_helper(&helper, &self.plan_path)?;
         self.files.clear();
         Ok(())
     }
@@ -1918,11 +1921,12 @@ fn reconcile_startup(store: &UpdateStore, root: &Path) -> Result<(), String> {
             UpdateOutcome::Committed
         }
         _ => {
+            let cause = journal.error.as_deref().unwrap_or("interrupted_update");
             record_outcome(
                 store,
                 &journal,
                 UpdateOutcome::RecoveryRequired,
-                "interrupted_update",
+                cause,
                 true,
             )?;
             return Err("update_recovery_required".into());
@@ -1953,285 +1957,52 @@ fn reconcile_startup(store: &UpdateStore, root: &Path) -> Result<(), String> {
     record_outcome(store, &journal, outcome, &code, false)
 }
 
-#[derive(Deserialize)]
-struct Envelope {
-    schema_version: u32,
-    request_id: String,
-    bridge_id: String,
-    expires_at: String,
-}
-
-impl Envelope {
-    fn valid_for(&self, bridge: &str, now: i64) -> bool {
-        self.validate_for(bridge, now).is_ok()
-    }
-
-    fn validate_for(&self, bridge: &str, now: i64) -> Result<(), &'static str> {
-        if self.bridge_id != bridge {
-            return Err("stale_bridge");
+/// Decode an action of the page. It can name a version or a stage, never a file.
+fn console_action(request: UpdateRequest) -> Option<Action> {
+    match (request.action.as_str(), request.stage_id, request.version) {
+        ("check", None, None) => Some(Action::Check { manual: true }),
+        ("download", None, Some(version)) if Version::parse(&version).is_ok() => {
+            Some(Action::Download(version))
         }
-        if !request_id_valid(&self.request_id) {
-            return Err("invalid_update_request_id");
+        ("apply", Some(stage_id), Some(version))
+            if store::is_id(&stage_id) && Version::parse(&version).is_ok() =>
+        {
+            Some(Action::Apply(
+                Selection::Stage(StageRef { stage_id, version }),
+                UpdateSource::Console,
+            ))
         }
-        if self.schema_version != 1 {
-            return Err("invalid_update_request");
+        ("choose_local", None, None) => Some(Action::Apply(Selection::Pick, UpdateSource::Console)),
+        ("skip_version", stage_id, Some(version))
+            if stage_id.as_deref().is_none_or(store::is_id) =>
+        {
+            Some(Action::Skip {
+                version: store::version_key(&version)?,
+                stage_id,
+            })
         }
-        if store::timestamp_seconds(&self.expires_at).is_none_or(|expires| expires <= now) {
-            return Err("expired_update_request");
-        }
-        Ok(())
+        ("clear_skipped_versions", None, None) => Some(Action::Clear),
+        _ => None,
     }
 }
 
-fn request_id_valid(id: &str) -> bool {
-    (8..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-#[derive(Deserialize)]
-struct ConsoleRequest {
-    #[serde(flatten)]
-    envelope: Envelope,
-    action: String,
-    stage_id: Option<String>,
-    version: Option<String>,
-}
-
-impl ConsoleRequest {
-    fn validated_action(self, bridge: &str, now: i64) -> Result<Action, &'static str> {
-        self.envelope.validate_for(bridge, now)?;
-        self.canonical_name().ok_or("unknown_update_action")?;
-        self.action().ok_or("invalid_update_request")
-    }
-
-    fn canonical_name(&self) -> Option<&'static str> {
-        match self.action.as_str() {
-            "check" => Some("check"),
-            "download" => Some("download"),
-            "apply" | "prompt" => Some("apply"),
-            "skip_version" => Some("skip_version"),
-            "clear_skipped_versions" => Some("clear_skipped_versions"),
-            _ => None,
-        }
-    }
-
-    fn action(self) -> Option<Action> {
-        match (self.action.as_str(), self.stage_id, self.version) {
-            ("check", None, None) => Some(Action::Check { manual: true }),
-            ("download", None, Some(version)) if Version::parse(&version).is_ok() => {
-                Some(Action::Download(version))
-            }
-            ("apply" | "prompt", Some(stage_id), Some(version))
-                if store::is_id(&stage_id) && Version::parse(&version).is_ok() =>
-            {
-                Some(Action::Apply(
-                    Selection::Stage(StageRef { stage_id, version }),
-                    UpdateSource::Console,
-                ))
-            }
-            ("skip_version", stage_id, Some(version))
-                if stage_id.as_deref().is_none_or(store::is_id) =>
-            {
-                Some(Action::Skip {
-                    version: store::version_key(&version)?,
-                    stage_id,
-                })
-            }
-            ("clear_skipped_versions", None, None) => Some(Action::Clear),
-            _ => None,
-        }
-    }
-}
-
-fn claim<T: DeserializeOwned>(store: &UpdateStore, name: &str) -> Result<Option<T>, String> {
-    let slot = store.updates_dir().join(name);
-    if !store::safe_metadata(&slot)?.is_some_and(|meta| meta.is_file()) {
-        return Ok(None);
-    }
-    let claimed = slot.with_extension(format!("{}.claimed", store::new_update_id()?));
-    store::move_file(&slot, &claimed, false)?;
-    let result = store::read_json(&claimed, 32 * 1024);
-    let _ = fs::remove_file(claimed);
-    result
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum CliOperation {
-    Restart,
-    ReplaceExe,
-}
-
-#[derive(Deserialize)]
-struct CliRequest {
-    #[serde(flatten)]
-    envelope: Envelope,
-    command: CliCommand,
-}
-
-#[derive(Deserialize)]
-struct CliCommand {
-    operation: CliOperation,
-    no_auto_upgrade: bool,
-    dry_run: bool,
-    continue_unfinished_turns: bool,
-    resume_crashed: bool,
-    session_ids: Option<Vec<String>>,
-    candidate: Option<StageRef>,
-    local_exe: Option<PathBuf>,
-    target_exe: Option<PathBuf>,
-    sha256: Option<String>,
-}
-
-impl CliCommand {
-    fn selection(
-        &self,
-        auto_apply: bool,
-        stage: Option<StagedUpdate>,
-    ) -> Result<Option<Selection>, &'static str> {
-        match self.operation {
-            CliOperation::Restart => {
-                if self.local_exe.is_some() || self.target_exe.is_some() || self.sha256.is_some() {
-                    return Err("invalid_restart_command");
-                }
-                if let Some(candidate) = &self.candidate {
-                    match_stage(stage.clone(), candidate)?;
-                }
-                Ok(if auto_apply && !self.no_auto_upgrade {
-                    stage
-                        .as_ref()
-                        .map(|stage| Selection::Stage(StageRef::from(stage)))
-                } else {
-                    None
-                })
-            }
-            CliOperation::ReplaceExe => {
-                // The CLI may include the stage shown in its status snapshot with a local EXE.
-                // Explicit local selection still binds preflight to the file and requested digest.
-                if let Some(path) = &self.local_exe {
-                    return Ok(Some(Selection::Local {
-                        path: path.clone(),
-                        sha256: self.sha256.clone(),
-                    }));
-                }
-                let reference = self
-                    .candidate
-                    .as_ref()
-                    .ok_or("invalid_replacement_candidate")?;
-                if self.sha256.is_some() {
-                    return Err("invalid_replacement_candidate");
-                }
-                match_stage(stage, reference)?;
-                Ok(Some(Selection::Stage(reference.clone())))
-            }
-        }
-    }
-
-    fn restart_request<'a>(&'a self, mode: &'a str, id: &'a str) -> RestartRequest<'a> {
-        RestartRequest {
-            mode,
-            restart_id: Some(id),
-            continue_unfinished_turns: self.continue_unfinished_turns,
-            resume_crashed: self.resume_crashed,
-            session_ids: self.session_ids.as_deref(),
-            expected_live_session_count: None,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct CliReceipt {
-    schema_version: u32,
-    request_id: String,
-    ok: bool,
-    mode: String,
-    operation: CliOperation,
-    dry_run: bool,
-    auto_upgraded: Option<bool>,
-    from_version: Option<String>,
-    to_version: Option<String>,
-    restart_id: Option<String>,
-    stage_id: Option<String>,
-    phase: String,
-    rolled_back: bool,
-    error_code: Option<String>,
-    error: Option<String>,
-    plan_path: Option<PathBuf>,
-    target_exe: Option<PathBuf>,
-    new_exe_sha256: Option<String>,
-    session_count: usize,
-    updated_at: String,
-}
-
-impl CliReceipt {
-    fn new(id: String, command: &CliCommand) -> Self {
-        let mode = if command.operation == CliOperation::Restart {
-            "hub"
-        } else {
-            "replace-exe"
-        };
-        Self {
-            schema_version: 1,
-            request_id: id,
-            mode: mode.into(),
-            operation: command.operation,
-            dry_run: command.dry_run,
-            ok: false,
-            auto_upgraded: Some(false),
-            from_version: Some(CURRENT.into()),
-            to_version: (mode == "hub").then(|| CURRENT.into()),
-            restart_id: None,
-            stage_id: None,
-            phase: "rejected".into(),
-            rolled_back: false,
-            error_code: None,
-            error: None,
-            plan_path: None,
-            target_exe: None,
-            new_exe_sha256: None,
-            session_count: 0,
-            updated_at: store::now_timestamp(),
-        }
-    }
-
-    fn replacement(&mut self, attempt: &Prepared) {
-        let plan = &attempt.journal.plan;
-        self.mode = "replace-exe".into();
-        self.to_version = Some(plan.to_version.clone());
-        self.stage_id = plan.stage_id.clone();
-        self.target_exe = plan.target_exe.clone();
-        self.new_exe_sha256 = plan.new_exe_sha256.clone();
-        if !self.dry_run {
-            self.restart_id = Some(plan.restart_id.clone());
-            self.plan_path = Some(attempt.plan_path.clone());
-        }
-    }
-
-    fn status(&mut self, phase: &str, error: Option<&str>) {
-        self.phase = phase.into();
-        self.ok = matches!(phase, "accepted" | "dry_run_ok" | "completed");
-        self.error_code = error.map(str::to_owned);
-        self.error = error.map(str::to_owned);
-        self.updated_at = store::now_timestamp();
-    }
-
-    fn write(&self, store: &UpdateStore) -> Result<(), String> {
-        store::write_json(&cli_path(store, &self.request_id), self)
-    }
-}
-
-fn cli_path(store: &UpdateStore, id: &str) -> PathBuf {
-    store
-        .updates_dir()
-        .join("cli")
-        .join(format!("{id}.result.json"))
+async fn pick_local_exe(app: &AppHandle) -> Option<PathBuf> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("选择新版本的 MCP Agent Hub 程序")
+        .add_filter("可执行文件", &["exe"])
+        .pick_file(move |path| {
+            let _ = tx.send(path);
+        });
+    rx.await.ok()??.into_path().ok()
 }
 
 enum ApplyError {
     Prepare(String),
     Restart(RestartError),
+    /// The hub is gone, but not verifiably through this restart.
+    Stopped(StopReport),
     Helper(String),
 }
 
@@ -2242,6 +2013,7 @@ impl ApplyError {
             Self::Restart(RestartError::SessionCountChanged) => "live_session_count_changed",
             Self::Restart(RestartError::Unconfirmed) => "restart_unconfirmed",
             Self::Restart(RestartError::Refused(_)) => "restart_refused",
+            Self::Stopped(_) => "hub_restart_incomplete",
             Self::Helper(_) => "helper_launch_failed",
         }
     }
@@ -2250,6 +2022,9 @@ impl ApplyError {
         match self {
             Self::Prepare(error) => format!("无法准备更新：{error}"),
             Self::Restart(error) => error.to_string(),
+            Self::Stopped(report) => {
+                format!("Hub 已停止，但没有确认本次重启（{report}）。程序没有替换，当前版本将重新启动 Hub")
+            }
             Self::Helper(error) => format!("升级助手未启动，当前版本将恢复 Hub：{error}"),
         }
     }
@@ -2266,11 +2041,12 @@ impl UpdateController {
         self.start_tray_action(app, shell, Action::Apply(Selection::Stage(stage), source));
     }
 
-    pub fn prompt_local(self: &Arc<Self>, app: &AppHandle, shell: &Arc<HubShell>, path: PathBuf) {
+    /// Upgrade offline to an EXE the user picks.
+    pub fn choose_local(self: &Arc<Self>, app: &AppHandle, shell: &Arc<HubShell>) {
         self.start_tray_action(
             app,
             shell,
-            Action::Apply(Selection::Local { path, sha256: None }, UpdateSource::Tray),
+            Action::Apply(Selection::Pick, UpdateSource::Tray),
         );
     }
 
@@ -2282,58 +2058,67 @@ impl UpdateController {
         selection: Selection,
         source: UpdateSource,
     ) -> Result<OperationOutcome, OperationError> {
-        let preflight = |detail: String| match detail.as_str() {
-            "stale_stage" => OperationError::Rejected("stale_stage"),
-            "update_lock_busy" | "update_attempt_in_progress" => {
-                OperationError::Rejected("update_busy")
+        let selection = match selection {
+            Selection::Pick => match pick_local_exe(app).await {
+                Some(path) => Selection::Local { path, sha256: None },
+                None => return Ok(OperationOutcome::Cancelled),
+            },
+            chosen => chosen,
+        };
+        self.upgrade(app, shell, hub, selection, source, true, |_| Ok(()))
+            .await
+    }
+
+    /// Check, ask, prepare, stop the hub and hand over to the helper. `note` hears of each step
+    /// before it happens and can still stop it.
+    #[allow(clippy::too_many_arguments)]
+    async fn upgrade(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        shell: &Arc<HubShell>,
+        hub: &UpdateHub,
+        selection: Selection,
+        source: UpdateSource,
+        consent: bool,
+        note: impl Fn(Step<'_>) -> Result<(), OperationError>,
+    ) -> Result<OperationOutcome, OperationError> {
+        let live = async || {
+            hub.api
+                .summary(None)
+                .await
+                .map(|summary| summary.counts.live)
+                .map_err(|error| {
+                    OperationError::Failed(
+                        "restart_preview_failed",
+                        format!("无法获取活跃会话数量：{error}"),
+                    )
+                })
+        };
+        let count = live().await?;
+        let ask = |found: &Inspected| {
+            let question = consent.then(|| replacement_question(found, count));
+            let noted = question.as_ref().map_or(Ok(()), |_| note(Step::Confirming));
+            async move {
+                noted?;
+                Ok(match question {
+                    Some(text) => confirm(app, "优雅重启并升级", &text, "重启并升级").await,
+                    None => true,
+                })
             }
-            _ => OperationError::Failed("update_prepare_failed", detail),
         };
-        let candidate = self
-            .verify(selection.clone(), None)
-            .await
-            .map_err(preflight)?;
-        let version = &candidate.build.version;
-        let digest = &candidate.build.exe_sha256;
-        let details = match &selection {
-            Selection::Stage(_) => format!("SHA-256 {}…", &digest[..12]),
-            Selection::Local { .. } => candidate.path.display().to_string(),
-        };
-        let preview = HubApi::new(hub.port)
-            .restart_preview(&hub.token)
-            .await
-            .map_err(|error| {
-                OperationError::Failed(
-                    "restart_preview_failed",
-                    format!("无法获取活跃会话数量：{error}"),
-                )
-            })?;
-        let count = preview.live_session_count;
-        if !confirm(app, "优雅重启并升级", &format!(
-            "将升级到 v{version}（{details}）。当前有 {count} 个活跃会话，Hub 将在重启后恢复会话。是否继续？"
-        ), "重启并升级").await {
+        let Some(candidate) = self.admit(selection, ask, probe).await? else {
             return Ok(OperationOutcome::Cancelled);
-        }
+        };
         let _ops = shell.ops.lock().await;
         require_bridge(shell, &hub.bridge_id)?;
-        let selection = match selection {
-            Selection::Local { path, .. } => Selection::Local {
-                path,
-                sha256: Some(digest.clone()),
-            },
-            staged => staged,
-        };
-        let verified = self.verify(selection, None).await.map_err(preflight)?;
-        let mut attempt = self
-            .prepare(verified, hub, source)
-            .await
-            .map_err(preflight)?;
+        let mut attempt = self.prepare(candidate, hub, source).await?;
         let id = attempt.journal.restart_id.clone();
+        note(Step::Applying(&id))?;
         let request = RestartRequest {
-            expected_live_session_count: Some(count),
-            ..RestartRequest::new("replace-exe", Some(&id))
+            id: &id,
+            expected_live_session_count: consent.then_some(count),
         };
-        self.apply_prepared(app, shell, hub, &mut attempt, &request, |_, _| Ok(()))
+        self.apply_prepared(app, shell, hub, &mut attempt, &request)
             .await
             .map_err(|error| OperationError::Failed(error.code(), error.message()))?;
         Ok(OperationOutcome::Handoff)
@@ -2344,13 +2129,9 @@ impl UpdateController {
         candidate: VerifiedCandidate,
         hub: &UpdateHub,
         source: UpdateSource,
-    ) -> Result<Prepared, String> {
+    ) -> Result<Prepared, OperationError> {
         let (store, port, process) = (self.store.clone(), hub.port, hub.process);
-        tokio::task::spawn_blocking(move || {
-            Prepared::new(&store, candidate, port, Some(process), source)
-        })
-        .await
-        .map_err(|_| "update_preflight_failed")?
+        blocking(move || Prepared::new(&store, candidate, port, Some(process), source)).await
     }
 
     /// The caller holds the shell operation lock across preflight, Hub stop, and helper handoff.
@@ -2361,7 +2142,6 @@ impl UpdateController {
         hub: &UpdateHub,
         attempt: &mut Prepared,
         request: &RestartRequest<'_>,
-        accepted: impl FnOnce(&Prepared, usize) -> Result<(), String>,
     ) -> Result<(), ApplyError> {
         attempt.reserve().map_err(ApplyError::Prepare)?;
         self.publish(app, shell, &hub.bridge_id);
@@ -2370,11 +2150,8 @@ impl UpdateController {
             "正在重启并升级…",
             &format!("v{}", attempt.journal.plan.to_version),
         );
-        let mut count = 0;
-        if let Err(error) = shell
-            .stop_owned_for_restart(request, |value| count = value)
-            .await
-        {
+        let stopped = shell.stop_owned_for_restart(request).await;
+        if let Err(error) = &stopped {
             if let Err(error) = attempt.release_reservation() {
                 shell.log(&format!("could not clear refused update attempt: {error}"));
                 // Keep the journal available for reconciliation.
@@ -2383,197 +2160,72 @@ impl UpdateController {
                     .retain(|p| p != &attempt.dir.join("journal.json"));
             }
             shell.abort_planned_stop(Some(app), &error.to_string());
-            return Err(ApplyError::Restart(error));
         }
-        let result = attempt
-            .authorize()
-            .and_then(|()| accepted(attempt, count))
-            .and_then(|()| attempt.launch());
-        if let Err(error) = result {
-            attempt.fail("helper_launch_failed");
+        let report = stopped.map_err(ApplyError::Restart)?;
+        if let Err(error) = hand_over(&report, || attempt.arm()) {
+            attempt.fail(error.code());
             shell.start_locked(app).await;
-            if shell.update_hub().is_some() {
-                shell
-                    .settle_restart(app, &attempt.journal.restart_id, hub.port)
-                    .await;
-            }
-            return Err(ApplyError::Helper(error));
+            shell.settle_restart(request.id).await;
+            return Err(error);
         }
         shell.log("update helper launched");
         Ok(())
     }
+}
 
-    async fn watch_cli(self: Arc<Self>, app: AppHandle, shell: Arc<HubShell>) {
-        loop {
-            if let Some(hub) = shell.update_hub() {
-                if let Ok(Some(request)) = claim::<CliRequest>(&self.store, "cli-request.json") {
-                    if request.envelope.valid_for(&hub.bridge_id, epoch_now())
-                        && !cli_path(&self.store, &request.envelope.request_id).exists()
-                    {
-                        self.handle_cli(&app, &shell, &hub, request).await;
-                    }
-                }
-            }
-            tokio::time::sleep(WATCH_INTERVAL).await;
-        }
+/// A replacement starts only from a hub that verifiably stopped for it: accepted, exited with the
+/// restart code by itself, and gone from its port.
+fn hand_over(
+    report: &StopReport,
+    arm: impl FnOnce() -> Result<(), String>,
+) -> Result<(), ApplyError> {
+    if !report.restarting() {
+        return Err(ApplyError::Stopped(report.clone()));
     }
+    arm().map_err(ApplyError::Helper)
+}
 
-    async fn handle_cli(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        shell: &Arc<HubShell>,
-        hub: &UpdateHub,
-        request: CliRequest,
-    ) {
-        let command = request.command;
-        let mut receipt = CliReceipt::new(request.envelope.request_id, &command);
-        if let Ok(operation) = self.reserve(Admission::Cli) {
-            self.publish(app, shell, &hub.bridge_id);
-            let _ops = shell.ops.lock().await;
-            if require_bridge(shell, &hub.bridge_id).is_ok() {
-                self.run_cli(app, shell, hub, &command, &mut receipt).await;
-            } else {
-                receipt.status("rejected", Some("stale_bridge"));
-            }
-            drop(operation);
-        } else {
-            receipt.status("rejected", Some("update_busy"));
-        }
-        if let Err(error) = receipt.write(&self.store) {
-            shell.log(&format!("CLI update receipt: {error}"));
-        }
-        if let Some(active) = shell.update_hub() {
-            self.publish(app, shell, &active.bridge_id);
-        }
-    }
+/// The steps of an upgrade somebody else may want to know about.
+enum Step<'a> {
+    Confirming,
+    /// From here on the attempt's journal says how it ends.
+    Applying(&'a str),
+}
 
-    async fn run_cli(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        shell: &Arc<HubShell>,
-        hub: &UpdateHub,
-        command: &CliCommand,
-        receipt: &mut CliReceipt,
-    ) {
-        let stage = self
-            .store
-            .load_state()
-            .ok()
-            .and_then(|state| self.stage(&state));
-        let auto_apply = self.config.updater.auto_apply_on_restart;
-        match command.selection(auto_apply, stage) {
-            Ok(Some(selection)) => {
-                let verified = match self.verify(selection, command.target_exe.clone()).await {
-                    Ok(candidate) => candidate,
-                    Err(error) => {
-                        if command.operation == CliOperation::Restart && command.candidate.is_none()
-                        {
-                            shell.log(&format!("CLI automatic update deferred: {error}"));
-                            return self
-                                .restart_cli_hub(app, shell, hub, command, receipt)
-                                .await;
-                        }
-                        receipt.status("rejected", Some(&error));
-                        return;
-                    }
-                };
-                let mut attempt = match self.prepare(verified, hub, UpdateSource::Cli).await {
-                    Ok(attempt) => attempt,
-                    Err(error) => {
-                        receipt.status("rejected", Some(&error));
-                        return;
-                    }
-                };
-                receipt.replacement(&attempt);
-                if command.dry_run {
-                    let preview = HubApi::new(hub.port).restart_preview(&hub.token).await;
-                    match preview {
-                        Ok(preview) => {
-                            receipt.session_count = preview.live_session_count;
-                            receipt.status("dry_run_ok", None);
-                        }
-                        Err(_) => receipt.status("rejected", Some("restart_preview_failed")),
-                    }
-                    return;
-                }
-                let id = attempt.journal.restart_id.clone();
-                let request = command.restart_request("replace-exe", &id);
-                let result = self
-                    .apply_prepared(app, shell, hub, &mut attempt, &request, |_, count| {
-                        receipt.session_count = count;
-                        receipt.auto_upgraded = None;
-                        receipt.status("accepted", None);
-                        receipt.write(&self.store)
-                    })
-                    .await;
-                if let Err(error) = result {
-                    receipt.auto_upgraded = Some(false);
-                    let phase = if matches!(error, ApplyError::Helper(_)) {
-                        "failed"
-                    } else {
-                        "rejected"
-                    };
-                    receipt.status(phase, Some(error.code()));
-                } else {
-                    app.exit(0);
-                }
-            }
-            Ok(None) => {
-                self.restart_cli_hub(app, shell, hub, command, receipt)
-                    .await
-            }
-            Err(code) => receipt.status("rejected", Some(code)),
-        }
-    }
+fn replacement_question(found: &Inspected, count: usize) -> String {
+    let what = match &found.origin {
+        Origin::Staged(stage) => format!(
+            "将升级到 v{}（SHA-256 {}…）。",
+            stage.version,
+            &found.exe.sha256()[..12]
+        ),
+        Origin::Local { digest_checked } => format!(
+            "将运行并替换为这个文件：\n{}\n文件版本：{}\nSHA-256：\n{}\n{}\n\n只有信任它的来源时才继续。",
+            found.exe.path().display(),
+            if found.file_version.is_empty() { "未注明" } else { &found.file_version },
+            sha256_confirmation_lines(found.exe.sha256()),
+            if *digest_checked { "与随附或给出的摘要一致。" } else { "没有可核对的摘要。" }
+        ),
+    };
+    format!("{what}当前有 {count} 个活跃会话。仍有未结束的轮次时，Hub 会拒绝重启。是否继续？")
+}
 
-    async fn restart_cli_hub(
-        &self,
-        app: &AppHandle,
-        shell: &Arc<HubShell>,
-        hub: &UpdateHub,
-        command: &CliCommand,
-        receipt: &mut CliReceipt,
-    ) {
-        if command.dry_run {
-            match HubApi::new(hub.port).restart_preview(&hub.token).await {
-                Ok(preview) => {
-                    receipt.session_count = preview.live_session_count;
-                    receipt.status("dry_run_ok", None);
-                }
-                Err(_) => receipt.status("rejected", Some("restart_preview_failed")),
-            }
-            return;
-        }
-        let Ok(id) = store::new_update_id() else {
-            receipt.status("rejected", Some("update_rng_failed"));
-            return;
-        };
-        receipt.restart_id = Some(id.clone());
-        let request = command.restart_request("hub", &id);
-        let result = shell
-            .restart_hub_locked(app, &request, |count| {
-                receipt.session_count = count;
-                receipt.status("accepted", None);
-                if let Err(error) = receipt.write(&self.store) {
-                    shell.log(&format!("CLI restart acceptance receipt: {error}"));
-                }
-            })
-            .await;
-        match result {
-            Ok(true) => receipt.status("completed", None),
-            Ok(false) => receipt.status("failed", Some("hub_restart_incomplete")),
-            Err(error) => receipt.status("rejected", Some(ApplyError::Restart(error).code())),
-        }
+/// A digest as the upgrade confirmation shows it: the 64 hex characters split across two fixed
+/// 32-character lines. Win11's TaskDialog draws its message in a proportional font and a single
+/// 64-character line is wider than the dialog, so Windows cuts its tail with an ellipsis; two
+/// half-width lines always fit. Anything that is not a 64-character ASCII digest (defensive: no
+/// SHA-256 we compute is anything else) is shown whole on one line instead of being shortened.
+fn sha256_confirmation_lines(digest: &str) -> String {
+    if digest.len() == 64 && digest.is_ascii() {
+        format!("{}\n{}", &digest[..32], &digest[32..])
+    } else {
+        digest.to_string()
     }
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct Notifications {
     update: Option<String>,
-    legacy: Option<String>,
-    resume: Option<String>,
-    #[serde(default)]
-    resume_failed_count: Option<u32>,
 }
 
 impl Notifications {
@@ -2592,48 +2244,16 @@ fn notification_key(outcome: &UpdateOutcomeRecord) -> String {
     format!("{}:{:?}", outcome.restart_id, outcome.outcome)
 }
 
-#[derive(Deserialize)]
-struct LegacyResult {
-    ok: bool,
-    rolled_back: bool,
-    restart_id: Option<String>,
-    phase: Option<String>,
-    from_version: Option<String>,
-    to_version: Option<String>,
-    updated_at: Option<f64>,
-    #[serde(default)]
-    resume_failed: u32,
-}
-
-#[derive(Deserialize)]
-struct ResumeResult {
-    completed: bool,
-    restart_id: Option<String>,
-    sessions: std::collections::BTreeMap<String, ResumeSession>,
-}
-
-#[derive(Deserialize)]
-struct ResumeSession {
-    ok: bool,
-    #[serde(default)]
-    skipped: bool,
-}
-
 impl UpdateController {
     async fn watch_results(&self, app: AppHandle, shell: Arc<HubShell>) {
         let mut seen = Notifications::load(&self.store);
         loop {
-            self.notify_results(&app, &shell, &mut seen);
-            if let Some(hub) = shell.update_hub() {
-                self.notify_upgrade_resume(&app, &shell, &hub, &mut seen)
-                    .await;
-            }
+            self.notify_results(&app, &shell, &mut seen).await;
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
-    fn notify_results(&self, app: &AppHandle, shell: &HubShell, seen: &mut Notifications) {
-        let mut changed = false;
+    async fn notify_results(&self, app: &AppHandle, shell: &HubShell, seen: &mut Notifications) {
         let outcome = self
             .store
             .load_state()
@@ -2643,6 +2263,15 @@ impl UpdateController {
             self.clean_terminal_files(result);
             let key = notification_key(result);
             if seen.update.as_ref() != Some(&key) {
+                if result.outcome == UpdateOutcome::Committed && self.restarted_hub(result) {
+                    if shell.update_hub().is_none() {
+                        return; // Ask the new hub first which sessions came back.
+                    }
+                    let settled = shell.settle_restart(&result.restart_id).await;
+                    if let Some(loss) = settled.and_then(|settled| settled.loss()) {
+                        show_restart_error(app, "部分会话没有恢复", &loss);
+                    }
+                }
                 match result.outcome {
                     UpdateOutcome::Committed => desktop_toast::update_committed(
                         app,
@@ -2655,46 +2284,15 @@ impl UpdateController {
                     UpdateOutcome::Failed => desktop_toast::update_failed(app, false),
                     UpdateOutcome::RecoveryRequired => desktop_toast::update_failed(app, true),
                 }
-                if let Err(error) = self.finish_cli_receipts(result) {
-                    shell.log(&format!("complete CLI update receipt: {error}"));
-                }
                 seen.update = Some(key);
-                changed = true;
+                self.save_notifications(shell, seen);
             }
         }
-        let path = self.store.portable_root().join("restart_plan.result.json");
-        if let Ok(Some(result)) = store::read_json::<LegacyResult>(&path, 1024 * 1024) {
-            let key = format!(
-                "{:?}:{:?}:{:?}",
-                result.restart_id, result.phase, result.updated_at
-            );
-            if seen.legacy.as_ref() != Some(&key) {
-                if outcome
-                    .as_ref()
-                    .is_none_or(|current| Some(&current.restart_id) != result.restart_id.as_ref())
-                {
-                    if result.rolled_back {
-                        desktop_toast::update_rolled_back(app, result.from_version.as_deref());
-                    } else if result.ok {
-                        if let (Some(from), Some(to)) = (&result.from_version, &result.to_version) {
-                            desktop_toast::update_committed(app, from, to);
-                        } else {
-                            desktop_toast::update_started(app, CURRENT);
-                        }
-                    } else {
-                        desktop_toast::update_failed(app, false);
-                    }
-                    if result.resume_failed > 0 {
-                        desktop_toast::resume_failed(app, result.resume_failed);
-                    }
-                }
-                seen.legacy = Some(key);
-                changed = true;
-            }
-        }
-        if changed {
-            self.save_notifications(shell, seen);
-        }
+    }
+
+    fn restarted_hub(&self, result: &UpdateOutcomeRecord) -> bool {
+        let journal = self.store.read_journal(&result.restart_id);
+        journal.is_ok_and(|journal| journal.is_some_and(|journal| journal.plan.hub_pid != 0))
     }
 
     fn clean_terminal_files(&self, result: &UpdateOutcomeRecord) {
@@ -2731,63 +2329,6 @@ impl UpdateController {
         }
     }
 
-    async fn notify_upgrade_resume(
-        &self,
-        app: &AppHandle,
-        shell: &HubShell,
-        hub: &UpdateHub,
-        seen: &mut Notifications,
-    ) {
-        let Ok(state) = self.store.load_state() else {
-            return;
-        };
-        let Some(result) = state.last_result else {
-            return;
-        };
-        let already_notified = seen.resume.as_deref() == Some(&result.restart_id);
-        if already_notified && seen.resume_failed_count.is_some() {
-            return;
-        }
-        let disk_result = self
-            .store
-            .portable_root()
-            .join("data/resume_on_start.result.json");
-        let count = store::read_json::<ResumeResult>(&disk_result, 4 * 1024 * 1024)
-            .ok()
-            .flatten()
-            .filter(|resume| {
-                resume.completed && resume.restart_id.as_deref() == Some(&result.restart_id)
-            })
-            .map(|resume| {
-                resume
-                    .sessions
-                    .values()
-                    .filter(|session| session.skipped || !session.ok)
-                    .count()
-            });
-        let count = match count {
-            Some(count) => count,
-            None => {
-                let api = HubApi::new(hub.port);
-                let Ok(status) = api.restart_status(Duration::from_secs(2)).await else {
-                    return;
-                };
-                if status.restart_id.as_deref() != Some(&result.restart_id) || !status.is_terminal()
-                {
-                    return;
-                }
-                status.failed_count.saturating_add(status.skipped_count) as usize
-            }
-        };
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
-        if count > 0 && !already_notified {
-            desktop_toast::resume_failed(app, count);
-        }
-        seen.resume = Some(result.restart_id);
-        seen.resume_failed_count = Some(count);
-        self.save_notifications(shell, seen);
-    }
-
     fn save_notifications(&self, shell: &HubShell, notifications: &Notifications) {
         if let Err(error) = store::write_json(
             &self.store.updates_dir().join("notifications.json"),
@@ -2796,73 +2337,34 @@ impl UpdateController {
             shell.log(&format!("save update notifications: {error}"));
         }
     }
-
-    fn finish_cli_receipts(&self, result: &UpdateOutcomeRecord) -> Result<(), String> {
-        let dir = self.store.updates_dir().join("cli");
-        if store::safe_metadata(&dir)?.is_none() {
-            return Ok(());
-        }
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-            let path = entry.path();
-            let Some(id) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".result.json"))
-                .filter(|id| request_id_valid(id))
-            else {
-                continue;
-            };
-            let Ok(Some(mut receipt)) =
-                store::read_json::<CliReceipt>(&path, store::MAX_MANIFEST_BYTES)
-            else {
-                continue;
-            };
-            if receipt.schema_version != 1
-                || receipt.request_id != id
-                || receipt.mode != "replace-exe"
-                || receipt.restart_id.as_deref() != Some(&result.restart_id)
-                || !matches!(receipt.phase.as_str(), "accepted" | "recovery_required")
-            {
-                continue;
-            }
-            receipt.auto_upgraded = Some(result.outcome == UpdateOutcome::Committed);
-            receipt.rolled_back = result.outcome == UpdateOutcome::RolledBack;
-            match result.outcome {
-                UpdateOutcome::Committed => receipt.status("completed", None),
-                UpdateOutcome::Failed => receipt.status("failed", Some("update_failed")),
-                UpdateOutcome::RolledBack => {
-                    receipt.status("rolled_back", Some("update_rolled_back"))
-                }
-                UpdateOutcome::RecoveryRequired => {
-                    receipt.status("recovery_required", Some("update_recovery_required"))
-                }
-            }
-            receipt.write(&self.store)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
+    use crate::hub_api::api_for_test;
+    use crate::owned_hub::tests::FakeHub;
 
-    const BRIDGE: &str = "0123456789abcdef0123456789abcdef";
-    const STAGE_ID: &str = "fedcba9876543210fedcba9876543210";
+    pub const STAGE_ID: &str = "fedcba9876543210fedcba9876543210";
 
-    fn controller_in(root: &Path) -> UpdateController {
+    pub fn controller_in(root: &Path) -> UpdateController {
+        let store = UpdateStore::new(root).unwrap();
         UpdateController {
-            store: UpdateStore::new(root).unwrap(),
+            requests: Mutex::new(requests::Requests::load(&store)),
+            store,
             config: FileConfig::default(),
             current: Version::new(1, 0, 0),
             feed: None,
             admission: Mutex::new(None),
             projection: Mutex::new(Projection::default()),
+            console: Mutex::new(Console::default()),
             trial: None,
         }
     }
 
-    fn stage() -> StagedUpdate {
+    pub fn stage() -> StagedUpdate {
         StagedUpdate {
             id: STAGE_ID.into(),
             manifest: ManifestV1 {
@@ -2883,62 +2385,74 @@ mod tests {
         }
     }
 
+    fn page(body: serde_json::Value) -> UpdateRequest {
+        serde_json::from_value(body).unwrap()
+    }
+
     #[test]
-    fn console_claim_validates_expiry_bridge_and_stage() {
-        let root = tempfile::tempdir().unwrap();
-        let store = UpdateStore::new(root.path()).unwrap();
-        let path = store.updates_dir().join("console-request.json");
-        let now = store::timestamp_seconds("2026-01-01T00:00:00Z").unwrap();
-        let mut body = serde_json::json!({
-            "schema_version": 1, "request_id": STAGE_ID, "bridge_id": BRIDGE,
-            "created_at": "2026-01-01T00:00:00Z", "expires_at": "2026-01-01T00:00:30.250Z",
-            "action": "check", "stage_id": null, "version": null
-        });
-        store::write_json(&path, &body).unwrap();
+    fn the_page_names_a_version_or_stage_and_nothing_else() {
+        use serde_json::json;
+        let action = |body| console_action(page(body));
         assert!(matches!(
-            claim::<ConsoleRequest>(&store, "console-request.json")
-                .unwrap()
-                .unwrap()
-                .action(),
+            action(json!({"action":"check","stage_id":null,"version":null})),
             Some(Action::Check { manual: true })
         ));
-        assert!(claim::<ConsoleRequest>(&store, "console-request.json")
-            .unwrap()
-            .is_none());
-        for (bridge, time) in [(BRIDGE, now + 31), (STAGE_ID, now)] {
-            let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
-            assert!(!request.envelope.valid_for(bridge, time));
-        }
-        body["request_id"] = "request-AB_123".into();
-        let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
         assert!(matches!(
-            request.validated_action(BRIDGE, now),
-            Ok(Action::Check { manual: true })
+            action(json!({"action":"choose_local"})),
+            Some(Action::Apply(Selection::Pick, UpdateSource::Console))
         ));
-        body["action"] = "unknown-action".into();
-        let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
-        assert!(matches!(
-            request.validated_action(BRIDGE, now),
-            Err("unknown_update_action")
-        ));
-        body["request_id"] = "invalid id".into();
-        let request: ConsoleRequest = serde_json::from_value(body.clone()).unwrap();
-        assert!(matches!(
-            request.validated_action(BRIDGE, now),
-            Err("invalid_update_request_id")
-        ));
-        body["request_id"] = STAGE_ID.into();
-        body["action"] = "prompt".into();
-        body["stage_id"] = STAGE_ID.into();
-        body["version"] = "2.0.0".into();
-        let request: ConsoleRequest = serde_json::from_value(body).unwrap();
-        let Some(Action::Apply(Selection::Stage(reference), UpdateSource::Console)) =
-            request.action()
+        let apply = json!({"action":"apply","stage_id":STAGE_ID,"version":"2.0.0"});
+        let Some(Action::Apply(Selection::Stage(reference), UpdateSource::Console)) = action(apply)
         else {
-            panic!("valid console request must target the stage");
+            panic!("a valid request targets the stage");
         };
         assert!(match_stage(Some(stage()), &reference).is_ok());
         assert_eq!(match_stage(None, &reference), Err("stale_stage"));
+        for body in [
+            json!({"action":"apply"}),
+            json!({"action":"apply","stage_id":"../x","version":"2.0.0"}),
+            json!({"action":"apply","stage_id":STAGE_ID,"version":"latest"}),
+            json!({"action":"download"}),
+            json!({"action":"check","version":"2.0.0"}),
+            json!({"action":"choose_local","version":"C:/x.exe"}),
+            json!({"action":"replace_exe"}),
+        ] {
+            assert!(action(body.clone()).is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn console_actions_must_be_enabled_and_are_rate_limited() {
+        let root = tempfile::tempdir().unwrap();
+        let updater = controller_in(root.path());
+        let check = Action::Check { manual: true };
+        let start = Instant::now();
+        let refused = |action: &Action, now| updater.admit_console(action, now).unwrap_err();
+        let disabled = refused(&check, start);
+        // Before the first projection nothing is enabled.
+        assert_eq!(
+            updater.console_status()["enabled_actions"],
+            serde_json::json!([])
+        );
+        assert_eq!(updater.console_status()["busy"], true);
+        updater.console().status =
+            Some(serde_json::json!({"enabled_actions": ["check", "choose_local"]}));
+        assert!(store::is_id(&updater.admit_console(&check, start).unwrap()));
+        assert_eq!(
+            refused(&check, start + Duration::from_millis(500)),
+            Reply::rate_limited(30)
+        );
+        assert!(updater
+            .admit_console(&check, start + Duration::from_secs(30))
+            .is_ok());
+        // Each action has its own limit.
+        let pick = Action::Apply(Selection::Pick, UpdateSource::Console);
+        assert!(updater.admit_console(&pick, start).is_ok());
+        assert_eq!(
+            refused(&pick, start + Duration::from_secs(1)),
+            Reply::rate_limited(4)
+        );
+        assert_eq!(refused(&Action::Clear, start), disabled);
     }
 
     #[test]
@@ -2948,7 +2462,6 @@ mod tests {
         let discovery = updater.reserve(Admission::Discovery).unwrap();
         for kind in [
             Admission::NativeConfirmation,
-            Admission::Cli,
             Admission::Download,
             Admission::Skip,
             Admission::Clear,
@@ -2959,125 +2472,339 @@ mod tests {
         assert!(updater.reserve(Admission::NativeConfirmation).is_ok());
     }
 
-    fn cli_command(operation: CliOperation) -> CliCommand {
-        CliCommand {
-            operation,
-            no_auto_upgrade: false,
-            dry_run: false,
-            continue_unfinished_turns: true,
-            resume_crashed: false,
-            session_ids: None,
-            candidate: None,
-            local_exe: None,
-            target_exe: None,
-            sha256: None,
+    fn build_of(sha256: &str) -> BuildInfo {
+        BuildInfo {
+            portable: true,
+            version: "2.0.0".into(),
+            exe_sha256: sha256.into(),
+            payload_id: "payload-test".into(),
+            update_plan_versions: vec![2],
+            update_boot_protocol: 2,
+        }
+    }
+
+    /// An upgrade from `known-good.exe` to `new.exe`, both plain files in the data root.
+    pub(super) fn prepared(store: &UpdateStore) -> Prepared {
+        let root = store.portable_root();
+        let (target, replacement) = (root.join("known-good.exe"), root.join("new.exe"));
+        fs::write(&target, b"OLD").unwrap();
+        fs::write(&replacement, b"NEW").unwrap();
+        let exe = PinnedExe::open(&replacement).unwrap();
+        let candidate = VerifiedCandidate {
+            bytes: 3,
+            target,
+            old_sha: update_helper::sha256_hex(b"OLD"),
+            build: build_of(exe.sha256()),
+            exe,
+            stage_id: None,
+        };
+        Prepared::new(store, candidate, 4444, None, UpdateSource::Tray).unwrap()
+    }
+
+    #[test]
+    fn a_prepared_upgrade_cleans_up_and_leaves_the_installed_exe_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let updater = controller_in(root.path());
+        let attempt = prepared(&updater.store);
+        let dir = attempt.dir.clone();
+        let staged = attempt.journal.plan.staged_exe.clone().unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"NEW");
+        assert_eq!(fs::read(&attempt.helper).unwrap(), b"OLD");
+        drop(attempt);
+        assert!(!staged.exists() && !dir.exists());
+        let root = updater.store.portable_root();
+        assert_eq!(fs::read(root.join("known-good.exe")).unwrap(), b"OLD");
+        assert_eq!(fs::read(root.join("new.exe")).unwrap(), b"NEW");
+        assert!(updater.store.load_state().unwrap().active_attempt.is_none());
+    }
+
+    #[test]
+    fn a_helper_that_changed_since_the_copy_is_not_started() {
+        let root = tempfile::tempdir().unwrap();
+        let updater = controller_in(root.path());
+        let mut attempt = prepared(&updater.store);
+        fs::write(&attempt.helper, b"BAD").unwrap();
+        assert_eq!(
+            attempt.launch().unwrap_err(),
+            "update_helper_sha256_mismatch"
+        );
+        assert!(attempt.locks.is_some(), "nothing was handed over");
+    }
+
+    #[test]
+    fn a_replacement_needs_the_whole_evidence_of_its_own_restart() {
+        let good = StopReport {
+            accepted: true,
+            exit: Some(75),
+            port_released: true,
+        };
+        let armed = |report: &StopReport| {
+            let armed = std::cell::Cell::new(false);
+            let result = hand_over(report, || {
+                armed.set(true);
+                Ok(())
+            });
+            assert_eq!(armed.get(), result.is_ok());
+            result.err().map(|error| error.code())
+        };
+        assert_eq!(armed(&good), None);
+        for weak in [
+            StopReport {
+                accepted: false,
+                ..good.clone()
+            },
+            StopReport {
+                exit: Some(1),
+                ..good.clone()
+            },
+            StopReport {
+                exit: None,
+                ..good.clone()
+            },
+            StopReport {
+                port_released: false,
+                ..good.clone()
+            },
+        ] {
+            assert_eq!(armed(&weak), Some("hub_restart_incomplete"), "{weak}");
+        }
+        let failed = hand_over(&good, || Err("no process".into())).err().unwrap();
+        assert_eq!(failed.code(), "helper_launch_failed");
+    }
+
+    #[test]
+    fn a_trial_is_ready_only_once_its_hub_settled_the_restart() {
+        for (receipt, restarts_hub, ready) in [
+            (r#"{"v":1,"state":"restarted","sessions":[]}"#, true, true),
+            (r#"{"v":1,"state":"restarted"}"#, true, false),
+            (r#"{"v":1,"state":"restarting","sessions":[]}"#, true, false),
+            ("", true, false),
+            // A cold start has stopped no hub.
+            ("", false, true),
+        ] {
+            let hub = FakeHub::new(move |_, path| {
+                assert_eq!(path, format!("/api/commands/{STAGE_ID}"));
+                match receipt {
+                    "" => (404, "{}".into()),
+                    _ => (200, receipt.into()),
+                }
+            });
+            let root = tempfile::tempdir().unwrap();
+            let mut updater = controller_in(root.path());
+            let app = windows_process::process_identity(std::process::id()).unwrap();
+            updater.trial = Some(TrialBoot {
+                restarts_hub,
+                ready: ReadyReceipt {
+                    schema_version: 1,
+                    restart_id: STAGE_ID.into(),
+                    app,
+                    hub: app,
+                    version: CURRENT.into(),
+                    exe_sha256: update_helper::sha256_hex(b"NEW"),
+                    payload_id: "payload-test".into(),
+                    port: hub.port,
+                    ready_at: String::new(),
+                },
+                reported: AtomicBool::new(false),
+            });
+            fs::create_dir_all(updater.store.attempt_dir(STAGE_ID).unwrap()).unwrap();
+            let info = HubInfo {
+                pid: app.pid,
+                port: hub.port,
+            };
+            let api = api_for_test(hub.port, "synthetic-token-0001");
+            let result = tauri::async_runtime::block_on(updater.trial_ready(&info, &api));
+            assert_eq!(
+                result.is_ok(),
+                ready,
+                "{receipt} {restarts_hub}: {result:?}"
+            );
+            let written = updater.store.read_ready(STAGE_ID).unwrap();
+            assert_eq!(written.is_some(), ready);
+        }
+    }
+
+    pub fn system_program() -> PathBuf {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        system.join("System32").join("where.exe")
+    }
+
+    /// A real program whose version resource names this product. It is not ours: it would only
+    /// complain about its arguments if it ran.
+    pub fn synthetic_candidate(path: &Path) {
+        let wide = |text: &str| {
+            text.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        let mut bytes = fs::read(system_program()).unwrap();
+        let key = wide("ProductName");
+        let at = bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+        let value = at + bytes[at..].iter().position(|b| *b != 0).unwrap();
+        let end = value + bytes[value..].chunks(2).position(|c| c == [0, 0]).unwrap() * 2;
+        let name = wide(PRODUCT_NAME);
+        assert!(name.len() <= end - value);
+        bytes[value..end].fill(0);
+        bytes[value..value + name.len()].copy_from_slice(&name);
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn local(path: &Path, sha256: Option<String>) -> Selection {
+        Selection::Local {
+            path: path.into(),
+            sha256,
         }
     }
 
     #[test]
-    fn cli_restart_auto_apply_opt_out_and_stale_candidate() {
-        let mut command = cli_command(CliOperation::Restart);
-        let stage = stage();
-        assert!(matches!(
-            command.selection(true, Some(stage.clone())),
-            Ok(Some(Selection::Stage(_)))
-        ));
-        assert!(matches!(
-            command.selection(false, Some(stage.clone())),
-            Ok(None)
-        ));
-        command.no_auto_upgrade = true;
-        assert!(matches!(
-            command.selection(true, Some(stage.clone())),
-            Ok(None)
-        ));
-        command.candidate = Some(StageRef {
-            stage_id: stage.id.clone(),
-            version: "9.0.0".into(),
-        });
-        assert!(matches!(
-            command.selection(true, Some(stage)),
-            Err("stale_stage")
-        ));
-        command.operation = CliOperation::ReplaceExe;
-        command.local_exe = Some("selected.exe".into());
-        assert!(matches!(
-            command.selection(true, Some(self::stage())),
-            Ok(Some(Selection::Local { .. }))
-        ));
-        command.local_exe = None;
-        assert!(matches!(
-            command.selection(true, Some(self::stage())),
-            Err("stale_stage")
-        ));
+    fn a_missing_or_foreign_local_exe_is_refused_before_anybody_is_asked() {
+        let root = tempfile::tempdir().unwrap();
+        let updater = controller_in(root.path());
+        let refused = |path: &Path| updater.inspect(&local(path, None)).err().expect("accepted");
+        refused(&root.path().join("missing.exe"));
+        // A real Windows program that is not ours: its version resource gives it away.
+        let foreign = root.path().join("foreign.exe");
+        fs::copy(system_program(), &foreign).unwrap();
+        assert!(windows_process::version_info(&foreign).is_some());
+        assert_eq!(refused(&foreign), "not_a_hub_exe");
+        let plain = root.path().join("plain.exe");
+        fs::write(&plain, b"MZ").unwrap();
+        assert_eq!(refused(&plain), "not_a_hub_exe");
+        assert!(updater.store.load_state().unwrap().active_attempt.is_none());
     }
 
     #[test]
-    fn cli_dry_run_prepares_and_cleans_files_and_writes_secret_free_receipt() {
+    fn a_local_exe_runs_only_after_consent_and_only_as_the_file_that_was_shown() {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        fn counted(exe: &PinnedExe, version: Option<&str>) -> Result<BuildInfo, String> {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(version, None);
+            Ok(build_of(exe.sha256()))
+        }
         let root = tempfile::tempdir().unwrap();
-        let updater = controller_in(root.path());
-        let exe = root.path().join("known-good.exe");
-        let replacement = root.path().join("new.exe");
-        fs::write(&exe, b"OLD").unwrap();
-        fs::write(&replacement, b"NEW").unwrap();
-        let old_sha = update_helper::sha256_hex(b"OLD");
-        let new_sha = update_helper::sha256_hex(b"NEW");
-        let candidate = VerifiedCandidate {
-            path: replacement.clone(),
-            target: exe.clone(),
-            old_sha,
-            build: BuildInfo {
-                portable: true,
-                version: "2.0.0".into(),
-                exe_sha256: new_sha.clone(),
-                payload_id: "payload-test".into(),
-                update_plan_versions: vec![2],
-                update_boot_protocol: 1,
+        let updater = Arc::new(controller_in(root.path()));
+        let path = root.path().join("candidate.exe");
+        synthetic_candidate(&path);
+        let sha = update_helper::sha256_file(&path).unwrap();
+        let admit = |sha256: Option<String>, answer: Option<bool>| {
+            let ask = |found: &Inspected| {
+                assert_eq!(RUNS.load(Ordering::SeqCst), 0, "it ran before the question");
+                let question = replacement_question(found, 2);
+                for shown in [
+                    found.exe.path().to_str().unwrap(),
+                    &format!("SHA-256：\n{}\n{}\n", &sha[..32], &sha[32..]),
+                    "2 个活跃会话",
+                ] {
+                    assert!(question.contains(shown), "{question}");
+                }
+                assert!(
+                    !question.contains(&sha),
+                    "the digest is never one long line"
+                );
+                assert_eq!(question.contains("没有可核对的摘要"), sha256.is_none());
+                // Whatever is behind the open dialog cannot be exchanged.
+                assert!(fs::write(&path, b"BAD").is_err());
+                assert!(fs::remove_file(&path).is_err());
+                let answer = answer.expect("nobody may be asked about this file");
+                async move { Ok(answer) }
+            };
+            let selection = local(&path, sha256.clone());
+            tauri::async_runtime::block_on(updater.admit(selection, ask, counted))
+        };
+        assert!(admit(None, Some(false)).unwrap().is_none());
+        assert!(matches!(
+            admit(Some("0".repeat(64)), None),
+            Err(OperationError::Failed(_, code)) if code == "update_sha256_mismatch"
+        ));
+        fs::write(root.path().join("candidate.exe.sha256"), "0".repeat(64)).unwrap();
+        assert!(
+            admit(None, None).is_err(),
+            "the digest beside it counts too"
+        );
+        assert_eq!(RUNS.load(Ordering::SeqCst), 0);
+        let admitted = admit(Some(sha.clone()), Some(true)).unwrap().unwrap();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+        assert_eq!(admitted.exe.sha256(), sha);
+        assert!(
+            fs::write(&path, b"BAD").is_err(),
+            "held until it was copied"
+        );
+        drop(admitted);
+        fs::write(&path, b"free again").unwrap();
+    }
+
+    #[test]
+    fn the_upgrade_confirmation_shows_all_64_sha256_characters_on_two_32_char_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("candidate.exe");
+        fs::write(
+            &path,
+            b"a candidate EXE whose digest is split for the dialog",
+        )
+        .unwrap();
+        let sha = update_helper::sha256_file(&path).unwrap();
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let found = Inspected {
+            exe: PinnedExe::expect(&path, &sha, "update_sha256_mismatch").unwrap(),
+            bytes: fs::metadata(&path).unwrap().len(),
+            target: path.clone(),
+            old_sha: String::new(),
+            file_version: "1.3.8".into(),
+            origin: Origin::Local {
+                digest_checked: true,
             },
-            bytes: 3,
-            stage_id: None,
         };
-        let mut command = cli_command(CliOperation::ReplaceExe);
-        command.dry_run = true;
-        command.local_exe = Some(replacement);
-        let mut receipt = CliReceipt::new("request_123".into(), &command);
-        let attempt =
-            Prepared::new(&updater.store, candidate, 4444, None, UpdateSource::Cli).unwrap();
-        let dir = attempt.dir.clone();
-        let staged = attempt.journal.plan.staged_exe.clone().unwrap();
-        receipt.replacement(&attempt);
-        receipt.status("dry_run_ok", None);
-        receipt.write(&updater.store).unwrap();
-        let persisted = fs::read_to_string(cli_path(&updater.store, "request_123")).unwrap();
-        let raw: serde_json::Value = serde_json::from_str(&persisted).unwrap();
-        assert_eq!(raw.as_object().unwrap().len(), 20);
-        assert_eq!(raw["operation"], "replace-exe");
-        assert_eq!(raw["phase"], "dry_run_ok");
-        assert_eq!(raw["new_exe_sha256"], new_sha);
-        assert_eq!(raw["ok"], true);
-        assert!(raw["restart_id"].is_null());
-        assert!(!persisted.to_ascii_lowercase().contains("token"));
-        drop(attempt);
-        assert!(!staged.exists() && !dir.exists());
-        assert_eq!(fs::read(exe).unwrap().as_slice(), b"OLD");
-        assert!(updater.store.load_state().unwrap().active_attempt.is_none());
+        let question = replacement_question(&found, 1);
+        let lines: Vec<&str> = question.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| *line == "SHA-256：")
+            .expect("the digest has its own label line");
+        assert_eq!(lines[at + 1], &sha[..32], "{question}");
+        assert_eq!(lines[at + 2], &sha[32..], "{question}");
+        assert_eq!(lines[at + 1].len(), 32);
+        assert_eq!(lines[at + 2].len(), 32);
+        assert_eq!(format!("{}{}", lines[at + 1], lines[at + 2]), sha);
+        assert!(question.contains("与随附或给出的摘要一致。"), "{question}");
+        assert!(!question.contains(&sha), "never one 64-character line");
+        assert!(
+            !question.contains('…') && !question.contains("..."),
+            "{question}"
+        );
+        // Defensive: a digest that is not 64 ASCII characters is shown whole, never cut.
+        assert_eq!(sha256_confirmation_lines(&sha[..40]), sha[..40]);
+        assert_eq!(sha256_confirmation_lines("not-a-digest"), "not-a-digest");
+        assert_eq!(sha256_confirmation_lines(""), "");
     }
 
     #[test]
-    fn cli_explicit_missing_exe_is_a_preflight_error() {
+    fn an_interrupted_upgrade_keeps_the_cause_it_recorded() {
         let root = tempfile::tempdir().unwrap();
         let updater = controller_in(root.path());
-        let mut command = cli_command(CliOperation::ReplaceExe);
-        command.local_exe = Some(root.path().join("missing.exe"));
-        let selection = command.selection(true, None).unwrap().unwrap();
-        let Err(code) = updater.verify_candidate(&selection, None) else {
-            panic!("missing source accepted")
-        };
-        let mut receipt = CliReceipt::new("request_456".into(), &command);
-        receipt.status("rejected", Some(&code));
-        receipt.write(&updater.store).unwrap();
-        assert!(!receipt.ok && receipt.error_code.is_some());
-        assert!(updater.store.load_state().unwrap().active_attempt.is_none());
+        let store = &updater.store;
+        for cause in [Some("replace_exe_failed"), None] {
+            let mut attempt = prepared(store);
+            attempt.reserve().unwrap();
+            let mut journal = attempt.journal.clone();
+            drop(attempt);
+            // An earlier process of this very EXE, which is neither the old nor the new build now.
+            journal.plan.target_exe = Some(current_exe().unwrap());
+            journal.plan.app_creation_time = 1;
+            journal.phase = AttemptPhase::Swapping;
+            journal.error = cause.map(str::to_owned);
+            fs::create_dir_all(store.attempt_dir(&journal.restart_id).unwrap()).unwrap();
+            store.write_journal(&journal).unwrap();
+            let error = reconcile_startup(store, store.portable_root()).unwrap_err();
+            assert_eq!(error, "update_recovery_required");
+            let state = store.load_state().unwrap();
+            assert_eq!(state.activity, UpdateActivity::RecoveryRequired);
+            let recorded = state.last_error.unwrap().code;
+            assert_eq!(recorded, cause.unwrap_or("interrupted_update"));
+            store
+                .modify_state(|state| Ok(*state = UpdateState::default()))
+                .unwrap();
+        }
     }
 
     #[test]
@@ -3162,7 +2889,7 @@ mod tests {
     fn cold_endpoint_yields_to_busy_port_and_held_data_lock() {
         let root = tempfile::tempdir().unwrap();
         let root = store::resolve_real_root(root.path()).unwrap();
-        let probe = |port| cold_endpoint_with_peer_probe(&root, port, || Ok(false));
+        let probe = |port| cold_endpoint(&root, port);
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let busy = probe(port).unwrap_err();

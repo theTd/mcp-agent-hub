@@ -10,6 +10,7 @@ from unittest.mock import patch
 import httpx
 from fastmcp import Client
 
+from legacy_payload import legacy_payload_entries
 from session_manager import AgentSession
 from session_mcp_config import (normalize_mcp_config, build_mcp_args, check_mcp_arg_conflicts,
                                 codex_home_dir, is_codex_project_trusted,
@@ -509,7 +510,7 @@ class SessionMcpTests(unittest.IsolatedAsyncioTestCase):
 
     def test_portable_manifest_contains_helper(self):
         root = Path(__file__).parent
-        listed = (root / "desktop/portable/payload.txt").read_text(encoding="utf-8").splitlines()
+        listed = legacy_payload_entries()
         for name in ("session_mcp_config.py", "session_mcp_bridge.py", "mcp_session_pool.py",
                      "tools/hub_mcp_cli.py"):
             self.assertIn(name, listed)

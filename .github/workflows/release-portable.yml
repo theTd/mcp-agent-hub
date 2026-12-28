@@ -145,6 +145,19 @@ jobs:
             throw "pnpm build:portable failed with exit code $LASTEXITCODE."
           }
 
+      - name: Test the packaged Hub CLI and synthetic legacy imports offline
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}\hub-tests
+          TMP: ${{ runner.temp }}\hub-tests
+        run: |
+          New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+          $hub = (Resolve-Path -LiteralPath "terminal-core/target/x86_64-pc-windows-msvc/release/hub.exe").Path
+          python -I -B -S -X utf8 tools/rust_cli_smoke.py --hub $hub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B -S -X utf8 tools/test_rust_import.py --hub $hub -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload the portable release artifacts
         uses: actions/upload-artifact@v6
         with:
