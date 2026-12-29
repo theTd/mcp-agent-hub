@@ -509,3 +509,24 @@ fn agy_effort_is_bound_to_an_allowed_base_model() {
             .is_err());
     });
 }
+
+#[test]
+fn omitted_default_concurrency_starts_six_turns_without_queuing() {
+    let mut c = config();
+    c.as_object_mut().unwrap().remove("concurrency");
+    rig(c, |r| {
+        let mut sids = Vec::new();
+        for i in 0..6 {
+            let sid = r.spawn(&format!("u-{i}"), json!({}));
+            sids.push(sid);
+        }
+        r.until("all six sessions running without queuing", |r| {
+            sids.iter()
+                .all(|sid| r.session(sid).status == Status::Running)
+        });
+        assert!(r.rt.queue.is_empty());
+        for sid in &sids {
+            r.finish(sid, "ok");
+        }
+    });
+}

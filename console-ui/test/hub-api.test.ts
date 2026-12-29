@@ -309,6 +309,12 @@ describe('launch and settings', () => {
       capacity: { engine_active: 1, engine_limit: 4, group: 'demo', group_active: 1, group_limit: 1 } } });
   });
 
+  it('treats null concurrency.default as unlimited in launch preview', async () => {
+    await load({ sessions: [{ session_id: 'a' }], concurrency: { default: null, max_queue: 9, engines: {}, model_groups: {} } });
+    const preview = await api.launchPreview({ profile_id: 'omp', task: '检查', cwd: 'E:/work' });
+    expect(preview).toMatchObject({ ok: true, concurrency: { engine: 'omp', engine_limit: null, at_capacity: false } });
+  });
+
   it('writes switches and limits, and reads back what the Hub kept', async () => {
     await api.listProfiles();
     expect((await api.toggleEngine('omp', false)).engines_catalog.omp.enabled).toBe(false);

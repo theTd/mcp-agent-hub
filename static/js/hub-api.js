@@ -529,9 +529,10 @@ function capacityOf(profile, model, { concurrency = {}, load = [] }) {
   const group = model ? groupOf(model) : null;
   const used = (name) => load.find((item) => item.engine === engine && item.group === name) ?? { running: 0, queued: 0 };
   const shared = concurrency.engines?.[engine] ?? concurrency.default ?? null;
+  const ownLimit = profile.limit ?? null;
   // A profile may have a lower limit of its own. Whichever is reached first is the one to name.
-  const own = shared !== null && profile.limit < shared && profile.running >= profile.limit;
-  const limit = own ? profile.limit : shared;
+  const own = ownLimit !== null && (shared === null || (ownLimit < shared && profile.running >= ownLimit));
+  const limit = own ? ownLimit : shared;
   const active = own ? profile.running : used(null).running;
   const cap = concurrency.model_groups?.[engine]?.[group] ?? null;
   const members = used(group).running;
@@ -809,7 +810,6 @@ const optional = (path, signal) => request('GET', path, undefined, { signal, nul
 export const consoleLimits = {
   settings: {
     profiles: { note: '引擎、启动命令、审批和高级项写在受信配置文件里，这里不能改。模型和思考等级留空会恢复配置文件里的值。' },
-    concurrency: { note: '上限留空会恢复配置文件里的值。配置文件也没有写时，全局为 4，引擎跟随全局。' },
     routing: { note: '只有 Hub 所有者可以查看和修改路由总则。' },
     reviewer: { note: '只有 Hub 所有者可以查看和修改审批代理。' },
     mcp: { note: '这个端点需要访问凭据。下面的配置从环境变量 HUB_TOKEN 读取它，页面不会显示凭据。' },

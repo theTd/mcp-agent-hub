@@ -108,7 +108,7 @@ fn default_profile(root: &Path, owner: &Token, client: &Token) -> Result<Value, 
         "profiles": {"pwsh": {
             "engine": "pwsh", "enabled": true, "executable": windows_powershell()?, "cwd": cwd, "home": home,
         }},
-        "concurrency": {"default": 4, "max_queue": 100},
+        "concurrency": {"max_queue": 100},
     }))
 }
 
@@ -324,7 +324,7 @@ mod tests {
         assert_ne!(client["token"], profile["token"]);
         assert_eq!(
             profile["concurrency"],
-            json!({"default": 4, "max_queue": 100})
+            json!({"max_queue": 100})
         );
         let pwsh = &profile["profiles"]["pwsh"];
         assert_eq!(

@@ -530,8 +530,8 @@ class ImportTests(unittest.TestCase):
         skipped = [entry["path"] for entry in report["not_applied"]]
         self.assertEqual(sorted(skipped), sorted([
             "profiles.codex.kind", "profiles.codex.env.OPENAI_API_KEY", "profiles.kimi-fast.command",
-            "profiles.kimi-fast.args", "profiles.codex.args", "profiles.old", "concurrency.default",
-            "concurrency.engines.dsh", "concurrency.model_groups.codex.free", "engine_policies.dsh",
+            "profiles.kimi-fast.args", "profiles.codex.args", "profiles.old",
+            "concurrency.engines.dsh", "engine_policies.dsh",
             "engine_policies.codex.surprise", "global_routing_instructions", "routing_presets.temporary",
             "routing_presets.policy.projects./srv/x", "approval_reviewer.backend.extra_headers.X-Static",
             "approval_reviewer.backend.api_key", "accounts.cursors", f"accounts.{'a' * 20}.login",

@@ -150,7 +150,7 @@ class Service:
         self.profile = self.root / "private/hub-profile.json"
         self.profile.write_text(json.dumps({
             "v": 1, "actor": "desktop", "token": self.token, "clients": [{"actor": "parent", "token": self.client}],
-            "concurrency": {"default": 4, "max_queue": 100},
+            "concurrency": {"max_queue": 100},
             "profiles": {"pwsh": {"engine": "pwsh", "enabled": True, "executable": str(shell),
                                   "cwd": str(self.root / "workspace"), "home": str(self.root / "engine-home/pwsh")}}}), encoding="utf-8")
         self.command = [str(resources / "hub.exe"), "serve", "--listen", f"127.0.0.1:{self.port}",

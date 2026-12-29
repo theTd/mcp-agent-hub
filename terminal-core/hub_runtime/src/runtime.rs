@@ -1,7 +1,7 @@
 //! The single writer. It admits commands, owns the terminals and the queue, and
 //! is the only one that starts, answers or ends anything.
 use crate::{
-    config::{merge, Config, Profile, Switches},
+    config::{merge, Concurrency, Config, Profile, Switches},
     contract::*,
     desktop::{self, Payload},
     engines,
@@ -602,7 +602,7 @@ impl Runtime {
             .and_then(|(g, name)| g.get(name));
         let own = self.set.profiles.get(&slot.profile);
         let own = own.and_then(|p| p.max_concurrency);
-        engine < limits.engine(&slot.engine)
+        limits.engine(&slot.engine).is_none_or(|max| engine < max)
             && shared.is_none_or(|max| group < *max)
             && own.is_none_or(|max| profile < max)
     }
@@ -1453,7 +1453,7 @@ impl Runtime {
                     .get(&engine)
                     .and_then(|g| g.get(group))
                     .copied(),
-                None => Some(limits.engine(&engine)),
+                None => limits.engine(&engine),
             };
             json!({"engine":engine,"group":group,"running":running,"queued":queued,"limit":limit})
         });
@@ -1485,7 +1485,7 @@ impl Runtime {
                         "user_rules_can_skip_hub_cards":p.engine=="kimi"},
                     "running":self.workers.values().filter(open).count(),
                     "queued":self.queue.values().filter(|q| q.slot.profile == *id).count(),
-                    "limit":p.max_concurrency.unwrap_or(usize::MAX).min(self.set.concurrency.engine(&p.engine))})
+                    "limit":effective_limit(p, &self.set.concurrency)})
             })
             .collect::<Vec<_>>();
         let guide = self.set.routing.effective(cwd, &self.quotas()?);
@@ -1534,10 +1534,7 @@ impl Runtime {
                     .values()
                     .filter(|q| q.slot.profile == *id)
                     .count();
-                let limit = p
-                    .max_concurrency
-                    .unwrap_or(usize::MAX)
-                    .min(self.set.concurrency.engine(&p.engine));
+                let limit = effective_limit(p, &self.set.concurrency);
                 let mut item = serde_json::Map::new();
                 item.insert("id".into(), json!(id));
                 item.insert("engine".into(), json!(p.engine));
@@ -1593,17 +1590,21 @@ impl Runtime {
                 if queued > 0 {
                     item.insert("queued".into(), json!(queued));
                 }
-                item.insert("limit".into(), json!(limit));
+                if let Some(limit) = limit {
+                    item.insert("limit".into(), json!(limit));
+                }
                 Value::Object(item)
             })
             .collect::<Vec<_>>();
         let limits = &self.set.concurrency;
         let mut concurrency = serde_json::Map::new();
-        concurrency.insert("default".into(), json!(limits.default));
+        if let Some(default) = limits.default {
+            concurrency.insert("default".into(), json!(default));
+        }
         let engines: BTreeMap<_, _> = limits
             .engines
             .iter()
-            .filter(|(eng, lim)| active_engines.contains(*eng) && **lim != limits.default)
+            .filter(|(eng, lim)| active_engines.contains(*eng) && Some(**lim) != limits.default)
             .map(|(eng, lim)| (eng.clone(), *lim))
             .collect();
         if !engines.is_empty() {
@@ -1895,6 +1896,12 @@ impl Runtime {
         recover(&mut self.store, &self.runs, |s| trusted(set, s))?;
         self.core.shutdown();
         Ok(())
+    }
+}
+fn effective_limit(profile: &Profile, concurrency: &Concurrency) -> Option<usize> {
+    match (profile.max_concurrency, concurrency.engine(&profile.engine)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 /// The profile that a session was started with, as far as it still may be. Null

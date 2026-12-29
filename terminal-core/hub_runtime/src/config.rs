@@ -171,8 +171,8 @@ fn yes() -> bool {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Concurrency {
-    /// Open turns per engine, unless `engines` names it.
-    pub default: usize,
+    /// Open turns per engine, unless `engines` names it. `None` = unlimited.
+    pub default: Option<usize>,
     pub max_queue: usize,
     /// 0 waits without a limit.
     pub queue_timeout_sec: u64,
@@ -183,7 +183,7 @@ pub struct Concurrency {
 impl Default for Concurrency {
     fn default() -> Self {
         Self {
-            default: 4,
+            default: None,
             max_queue: 100,
             queue_timeout_sec: 0,
             engines: BTreeMap::new(),
@@ -431,6 +431,15 @@ impl Config {
             ),
         ] {
             let mut all = json!(self.set);
+            if name == "concurrency"
+                && change
+                    .as_object()
+                    .is_some_and(|obj| !obj.contains_key("default"))
+            {
+                if let Some(base) = all[name].as_object_mut() {
+                    base.remove("default");
+                }
+            }
             merge(&mut all[name], change);
             self.set = serde_json::from_value::<Switches>(all)
                 .ok()
@@ -716,10 +725,13 @@ impl Config {
                 profile.model(Some(model))?;
             }
         }
-        for name in ["profiles", "concurrency", "approval"] {
+        for name in ["profiles", "approval"] {
             if let Some(change) = change.get(name) {
                 merge(&mut next[name], change);
             }
+        }
+        if let Some(change) = change.get("concurrency") {
+            merge_overlay(&mut next["concurrency"], change);
         }
         if let Some(minutes) = change.get("idle_timeout_minutes") {
             merge(&mut next, &json!({"idle_timeout_minutes":minutes}));
@@ -917,6 +929,29 @@ pub fn merge(base: &mut Value, change: &Value) {
     }
 }
 
+/// Like `merge`, but preserves `null` leaf tombstones in stored overlays so clearing
+/// an option (e.g. `concurrency.default = null`) still overrides a value set in the base file.
+fn merge_overlay(base: &mut Value, change: &Value) {
+    match change {
+        Value::Null => {}
+        Value::Object(fields) => {
+            if !base.is_object() {
+                *base = json!({});
+            }
+            for (name, value) in fields {
+                if value.is_null() {
+                    base.as_object_mut()
+                        .unwrap()
+                        .insert(name.clone(), Value::Null);
+                } else {
+                    merge_overlay(&mut base[name], value);
+                }
+            }
+        }
+        other => *base = other.clone(),
+    }
+}
+
 impl Concurrency {
     fn valid(&self) -> bool {
         let limits = self
@@ -924,12 +959,12 @@ impl Concurrency {
             .values()
             .chain(self.model_groups.values().flat_map(BTreeMap::values));
         limits
-            .chain([&self.default])
+            .chain(self.default.as_ref())
             .all(|n| (1..=1024).contains(n))
             && self.max_queue <= 10_000
     }
-    pub fn engine(&self, engine: &str) -> usize {
-        *self.engines.get(engine).unwrap_or(&self.default)
+    pub fn engine(&self, engine: &str) -> Option<usize> {
+        self.engines.get(engine).copied().or(self.default)
     }
 }
 
@@ -1109,7 +1144,7 @@ mod tests {
         assert!(p.executable.is_file() && p.cwd == Path::new(dir));
         assert_eq!(
             (c.set.concurrency.default, c.set.concurrency.engines["omp"]),
-            (2, 3)
+            (Some(2), 3)
         );
         assert_eq!(c.set.approval.review["enabled"], true);
         // Another engine under the same name is another profile.
@@ -1331,7 +1366,53 @@ mod tests {
             .unwrap();
         let limits = &set.concurrency;
         assert!(!set.profiles["shell"].enabled && set.profiles.len() == 1);
-        assert_eq!((limits.engine("omp"), limits.engine("codex")), (2, 4));
+        assert_eq!(
+            (limits.default, limits.engine("omp"), limits.engine("codex")),
+            (None, Some(2), None)
+        );
+        // Clearing default or an engine cap to null overrides values in the base file.
+        let mut with_base = config(
+            json!({"engine":"pwsh","executable":"C:/none.exe","cwd":dir,"home":dir}),
+        );
+        with_base["concurrency"] =
+            json!({"default": 128, "engines": {"codex": 25, "doubao": 15}});
+        let cb = parse(&with_base).unwrap();
+        assert_eq!(
+            (
+                cb.set.concurrency.default,
+                cb.set.concurrency.engine("agy"),
+                cb.set.concurrency.engine("codex")
+            ),
+            (Some(128), Some(128), Some(25))
+        );
+        let cleared = cb
+            .amend(&cb.set, &json!({}), &json!({"concurrency":{"default":null}}))
+            .unwrap();
+        let after = cb.overlay(&cleared).unwrap();
+        assert_eq!(
+            (
+                after.concurrency.default,
+                after.concurrency.engine("agy"),
+                after.concurrency.engine("codex"),
+                after.concurrency.engine("doubao")
+            ),
+            (None, None, Some(25), Some(15))
+        );
+        let cleared_codex = cb
+            .amend(
+                &after,
+                &cleared,
+                &json!({"concurrency":{"engines":{"codex":null}}}),
+            )
+            .unwrap();
+        let after_codex = cb.overlay(&cleared_codex).unwrap();
+        assert_eq!(
+            (
+                after_codex.concurrency.engine("codex"),
+                after_codex.concurrency.engine("doubao")
+            ),
+            (None, Some(15))
+        );
         for bad in [
             json!({"profiles":{"shell":{"executable":"C:/other.exe"}}}),
             json!({"profiles":{"shell":{"bypass_approvals":true}}}),

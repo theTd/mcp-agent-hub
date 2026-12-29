@@ -342,18 +342,26 @@ fn profile(notes: &mut Notes, id: &str, raw: Value) -> Option<(Value, Value)> {
     Some((out, Value::Object(raw)))
 }
 
-/// Only real limits: a field that is missing here has the default of the new Hub.
+/// Only real limits: an omitted/0/null limit means unlimited, just like the old Hub.
 fn concurrency(notes: &mut Notes, raw: Value) -> Value {
-    const OPEN: &str = "unlimited before, the new Hub sets a limit";
-    fn limit(value: &Value) -> Option<u64> {
-        value.as_u64().filter(|n| *n > 0).map(|n| n.min(64))
+    const INVALID: &str = "not a valid positive concurrency limit";
+    fn parse(value: &Value) -> Result<Option<u64>, ()> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        match value.as_u64() {
+            Some(0) => Ok(None),
+            Some(n) => Ok(Some(n.min(64))),
+            None => Err(()),
+        }
     }
     fn limits(notes: &mut Notes, path: &str, raw: Value) -> Value {
         let mut set = Object::new();
         for (name, n) in raw.as_object().into_iter().flatten() {
-            match limit(n) {
-                Some(n) => drop(set.insert(name.trim().into(), json!(n))),
-                None => notes.skip(format!("{path}.{name}"), OPEN),
+            match parse(n) {
+                Ok(Some(n)) => drop(set.insert(name.trim().into(), json!(n))),
+                Ok(None) => {}
+                Err(()) => notes.skip(format!("{path}.{name}"), INVALID),
             }
         }
         Value::Object(set)
@@ -380,9 +388,10 @@ fn concurrency(notes: &mut Notes, raw: Value) -> Value {
         "max_queue":take("max_queue").as_u64().unwrap_or(200).min(1000),
         "queue_timeout_sec":take("queue_timeout_sec").as_u64().unwrap_or(0).min(86400),
     });
-    match limit(&take("default")) {
-        Some(n) => out["default"] = json!(n),
-        None => notes.skip("concurrency.default", OPEN),
+    match parse(&take("default")) {
+        Ok(Some(n)) => out["default"] = json!(n),
+        Ok(None) => {}
+        Err(()) => notes.skip("concurrency.default", INVALID),
     }
     out
 }

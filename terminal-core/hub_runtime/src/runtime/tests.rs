@@ -1098,3 +1098,57 @@ fn compact_profiles_omits_disabled_and_redundant_fields_while_preserving_full() 
         assert!(compact.to_string().len() < full.to_string().len());
     });
 }
+
+#[test]
+fn omitted_default_concurrency_is_unlimited_in_full_and_compact_views() {
+    within(|dir| {
+        let exe = env!("CARGO_MANIFEST_DIR");
+        let base = json!({
+            "engine": "agy",
+            "enabled": true,
+            "executable": format!("{exe}/Cargo.toml"),
+            "cwd": exe,
+            "home": exe,
+            "model": "gemini-4-neon",
+            "models": ["gemini-4-neon"]
+        });
+        let mut codex = base.clone();
+        codex["engine"] = json!("codex");
+        codex["model"] = json!("gpt-6.3-astra");
+        codex["models"] = json!(["gpt-6.3-astra"]);
+
+        let config = json!({
+            "v": 1,
+            "actor": "desktop",
+            "token": "0123456789abcdef0123456789abcdef",
+            "concurrency": {
+                "max_queue": 100,
+                "engines": {"codex": 25}
+            },
+            "profiles": {
+                "agy": base,
+                "codex": codex
+            }
+        });
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let rt = start(&config, &data);
+
+        let full = rt.profiles("parent", None).unwrap();
+        assert!(full["concurrency"]["default"].is_null());
+        let full_rows = full["profiles"].as_array().unwrap();
+        let full_agy = full_rows.iter().find(|p| p["id"] == "agy").unwrap();
+        let full_codex = full_rows.iter().find(|p| p["id"] == "codex").unwrap();
+        assert!(full_agy["limit"].is_null());
+        assert_eq!(full_codex["limit"], 25);
+
+        let compact = rt.profiles_compact("parent", None).unwrap();
+        assert!(compact["concurrency"].get("default").is_none());
+        assert_eq!(compact["concurrency"]["engines"], json!({"codex": 25}));
+        let rows = compact["profiles"].as_array().unwrap();
+        let agy_row = rows.iter().find(|p| p["id"] == "agy").unwrap();
+        let codex_row = rows.iter().find(|p| p["id"] == "codex").unwrap();
+        assert!(agy_row.get("limit").is_none());
+        assert_eq!(codex_row["limit"], 25);
+    });
+}
