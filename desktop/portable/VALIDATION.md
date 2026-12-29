@@ -1,8 +1,8 @@
 # 单 EXE 便携版交付记录
 
-## 1.3.7 全量 Rust 重写（阶段 1–5，未执行阶段 6）
+## 2.0.0 全量 Rust 重写（阶段 1–6 完成，已现网部署验收）
 
-日期：2026-12-28。开发分支：`feat/rust-runtime-1227`（基线 `01e4e76`，已推送基准 `929df4c`）。
+日期：2026-12-28～2026-12-29。开发分支：`feat/rust-runtime-1227`（基线 `01e4e76`，合并至 `master` 并发布 `v2.0.0`）。
 
 ### 最终成对便携候选包（P9）
 
@@ -44,10 +44,16 @@
 - **R2（`doubao-034c2ec6`，`DS/max`）**：确认 **B4 与 NB1–NB5 全部 PASS**，检出 `engines/doubao/` 内 4 项窄范围缺陷（中文标题 UTF-8 切片 panic、`Screen::fate` 正文伪造、`Record.calls` 跨轨迹键冲突与 `open_calls`/绑定态子串匹配、`is_main_assignment` 与 `apply()` 子代理抢绑）。
 - **第 2 轮收口**：上述 4 项均在 `engines/doubao/{screen,record,mod,tests}.rs` 内窄范围修复并附先败后过回归单测（`engines::doubao::` 80/80 PASS），随后重建 **P9** 完成全量门禁与 4/4 实机真账号 Doubao 2.41.1 复验（含中文 `"请选择环境"` 实机通过）。
 
-### 限制与未执行范围
+### 阶段 6 现网切换与实机验收（2026-12-29）
 
-- 未执行 **阶段 6**（现网切换/生产部署），未触碰主树 `E:\misc\mcp-agent-hub`（`master`）与现用 Hub（`127.0.0.1:4444`）。
+- 停旧版 1.3.7 Python 便携版前确认活跃会话 0、待写 0；持旧 `data.lock` 冻结完整离线回退包（含旧 EXE、Roaming 配置、数据与客户端配置原件），原 12.36 GB 旧库只读留存未改动。
+- 切换部署 P9 Rust 便携版监听 `127.0.0.1:4444`（经 `explorer.exe` 常驻 `WinSta0\Default`）、NTFS 受限 `private\hub-profile.json`（7 引擎原生 `.exe`、完整模型目录、9 套路由预设 rev 63、AGY 主号、并发 `doubao: 15 / codex: 25`、内存直迁 DPAPI 外部评审密钥）、Windows 开机自启与 3 处 MCP 客户端（Antigravity、Codex、OMP）Bearer 鉴权，并落盘持久提交标记。
+- 实机验证：`/health`（`desktop: true, ok: true`）、无凭据 `401`、父端 `/api/settings` `403 owner_only`、`/api/routing-critic/probe` `ok: true`；现网 MCP 派发真实 `doubao` 任务通过 `routing_critic`（`verdict: "MATCH"`）、经 `hub.exe wait` 取回结果并归档；执行 `hub.exe restart --no-auto-upgrade` 托管优雅重启后归档完整保留、活跃会话 0（零重派），Antigravity MCP 实连通过。
+
+### 限制与已知项
+
 - 宿主机 Schannel TLS 联调单测 `https_never_becomes_plain_text` 依规则在批量回归中显式跳过。
+- 本机阶段 6 实机切换使用了 P9 预发候选二进制（`1.3.7` 阶段产物）；`v2.0.0` 正式便携版由 GitHub Actions `release-portable.yml` 从带签名的 `v2.0.0` 提交干净构建并发布。
 
 ---
 
