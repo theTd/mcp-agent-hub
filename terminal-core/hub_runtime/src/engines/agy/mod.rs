@@ -73,9 +73,6 @@ const DONE: i64 = 3;
 const CANCELED: i64 = 6;
 const FAILED: i64 = 7;
 const WAITING: i64 = 9;
-/// Rules that ask always win: over a rule that allows, a hook of the project, the
-/// engine's own safety review and `always-proceed`.
-const RULES: [&str; 4] = ["write_file(*)", "edit_file(*)", "command(*)", "mcp(*)"];
 /// A denied call also counts as running for a moment, before it fails.
 const GRACE: Duration = Duration::from_secs(1);
 
@@ -192,9 +189,11 @@ struct Agy {
     report: Report,
 }
 
-/// Settings with which the engine asks before it changes a file or runs a
-/// command. They take the place of the user's, so what is stricter there stays.
-fn asking(store: &Path) -> io::Result<Value> {
+/// Session settings for non-bypass runs: use Antigravity's `auto` mode (edits
+/// and safe commands auto-approved, risky actions prompt) while clamping a
+/// user's `toolPermission: "always-proceed"` so it cannot silently bypass
+/// approvals when the Hub profile forbids bypass.
+fn session_settings(store: &Path) -> io::Result<Value> {
     let own = match fs::read(store.join("settings.json")) {
         Err(e) if e.kind() == NotFound => vec![],
         other => other?,
@@ -210,18 +209,11 @@ fn asking(store: &Path) -> io::Result<Value> {
             )
         })?
     };
-    let mut ask: Vec<Value> = RULES.iter().map(|r| json!(r)).collect();
-    for rule in list(&own["permissions"]["ask"]) {
-        if !ask.contains(rule) {
-            ask.push(rule.clone());
-        }
+    let mut out = json!({"agentMode": "auto"});
+    if own["toolPermission"] == "always-proceed" {
+        out["toolPermission"] = json!("request-review");
     }
-    let strict = own["toolPermission"] == "strict";
-    Ok(json!({
-        "agentMode":"",
-        "toolPermission":if strict { "strict" } else { "request-review" },
-        "permissions":{"ask":ask}
-    }))
+    Ok(out)
 }
 fn logs(store: &Path, id: &str) -> PathBuf {
     store
@@ -881,7 +873,10 @@ impl super::Adapter for Agy {
             launch.push(&["--dangerously-skip-permissions"]);
             json!({})
         } else {
-            asking(&launch.mark.store)?
+            // `--mode auto` falls back to default before sign-in ends;
+            // `--settings` applies agentMode after sign-in, before turn one,
+            // and clamps `always-proceed` when bypass is off.
+            session_settings(&launch.mark.store)?
         };
         settings["trustedWorkspaces"] = json!([launch.cwd]);
         // It would take the place of the composer.

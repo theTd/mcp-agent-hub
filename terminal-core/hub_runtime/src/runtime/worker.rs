@@ -947,7 +947,13 @@ fn show_card(store: &mut Store, s: &mut Session, w: &Worker, card: &Value) -> Re
     if !req.question {
         req.principle_required |= store.needs_principle(s)?;
     }
-    req.held = !s.owner.is_empty() && s.judged && !req.incomplete_command && !req.question;
+    let native_auto = matches!(s.engine.as_str(), "codex" | "claude")
+        && s.spawn["approval_mode"] == "auto";
+    req.held = !s.owner.is_empty()
+        && s.judged
+        && !native_auto
+        && !req.incomplete_command
+        && !req.question;
     publish_card(store, s, Some(req))
 }
 

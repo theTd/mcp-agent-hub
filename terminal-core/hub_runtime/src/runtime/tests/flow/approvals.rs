@@ -1117,3 +1117,193 @@ fn reviewer_custom_deny_reason_does_not_leak_across_ownership_transfer() {
         assert_eq!(s_after.status, Status::Done);
     });
 }
+
+#[test]
+fn omitted_approval_reviewer_inherits_global_default_and_explicit_false_opts_out() {
+    within(|dir| {
+        let mut c = config();
+        c["concurrency"] = json!({"default":9});
+        c["approval"] = json!({
+            "review": {
+                "enabled": true,
+                "default_enabled": true,
+                "engines": {"agy": true, "omp": false, "codex": true}
+            }
+        });
+        for (name, engine) in [
+            ("agy_p", "agy"),
+            ("omp_p", "omp"),
+            ("codex_p", "codex"),
+            ("claude_p", "claude"),
+            ("claude_bypass", "claude"),
+        ] {
+            let mut p = c["profiles"]["x"].clone();
+            p["engine"] = json!(engine);
+            p["home"] = json!(dir);
+            if name == "claude_bypass" {
+                p["bypass_approvals"] = json!(true);
+            }
+            c["profiles"][name] = p;
+        }
+        let mut rt = start(&c, dir);
+        let mut r = Rig { rt: &mut rt, dir };
+
+        let configured_reviewer = |s: &Session| -> Value {
+            match &s.audit[0].1 {
+                Audit::Configure(set) => set["approval_reviewer"].clone(),
+                _ => Value::Null,
+            }
+        };
+        let plan_as = |rt: &Runtime, actor: &str, extra: Value| -> Session {
+            rt.plan(actor, &task(extra), &[]).unwrap()
+        };
+
+        // End-to-end spawn_subagent + SQLite policy_sessions + fingerprint check on agy_p.
+        let agy_default = r.spawn("agy-def", json!({"agent_type":"agy_p"}));
+        assert!(r.session(&agy_default).judged);
+        assert_eq!(r.approvals(&agy_default)["approval_reviewer"], true);
+        assert_eq!(r.session(&agy_default).spawn["approval_mode"], "ask");
+
+        // Explicit approval_reviewer: null matches omitted in both Spawn and fingerprint replay.
+        let replay = r
+            .call(
+                "parent",
+                "agy-def",
+                "spawn_subagent",
+                None,
+                task(json!({"agent_type":"agy_p","approval_reviewer":null})),
+            )
+            .unwrap();
+        assert_eq!(replay["session_id"], agy_default);
+
+        // Explicit approval_reviewer: false overrides default_enabled and differs in fingerprint.
+        let agy_off = r.spawn(
+            "agy-off",
+            json!({"agent_type":"agy_p","approval_reviewer":false}),
+        );
+        assert!(!r.session(&agy_off).judged);
+        assert_eq!(r.approvals(&agy_off)["approval_reviewer"], false);
+        assert_eq!(
+            r.call(
+                "parent",
+                "agy-def",
+                "spawn_subagent",
+                None,
+                task(json!({"agent_type":"agy_p","approval_reviewer":false}))
+            ),
+            Err(Error(409, "key_reuse"))
+        );
+
+        // Batch `spawn_subagents` fingerprinting also distinguishes omitted vs explicit false.
+        let batch_cmd = |extra: Value| Command {
+            v: 1,
+            command_id: "batch-1".into(),
+            action: "spawn_subagents".into(),
+            target: Value::Null,
+            payload: json!({"tasks":[task(extra)]}),
+        };
+        assert_eq!(
+            batch_cmd(json!({"agent_type":"agy_p"})).fingerprint(),
+            batch_cmd(json!({"agent_type":"agy_p","approval_reviewer":null})).fingerprint()
+        );
+        assert_ne!(
+            batch_cmd(json!({"agent_type":"agy_p"})).fingerprint(),
+            batch_cmd(json!({"agent_type":"agy_p","approval_reviewer":false})).fingerprint()
+        );
+
+        // Engine explicitly disabled in review.engines stays false when omitted,
+        // while explicit approval_reviewer: true still records opt-in.
+        let omp_default = plan_as(r.rt, "parent", json!({"agent_type":"omp_p"}));
+        assert!(!omp_default.judged);
+        assert_eq!(configured_reviewer(&omp_default), false);
+        let omp_opt_in = plan_as(
+            r.rt,
+            "parent",
+            json!({"agent_type":"omp_p","approval_reviewer":true}),
+        );
+        assert!(omp_opt_in.judged);
+        assert_eq!(configured_reviewer(&omp_opt_in), true);
+
+        // Native auto engines default to approval_mode=auto when bypass_approvals is false.
+        let codex_default = plan_as(r.rt, "parent", json!({"agent_type":"codex_p"}));
+        assert_eq!(codex_default.spawn["approval_mode"], "auto");
+        assert!(codex_default.judged);
+        assert_eq!(configured_reviewer(&codex_default), true);
+
+        let claude_default = plan_as(r.rt, "parent", json!({"agent_type":"claude_p"}));
+        assert_eq!(claude_default.spawn["approval_mode"], "auto");
+        // Engine key omitted from review.engines defaults to allowed.
+        assert_eq!(configured_reviewer(&claude_default), true);
+
+        // Explicit ask overrides native auto default; bypass_approvals profile still defaults to bypass.
+        let claude_ask = plan_as(
+            r.rt,
+            "parent",
+            json!({"agent_type":"claude_p","approval_mode":"ask"}),
+        );
+        assert_eq!(claude_ask.spawn["approval_mode"], "ask");
+        let claude_bypass = plan_as(r.rt, "parent", json!({"agent_type":"claude_bypass"}));
+        assert_eq!(claude_bypass.spawn["approval_mode"], "bypass");
+
+        // Interactive shell never inherits approval_reviewer.
+        let shell = plan_as(r.rt, "desktop", json!({"agent_type":"shell"}));
+        assert!(!shell.judged);
+        assert_eq!(configured_reviewer(&shell), false);
+
+        // Internal reviewer session never opts into recursive review.
+        let rev_cmd = r.rt.reviewer("agy_p", &json!("judge this"));
+        let rev = r.rt.plan(REVIEWER, &rev_cmd.payload, &[]).unwrap();
+        assert!(!rev.judged);
+        assert_eq!(configured_reviewer(&rev), false);
+
+        // Turning default_enabled off keeps omitted approval_reviewer as false.
+        r.call(
+            "desktop",
+            "turn-off-default",
+            "configure",
+            None,
+            json!({"approval":{"review":{"enabled":true,"default_enabled":false,"engines":{"agy":true}}}}),
+        )
+        .unwrap();
+        let agy_no_default = plan_as(r.rt, "parent", json!({"agent_type":"agy_p"}));
+        assert!(!agy_no_default.judged);
+        assert_eq!(configured_reviewer(&agy_no_default), false);
+
+        // `revalidate()` transitions a native-auto profile-default session from bypass -> auto
+        // when `profile.bypass_approvals` flips from true to false.
+        let mut s_byp = plan_as(r.rt, "parent", json!({"agent_type":"claude_bypass"}));
+        assert_eq!(s_byp.spawn["approval_mode"], "bypass");
+        assert_eq!(s_byp.spawn["mode_source"], "profile");
+        r.rt.set.profiles.get_mut("claude_bypass").unwrap().bypass_approvals = false;
+        r.rt.revalidate(&mut s_byp, true).unwrap();
+        assert_eq!(s_byp.spawn["approval_mode"], "auto");
+        assert_eq!(s_byp.spawn["mode_source"], "profile");
+
+        rt.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn native_auto_session_publishes_escalated_card_without_holding_for_hub_judge() {
+    let mut cfg = config();
+    cfg["approval"] = json!({"review":{"enabled":true,"default_enabled":true}});
+    rig(cfg, |r| {
+        let sid = r.spawn("a", json!({"approval_reviewer":true}));
+        r.running(&sid);
+        let mut s = r.session(&sid);
+        s.engine = "codex".into();
+        s.spawn["approval_mode"] = json!("auto");
+        s.audit.push((
+            judge::context(&s, None, &r.rt.data),
+            Audit::Configure(json!({"approval_mode":"auto"})),
+        ));
+        r.rt.store
+            .save(&mut s, "fixture", json!({}), None, None)
+            .unwrap();
+        r.report(&sid, card("c1", "echo escalated"));
+        let req = r.open(&sid);
+        assert!(!req.held, "native_auto cards should publish directly without hub-inspect");
+        assert!(!req.principle_required);
+        assert_eq!(r.approvals(&sid)["approval_reviewer"], true);
+    });
+}

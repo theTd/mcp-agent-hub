@@ -87,7 +87,7 @@ fn settings(argv: &[String]) -> Value {
 }
 
 #[test]
-fn asks_unless_told_otherwise_and_keeps_what_is_stricter() {
+fn uses_auto_agent_mode_unless_bypass_is_requested() {
     let dir = Dir::new();
     let home = dir.0.join(".gemini/antigravity-cli/settings.json");
     let start = |mode: Value, permits: bool| {
@@ -102,8 +102,11 @@ fn asks_unless_told_otherwise_and_keeps_what_is_stricter() {
         Agy::default().launch(&profile, &spawn, &dir.0, &b)
     };
     let skip = "--dangerously-skip-permissions".to_string();
-    let ask = json!({"showFeedbackSurvey":false,"agentMode":"","toolPermission":"request-review","trustedWorkspaces":["X:/work"],
-        "permissions":{"ask":["write_file(*)","edit_file(*)","command(*)","mcp(*)"]}});
+    let ask = json!({
+        "agentMode": "auto",
+        "trustedWorkspaces": ["X:/work"],
+        "showFeedbackSurvey": false
+    });
     for (mode, permits) in [
         (Value::Null, false),
         (json!("ask"), true),
@@ -123,21 +126,30 @@ fn asks_unless_told_otherwise_and_keeps_what_is_stricter() {
     }
     assert!(start(json!("bypass"), false).is_err());
 
-    // A list on the command line replaces the user's own.
-    let own = json!({"toolPermission":"strict","agentMode":"auto",
-        "permissions":{"ask":["mcp(*)"],"deny":["read_file(x)"],"allow":["command(*)"]}});
+    // `--settings` keeps user strict/ask rules untouched while clamping `always-proceed`.
+    let own = json!({"toolPermission":"strict","permissions":{"ask":["mcp(*)"]}});
     append(&home, &format!("\u{feff}{own}"));
     let kept = settings(&start(Value::Null, false).unwrap().argv);
-    assert_eq!(kept["toolPermission"], "strict");
-    assert_eq!(
-        kept["permissions"],
-        json!({"ask":["write_file(*)","edit_file(*)","command(*)","mcp(*)"]})
-    );
+    assert_eq!(kept, ask);
+    assert!(kept.get("toolPermission").is_none());
+    assert!(kept.get("permissions").is_none());
+
     fs::write(&home, r#"{"toolPermission":"always-proceed"}"#).unwrap();
-    assert_eq!(settings(&start(Value::Null, false).unwrap().argv), ask);
+    let clamped = settings(&start(Value::Null, false).unwrap().argv);
+    assert_eq!(
+        clamped,
+        json!({
+            "agentMode": "auto",
+            "toolPermission": "request-review",
+            "trustedWorkspaces": ["X:/work"],
+            "showFeedbackSurvey": false
+        })
+    );
+    assert!(clamped.get("permissions").is_none());
+
     fs::write(&home, "\n").unwrap();
     assert_eq!(settings(&start(Value::Null, false).unwrap().argv), ask);
-    // Nobody knows which rules a broken file holds. Without approvals it does not matter.
+    // A malformed settings.json fails closed when bypass is off, and is ignored on bypass.
     fs::write(&home, "{\"permissions\":").unwrap();
     let error = start(Value::Null, false).err().unwrap();
     assert_eq!(error.kind(), InvalidData);

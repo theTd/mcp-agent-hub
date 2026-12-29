@@ -275,8 +275,8 @@ impl Runtime {
     /// Whoever wrote the card may address its reviewer, so that one is started
     /// without any tool. What is left is a text that answers a text.
     pub(super) fn reviewer(&self, agent: &str, task: &Value) -> Command {
-        let payload =
-            json!({"agent_type":agent,"task":task,"leaf_worker":true,"approval_mode":"ask"});
+        let payload = json!({"agent_type":agent,"task":task,"leaf_worker":true,
+            "approval_mode":"ask","approval_reviewer":false});
         command("spawn_subagent", Value::Null, payload)
     }
     /// Let a model read the card. It has no say but the verdict it returns.

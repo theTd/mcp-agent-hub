@@ -252,7 +252,13 @@ impl Store {
                 // Invalidate late verdicts and any old pending form.
                 rotated = Some(std::mem::replace(&mut r.request_id, id("request-")));
                 // Keep the recorded requirement. Deny rules alone do not create it.
-                r.held = !owner.is_empty() && s.judged && !r.question && !r.incomplete_command;
+                let native_auto = matches!(s.engine.as_str(), "codex" | "claude")
+                    && s.spawn["approval_mode"] == "auto";
+                r.held = !owner.is_empty()
+                    && s.judged
+                    && !native_auto
+                    && !r.question
+                    && !r.incomplete_command;
                 r.advice = Value::Null;
             }
         }

@@ -1077,6 +1077,10 @@ fn compact_profiles_omits_disabled_and_redundant_fields_while_preserving_full() 
         let agy_row = rows.iter().find(|p| p["id"] == "agy").unwrap();
         assert_eq!(agy_row["models"], json!(["gemini-4-neon"]));
         assert_eq!(agy_row["description"], "Antigravity runner");
+        assert_eq!(
+            agy_row["capabilities"],
+            json!({"user_rules_can_skip_hub_cards": true})
+        );
 
         let kimi_row = rows.iter().find(|p| p["id"] == "kimi").unwrap();
         assert_eq!(

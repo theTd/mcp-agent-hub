@@ -336,6 +336,16 @@ fn approvable(request: &Value) -> bool {
     options.is_some_and(|all| all.iter().filter(|o| *o == "approve").count() == 1)
 }
 
+/// Whether a new session on `engine` inherits approval review when the caller
+/// leaves `approval_reviewer` unspecified.
+pub(crate) fn default_reviewer(review: &Value, engine: &str) -> bool {
+    review["enabled"] == true
+        && review["default_enabled"] == true
+        && review::limits(review).is_some()
+        && ENGINES.contains(&engine)
+        && matches!(review["engines"][engine], Value::Null | Value::Bool(true))
+}
+
 /// Whether the Hub's reviewer serves this session at all.
 pub(crate) fn needs_principle(settings: &Value, engine: &str) -> bool {
     reviewer(settings, engine).is_ok() && settings["review"]["require_parent_principle"] != false

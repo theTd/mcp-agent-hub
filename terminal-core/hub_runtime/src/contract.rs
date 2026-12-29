@@ -98,7 +98,7 @@ impl Command {
             };
             match action {
                 "spawn_subagent" => obj.retain(|k, v| match k.as_str() {
-                    "approval_reviewer" | "strict_mcp_config" => v.as_bool() != Some(false),
+                    "strict_mcp_config" => v.as_bool() != Some(false),
                     "auto_approve_once_prefixes" | "disabled_mcp_servers" | "extra_roots" => {
                         v != &json!([])
                     }
@@ -159,7 +159,7 @@ pub(crate) struct Spawn {
     #[serde(default)]
     pub approval_mode: Option<String>,
     #[serde(default)]
-    pub approval_reviewer: bool,
+    pub approval_reviewer: Option<bool>,
     /// Commands that are approved once each without asking.
     #[serde(default)]
     pub auto_approve_once_prefixes: Vec<String>,

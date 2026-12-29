@@ -864,7 +864,12 @@ fn list_schema_accepts_an_exact_session_filter() {
     let mode = spawn["inputSchema"]["properties"]["approval_mode"]["description"]
         .as_str()
         .unwrap();
-    assert!(mode.contains("Kimi") && mode.contains("allow") && mode.contains("bypass_not_allowed"));
+    assert!(
+        mode.contains("Kimi")
+            && mode.contains("AGY")
+            && mode.contains("allow")
+            && mode.contains("bypass_not_allowed")
+    );
 }
 
 fn catalog() -> Value {
@@ -880,8 +885,10 @@ fn catalog() -> Value {
     let task = json!({"agent_type":text,"task":text,"title":text,"leaf_worker":flag,"cwd":text,"model":text,
         "brief_markdown":text,"routing_reason":text,"user_directive":text,"review_token":text,"routing_override_reason":text,
         "thinking_level":text,"approval_mode":{"type":"string","enum":["ask","auto","bypass"],
-            "description":"Defaults to the profile's bypass_approvals setting. Bypass requires profile permission (403 bypass_not_allowed). Only Claude and Codex use native auto, other engines use ask. In ask mode, Kimi user allow rules and trusted projects can skip Hub cards."},
-        "approval_reviewer":flag,"auto_approve_once_prefixes":texts,"extra_roots":texts,
+            "description":"Defaults to bypass when profile bypass_approvals is true, otherwise auto (native auto on Claude and Codex; ask on other engines). Bypass requires profile permission (403 bypass_not_allowed). In ask mode, Kimi and AGY user allow rules and routine auto-approved actions can skip Hub cards."},
+        "approval_reviewer":{"type":"boolean",
+            "description":"Optional. Omit or pass null to inherit approval.review.default_enabled; pass false to explicitly opt out (distinct from omission for command_id replay)."},
+        "auto_approve_once_prefixes":texts,"extra_roots":texts,
         "mcp_servers":{"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
             "properties":{"url":text,"headers":{"type":"object","additionalProperties":text}},"required":["url"]}},
         "disabled_mcp_servers":texts,"strict_mcp_config":flag,

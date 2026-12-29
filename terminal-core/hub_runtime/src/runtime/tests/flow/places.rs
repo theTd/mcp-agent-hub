@@ -237,7 +237,7 @@ fn registered_panels_honour_only_checked_roots() {
                     .unwrap();
                 assert_eq!(
                     p["capabilities"]["user_rules_can_skip_hub_cards"],
-                    engine == "kimi"
+                    matches!(engine, "kimi" | "agy")
                 );
                 let mut s =
                     r.rt.plan("parent", &task(json!({"extra_roots":[more,more]})), &[])

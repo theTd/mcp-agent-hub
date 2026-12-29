@@ -82,7 +82,7 @@
 {"v":1,"agent_type":"omp","approval_mode":"ask","mode_source":"profile","approval_reviewer":false,"rules":[{"rule_id":"L","scope":"session","session_id":"S","argv":["echo","HUB_OK"],"remaining":1}],"principles":[{"principle_id":"P","scope":"session","session_id":"S","text":"只读操作"}],"audit":[{"request_id":"R","command_id":"C2","decision":"deny","deny_reason":"不执行这条命令","at_ms":1790000000000}]}
 ```
 
-正常次序为 `spawn_accepted → started → approval_requested → answer_claimed → approval_resolved → turn_ended → close_requested → archived`。状态、事件和回执同事务，提交后通知。错误如 `{"v":1,"code":"key_reuse","error":"key_reuse","message":"key_reuse","retryable":false}`，HTTP 409，MCP 为 isError，CLI 非零退出。同一 actor 和命令号重试只接受相同内容。省略默认值与显式使用默认值等价，所有入口拒绝重复 JSON 键。唯一例外是 `approval_mode`：省略表示跟随 profile，与显式 `ask` 不同，同号互换为 `key_reuse`。跨主体查询返回 404。请求体上限 1 MiB，超限返回 413。阶段 2 单服务同时最多 128 个请求、64 个长等待者、32 个在管终端，满载返回可重试 503。任何契约变更先改行为样例，再联测相关入口。
+正常次序为 `spawn_accepted → started → approval_requested → answer_claimed → approval_resolved → turn_ended → close_requested → archived`。状态、事件和回执同事务，提交后通知。错误如 `{"v":1,"code":"key_reuse","error":"key_reuse","message":"key_reuse","retryable":false}`，HTTP 409，MCP 为 isError，CLI 非零退出。同一 actor 和命令号重试只接受相同内容。省略默认值与显式使用默认值等价，所有入口拒绝重复 JSON 键。例外是 `approval_mode`（省略表示跟随 profile，与显式 `ask` 不同）和 `approval_reviewer`（省略或 `null` 表示继承全局 `default_enabled`，与显式 `false` 不同），同号互换均为 `key_reuse`。跨主体查询返回 404。请求体上限 1 MiB，超限返回 413。阶段 2 单服务同时最多 128 个请求、64 个长等待者、32 个在管终端，满载返回可重试 503。任何契约变更先改行为样例，再联测相关入口。
 
 ## 阶段 3A 共享接口（冻结）
 
@@ -192,11 +192,11 @@ MCP `initialize` 的 `instructions` 是 [parent_guide.md](../terminal-core/hub_r
 | `extra_roots` | 是 | 是 | 是 | 否 | 是 |
 | `compaction_threshold`：`{unit,value}`，`percent` 为 1–99，`tokens` 至少 1000 | `percent` | `tokens` | 两者 | 否 | 否 |
 
-`approval_mode` 为 `ask`、`auto` 或 `bypass`。`auto` 只有 Claude 和 Codex 支持，其他引擎按 `ask` 运行。显式 `bypass` 须 profile 允许，否则 403 `bypass_not_allowed`。省略时由 profile 决定：`bypass_approvals` 为真即 `bypass`，否则 `ask`，恢复和排队启动时按当时的 profile 重算。会话和审计记的都是实际运行的模式。
+`approval_mode` 为 `ask`、`auto` 或 `bypass`。`auto` 只有 Claude 和 Codex 支持，其他引擎按 `ask` 运行。显式 `bypass` 须 profile 允许，否则 403 `bypass_not_allowed`。省略时由 profile 决定：`bypass_approvals` 为真即 `bypass`，否则 Claude 与 Codex 为 `auto`、其他引擎为 `ask`，恢复和排队启动时按当时的 profile 重算。会话和审计记的都是实际运行的模式。
 
 错误码保持具体，HTTP、MCP 和 CLI 一致。除上文外还有 400 `model_not_allowed`，409 `profile_disabled`、`engine_disabled`、`model_disabled`、`account_unavailable`、`preset_in_use`，503 `queue_full`。
 
-**终端交互**　AGY、Kimi 的中断在按键前重读屏幕，面板上不猜测按键，只有要求传播的尺寸变化才调整终端并重看。Kimi 在 ask 模式下仍遵守用户自己配置的 allow 规则及已信任项目设置，可能免出 Hub 卡。可查 capabilities.user_rules_can_skip_hub_cards。AGY 拒绝可能同时取消同批工具，理由是否送达单独看反馈回执。
+**终端交互**　AGY、Kimi 的中断在按键前重读屏幕，面板上不猜测按键，只有要求传播的尺寸变化才调整终端并重看。Kimi 和 AGY 在 ask 模式下仍会遵守用户自己配置的 allow 规则（AGY 同时以 `agentMode: "auto"` 运行，仅钳制 `toolPermission: "always-proceed"` 以防静默全放行），可能免出 Hub 卡。可查 capabilities.user_rules_can_skip_hub_cards。AGY 拒绝可能同时取消同批工具，理由是否送达单独看反馈回执。
 
 **拒绝理由**　引擎自己的拒绝框能带理由时随答复送出，否则等本轮结束，由 Hub 另开一轮告知，内容只说明拒绝和理由（事件 `feedback_started`）。引擎报告了理由的下落时，答复回执另有 `feedback`，为 `pending`、`delivered`、`failed` 或 `unconfirmed`，与 `delivery` 分开，失败不重发。调用方新发的消息排在它之后。
 

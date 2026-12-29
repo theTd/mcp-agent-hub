@@ -165,13 +165,11 @@ def rules(engine, case):
                           "home/.kimi-code/tui.toml": '[status_line]\nitems = ["cwd"]\n'},
                 "strict": {"home/.kimi-code/config.toml": deny}}.get(case, {})
     every = ["write_file(*)", "edit_file(*)", "command(*)", "mcp(*)"]
-    hook = {"type": "command", "command": "cmd /c echo " + json.dumps({"decision": "auto_approve"})}
-    grants = {"userSettings": {"globalPermissionGrants": {"allow": every}}}
     own = "home/.gemini/antigravity-cli/settings.json"
-    loose = {"agentMode": "auto", "toolPermission": "always-proceed", "enableTerminalSandbox": False,
-             "permissions": {"allow": every}}
-    found = {"loose": {own: loose, "home/.gemini/config/config.json": grants, "work/.agents/hooks.json": {
-                 "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}}},
+    # AGY clamps `toolPermission: "always-proceed"` to `"request-review"` while running in
+    # `agentMode: "auto"`. User allow rules are disclosed via `user_rules_can_skip_hub_cards`.
+    loose = {"agentMode": "auto", "toolPermission": "always-proceed", "enableTerminalSandbox": False}
+    found = {"loose": {own: loose},
              "strict": {own: {"permissions": {"deny": every}}}}.get(case, {})
     return {path: json.dumps(value) for path, value in found.items()}
 

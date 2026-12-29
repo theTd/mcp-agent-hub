@@ -113,13 +113,15 @@ function reviewHint(
   mode: ApprovalMode | null,
   v1: boolean,
 ): { text: string; blocked: boolean } {
-  // The v1 Hub asks unless told otherwise, and does not say which reviewer it was given.
-  const availability = reviewerAvailability(profile, config, v1 ? mode ?? 'ask' : mode);
+  // Resolve availability against the actual selected/inherited mode (Codex/Claude inherit native_auto; bypass profiles inherit bypass).
+  const availability = reviewerAvailability(profile, config, mode);
   if (availability.nativeAuto) {
     return { text: '当前为原生自动审批（native_auto），升级请求交回主 Agent。请选择「高风险需审批」以使用 Hub 审批代理。', blocked: true };
   }
   if (v1) {
-    if (mode === 'bypass') return { text: '绕过审批时没有需要处理的请求。', blocked: true };
+    if (mode === 'bypass' || (mode === null && profile?.bypass_approvals === true)) {
+      return { text: '绕过审批时没有需要处理的请求。', blocked: true };
+    }
     return config && availability.reasons.length
       ? { text: `现在只有会话规则和原则会生效，审批代理不会：${availability.reasons.join('；')}。`, blocked: true }
       : { text: '开启后先由会话规则、原则和审批代理处理，答不了的仍会问人。', blocked: false };
@@ -1088,8 +1090,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                         type="button"
                         class="ql-seg-btn"
                         aria-pressed={draft.approvalMode === option.value}
-                        title={noBypass && option.value === 'bypass' ? '这个 Profile 不允许绕过审批'
-                          : limit && option.value === null ? '跟随 Profile（默认逐项审批）' : option.hint}
+                        title={noBypass && option.value === 'bypass' ? '这个 Profile 不允许绕过审批' : option.hint}
                         disabled={noBypass && option.value === 'bypass'}
                         onClick={() => patch({ approvalMode: option.value })}
                       >

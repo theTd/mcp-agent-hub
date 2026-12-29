@@ -296,8 +296,13 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
         ...(full ? { status: 'queued', queue: { ticket: made, position: 1 } } : {}),
       });
       hub.set(id, {});
+      const resolvedMode = payload.approval_mode === 'bypass' || (!payload.approval_mode && profile.capabilities?.bypass)
+        ? 'bypass'
+        : (!payload.approval_mode || payload.approval_mode === 'auto') && ['claude', 'codex'].includes(profile.engine)
+          ? 'auto'
+          : 'ask';
       Object.assign(settingsOf(rows.get(id)), {
-        approval_mode: payload.approval_mode ?? 'ask', approval_reviewer: payload.approval_reviewer ?? false,
+        approval_mode: resolvedMode, approval_reviewer: payload.approval_reviewer ?? false,
         approve_once_prefixes: payload.auto_approve_once_prefixes ?? [] });
       if (full) return { ...view(rows.get(id)), state: 'queued' };
       if (hub.slow) hub.set(id, { status: 'starting' });

@@ -1192,17 +1192,24 @@ pub(super) mod tests {
                         assert_eq!(at(card).unwrap(), fs::canonicalize(&path).unwrap());
                         approve(card)
                     });
+                    a.next(&format!("EDIT {}", path.display()));
+                    let edits = a.cards(1, deny);
+                    assert_eq!(edits[0]["tool"], "Edit");
+                    assert_eq!(at(&edits[0]).unwrap(), fs::canonicalize(&path).unwrap());
+                    assert!(edits[0]["command"].as_str().unwrap().contains("edited 雪"));
+                    assert_eq!(fs::read_to_string(&path).unwrap(), "line 7 雪");
+                    a.next("HELP RUN echo hub-helper");
+                    let calls = a.cards(1, deny);
+                    assert_eq!(calls[0]["command"], "echo hub-helper");
+                    assert!(calls[0]["details"]["native_agent"].is_string());
+                } else {
+                    // AGY runs in `agentMode: "auto"` (routine workspace edits auto-approve)
+                    // while clamping `toolPermission: "always-proceed"` so outside-workspace
+                    // writes/commands still prompt or stay sandboxed.
+                    a.next(&format!("EDIT {}", path.display()));
+                    a.cards(0, deny);
+                    assert_eq!(fs::read_to_string(&path).unwrap(), "edited 雪");
                 }
-                a.next(&format!("EDIT {}", path.display()));
-                let edits = a.cards(1, deny);
-                assert_eq!(edits[0]["tool"], if kimi { "Edit" } else { "edit_file" });
-                assert_eq!(at(&edits[0]).unwrap(), fs::canonicalize(&path).unwrap());
-                assert!(edits[0]["command"].as_str().unwrap().contains("edited 雪"));
-                assert_eq!(fs::read_to_string(&path).unwrap(), "line 7 雪");
-                a.next("HELP RUN echo hub-helper");
-                let calls = a.cards(1, deny);
-                assert_eq!(calls[0]["command"], "echo hub-helper");
-                assert!(calls[0]["details"]["native_agent"].is_string());
                 a.stop();
                 // Only an explicit choice or the profile does without a card.
                 let mut b = go(json!({"approval_mode":"bypass"}), &write("b")).unwrap();

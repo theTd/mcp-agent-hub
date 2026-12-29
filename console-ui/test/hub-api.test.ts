@@ -315,6 +315,35 @@ describe('launch and settings', () => {
     expect(preview).toMatchObject({ ok: true, concurrency: { engine: 'omp', engine_limit: null, at_capacity: false } });
   });
 
+  it('preserves explicit approval_reviewer boolean while omitting null', async () => {
+    await load({ sessions: [], concurrency: { default: null, max_queue: 9, engines: {}, model_groups: {} } });
+    await api.createSession({ profile_id: 'omp', task: '默认继承', approval_reviewer: null });
+    expect('approval_reviewer' in last().payload).toBe(false);
+    await api.createSession({ profile_id: 'omp', task: '显式关闭', approval_reviewer: { enabled: false } });
+    expect(last().payload.approval_reviewer).toBe(false);
+    await api.createSession({ profile_id: 'omp', task: '显式开启', approval_reviewer: { enabled: true } });
+    expect(last().payload.approval_reviewer).toBe(true);
+  });
+
+  it('resolves effective approval_mode in launch preview across native-auto, ask, and bypass profiles', async () => {
+    const can = (extra = {}) => ({ follow_up: true, resume: true, interrupt: true, interactive: false, bypass: false, ...extra });
+    await load({
+      sessions: [],
+      profiles: [
+        { id: 'cx', engine: 'codex', enabled: true, available: true, reason: null, model: 'gpt/one', models: ['gpt/one'], capabilities: can() },
+        { id: 'cx-byp', engine: 'codex', enabled: true, available: true, reason: null, model: 'gpt/one', models: ['gpt/one'], capabilities: can({ bypass: true }) },
+        { id: 'omp', engine: 'omp', enabled: true, available: true, reason: null, model: 'demo/one', models: ['demo/one'], capabilities: can() },
+        { id: 'pwsh', engine: 'pwsh', enabled: true, available: true, reason: null, model: null, models: [], capabilities: can({ resume: false, interactive: true }) },
+      ],
+    });
+    expect(await api.launchPreview({ profile_id: 'cx', cwd: 'E:/work' })).toMatchObject({ ok: true, approval_mode: 'auto', approval_source: 'profile' });
+    expect(await api.launchPreview({ profile_id: 'cx', cwd: 'E:/work', approval_mode: 'ask' })).toMatchObject({ ok: true, approval_mode: 'ask', approval_source: 'session' });
+    expect(await api.launchPreview({ profile_id: 'cx-byp', cwd: 'E:/work' })).toMatchObject({ ok: true, approval_mode: 'bypass', approval_source: 'profile' });
+    expect(await api.launchPreview({ profile_id: 'omp', cwd: 'E:/work' })).toMatchObject({ ok: true, approval_mode: 'ask', approval_source: 'profile' });
+    expect(await api.launchPreview({ profile_id: 'omp', cwd: 'E:/work', approval_mode: 'auto' })).toMatchObject({ ok: true, approval_mode: 'ask', approval_source: 'session' });
+    expect(await api.launchPreview({ profile_id: 'pwsh', cwd: 'E:/work' })).toMatchObject({ ok: true, approval_mode: null });
+  });
+
   it('writes switches and limits, and reads back what the Hub kept', async () => {
     await api.listProfiles();
     expect((await api.toggleEngine('omp', false)).engines_catalog.omp.enabled).toBe(false);

@@ -123,8 +123,8 @@ fn setting<'a>(spawn: &'a Value, profile: &'a Value, key: &str) -> Option<&'a st
 fn options(profile: &Value, spawn: &Value, servers: &Value) -> io::Result<Value> {
     let cwd = setting(spawn, profile, "cwd").ok_or(InvalidInput)?;
     let mode = match spawn["approval_mode"].as_str() {
-        None if profile["bypass_approvals"] == true => "bypass",
-        mode => mode.unwrap_or("ask"),
+        None => super::mode("codex", None, profile["bypass_approvals"] == true),
+        Some(mode) => mode,
     };
     let (policy, sandbox) = match mode {
         "bypass" => ("never", "danger-full-access"),

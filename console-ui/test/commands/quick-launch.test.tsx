@@ -637,6 +637,31 @@ describe('QuickLaunchModal reviewer inheritance', () => {
     expect(request.approval_reviewer).toEqual({ enabled: true });
   });
 
+  it('warns about native_auto and profile bypass when v1 limit is active with inherited approval mode', async () => {
+    const v1Limit = { note: 'v1' };
+    const { root } = mount({ reviewerConfig: REVIEWER_ON, limit: v1Limit });
+    await vi.advanceTimersByTimeAsync(0);
+    await flush();
+
+    reviewerPill(root).click();
+    await flush();
+    expect(root.querySelector('[data-ql-field="reviewer"]')?.textContent).toContain('native_auto');
+
+    const bypassProfiles: readonly LaunchProfile[] = [
+      { id: 'codex-byp', name: 'Codex Bypass', engine: 'codex', kind: 'tui', enabled: true, default_model: 'gpt-6.2-sol', bypass_approvals: true },
+    ];
+    const second = mount({
+      profiles: bypassProfiles,
+      reviewerConfig: REVIEWER_ON,
+      limit: v1Limit,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await flush();
+    reviewerPill(second.root).click();
+    await flush();
+    expect(second.root.querySelector('[data-ql-field="reviewer"]')?.textContent).toContain('绕过审批时没有需要处理的请求');
+  });
+
   it('re-inherits after a launch instead of remembering an opt-out', async () => {
     const { root, draw, submitLaunch } = mount({ reviewerConfig: REVIEWER_ON });
     await vi.advanceTimersByTimeAsync(0);

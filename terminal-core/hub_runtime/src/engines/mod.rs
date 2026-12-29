@@ -260,12 +260,13 @@ pub fn sign_in(engine: &str, profile: &mut Value, home: &Path) -> bool {
     true
 }
 /// How a session asks: as the caller said, or else as its profile does. Only two
-/// engines have a review of their own. The others ask instead.
+/// engines have a review of their own, so they default to `auto` when bypass is
+/// off; the others ask instead.
 pub fn mode(engine: &str, asked: Option<&str>, bypass: bool) -> &'static str {
     match asked {
         Some("bypass") => "bypass",
         None if bypass => "bypass",
-        Some("auto") if matches!(engine, "claude" | "codex") => "auto",
+        None | Some("auto") if matches!(engine, "claude" | "codex") => "auto",
         _ => "ask",
     }
 }

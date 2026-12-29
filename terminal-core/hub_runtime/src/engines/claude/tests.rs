@@ -990,7 +990,7 @@ fn live() {
     let cwd = PathBuf::from(fx["profile"]["cwd"].as_str().unwrap());
     let file = |name: &str| cwd.join(name);
     let make = |name: &str| fs::write(file(name), "x").unwrap();
-    let spawn = |task: String| json!({"task":task,"leaf_worker":true});
+    let spawn = |task: String| json!({"task":task,"leaf_worker":true,"approval_mode":"ask"});
     let start = |spawn: Value| Host::start(&core, &fx, spawn).unwrap();
     match fx["case"].as_str().unwrap() {
         "approvals" => {

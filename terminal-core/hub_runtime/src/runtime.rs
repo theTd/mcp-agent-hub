@@ -372,8 +372,15 @@ impl Runtime {
             "title":spec.title.or(title),"approval_mode":mode,"mode_source":source,
             "thinking_level":thinking,"cwd":cwd});
         s.spawn.as_object_mut().unwrap().extend(settings);
-        s.judged = spec.approval_reviewer || !spec.auto_approve_once_prefixes.is_empty();
-        let set = json!({"approval_mode":mode,"approval_reviewer":spec.approval_reviewer,
+        let approval_reviewer = match spec.approval_reviewer {
+            Some(choice) => choice,
+            None if actor != REVIEWER && !features.interactive => {
+                crate::policy::default_reviewer(&self.set.approval.review, &s.engine)
+            }
+            None => false,
+        };
+        s.judged = approval_reviewer || !spec.auto_approve_once_prefixes.is_empty();
+        let set = json!({"approval_mode":mode,"approval_reviewer":approval_reviewer,
             "approve_once_prefixes":spec.auto_approve_once_prefixes});
         s.audit
             .push((judge::context(&s, None, &self.data), Audit::Configure(set)));
@@ -1482,7 +1489,7 @@ impl Runtime {
                     "thinking_level":p.thinking_level,
                     "capabilities":{"follow_up":f.follow_up,"resume":f.resume,"interrupt":f.interrupt,
                         "interactive":f.interactive,"bypass":p.bypass_approvals,
-                        "user_rules_can_skip_hub_cards":p.engine=="kimi"},
+                        "user_rules_can_skip_hub_cards":matches!(p.engine.as_str(), "kimi" | "agy")},
                     "running":self.workers.values().filter(open).count(),
                     "queued":self.queue.values().filter(|q| q.slot.profile == *id).count(),
                     "limit":effective_limit(p, &self.set.concurrency)})
@@ -1578,7 +1585,7 @@ impl Runtime {
                 if p.bypass_approvals {
                     caps.insert("bypass".into(), json!(true));
                 }
-                if p.engine == "kimi" {
+                if matches!(p.engine.as_str(), "kimi" | "agy") {
                     caps.insert("user_rules_can_skip_hub_cards".into(), json!(true));
                 }
                 if !caps.is_empty() {

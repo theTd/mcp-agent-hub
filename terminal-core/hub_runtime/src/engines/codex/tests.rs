@@ -811,7 +811,12 @@ fn options_keep_modes_and_mcp_rules() {
     let profile = json!({"cwd":"W:/a","model":"m"});
     let old = json!({"base":{"url":"http://127.0.0.1:1"},"tool":{"command":"x"}});
     let get = |spawn: Value| options(&profile, &spawn, &old);
-    let ask = get(json!({})).unwrap();
+    let default_opts = get(json!({})).unwrap();
+    assert_eq!(
+        (&default_opts["approvalPolicy"], &default_opts["approvalsReviewer"]),
+        (&json!("on-request"), &json!("auto_review"))
+    );
+    let ask = get(json!({"approval_mode":"ask"})).unwrap();
     assert_eq!(
         (&ask["approvalPolicy"], &ask["approvalsReviewer"]),
         (&json!("on-request"), &json!("user"))
@@ -1112,7 +1117,7 @@ fn live() {
     )
     .unwrap();
     let file = |name: &str| Path::new(fx["profile"]["cwd"].as_str().unwrap()).join(name);
-    let spawn = |task: &str| json!({"task":task,"leaf_worker":true});
+    let spawn = |task: &str| json!({"task":task,"leaf_worker":true,"approval_mode":"ask"});
     let start = |spawn: Value| Host::start(&core, &fx, spawn).unwrap();
     match fx["case"].as_str().unwrap() {
         "approvals" => {
@@ -1311,7 +1316,7 @@ fn live() {
         "options" => {
             let url = fx["mcp"].as_str().unwrap();
             let mut a = start(
-                json!({"task":"TOOLS","mcp_servers":{"extra":{"url":url}},"disabled_mcp_servers":["base"]}),
+                json!({"task":"TOOLS","approval_mode":"ask","mcp_servers":{"extra":{"url":url}},"disabled_mcp_servers":["base"]}),
             );
             let mut b = start(spawn("TOOLS"));
             let tools = |h: &mut Host| {
@@ -1402,7 +1407,7 @@ fn live() {
             let end = later.observe(&binding, 0, "").unwrap();
             assert!(end["final_response"].as_str().unwrap().contains("code 0"));
             drop(later);
-            let again = json!({"task":"HELLO","native_session":id,"native_instance":binding.session_instance});
+            let again = json!({"task":"HELLO","approval_mode":"ask","native_session":id,"native_instance":binding.session_instance});
             let mut a = start(again);
             a.until("final_response");
             // A window that closes while the agent waits must not leave it running.

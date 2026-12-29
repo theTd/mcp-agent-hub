@@ -574,13 +574,14 @@ function launchPayload(body) {
   if (local) refuseLaunch(`MCP ${local[0]} 只能用 url 接入，启动命令要写在受信配置里`);
   const optional = {
     title: body.title, cwd: body.cwd, model: body.model, thinking_level: body.thinking_level, approval_mode: body.approval_mode,
-    approval_reviewer: enabled, mcp_servers: body.mcp_servers, disabled_mcp_servers: body.disabled_mcp_servers,
+    mcp_servers: body.mcp_servers, disabled_mcp_servers: body.disabled_mcp_servers,
     strict_mcp_config: body.strict_mcp_config, extra_roots: body.extra_roots,
     auto_approve_once_prefixes: body.auto_approve_once_prefixes,
     compaction_threshold: body.compaction_threshold && compaction(body.compaction_threshold),
   };
   return {
     agent_type: body.profile_id, leaf_worker: false, task: body.task ?? '',
+    ...(typeof enabled === 'boolean' ? { approval_reviewer: enabled } : {}),
     ...Object.fromEntries(Object.entries(optional).filter(([, value]) => filled(value))),
   };
 }
@@ -602,13 +603,20 @@ async function createSession({ queue_if_full: queueIfFull = false, ...body }) {
   return { session: session(row.session_id) };
 }
 
+function resolvedApprovalMode(profile, asked) {
+  if (profile.capabilities?.interactive) return null;
+  if (asked === 'bypass' || (!asked && profile.capabilities?.bypass)) return 'bypass';
+  if ((!asked || asked === 'auto') && ['claude', 'codex'].includes(profile.engine)) return 'auto';
+  return 'ask';
+}
+
 async function launchPreview(body, signal) {
   const { profile, capacity } = await launchFacts(body, signal);
   if (profile.available === false) return { ok: false, error: `这个 Profile 当前不可用：${codeText(profile.reason) || '原因未知'}` };
   try { launchPayload(body); } catch (error) { return { ok: false, error: error.message }; }
   return {
     ok: true, cwd: body.cwd, model: body.model || profile.model || null, thinking_level: body.thinking_level,
-    approval_mode: body.approval_mode, approval_source: body.approval_mode ? 'session' : 'profile', concurrency: capacity,
+    approval_mode: resolvedApprovalMode(profile, body.approval_mode), approval_source: body.approval_mode ? 'session' : 'profile', concurrency: capacity,
     mcp_servers: body.mcp_servers, disabled_mcp_servers: body.disabled_mcp_servers, strict_mcp_config: body.strict_mcp_config,
   };
 }

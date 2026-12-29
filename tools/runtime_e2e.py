@@ -263,7 +263,15 @@ def exercise(hub, decision):
             assert hub.tool("spawn_subagent", command_id="C1", **spec) == spawn
             create = {"v": 1, "command_id": "C1", "action": "spawn_subagent", "payload": spec}
             assert hub.http("/api/commands", create) == spawn
-            assert hub.http("/api/commands", {**create, "payload": {**spec, "approval_reviewer": False}}) == spawn
+            assert hub.http(
+                "/api/commands",
+                {**create, "payload": {**spec, "strict_mcp_config": False, "approval_reviewer": None}},
+            ) == spawn
+            assert hub.http(
+                "/api/commands",
+                {**create, "payload": {**spec, "approval_reviewer": False}},
+                expected=409,
+            )["code"] == "key_reuse"
             if case == "approve":
                 contract_checks(hub, create, handle)
             hub.http("/api/commands", {**create, "actor": "parent"}, expected=400)

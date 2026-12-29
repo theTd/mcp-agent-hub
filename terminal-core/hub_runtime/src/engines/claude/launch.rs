@@ -323,8 +323,7 @@ fn settings(mode: &str, hook: &Path, waits: &[String], disabled: &[String]) -> V
 /// The caller's choice counts. A profile only fills in what it left open.
 pub fn mode<'a>(profile: &Value, spawn: &'a Value) -> &'a str {
     match spawn["approval_mode"].as_str() {
-        None if profile["bypass_approvals"] == true => "bypass",
-        None => "ask",
+        None => super::super::mode("claude", None, profile["bypass_approvals"] == true),
         Some(mode) => mode,
     }
 }
@@ -682,17 +681,22 @@ pub mod tests {
         let profile = json!({"executable":"C:/x/claude.exe","model":"opus[1m]",
             "roots":["W:/more"],"args":["--verbose"]});
         let argv_of = |spawn: Value| argv(&plan(&profile, &spawn, &dir));
-        let ask = argv_of(json!({"thinking_level":"high"})).unwrap();
+        let default_argv = argv_of(json!({"thinking_level":"high"})).unwrap();
         for flag in [
             "--verbose",
-            "--permission-mode=acceptEdits",
+            "--permission-mode=auto",
             "--model=opus[1m]",
             "--effort=high",
             "--session-id",
         ] {
-            assert!(ask.contains(&flag.to_owned()), "{flag}");
+            assert!(default_argv.contains(&flag.to_owned()), "{flag}");
         }
-        assert!(ask.last().unwrap().ends_with("say \"hi\""));
+        assert!(default_argv.last().unwrap().ends_with("say \"hi\""));
+        let auto = overlay(&default_argv);
+        assert!(auto["hooks"]["PreToolUse"].is_null() && auto["permissions"].is_null());
+        assert!(auto["hooks"]["PermissionRequest"].is_array());
+        let ask = argv_of(json!({"approval_mode":"ask","thinking_level":"high"})).unwrap();
+        assert!(ask.contains(&"--permission-mode=acceptEdits".to_owned()));
         let rules = overlay(&ask);
         let pre = &rules["hooks"]["PreToolUse"][0];
         assert_eq!(pre["matcher"], "Bash|PowerShell");
@@ -701,14 +705,18 @@ pub mod tests {
             rules["permissions"]["ask"],
             json!(super::super::policy::ask_rules())
         );
-        let auto = overlay(&argv_of(json!({"approval_mode":"auto"})).unwrap());
-        assert!(auto["hooks"]["PreToolUse"].is_null() && auto["permissions"].is_null());
-        assert!(auto["hooks"]["PermissionRequest"].is_array());
+        let explicit_auto = overlay(&argv_of(json!({"approval_mode":"auto"})).unwrap());
+        assert!(
+            explicit_auto["hooks"]["PreToolUse"].is_null()
+                && explicit_auto["permissions"].is_null()
+        );
+        assert!(explicit_auto["hooks"]["PermissionRequest"].is_array());
         let open = argv_of(json!({"approval_mode":"bypass"})).unwrap();
         assert!(overlay(&open)["hooks"].is_null());
         let lax = json!({"bypass_approvals":true});
         assert_eq!(mode(&lax, &json!({})), "bypass");
         assert_eq!(mode(&lax, &json!({"approval_mode":"ask"})), "ask");
+        assert_eq!(mode(&profile, &json!({})), "auto");
         for bad in [
             json!({"approval_mode":"none"}),
             json!({"model":"--resume"}),
