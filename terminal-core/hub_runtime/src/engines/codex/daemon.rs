@@ -58,6 +58,29 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Compare Codex control socket paths across Windows directory junctions and verbatim `\\?\`
+/// prefixes. Canonicalizes the parent directory rather than the AF_UNIX socket reparse point.
+pub(super) fn same_socket(a: &Path, b: &Path) -> bool {
+    fn strip(p: &Path) -> &Path {
+        p.to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or(p, Path::new)
+    }
+    let (a, b) = (strip(a), strip(b));
+    if a == b {
+        return true;
+    }
+    if !a.is_absolute() || !b.is_absolute() {
+        return false;
+    }
+    match (a.file_name(), b.file_name(), a.parent(), b.parent()) {
+        (Some(fa), Some(fb), Some(pa), Some(pb)) => {
+            fa.eq_ignore_ascii_case(fb) && same_path(pa, pb)
+        }
+        _ => false,
+    }
+}
+
 /// What became of a call. Only `Unsent` and `Refused` prove no effect.
 #[derive(Debug)]
 pub enum Fault {
@@ -147,7 +170,7 @@ impl Link {
         };
         let path = |key: &str| info[key].as_str().map(PathBuf::from);
         let reported = info["socketPath"].as_str().ok_or(InvalidData)?;
-        if Path::new(reported.strip_prefix(r"\\?\").unwrap_or(reported)) != socket {
+        if !same_socket(Path::new(reported), socket) {
             return Err(fail(InvalidData, "unexpected Codex control socket"));
         }
         let running = info["appServerVersion"].as_str().ok_or(InvalidData)?;
@@ -717,8 +740,10 @@ pub(crate) fn retire_account_daemon(
     let Some(info) = status().ok_or(busy)? else {
         return Ok(());
     };
-    let normal = |s: &str| PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s));
-    if info["socketPath"].as_str().map(normal) != socket.to_str().map(normal) {
+    if info["socketPath"]
+        .as_str()
+        .is_none_or(|p| !same_socket(Path::new(p), &socket))
+    {
         return Err(busy);
     }
     // A successful stop need not emit JSON. Only a second status call proves it.

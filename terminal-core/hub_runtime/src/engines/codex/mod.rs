@@ -331,10 +331,12 @@ impl Place {
         match self {
             Self::Socket(path) => {
                 saved.get("server").is_none()
-                    && saved["home"].as_str().is_some_and(|p| Path::new(p) == home)
+                    && saved["home"]
+                        .as_str()
+                        .is_some_and(|p| Path::new(p) == home || same_path(Path::new(p), home))
                     && saved["socket"]
                         .as_str()
-                        .is_some_and(|p| Path::new(p.strip_prefix(r"\\?\").unwrap_or(p)) == path)
+                        .is_some_and(|p| daemon::same_socket(Path::new(p), path))
             }
             Self::Server(url, auth) => {
                 saved.get("home").is_none()

@@ -1978,3 +1978,51 @@ fn r2_replaying_a_question_does_not_reopen_an_answer_or_a_failed_turn() {
     assert_eq!(Value::from(t.report(7, now)), json!({"request":null}));
     assert!(t.answer(&old, "81").is_err());
 }
+
+#[test]
+fn control_socket_matches_across_windows_directory_junction() {
+    let root = std::env::temp_dir().join(crate::contract::id("codex-junc-"));
+    let real_home = root.join("real-codex");
+    let other_home = root.join("other-codex");
+    let junction_home = root.join("junction-codex");
+    fs::create_dir_all(real_home.join("app-server-control")).unwrap();
+    fs::create_dir_all(other_home.join("app-server-control")).unwrap();
+    let mk = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction_home)
+        .arg(&real_home)
+        .output()
+        .unwrap();
+    assert!(
+        mk.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mk.stderr)
+    );
+
+    let via_junction = control(&junction_home);
+    let via_real = control(&real_home);
+    let verbatim_real = PathBuf::from(format!(r"\\?\{}", via_real.display()));
+    let other_sock = control(&other_home);
+    let wrong_name = real_home
+        .join("app-server-control")
+        .join("other-control.sock");
+
+    assert!(daemon::same_socket(&via_real, &via_junction));
+    assert!(daemon::same_socket(&verbatim_real, &via_junction));
+    assert!(daemon::same_socket(&via_junction, &via_real));
+    assert!(!daemon::same_socket(&other_sock, &via_junction));
+    assert!(!daemon::same_socket(&wrong_name, &via_junction));
+    assert!(!daemon::same_socket(
+        Path::new("app-server-control/app-server-control.sock"),
+        &via_junction
+    ));
+
+    let place_junc = Place::Socket(via_junction.clone());
+    let saved_real = json!({"home": real_home, "socket": via_real});
+    let saved_other = json!({"home": other_home, "socket": other_sock});
+    assert!(place_junc.matches(&junction_home, &saved_real));
+    assert!(!place_junc.matches(&junction_home, &saved_other));
+
+    let _ = fs::remove_dir(&junction_home);
+    let _ = fs::remove_dir_all(&root);
+}
