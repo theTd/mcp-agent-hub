@@ -187,8 +187,24 @@ pub(super) struct Mark {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) bootstrap: Option<String>,
 }
 impl Mark {
+    pub fn start_idle_turn(
+        &mut self,
+        root: &Path,
+        binding: &Binding,
+        text: &str,
+    ) -> io::Result<()> {
+        let mut next = self.clone();
+        next.turn = binding.turn_id.clone();
+        let prefix = next.bootstrap.take().ok_or(InvalidInput)?;
+        next.text = format!("{prefix}{}", message(text));
+        next.save(root)?;
+        *self = next;
+        Ok(())
+    }
     pub fn save(&self, root: &Path) -> io::Result<()> {
         let part = root.join("turn.part");
         fs::write(&part, serde_json::to_vec(self)?)?;
@@ -240,6 +256,7 @@ impl Launch {
         } else {
             ""
         };
+        let prefix = format!("[Hub Session: session_id={}]\n{note}", b.session_id);
         let root = runs.join(&b.session_instance);
         fs::create_dir(&root)?;
         let mut argv = vec![program];
@@ -260,10 +277,12 @@ impl Launch {
             mark: Mark {
                 session: b.session_id.clone(),
                 turn: b.turn_id.clone(),
-                text: clean(&format!(
-                    "[Hub Session: session_id={}]\n{note}{task}",
-                    b.session_id
-                )),
+                text: if task.is_empty() {
+                    String::new()
+                } else {
+                    clean(&format!("{prefix}{task}"))
+                },
+                bootstrap: task.is_empty().then_some(prefix),
                 ..Mark::default()
             },
         })

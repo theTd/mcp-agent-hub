@@ -71,6 +71,16 @@ pub trait Adapter: Send {
         screen: &str,
     ) -> io::Result<Vec<u8>>;
 
+    /// A definite refusal is safe to queue. TimedOut means delivery is uncertain.
+    fn steer(
+        &mut self,
+        _binding: &Binding,
+        _id: &str,
+        _text: &str,
+        _screen: &str,
+    ) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Begin the turn named by `binding` in the live process. Return the bytes
     /// to write now, or nothing and offer them as `input` once ready.
     fn follow_up(&mut self, _binding: &Binding, _text: &str) -> io::Result<Vec<u8>> {
@@ -229,6 +239,50 @@ fn settings(engine: &str) -> &'static [&'static str] {
         "script" => &["extra_roots", "mcp_servers"],
         _ => &[],
     }
+}
+/// Only a matching native echo may extend the current Hub turn. Keep the
+/// protected composer text, including any guard against slash/shell commands.
+#[derive(Default)]
+pub(crate) struct Interjections(std::collections::VecDeque<String>);
+
+impl Interjections {
+    pub(crate) fn stage(&mut self, text: &str) -> io::Result<Vec<u8>> {
+        if self.0.len() >= 16 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let expected = records::message(text);
+        if expected.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let bytes = submit_text(&expected);
+        self.0.push_back(expected);
+        Ok(bytes)
+    }
+    pub(crate) fn accept(&mut self, text: &str) -> bool {
+        if self
+            .0
+            .front()
+            .is_some_and(|expected| records::same(text, expected))
+        {
+            self.0.pop_front();
+            return true;
+        }
+        false
+    }
+    // Adapter calls are serialized. A refused write can only be the newest one.
+    pub(crate) fn rollback(&mut self, input: &Value) -> bool {
+        if let (Some(text), Some(keys)) = (self.0.back(), input.as_str()) {
+            if submit_text(text) == keys.as_bytes() {
+                self.0.pop_back();
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn submit_text(text: &str) -> Vec<u8> {
+    format!("{}\r", records::paste(text)).into_bytes()
 }
 /// Whether the engine honours this setting with this value.
 pub fn honours(engine: &str, name: &str, value: &Value) -> bool {
@@ -418,4 +472,54 @@ pub(crate) fn strings(list: &Value) -> impl Iterator<Item = &str> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+}
+
+#[cfg(test)]
+pub(crate) fn steer_note(engine: &mut dyn Adapter, b: &Binding, screen: &str) {
+    let rejected = engine.steer(b, "reject", "not submitted", screen).unwrap();
+    let refusal =
+        serde_json::json!({"action":"input_refused","input":String::from_utf8(rejected).unwrap()});
+    engine.extra(b, &refusal).unwrap();
+    assert!(engine.extra(b, &refusal).is_err());
+    let bytes = engine.steer(b, "note", "mid-turn note", screen).unwrap();
+    assert_eq!(bytes, submit_text("mid-turn note"));
+}
+
+#[cfg(test)]
+pub(crate) fn assert_steered(engine: &mut dyn Adapter, result: &Value) {
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["final_response"], "after note", "{result}");
+    let rows = engine.take_feed();
+    assert!(
+        rows.iter()
+            .any(|r| r["kind"] == "assistant" && r["payload"]["text"] == "after note"),
+        "{rows:?}"
+    );
+    let notes = rows
+        .iter()
+        .filter(|r| r["kind"] == "user" && r["payload"]["text"] == "mid-turn note")
+        .collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1, "{rows:?}");
+    assert_ne!(notes[0]["payload"]["direct"], true);
+}
+
+#[test]
+fn r1_interjections_are_bounded_ordered_and_match_guarded_input() {
+    let mut pending = Interjections::default();
+    let guarded = records::message("/clear");
+    assert_eq!(pending.stage("/clear").unwrap(), submit_text(&guarded));
+    for _ in 1..16 {
+        pending.stage("next").unwrap();
+    }
+    assert_eq!(
+        pending.stage("overflow").unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!pending.accept("next"));
+    assert!(!pending.accept("/clear"));
+    assert!(pending.accept(&guarded));
+    for _ in 1..16 {
+        assert!(pending.accept("next"));
+    }
+    assert!(!pending.accept("next"));
 }

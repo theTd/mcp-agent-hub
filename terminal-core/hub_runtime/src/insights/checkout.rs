@@ -128,7 +128,7 @@ fn pin_dir(path: &Path, pins: &mut Vec<File>) -> Option<()> {
     Some(())
 }
 
-fn local(path: &Path, pins: &mut Vec<File>) -> Option<PathBuf> {
+pub(crate) fn local(path: &Path, pins: &mut Vec<File>) -> Option<PathBuf> {
     let mut parts = path.components();
     let Component::Prefix(prefix) = parts.next()? else {
         return None;
@@ -167,6 +167,9 @@ fn local(path: &Path, pins: &mut Vec<File>) -> Option<PathBuf> {
 // Support standard Git for Windows linked worktrees, with a reciprocal
 // link to this exact checkout. Other layouts must not lead us to a config.
 fn common(cwd: &Path, pins: &mut Vec<File>) -> Option<PathBuf> {
+    shared(cwd, pins, false)
+}
+pub(super) fn shared(cwd: &Path, pins: &mut Vec<File>, identity: bool) -> Option<PathBuf> {
     let marker = cwd.join(".git");
     if marker.symlink_metadata().ok()?.is_dir() {
         pin_dir(&marker, pins)?;
@@ -184,13 +187,13 @@ fn common(cwd: &Path, pins: &mut Vec<File>) -> Option<PathBuf> {
     // Check the layout before opening anything, then verify the actual names.
     let mut parents = admin.parent()?.iter().rev();
     if !parents.next()?.to_str()?.eq_ignore_ascii_case("worktrees")
-        || !parents.next()?.to_str()?.eq_ignore_ascii_case(".git")
+        || (!identity && !parents.next()?.to_str()?.eq_ignore_ascii_case(".git"))
     {
         return None;
     }
     let admin = local(admin, pins)?;
     let shared = admin.parent()?.parent()?;
-    if !admin.parent()?.ends_with(".git/worktrees")
+    if (!identity && !admin.parent()?.ends_with(".git/worktrees"))
         || read(&admin.join("commondir"), pins)? != "../.."
     {
         return None;

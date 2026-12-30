@@ -198,8 +198,7 @@ fn derived_profiles_inherit_without_copying_authority() {
         json!({"create_profile":{"template":"primary","id":"bad","executable":"another"}}),
         json!({"create_profile":{"template":"primary","id":"bad","args":["--remote"]}}),
         json!({"create_profile":{"template":"primary","id":"bad","model":"--login"}}),
-        json!({"profiles":{"extra":{"env":{"TOKEN":"no"}}}}),
-        json!({"profiles":{"extra":{"model":"other"}}}),
+        json!({"profiles":{"extra":{"env":{"invalid=name":"no"}}}}),
         json!({"profiles":{"primary":{"model":"--injected"}}}),
         json!({"remove_profile":"primary"}),
         json!({"routing_critic":{"enabled":true}}),
@@ -226,7 +225,7 @@ fn derived_profiles_inherit_without_copying_authority() {
     let retired = c.amend(&set, &saved, &remove).unwrap();
     let set = c.overlay(&retired).unwrap();
     assert!(!set.profiles.contains_key("extra"));
-    assert!(c.amend(&set, &retired, &add).is_err());
+    assert!(c.amend(&set, &retired, &add).is_ok());
 }
 
 #[test]
@@ -663,4 +662,17 @@ fn a_broken_template_profile_never_blocks_an_unaffected_account_login() {
             .unwrap();
         assert_eq!(before, after, "{case:?}");
     }
+}
+
+#[test]
+fn account_launch_overrides_preserve_isolation() {
+    let c = config();
+    let launch = |spawn: Value| c.set.launch_profile("primary", Some("a"), &spawn);
+    assert!(launch(json!({"env":{"codex_home":"elsewhere"}})).is_none());
+    assert!(launch(json!({"env":{"OPENAI_API_KEY":"synthetic"}})).is_none());
+    assert!(launch(json!({"extra_args":["--home=elsewhere"]})).is_none());
+    let profile = launch(json!({"env":{"LANG":"C.UTF-8"},"extra_args":["--verbose"]})).unwrap();
+    assert_eq!(profile["env"]["LANG"], "C.UTF-8");
+    assert_eq!(profile["env"]["CODEX_HOME"], env!("CARGO_MANIFEST_DIR"));
+    assert_eq!(profile["args"][0], "--verbose");
 }

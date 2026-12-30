@@ -25,7 +25,7 @@ use windows::Win32::{
 const BAD_HOME: Error = Error(409, "account_home_unsafe");
 const BUSY: Error = Error(409, "account_in_use");
 const FAILED: Error = Error(409, "login_failed");
-const USAGE: &str = "hub account login --profile FILE --data-dir DIR --account ID";
+const USAGE: &str = "hub account login --profile FILE --data-dir DIR --account ID [--online [--hub-url http://127.0.0.1:PORT]]";
 const SHORT_ROOT: &str = "Codex 托管账号需使用不超过 58 个 UTF-8 字节的受保护本地数据目录。服务和登录须使用同一 --data-dir，已有数据请先停服并协调迁移。";
 pub(super) const AGY: &str = ".gemini/antigravity-cli";
 
@@ -114,7 +114,7 @@ fn stamp(home: &Path, engine: &str) -> Result<Option<[Option<Stamp>; 2]>> {
 
 const OWNER: &str = ".hub-id";
 
-fn check_owner(home: &Path, id: &str) -> Result<()> {
+pub(crate) fn check_owner(home: &Path, id: &str) -> Result<()> {
     let path = home.join(OWNER);
     if regular(&path)?.is_none() {
         return Err(BAD_HOME);
@@ -215,6 +215,62 @@ pub(super) fn maintain(
     )? {
         return Err(BUSY);
     }
+    let _guard = managed_id(id).then(|| account_lock(data, id)).transpose()?;
+    run_login(profile, data, id, confirm, retire, &db, false).map(drop)
+}
+
+/// A stable file shared by login, session admission and deletion. Never unlink
+/// an unlocked file: a second process may already have opened it.
+pub(crate) fn account_lock(data: &Path, id: &str) -> Result<fs::File> {
+    if !managed_id(id) || !plain(data) {
+        return Err(INVALID);
+    }
+    let path = data.join(format!("account-{id}.lock"));
+    safe(&path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(3)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&path)
+        .map_err(|_| BAD_HOME)?;
+    regular(&path)?.ok_or(BAD_HOME)?;
+    file.try_lock().map_err(|_| BUSY)?;
+    Ok(file)
+}
+
+fn online_db(data: &Path, id: &str) -> Result<(fs::File, Connection)> {
+    let guard = account_lock(data, id)?;
+    let path = data.join("runtime.db");
+    if !plain(&path) {
+        return Err(BAD_HOME);
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let busy: i64 = db.query_row(
+        "SELECT count(*) FROM sessions WHERE archived=0 AND json_extract(image,'$.account')=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if busy != 0 {
+        return Err(BUSY);
+    }
+    Ok((guard, db))
+}
+
+fn run_login(
+    profile: &Path,
+    data: &Path,
+    id: &str,
+    confirm: fn(&str, &str, &Path) -> bool,
+    retire: Retire,
+    db: &Connection,
+    online: bool,
+) -> Result<String> {
+    if !plain(profile) {
+        return Err(BAD_HOME);
+    }
     let raw: String = db.query_row("SELECT body FROM settings WHERE id=1", [], |row| row.get(0))?;
     let mut saved = parse_object(raw.as_bytes())?;
     let mut cfg = Config::parse(&fs::read(profile).map_err(|_| INVALID)?)?;
@@ -294,6 +350,10 @@ pub(super) fn maintain(
             retire(home, program, &env)?;
         }
         let mut verified = |flag: bool| -> Result<()> {
+            // Online, only the running Hub may change settings.
+            if online {
+                return Ok(());
+            }
             saved["managed_accounts"][id]["verified"] = json!(flag);
             if db.execute("UPDATE settings SET body=? WHERE id=1", [saved.to_string()])? != 1 {
                 return Err(STALE);
@@ -326,7 +386,109 @@ pub(super) fn maintain(
     })();
     let _ = fs::remove_dir(temp.join("tmp"));
     let _ = fs::remove_dir(temp);
-    result
+    result.map(|_| engine.to_owned())
+}
+
+#[derive(Debug, PartialEq)]
+enum Mode {
+    Offline,
+    Online(Option<u16>),
+}
+fn mode(options: &[String]) -> Result<Mode> {
+    match options {
+        [] => Ok(Mode::Offline),
+        [o] if o == "--online" => Ok(Mode::Online(None)),
+        [o, h, url] if o == "--online" && h == "--hub-url" => {
+            let port = url
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p != 0 && *url == format!("http://127.0.0.1:{p}"))
+                .ok_or(INVALID)?;
+            Ok(Mode::Online(Some(port)))
+        }
+        _ => Err(INVALID),
+    }
+}
+
+async fn notify_hub(port: u16, profile: &Path, engine: &str, account: &str) -> Result<()> {
+    if !plain(profile) {
+        return Err(BAD_HOME);
+    }
+    let cfg = Config::parse(&fs::read(profile).map_err(|_| INVALID)?)?;
+    let cid = crate::contract::id("verify-");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| FAILED)?;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/commands"))
+        .bearer_auth(&cfg.token)
+        .json(&json!({"v":1,"command_id":cid,"action":"configure",
+            "payload":{"accounts":{"verify":{"engine":engine,"account":account}}}}))
+        .send()
+        .await
+        .map_err(|_| FAILED)?;
+    if !response.status().is_success() {
+        return Err(FAILED);
+    }
+    let receipt = response.json::<Value>().await.map_err(|_| FAILED)?;
+    if receipt["command_id"] != cid || receipt["state"] != "accepted" {
+        return Err(FAILED);
+    }
+    Ok(())
+}
+
+fn online(profile: &Path, data: &Path, id: &str, port: Option<u16>, retire: Retire) -> Result<()> {
+    let (_guard, db) = online_db(data, id)?;
+    let engine = run_login(profile, data, id, interactive, retire, &db, true)?;
+    if let Some(port) = port {
+        // The synchronous library entry may already be inside Tokio.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| FAILED)?
+                        .block_on(notify_hub(port, profile, &engine, id))
+                })
+                .join()
+                .map_err(|_| FAILED)
+        })??;
+    }
+    Ok(())
+}
+
+fn login_args(args: &[String]) -> Result<(&Path, &Path, &str, Mode)> {
+    let [verb, rest @ ..] = args else {
+        return Err(INVALID);
+    };
+    if verb != "login" || rest.len() < 6 {
+        return Err(INVALID);
+    }
+    // Desktop puts the online flags first. Keep the original six arguments
+    // intact and also accept appending the flags to the offline invocation.
+    let (base, options) = if rest[0] == "--online" {
+        let (opts, base) = rest.split_at(rest.len() - 6);
+        (base, opts)
+    } else {
+        rest.split_at(6)
+    };
+    let [p, profile, d, data, a, id] = base else {
+        return Err(INVALID);
+    };
+    let mode = mode(options)?;
+    if p != "--profile"
+        || d != "--data-dir"
+        || a != "--account"
+        || (mode != Mode::Offline && !managed_id(id))
+    {
+        return Err(INVALID);
+    }
+    Ok((Path::new(profile), Path::new(data), id, mode))
 }
 
 pub fn login(args: &[String], retire: Retire) -> std::result::Result<(), String> {
@@ -334,16 +496,15 @@ pub fn login(args: &[String], retire: Retire) -> std::result::Result<(), String>
         println!("{USAGE}\n{SHORT_ROOT}");
         return Ok(());
     }
-    let [verb, p, profile, d, data, a, id] = args else {
-        return Err(USAGE.into());
-    };
-    if verb != "login" || p != "--profile" || d != "--data-dir" || a != "--account" {
-        return Err(USAGE.into());
-    }
+    let (profile, data, id, mode) = login_args(args).map_err(|_| USAGE.to_owned())?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("local_confirmation_required".into());
     }
-    maintain(Path::new(profile), Path::new(data), id, interactive, retire).map_err(|e| {
+    match mode {
+        Mode::Offline => maintain(profile, data, id, interactive, retire),
+        Mode::Online(port) => online(profile, data, id, port, retire),
+    }
+    .map_err(|e| {
         if e.1 == "account_home_too_long" {
             eprintln!("{SHORT_ROOT}");
         }
@@ -558,4 +719,147 @@ fn synthetic_service_login() {
     assert_eq!(launch["home"], json!(home));
     assert_eq!(launch["env"]["CODEX_HOME"], json!(home));
     assert_eq!(fs::read_to_string(home.join("calls")).unwrap(), "x");
+}
+
+#[test]
+fn online_flags_accept_only_a_canonical_local_listener() {
+    let parse = |s: &str| mode(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+    assert_eq!(parse(""), Ok(Mode::Offline));
+    assert_eq!(parse("--online"), Ok(Mode::Online(None)));
+    assert_eq!(
+        parse("--online --hub-url http://127.0.0.1:12345"),
+        Ok(Mode::Online(Some(12345)))
+    );
+    for url in [
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:001",
+        "http://localhost:12",
+        "https://127.0.0.1:12",
+        "http://127.0.0.1:12@elsewhere",
+        "http://127.0.0.1:12/",
+        "http://127.0.0.1:12?x",
+        "http://127.0.0.2:12",
+    ] {
+        assert_eq!(parse(&format!("--online --hub-url {url}")), Err(INVALID));
+    }
+    assert_eq!(parse("--hub-url http://127.0.0.1:12345"), Err(INVALID));
+    assert_eq!(parse("--online --online"), Err(INVALID));
+    let base = "--profile file --data-dir data --account 1234abcd1234abcd1234";
+    let online = "--online --hub-url http://127.0.0.1:12345";
+    for line in [
+        format!("login {online} {base}"),
+        format!("login {base} {online}"),
+    ] {
+        let args = line
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            login_args(&args).unwrap(),
+            (
+                Path::new("file"),
+                Path::new("data"),
+                "1234abcd1234abcd1234",
+                Mode::Online(Some(12345))
+            )
+        );
+    }
+}
+
+#[test]
+fn online_maintenance_locks_only_one_account_and_never_writes_settings() {
+    let dir = std::env::temp_dir().join(crate::contract::id("online-"));
+    fs::create_dir(&dir).unwrap();
+    let id = "abcde123456789012345";
+    let other = "abcde123456789012346";
+    {
+        let lock = fs::File::create(dir.join("hub.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let db = Connection::open(dir.join("runtime.db")).unwrap();
+        db.execute_batch("CREATE TABLE sessions(archived INTEGER,image TEXT); CREATE TABLE settings(id INTEGER,body TEXT);").unwrap();
+        let saved =
+            json!({"managed_accounts":{(id):{"engine":"agy","name":"test","verified":false}}});
+        db.execute("INSERT INTO settings VALUES(1,?)", [saved.to_string()])
+            .unwrap();
+        for (archived, account) in [(0, other), (1, id)] {
+            db.execute(
+                "INSERT INTO sessions VALUES(?1,?2)",
+                rusqlite::params![archived, json!({"account":account}).to_string()],
+            )
+            .unwrap();
+        }
+        let profile = dir.join("profile.json");
+        let exe = dir.join("agy.exe");
+        fs::write(&exe, "never execute").unwrap();
+        fs::write(&profile,json!({"v":1,"actor":"owner","token":"synthetic-test-token","profiles":{"base":{"engine":"agy","executable":exe,"home":dir,"cwd":dir}}}).to_string()).unwrap();
+        let no = |_: &str, _: &str, _: &Path| false;
+        let idle = |_: &Path, _: &Path, _: &HashMap<String, String>| Ok(());
+        assert_eq!(maintain(&profile, &dir, id, no, idle), Err(BUSY));
+        assert!(matches!(online_db(&dir, other), Err(BUSY)));
+        assert!(matches!(online_db(&dir, "../escape"), Err(INVALID)));
+        let (guard, ro) = online_db(&dir, id).unwrap();
+        assert!(ro.execute("UPDATE settings SET body='{}'", []).is_err());
+        assert_eq!(
+            run_login(&profile, &dir, id, no, idle, &ro, true),
+            Err(Error(403, "local_confirmation_required"))
+        );
+        assert!(matches!(online_db(&dir, id), Err(BUSY)));
+        db.execute("UPDATE sessions SET archived=1", []).unwrap();
+        let _independent = online_db(&dir, other).unwrap();
+        drop(guard);
+        assert!(online_db(&dir, id).is_ok());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn online_verify_posts_owner_command_and_checks_matching_receipt() {
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    let dir = std::env::temp_dir().join(crate::contract::id("verify-"));
+    fs::create_dir(&dir).unwrap();
+    let profile = dir.join("profile.json");
+    let id = "1234abcd1234abcd1234";
+    fs::write(
+        &profile,
+        json!({"v":1,"actor":"owner","token":"synthetic-owner-token",
+        "clients":[{"actor":"other","token":"synthetic-other-token"}],
+        "profiles":{"base":{"engine":"agy","executable":dir.join("agy.exe"),"cwd":dir,"home":dir}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let app = Router::new().route(
+        "/api/commands",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer synthetic-owner-token");
+                assert_eq!(body["v"], 1);
+                assert_eq!(body["action"], "configure");
+                assert!(!body.to_string().contains("synthetic"));
+                let engine = body["payload"]["accounts"]["verify"]["engine"]
+                    .as_str()
+                    .unwrap();
+                assert_eq!(
+                    body["payload"],
+                    json!({"accounts":{"verify":{"engine":engine,"account":id}}})
+                );
+                let cid = body["command_id"].as_str().unwrap();
+                tx.send(cid.to_owned()).await.unwrap();
+                Json(json!({"command_id":if engine=="agy" {cid} else {"stale"},"state":"accepted"}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    notify_hub(port, &profile, "agy", id).await.unwrap();
+    assert_eq!(notify_hub(port, &profile, "codex", id).await, Err(FAILED));
+    assert_ne!(rx.recv().await.unwrap(), rx.recv().await.unwrap());
+    server.abort();
+    let _ = server.await;
+    fs::remove_dir_all(dir).unwrap();
 }

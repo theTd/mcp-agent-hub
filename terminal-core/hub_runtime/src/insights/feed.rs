@@ -1646,7 +1646,7 @@ pub(crate) fn build_feed(
                     }
                 }
             }
-            "turn_started" | "resume_accepted" | "resume_queued" => {
+            "turn_started" | "interject_sent" | "resume_accepted" | "resume_queued" => {
                 if let Some(text) = payload["text"].as_str().filter(|s| !s.trim().is_empty()) {
                     let ev_inst = ev["binding"]["session_instance"]
                         .as_str()
@@ -1800,7 +1800,7 @@ pub(crate) fn build_feed(
                             "timestamp": ts,
                         }));
                     }
-                    "turn_started" | "resume_accepted" | "resume_queued" => {
+                    "turn_started" | "interject_sent" | "resume_accepted" | "resume_queued" => {
                         let text = payload["text"]
                             .as_str()
                             .map(strip_hub_task_suffixes)

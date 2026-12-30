@@ -168,6 +168,15 @@ fn mcp(spawn: &Value, effective: &Value) -> io::Result<Map<String, Value>> {
     }
     let mut servers = Map::new();
     for (name, server) in spawn["mcp_servers"].as_object().into_iter().flatten() {
+        if server["command"].is_string() {
+            if effective[name].is_object() {
+                return Err(InvalidInput.into());
+            }
+            let mut entry = server.clone();
+            entry["enabled"] = json!(true);
+            servers.insert(name.clone(), entry);
+            continue;
+        }
         let url = server["url"].as_str().ok_or(InvalidInput)?;
         let old = &effective[name];
         // The merge keeps every other field of the old server, such as the
@@ -556,7 +565,7 @@ impl Codex {
         // whether to trust the folder, would hold it back.
         let mut argv = vec![&*program, REMOTE, &url, "resume", &id, "-C", cwd];
         argv.extend(args);
-        self.prompt = Some(prompt);
+        self.prompt = (!task.is_empty()).then_some(prompt);
         Ok(SpawnRequest {
             session_id: binding.session_instance.clone(),
             argv: argv.into_iter().map(String::from).collect(),
@@ -697,6 +706,27 @@ impl super::Adapter for Codex {
         sent.map(|()| vec![])
     }
 
+    fn steer(&mut self, b: &Binding, id: &str, text: &str, _: &str) -> io::Result<Vec<u8>> {
+        let (link, thread) = self.bound(b)?;
+        let params = {
+            let mut t = lock(thread);
+            if t.client() != b.turn_id || !t.attached || t.interjections.len() >= 256 {
+                return Err(WouldBlock.into());
+            }
+            let turn = t.open_turn().ok_or(WouldBlock)?;
+            // Native item notifications can arrive before the RPC response.
+            t.interjections.insert(id.into());
+            json!({"threadId":t.id,"expectedTurnId":turn,"clientUserMessageId":id,"input":input(text)})
+        };
+        match link.call("turn/steer", params, Duration::from_millis(900)) {
+            Ok(_) => Ok(vec![]),
+            Err(Fault::Unknown) => Err(TimedOut.into()),
+            Err(_) => {
+                lock(thread).interjections.remove(id);
+                Err(WouldBlock.into())
+            }
+        }
+    }
     fn follow_up(&mut self, binding: &Binding, text: &str) -> io::Result<Vec<u8>> {
         let old = self.binding.as_ref().ok_or(NotFound)?;
         if old.session_instance != binding.session_instance || old.turn_id == binding.turn_id {

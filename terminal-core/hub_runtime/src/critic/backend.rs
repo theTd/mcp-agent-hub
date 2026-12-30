@@ -191,6 +191,17 @@ impl Backend {
         v
     }
 
+    pub(crate) fn summary(&self) -> Value {
+        let mut v = json!(self.0.options);
+        v["configured"] = json!(true);
+        v["api_key_configured"] = json!(self.0.bearer.is_some());
+        for k in ["base_url", "model"] {
+            if v[k].as_str().is_some_and(|s| self.sensitive(s)) {
+                v[k] = Value::Null;
+            }
+        }
+        v
+    }
     pub async fn probe(&self) -> Value {
         match self.request("", "Reply with OK.", true).await {
             Ok(_) => json!({"ok":true}),

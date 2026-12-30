@@ -16,11 +16,18 @@ mod local;
 #[path = "accounts/usage.rs"]
 pub(crate) mod usage;
 pub use local::login;
-pub(crate) use local::{ready, safe};
+pub(crate) use local::{account_lock, check_owner, plain, ready, safe};
 pub(crate) use usage::Usage;
 #[cfg(test)]
 #[path = "accounts/tests.rs"]
 mod tests;
+
+pub(crate) fn managed_id(id: &str) -> bool {
+    id.len() == 20
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 pub fn model(s: &str) -> bool {
     !s.trim().is_empty() && s.chars().count() <= 250 && !s.chars().any(char::is_control)
@@ -97,10 +104,7 @@ pub(super) fn install(
     let mut managed = BTreeMap::new();
     if let Some(saved) = settings.get("managed_accounts") {
         for (id, record) in saved.as_object().ok_or(INVALID)? {
-            if id.len() != 20
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            if !managed_id(id)
                 || !only(record, &["engine", "name", "verified"])
                 || !matches!(record["engine"].as_str(), Some("agy" | "codex"))
                 || rows.get(id).is_some()

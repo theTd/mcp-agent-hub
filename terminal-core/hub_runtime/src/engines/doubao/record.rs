@@ -186,6 +186,7 @@ struct AssignSection {
 }
 
 pub struct Record {
+    pub(super) interjections: crate::engines::Interjections,
     pub(super) evidence: crate::insights::Evidence,
     root: PathBuf,
     pub since: SystemTime,
@@ -466,6 +467,7 @@ impl Record {
             .map(|e| (e.path(), Tail::end(&e.path())))
             .collect();
         let mut record = Self {
+            interjections: Default::default(),
             evidence: Default::default(),
             root,
             since: SystemTime::now(),
@@ -558,6 +560,7 @@ impl Record {
     /// Verified main-agent identity is preserved across turns so a sub-agent
     /// cannot hijack `main` on a follow-up.
     pub fn begin(&mut self, text: &str) {
+        self.interjections = Default::default();
         self.probe = squash(text);
         self.evidence = Default::default();
         for (path, tail) in &self.files {
@@ -594,6 +597,7 @@ impl Record {
 
     /// Restore the prompt probe and answer saved before an unstarted feedback prompt was aborted.
     pub fn restore(&mut self, text: &str, armed: bool, answer: Option<String>) {
+        self.interjections = Default::default();
         self.probe = squash(text);
         self.armed = armed;
         self.answer = answer;
@@ -1027,6 +1031,11 @@ impl Record {
         match row["role"].as_str() {
             Some("user") if said.is_empty() => {}
             Some("user") => {
+                if main && self.armed && self.interjections.accept(&said) {
+                    self.evidence.observe("doubao", row);
+                    self.answer = None;
+                    return;
+                }
                 let can_bind =
                     self.main.is_none() && allow_user_bind && !is_disallowed_main_trajectory(path);
                 let ours = (can_bind || main) && self.asked(&said);

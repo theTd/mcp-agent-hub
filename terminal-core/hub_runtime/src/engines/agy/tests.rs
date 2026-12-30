@@ -1556,3 +1556,34 @@ fn r3_2_agy_repeated_direct_user_input_survives_hub_echo_suppression() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn r1_steer_keeps_native_completion_and_evidence() {
+    let mut run = Run::begun();
+    crate::engines::steer_note(&mut run.agy, &run.b, &idle(""));
+    run.user(1, "mid-turn note");
+    run.plan(2, "after note", Value::Null);
+    let result = run.see("");
+    crate::engines::assert_steered(&mut run.agy, &result);
+}
+
+#[test]
+fn r1_idle_first_turn_keeps_session_identity() {
+    let dir = Dir::new();
+    let b = Binding::new("agy");
+    let mut agy = Agy::default();
+    let request = agy
+        .launch(&profile(&dir), &json!({"task":""}), &dir.0, &b)
+        .unwrap();
+    assert!(!request.argv.iter().any(|arg| arg == "-i"));
+    let mut run = Run { dir, b, agy };
+    run.b.turn_id = "turn-one".into();
+    assert!(run.agy.follow_up(&run.b, "hello").unwrap().is_empty());
+    let prompt = &run.agy.mark.text;
+    assert_eq!(
+        prompt,
+        &format!("[Hub Session: session_id={}]\nhello", run.b.session_id)
+    );
+    run.user(0, prompt);
+    assert_eq!(run.see("")["native_session"], ID);
+}

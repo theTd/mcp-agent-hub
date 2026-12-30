@@ -61,7 +61,7 @@ fn text<'a>(v: &'a Value, name: &str) -> &'a str {
     v[name].as_str().unwrap_or_default().trim()
 }
 
-fn session(db: &Connection, sid: &str) -> Result<(i64, Value)> {
+pub(crate) fn session(db: &Connection, sid: &str) -> Result<(i64, Value)> {
     let row: Option<(i64, String)> = db
         .query_row(
             "SELECT revision,body FROM policy_sessions WHERE sid=?",

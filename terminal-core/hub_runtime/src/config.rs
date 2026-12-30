@@ -1,5 +1,4 @@
-//! The file supplies programs and permissions. Runtime edits can refer to
-//! those profiles by name, but cannot add a command, directory or environment.
+//! Trusted profile defaults and the validated owner settings overlay.
 #[path = "accounts.rs"]
 pub mod accounts;
 #[path = "accounts/layout.rs"]
@@ -225,9 +224,18 @@ const RESERVED: [&str; 12] = [
     "settings",
 ];
 
-/// What the owner may change of a profile. A program, a directory and the
-/// right to skip approvals come from the file alone.
-const PROFILE: [&str; 8] = [
+const PROFILE: [&str; 19] = [
+    "engine",
+    "executable",
+    "cwd",
+    "home",
+    "roots",
+    "models",
+    "env",
+    "args",
+    "bypass_approvals",
+    "mcp_servers",
+    "loopback_proxy",
     "enabled",
     "model",
     "thinking_level",
@@ -552,6 +560,44 @@ impl Config {
             }
             all["profiles"][id] = profile;
         }
+        // Owner patches replace individual fields (including empty maps and null options).
+        for (id, patch) in settings["owner_profiles"].as_object().into_iter().flatten() {
+            if !only(patch, &PROFILE) {
+                return Err(INVALID);
+            }
+            let mut profile = all["profiles"][id].clone();
+            if settings["created"][id] == true {
+                if self.set.profiles.contains_key(id) {
+                    return Err(Error(409, "profile_exists"));
+                }
+                profile = json!({});
+            }
+            if !profile.is_object() {
+                continue;
+            }
+            profile
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let parsed: Profile = serde_json::from_value(profile.clone()).map_err(|_| INVALID)?;
+            if parsed.engine == "codex" && parsed.args.iter().any(|a| codex_transport(a)) {
+                return Err(INVALID);
+            }
+            if parsed
+                .model
+                .iter()
+                .chain(&parsed.models)
+                .any(|m| m.starts_with('-'))
+                || engines::create(&parsed.engine).is_none()
+                || !parsed
+                    .mcp_servers
+                    .iter()
+                    .all(|(k, v)| valid_server(k, v, true))
+            {
+                return Err(INVALID);
+            }
+            all["profiles"][id] = profile;
+        }
         let accounts = &settings["accounts"];
         let managed = accounts::install(
             &mut all["accounts"]["accounts"],
@@ -607,6 +653,58 @@ impl Config {
     /// The stored switches after a change of the owner. `now` is what holds before it.
     pub fn amend(&self, now: &Switches, settings: &Value, change: &Value) -> Result<Value> {
         let mut next = settings.clone();
+        if let Some(action) = change
+            .pointer("/accounts/delete")
+            .or_else(|| change.pointer("/accounts/verify"))
+        {
+            let verify = change["accounts"].get("verify").is_some();
+            if !only(change, &["accounts"])
+                || !only(
+                    &change["accounts"],
+                    &[if verify { "verify" } else { "delete" }],
+                )
+                || !only(action, &["engine", "account"])
+            {
+                return Err(INVALID);
+            }
+            let id = action["account"].as_str().ok_or(INVALID)?;
+            let engine = action["engine"].as_str().ok_or(INVALID)?;
+            let a = &now.accounts;
+            if !a.managed.contains_key(id)
+                || !matches!(engine, "codex" | "agy")
+                || a.accounts.get(id).is_none_or(|v| v.engine != engine)
+            {
+                return Err(Error(409, "account_not_managed"));
+            }
+            if verify {
+                let home = a.accounts[id]
+                    .home
+                    .as_deref()
+                    .ok_or(Error(409, "account_home_unsafe"))?;
+                if !accounts::safe(home)? || !accounts::ready(home, engine, Some(id))? {
+                    return Err(Error(409, "login_failed"));
+                }
+                next["managed_accounts"][id]["verified"] = json!(true);
+                return Ok(next);
+            }
+            if a.bindings.values().any(|b| b.values().any(|v| v == id)) {
+                return Err(Error(409, "account_bound"));
+            }
+            if a.pools.values().any(|b| b.iter().any(|v| v == id)) {
+                return Err(Error(409, "account_conflict"));
+            }
+            for path in [
+                "/managed_accounts",
+                "/accounts/accounts",
+                &format!("/accounts/weights/{engine}"),
+                &format!("/cleared/{engine}"),
+            ] {
+                if let Some(m) = next.pointer_mut(path).and_then(Value::as_object_mut) {
+                    m.remove(id);
+                }
+            }
+            return Ok(next);
+        }
         if let Some(create) = change.get("create_profile") {
             if !only(change, &["create_profile"])
                 || !only(create, &[&["id", "template"][..], &PROFILE].concat())
@@ -626,14 +724,34 @@ impl Config {
                         && !matches!(*id, "__proto__" | "constructor" | "prototype")
                 })
                 .ok_or(INVALID)?;
-            let source = create["template"].as_str().ok_or(INVALID)?;
+            if id.ends_with('.') {
+                return Err(INVALID);
+            }
+            if let Some(retired) = next.get_mut("retired").and_then(Value::as_object_mut) {
+                retired.remove(id);
+            }
             if now.profiles.contains_key(id)
                 || now.templates.contains_key(id)
-                || settings["retired"].get(id).is_some()
                 || settings["profiles"].get(id).is_some()
             {
                 return Err(Error(409, "profile_exists"));
             }
+            if create.get("template").is_none_or(Value::is_null) {
+                let mut patch = pick(create, &PROFILE);
+                if patch["home"].is_null() {
+                    patch["home"] = json!(self
+                        .account_root
+                        .as_ref()
+                        .ok_or(INVALID)?
+                        .join("engine-homes")
+                        .join(id));
+                }
+                next["owner_profiles"][id] = patch;
+                next["created"][id] = json!(true);
+                self.overlay(&next)?;
+                return Ok(next);
+            }
+            let source = create["template"].as_str().ok_or(INVALID)?;
             let template = now
                 .profiles
                 .get(source)
@@ -643,16 +761,37 @@ impl Config {
                         && engines::create(&p.engine).is_some()
                 })
                 .ok_or(Error(400, "profile_template_invalid"))?;
-            if let Some(m) = create["model"].as_str() {
-                template.model(Some(m))?;
+
+            // The original template registry references trusted file profiles only.
+            // Snapshot owner-defined sources so the copy survives deletion of the original.
+            if settings["owner_profiles"].get(source).is_some() {
+                let mut copy = pick(&json!(template), &PROFILE);
+                copy.as_object_mut()
+                    .unwrap()
+                    .extend(pick(create, &PROFILE).as_object().unwrap().clone());
+                next["owner_profiles"][id] = copy;
+                next["created"][id] = json!(true);
+                self.overlay(&next)?;
+                return Ok(next);
             }
             next["templates"][id] = json!({"profile":source,"engine":template.engine});
-            next["profiles"][id] = pick(create, &PROFILE);
+            let mut patch = pick(create, &PROFILE);
+            if let Some(model) = patch["model"]
+                .as_str()
+                .filter(|m| template.model(Some(m)).is_ok())
+            {
+                next["profiles"][id]["model"] = json!(model);
+                patch.as_object_mut().unwrap().remove("model");
+            }
+            next["owner_profiles"][id] = patch;
+            self.overlay(&next)?;
             return Ok(next);
         }
         if let Some(remove) = change.get("remove_profile") {
             let id = remove.as_str().ok_or(INVALID)?;
-            if !only(change, &["remove_profile"]) || !now.templates.contains_key(id) {
+            if !only(change, &["remove_profile"])
+                || (!now.templates.contains_key(id) && settings["created"][id] != true)
+            {
                 return Err(Error(400, "profile_not_derived"));
             }
             if next["approval"]["agent"] == id && !now.profiles.contains_key(id) {
@@ -661,8 +800,8 @@ impl Config {
             if now.approval.agent.as_deref() == Some(id) {
                 return Err(Error(409, "profile_in_use"));
             }
-            for field in ["templates", "profiles"] {
-                if let Some(map) = next[field].as_object_mut() {
+            for field in ["templates", "profiles", "created", "owner_profiles"] {
+                if let Some(map) = next.get_mut(field).and_then(Value::as_object_mut) {
                     map.remove(id);
                 }
             }
@@ -719,17 +858,39 @@ impl Config {
             return Err(INVALID);
         }
         for (id, edit) in change["profiles"].as_object().into_iter().flatten() {
-            if let Some(model) = edit["model"].as_str() {
-                let source = now.templates.get(id).unwrap_or(id);
-                let profile = &self.set.profiles[source];
-                profile.model(Some(model))?;
+            if edit.is_null() {
+                return Err(INVALID);
+            }
+            for (field, value) in edit.as_object().ok_or(INVALID)? {
+                if let Some(old) = next
+                    .get_mut("profiles")
+                    .and_then(|m| m.get_mut(id))
+                    .and_then(Value::as_object_mut)
+                {
+                    old.remove(field);
+                }
+                let inherit = value.is_null()
+                    && !matches!(
+                        field.as_str(),
+                        "model" | "thinking_level" | "max_concurrency" | "loopback_proxy"
+                    );
+                if (inherit || field == "enabled") && settings["created"][id] != true {
+                    if let Some(m) = next
+                        .get_mut("owner_profiles")
+                        .and_then(|m| m.get_mut(id))
+                        .and_then(Value::as_object_mut)
+                    {
+                        m.remove(field);
+                    }
+                    if !inherit {
+                        next["profiles"][id][field] = value.clone();
+                    }
+                } else {
+                    next["owner_profiles"][id][field] = value.clone();
+                }
             }
         }
-        for name in ["profiles", "approval"] {
-            if let Some(change) = change.get(name) {
-                merge(&mut next[name], change);
-            }
-        }
+        merge(&mut next["approval"], &change["approval"]);
         if let Some(change) = change.get("concurrency") {
             merge_overlay(&mut next["concurrency"], change);
         }
@@ -753,6 +914,9 @@ impl Config {
         if let Some(change) = change.get("routing") {
             next["routing"] = reroute(&now.routing, change)?;
         }
+        if change.get("profiles").is_some() {
+            self.load_settings(&next)?;
+        }
         Ok(next)
     }
 }
@@ -760,7 +924,15 @@ impl Config {
 fn reroute(now: &Routing, change: &Value) -> Result<Value> {
     if !only(
         change,
-        &["revision", "active", "items", "policy", "temporary"],
+        &[
+            "revision",
+            "active",
+            "items",
+            "policy",
+            "temporary",
+            "restore_fallback",
+            "restore_id",
+        ],
     ) {
         return Err(INVALID);
     }
@@ -768,6 +940,19 @@ fn reroute(now: &Routing, change: &Value) -> Result<Value> {
         return Err(Error(409, "revision_conflict"));
     }
     let mut next = json!(now);
+    if change.get("restore_fallback").is_some() || change.get("restore_id").is_some() {
+        if !only(change, &["revision", "restore_fallback", "restore_id"])
+            || change["restore_fallback"] != true
+            || change
+                .get("restore_id")
+                .is_some_and(|id| !now.items.iter().any(|p| id == &p.id))
+        {
+            return Err(INVALID);
+        }
+        // Quota triggers are scoped to the routing revision. Keep account cooldowns.
+        next["revision"] = json!(now.revision + 1);
+        return Ok(next);
+    }
     let mut change = change.clone();
     let switched = change.get("active").is_some_and(|id| *id != next["active"]);
     if switched
@@ -862,6 +1047,40 @@ impl Switches {
         }
         Some(v)
     }
+    /// Check overrides in isolation so they cannot redirect a selected account
+    /// or replace the credentials and home established by signed_in.
+    pub(crate) fn launch_profile(
+        &self,
+        id: &str,
+        account: Option<&str>,
+        spawn: &Value,
+    ) -> Option<Value> {
+        let mut profile = self.signed_in(id, account)?;
+        let env = spawn["env"].as_object();
+        let args = spawn["extra_args"].as_array();
+        if self.accounts.home(account).ok()?.is_some() && (env.is_some() || args.is_some()) {
+            let mut overrides = json!({
+                "args": args.cloned().unwrap_or_default(),
+                "env": env.cloned().unwrap_or_default()
+            });
+            accounts::isolate(&mut overrides, profile["engine"].as_str()?)?;
+            if env.is_some_and(|vars| overrides["env"].as_object() != Some(vars)) {
+                return None;
+            }
+        }
+        if let Some(env) = env {
+            profile["env"].as_object_mut()?.extend(env.clone());
+        }
+        if let Some(args) = args {
+            if profile["engine"] == "codex"
+                && args.iter().filter_map(Value::as_str).any(codex_transport)
+            {
+                return None;
+            }
+            profile["args"].as_array_mut()?.extend(args.clone());
+        }
+        Some(profile)
+    }
     /// Directories that hold logins. No engine is let into those of another.
     pub fn logins(&self) -> impl Iterator<Item = &PathBuf> {
         let accounts = self.accounts.accounts.values();
@@ -876,7 +1095,19 @@ impl Switches {
                 v["profiles"][id] = json!({"template":template,"enabled":false,"error":"profile_template_conflict"});
             }
         }
-        let fields = [&["engine", "models", "bypass_approvals"], &PROFILE[..]].concat();
+        let fields = [
+            "engine",
+            "models",
+            "bypass_approvals",
+            "enabled",
+            "model",
+            "thinking_level",
+            "disabled_models",
+            "max_concurrency",
+            "name",
+            "description",
+            "when_to_use",
+        ];
         for (id, profile) in v["profiles"].as_object_mut().into_iter().flatten() {
             if !self.profiles.contains_key(id) {
                 continue;
@@ -895,6 +1126,7 @@ impl Switches {
                 "enabled":account.enabled,"state":state});
             if self.accounts.managed.contains_key(id) {
                 v["accounts"]["accounts"][id]["managed"] = json!(true);
+                v["accounts"]["accounts"][id]["status"] = json!(state);
             }
         }
         v["accounts"]["usage"] = self.accounts.usage.view(&self.accounts);
@@ -906,6 +1138,7 @@ impl Switches {
             )
         });
         v["accounts"]["resting"] = resting.collect();
+        v["routing"]["failovers"] = self.routing.failovers(quotas);
         v
     }
 }
@@ -968,6 +1201,12 @@ impl Concurrency {
     }
 }
 
+/// Only trusted file profiles may select a Codex daemon and its credentials.
+pub(crate) fn codex_transport(arg: &str) -> bool {
+    let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+    matches!(flag, "--remote" | "--remote-auth-token-env")
+}
+
 pub(crate) fn reserved_arg(engine: &str, arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
     let name = lower.split('=').next().unwrap_or_default();
@@ -1006,7 +1245,7 @@ impl Profile {
                 .into_iter()
                 .chain(&self.roots)
                 .chain(&self.path)
-                .all(|p| p.is_absolute() && !p.to_string_lossy().contains([';', '"']))
+                .all(|p| p.is_absolute() && !p.to_string_lossy().contains(char::is_control) && !p.to_string_lossy().contains([';', '"']))
             && self.model.iter().chain(&self.models).all(plain)
             && self.args.iter().all(|arg| plain(arg) && !reserved_arg(&self.engine, arg))
             && self
@@ -1019,7 +1258,7 @@ impl Profile {
                 .iter()
                 .all(|text| text.len() <= 4096)
             // The other engines read their servers from `home`.
-            && (self.mcp_servers.is_empty() || matches!(&*self.engine, "claude" | "doubao"))
+            && (self.mcp_servers.is_empty() || matches!(&*self.engine, "claude" | "doubao" | "codex" | "script"))
             && self.mcp_servers.iter().all(|(id, v)| key(id) && v.is_object())
             && self.loopback_proxy.as_deref().is_none_or(|url| {
                 url.strip_prefix("http://127.0.0.1:")
@@ -1414,8 +1653,7 @@ mod tests {
             (None, Some(15))
         );
         for bad in [
-            json!({"profiles":{"shell":{"executable":"C:/other.exe"}}}),
-            json!({"profiles":{"shell":{"bypass_approvals":true}}}),
+            json!({"profiles":{"shell":{"executable":"relative.exe"}}}),
             json!({"profiles":{"other":{"enabled":true}}}),
             json!({"accounts":{"accounts":{"x":{"name":"x"}}}}),
             json!({"accounts":{"pools":{"codex":["x"]}}}),

@@ -234,6 +234,7 @@ pub(super) struct Worker {
     pub signalled: Arc<std::sync::atomic::AtomicBool>,
     answered_async: HashSet<String>,
     pub awaiting_answer: bool,
+    pub output_at: Option<Instant>,
     pub size: Option<(u16, u16)>,
 }
 /// The adapter may invoke this under its own lock. Do not do I/O or call
@@ -254,6 +255,7 @@ impl Worker {
             signalled: Default::default(),
             answered_async: Default::default(),
             awaiting_answer: false,
+            output_at: None,
             usage: Default::default(),
             owner: s.owner.clone(),
             binding: s.binding.clone(),
@@ -942,6 +944,13 @@ fn apply(
     // Without an error it is a remark, and changes nothing else.
     let remark = remark(&facts["trace"]);
     if !remark.is_null() && remark != s.notice {
+        if s.engine == "doubao" && remark["dispatch"].is_object() {
+            s.dispatch = remark["dispatch"]
+                .as_object()
+                .and_then(|m| m.values().next())
+                .map(|stage| json!({"stage":stage,"at_ms":now_ms()}))
+                .unwrap_or_default();
+        }
         s.notice = remark.clone();
         store.save(s, "engine_notice", remark, None, None)?;
     }
@@ -1453,7 +1462,12 @@ pub(super) fn observe(
             && w.ready()
             && w.pid != 0
             && s.pid == Some(w.pid);
-        if s.settled() && !late || s.archived || s.opening() || s.binding != w.binding {
+        if s.status == Status::Idle
+            || s.settled() && !late
+            || s.archived
+            || s.opening()
+            || s.binding != w.binding
+        {
             break;
         }
         while let Some(event) = w.unsent.first() {
@@ -1584,7 +1598,11 @@ pub(super) fn step(
         match result {
             Ok(pid) => {
                 s.pid = Some(*pid);
-                s.status = Status::Running;
+                s.status = if s.task.is_empty() && s.message_origin.is_none() {
+                    Status::Idle
+                } else {
+                    Status::Running
+                };
                 s.input_count = w.input_count;
                 store.save(&mut s, "started", json!({"pid":pid}), None, None)?;
                 w.pid = *pid;
@@ -1638,7 +1656,7 @@ pub(super) fn step(
         store.save(&mut s, "archived", json!({"terminal":terminal}), None, None)?;
         w.pending = None;
     }
-    w.settled = s.settled();
+    w.settled = s.settled() || s.status == Status::Idle;
     w.owes = !s.feedback.is_empty();
     w.relink = s.relink.due_ms;
     if let Some((_, code)) = w.exit {

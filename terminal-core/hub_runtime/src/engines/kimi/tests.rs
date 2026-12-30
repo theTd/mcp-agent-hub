@@ -1070,3 +1070,44 @@ fn r3_2_kimi_repeated_direct_user_input_survives_hub_echo_suppression() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn r1_steer_keeps_native_completion_and_evidence() {
+    let mut run = Run::begun("work");
+    crate::engines::steer_note(&mut run.kimi, &run.b, READY);
+    run.prompt(1, "mid-turn note");
+    run.say(1, "after note");
+    run.end(1, "completed", "none");
+    let result = run.see("");
+    crate::engines::assert_steered(&mut run.kimi, &result);
+}
+
+#[test]
+fn r1_idle_first_turn_keeps_session_identity() {
+    let mut run = Run::new("");
+    run.b.turn_id = "turn-one".into();
+    assert!(run.kimi.follow_up(&run.b, "hello").unwrap().is_empty());
+    let prompt = &run.kimi.mark.text;
+    assert!(prompt.starts_with(&format!("[Hub Session: session_id={}]", run.b.session_id)));
+    assert!(prompt.contains("leaf worker") && prompt.ends_with("hello"));
+    run.lock();
+    run.prompt(0, prompt);
+    assert_eq!(run.see(READY)["native_session"], SID);
+}
+
+#[test]
+fn r1_steer_does_not_authorize_refused_or_replayed_input() {
+    for replay in [false, true] {
+        let mut run = Run::begun("work");
+        crate::engines::steer_note(&mut run.kimi, &run.b, READY);
+        if replay {
+            run.prompt(1, "mid-turn note");
+            run.prompt(2, "mid-turn note");
+        } else {
+            run.prompt(1, "not submitted");
+        }
+        let out = run.see("");
+        assert_eq!(out["error"], "unexpected_user_input");
+        assert!(out["final_response"].is_null());
+    }
+}

@@ -117,14 +117,25 @@ impl Hub {
         }
         v
     }
-    async fn command(&self, actor: String, c: Command) -> Result<Value> {
+    async fn command(&self, actor: String, peer: PeerAddr, c: Command) -> Result<Value> {
         match c.action.as_str() {
             "respond_to_subagents" => self.respond_all(actor, c).await,
-            _ => self.submit(actor, c).await,
+            _ => self.submit(actor, peer, c).await,
         }
     }
-    async fn submit(&self, actor: String, c: Command) -> Result<Value> {
+    async fn submit(&self, actor: String, peer: PeerAddr, c: Command) -> Result<Value> {
         let restart = c.action == "restart";
+        let port = self
+            .base
+            .rsplit_once(':')
+            .and_then(|(_, s)| s.parse().ok())
+            .unwrap_or_default();
+        let peer = if matches!(c.action.as_str(), "spawn_subagent" | "spawn_subagents") {
+            blocking(move || Ok(peer.and_then(|Extension(p)| crate::caller::resolve(p.0, port))))
+                .await?
+        } else {
+            None
+        };
         let cid = c.command_id.clone();
         let owner = actor.clone();
         let stop = self.stopping.clone();
@@ -133,7 +144,7 @@ impl Hub {
                 return Err(UNAVAILABLE);
             }
             match c.action.as_str() {
-                "spawn_subagent" | "spawn_subagents" => rt.prepare(&owner, c),
+                "spawn_subagent" | "spawn_subagents" => rt.prepare_from(&owner, c, peer),
                 _ => rt.command(&owner, c).map(Admission::Done),
             }
         })
@@ -297,7 +308,9 @@ impl Hub {
         let (limit, offset) = f.page()?;
         self.news(page).await?;
         let (who, own) = (actor.clone(), f.clone());
-        let mut body = read(&self.reader, move |store| store.sessions(&who, &own)).await?;
+        // Decorate native handles only. Imported rows must match import --show verbatim.
+        let native = read(&self.reader, move |store| store.sessions(&who, &own)).await?;
+        let mut body = self.urls(native);
         if *actor == *self.owner {
             let (data, all) = (self.data.clone(), self.imported.clone());
             let own = body["total"].as_u64().unwrap_or(0) as usize;
@@ -307,7 +320,7 @@ impl Hub {
             rows.extend(old);
             body["total"] = json!(own + count);
         }
-        Ok(self.urls(body))
+        Ok(body)
     }
 }
 /// The imported sessions that a filter lets through, newest first, and how many
@@ -677,6 +690,7 @@ async fn events(
 #[serde(deny_unknown_fields)]
 struct Place {
     cwd: Option<String>,
+    refresh: Option<u8>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -689,9 +703,27 @@ async fn profiles(
     Extension(actor): Extension<String>,
     Query(q): Query<Place>,
 ) -> Result<Json<Value>> {
-    run(&h.runtime, move |rt| rt.profiles(&actor, q.cwd.as_deref()))
+    if q.refresh.unwrap_or_default() > 1 {
+        return Err(INVALID);
+    }
+    catalog_view(&h, actor, q.cwd, q.refresh == Some(1))
         .await
         .map(Json)
+}
+async fn rescan(State(h): State<Hub>, Extension(actor): Extension<String>) -> Result<Json<Value>> {
+    catalog_view(&h, actor, None, true).await.map(Json)
+}
+async fn catalog_view(h: &Hub, actor: String, cwd: Option<String>, refresh: bool) -> Result<Value> {
+    if refresh {
+        let owner = actor.clone();
+        let profiles = run(&h.runtime, move |rt| rt.scan_targets(&owner)).await?;
+        blocking(move || {
+            crate::discovery::refresh(profiles);
+            Ok(())
+        })
+        .await?;
+    }
+    run(&h.runtime, move |rt| rt.profiles(&actor, cwd.as_deref())).await
 }
 async fn settings(
     State(h): State<Hub>,
@@ -730,6 +762,55 @@ async fn enable(
     })
     .await
     .map(Json)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recent {
+    limit: Option<usize>,
+    window_hours: Option<i64>,
+}
+async fn recent(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Query(q): Query<Recent>,
+) -> Result<Json<Value>> {
+    read(&h.reader, move |s| {
+        s.recent_reviews(&actor, q.limit.unwrap_or(50), q.window_hours.unwrap_or(168))
+    })
+    .await
+    .map(Json)
+}
+async fn ack_restart(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    body: axum::body::Bytes,
+) -> Result<StatusCode> {
+    let body = parse_object(&body)?;
+    let id = body["restart_id"].as_str().ok_or(INVALID)?.to_owned();
+    if body != json!({"restart_id":id}) {
+        return Err(INVALID);
+    }
+    run(&h.runtime, move |rt| rt.store.ack_restart(&actor, &id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn reviewer_probe(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>> {
+    if !body.is_empty() && parse_object(&body)? != json!({}) {
+        return Err(INVALID);
+    }
+    let (backend, mut v) = run(&h.runtime, move |rt| rt.reviewer_probe(&actor)).await?;
+    if let Some(b) = backend {
+        let start = std::time::Instant::now();
+        let result = b.probe().await;
+        v["latency_ms"] = json!(start.elapsed().as_millis());
+        v["ok"] = result["ok"].clone();
+        v["error_code"] = result["reason_code"].clone();
+        v["detail"] = result["reason_code"].clone();
+    }
+    Ok(Json(v))
 }
 async fn probe(
     State(h): State<Hub>,
@@ -849,14 +930,17 @@ async fn ticket(
         .await
         .map(Json)
 }
+type PeerAddr = Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
 async fn command(
     State(h): State<Hub>,
+    peer: PeerAddr,
     Extension(actor): Extension<String>,
     body: axum::body::Bytes,
 ) -> Result<Response> {
     let value = h
         .command(
             actor,
+            peer,
             serde_json::from_value(parse_object(&body)?).map_err(|_| INVALID)?,
         )
         .await?;
@@ -926,8 +1010,10 @@ fn catalog() -> Value {
         "approval_reviewer":{"type":"boolean",
             "description":"Optional. Omit or pass null to inherit approval.review.default_enabled; pass false to explicitly opt out (distinct from omission for command_id replay)."},
         "auto_approve_once_prefixes":texts,"extra_roots":texts,
+        "env":{"type":"object","additionalProperties":text},"extra_args":texts,
+        "approval_reviewer_notes":text,"approval_reviewer_max_auto_approvals":{"type":"integer","minimum":0,"maximum":1000},
         "mcp_servers":{"type":"object","additionalProperties":{"type":"object","additionalProperties":false,
-            "properties":{"url":text,"headers":{"type":"object","additionalProperties":text}},"required":["url"]}},
+            "properties":{"url":text,"headers":{"type":"object","additionalProperties":text},"command":text,"args":texts,"env":{"type":"object","additionalProperties":text}},"oneOf":[{"required":["url"]},{"required":["command"]}]}},
         "disabled_mcp_servers":texts,"strict_mcp_config":flag,
         "compaction_threshold":{"type":"object","additionalProperties":false,"required":["unit","value"],
             "properties":{"unit":{"type":"string","enum":["percent","tokens"]},"value":{"type":"integer","minimum":1}}}});
@@ -945,6 +1031,7 @@ fn catalog() -> Value {
     let spawn = ["agent_type", "leaf_worker"];
     let reply = ["session_id", "request_id"];
     json!({"tools":[
+        tool("discover_agent_models_and_thinking_levels","Read available model details and thinking levels.",json!({"refresh":flag,"cwd":text}),&[]),
         tool("list_agent_profiles","List active profiles with their models, load and the routing guide for work in cwd (compact by default; pass view=\"full\" for disabled profiles and full concurrency config). Read it before you choose a profile.",json!({"cwd":text,"view":{"type":"string","enum":["compact","full"]}}),&[]),
         tool("list_subagents","List your sessions, open ones first. q finds text in the title or task, since and until take Unix milliseconds.",
             json!({"limit":number,"offset":number,"archived":flag,"agent_type":text,"session_id":text,"q":text,"since":number,"until":number}),&[]),
@@ -963,7 +1050,7 @@ fn catalog() -> Value {
             json!({"command_id":text,"session_id":text,"approval_reviewer":flag,"gate_mode":text,
                 "rules":{"type":"array","items":{"type":"object"}},"auto_approve_once_prefixes":texts,
                 "revoke_principles":texts}),&["command_id","session_id"]),
-        tool("send_to_subagent","Give a live worker its next message. It runs after the current turn.",say.clone(),&["command_id","session_id","text"]),
+        tool("send_to_subagent","Give a live worker its next message. It runs after the current turn unless intent is interject.",{let mut send=say.clone();send["intent"]=json!({"type":"string","enum":["interject","queue"]});send},&["command_id","session_id","text"]),
         tool("resume_subagent","Continue the conversation of a worker, also after it was closed",say,&["command_id","session_id","text"]),
         tool("interrupt_subagent","Stop the current turn and keep the worker",named.clone(),&["command_id","session_id"]),
         tool("cancel_queue","Cancel a start or messages that have not begun",named,&["command_id","session_id"]),
@@ -975,7 +1062,7 @@ fn catalog() -> Value {
         tool("terminate_subagent","Terminate and archive a worker",close,&["command_id"])
     ]})
 }
-async fn call(h: &Hub, actor: String, params: &Value) -> Result<Value> {
+async fn call(h: &Hub, actor: String, peer: PeerAddr, params: &Value) -> Result<Value> {
     let name = params["name"].as_str().ok_or(INVALID)?;
     let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
     let schema = catalog();
@@ -992,6 +1079,32 @@ async fn call(h: &Hub, actor: String, params: &Value) -> Result<Value> {
         return Err(INVALID);
     }
     match name {
+        "discover_agent_models_and_thinking_levels" => {
+            let refresh = args
+                .get("refresh")
+                .map(|v| v.as_bool().ok_or(INVALID))
+                .transpose()?
+                .unwrap_or(false);
+            let cwd = args
+                .get("cwd")
+                .map(|v| v.as_str().map(String::from).ok_or(INVALID))
+                .transpose()?;
+            let mut body = catalog_view(h, actor, cwd, refresh).await?;
+            for row in body["profiles"].as_array_mut().into_iter().flatten() {
+                row.as_object_mut().ok_or(UNAVAILABLE)?.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "id" | "enabled"
+                            | "engine"
+                            | "model_details"
+                            | "thinking_levels"
+                            | "model"
+                            | "models"
+                    )
+                });
+            }
+            Ok(body)
+        }
         "list_agent_profiles" => {
             let q: ProfilesQuery = serde_json::from_value(args).map_err(|_| INVALID)?;
             let full = match q.view.as_deref() {
@@ -1062,6 +1175,7 @@ async fn call(h: &Hub, actor: String, params: &Value) -> Result<Value> {
             }
             h.command(
                 actor,
+                peer,
                 Command {
                     v: 1,
                     command_id,
@@ -1079,6 +1193,7 @@ const GUIDE: &str = include_str!("cli/parent_guide.md");
 // Stateless Streamable HTTP. JSON replies, no unsolicited server-to-client stream.
 async fn mcp(
     State(h): State<Hub>,
+    peer: PeerAddr,
     Extension(actor): Extension<String>,
     body: axum::body::Bytes,
 ) -> Response {
@@ -1116,7 +1231,7 @@ async fn mcp(
         "ping" => json!({}),
         "tools/list" => catalog(),
         "tools/call" => {
-            let value = call(&h, actor, params).await;
+            let value = call(&h, actor, peer, params).await;
             let failed = value
                 .as_ref()
                 .map_or(true, |data| data["error"] == "routing_audit_rejected");
@@ -1328,9 +1443,12 @@ pub async fn serve(args: &[String]) -> std::result::Result<bool, String> {
     }
     let server_stop = h.clone();
     let mut server = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move { server_stop.stopped().await })
-            .await
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { server_stop.stopped().await })
+        .await
     });
     let mut failed = false;
     tokio::select! {
@@ -1362,6 +1480,7 @@ fn build_router(h: Hub) -> Router {
         .route("/api/commands", post(command))
         .route("/api/commands/{id}", get(receipt))
         .route("/api/sessions", get(sessions))
+        .route("/api/hub/restart-result/ack", post(ack_restart))
         .route("/api/sessions/{id}/screen", get(screen))
         .route("/api/sessions/{id}/approvals", get(approvals))
         .route("/api/sessions/{id}/terminal-ticket", post(ticket))
@@ -1373,9 +1492,12 @@ fn build_router(h: Hub) -> Router {
         .route("/api/dispatch-pauses", get(pauses))
         .route("/api/routing-critic", get(critic).put(enable))
         .route("/api/routing-critic/probe", post(probe))
+        .route("/api/routing-critic/recent", get(recent))
+        .route("/api/approval-reviewer/probe", post(reviewer_probe))
         .route("/api/sessions/{id}/routing-review", get(routing_review))
         .route("/api/settings", get(settings))
         .route("/api/profiles", get(profiles))
+        .route("/api/profiles/rescan", post(rescan))
         .route("/api/archive/{id}", get(archive))
         .route("/api/wait/{handle}", get(wait))
         .route("/mcp", post(mcp))
@@ -1612,4 +1734,129 @@ mod tests {
         drop(h);
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test]
+async fn parity_http_owner_routes_and_mcp() {
+    let dir = std::env::temp_dir().join(crate::contract::id("parity-http-"));
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let owner_token = "owner-feed-token-0123456789abcdef";
+    let other_token = "other-feed-token-0123456789abcdef";
+    let cfg_json = json!({
+        "v": 1,
+        "actor": "owner",
+        "token": owner_token,
+        "clients": [{"actor": "other", "token": other_token}],
+        "profiles": {
+            "shell": {
+                "engine": "omp",
+                "executable": format!("{manifest}/Cargo.toml"),
+                "cwd": manifest,
+                "home": manifest,
+                "model": "a/x"
+            }
+        }
+    });
+    let mut config = Config::parse(cfg_json.to_string().as_bytes()).unwrap();
+    let (owner, limits) = (config.actor.clone(), config.limits);
+    let clients: Vec<(String, [u8; 32])> = config
+        .credentials()
+        .into_iter()
+        .map(|(actor, token)| (actor, Sha256::digest(token).into()))
+        .collect();
+    let listener = listen(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let changes = Signals::default();
+    let wake = Arc::new(Notify::new());
+    let rt = Runtime::open(config, &dir, wake, changes.clone()).unwrap();
+    let reader = rt.store.reader().unwrap();
+    let h = Hub {
+        reader: Arc::new(Mutex::new(reader)),
+        stopping: watch::channel(false).0,
+        requests: Arc::new(Semaphore::new(limits.requests)),
+        waiters: Arc::new(Semaphore::new(limits.waiters)),
+        dropped: rt.drops.total.clone(),
+        runtime: Arc::new(Mutex::new(rt)),
+        changes,
+        base: base.clone(),
+        clients: Arc::new(clients),
+        owner: owner.into(),
+        data: Arc::new(dir.clone()),
+        imported: Default::default(),
+        assets: None,
+        restart: Arc::default(),
+        desktop: false,
+    };
+
+    let db = rusqlite::Connection::open(dir.join("runtime.db")).unwrap();
+    db.execute(
+        "INSERT INTO restart_result VALUES(1,?)",
+        [json!({"restart_id":"current"}).to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let router = build_router(h.clone());
+    let halt = h.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { halt.stopped().await })
+        .await
+        .unwrap()
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in [
+        "profiles?refresh=1",
+        "routing-critic/recent?limit=50&window_hours=168",
+        "profiles/rescan",
+        "approval-reviewer/probe",
+        "hub/restart-result/ack",
+    ] {
+        let url = format!("{base}/api/{path}");
+        let request = || {
+            if path.contains('?') {
+                client.get(&url)
+            } else {
+                client.post(&url).json(&if path.ends_with("ack") {
+                    json!({"restart_id":"current"})
+                } else {
+                    json!({})
+                })
+            }
+        };
+        let denied = request().bearer_auth(other_token).send().await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+        let response = request().bearer_auth(owner_token).send().await.unwrap();
+        if path.ends_with("ack") {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            let stale = request().bearer_auth(owner_token).send().await.unwrap();
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                stale.json::<Value>().await.unwrap()["code"],
+                "stale_restart_id"
+            );
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let v = response.json::<Value>().await.unwrap();
+        if path.starts_with("profiles") {
+            assert_eq!(v["profiles"][0]["editable"], true);
+            assert!(v["profiles"][0]["model_details"].is_array());
+        } else if path.starts_with("routing") {
+            assert_eq!(v["summary"]["total"], 0);
+        } else {
+            assert_eq!(v["error_code"], "not_configured");
+        }
+    }
+    let mcp=client.post(format!("{base}/mcp")).bearer_auth(other_token).json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"discover_agent_models_and_thinking_levels","arguments":{}}})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(mcp["result"]["isError"], false);
+    assert!(mcp["result"]["structuredContent"]["profiles"][0]["thinking_levels"].is_array());
+    assert!(!mcp.to_string().contains("executable"));
+    h.stopping.send_replace(true);
+    server.await.unwrap();
+    drop(h);
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -153,6 +153,11 @@ impl Command {
 pub(crate) struct Spawn {
     pub agent_type: String,
     pub leaf_worker: bool,
+    pub env: Option<BTreeMap<String, String>>,
+    pub extra_args: Option<Vec<String>>,
+    pub approval_reviewer_notes: Option<String>,
+    pub approval_reviewer_max_auto_approvals: Option<u32>,
+    #[serde(default)]
     pub task: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -170,7 +175,7 @@ pub(crate) struct Spawn {
     #[serde(default)]
     pub thinking_level: Option<String>,
     #[serde(default)]
-    pub mcp_servers: BTreeMap<String, Server>,
+    pub mcp_servers: BTreeMap<String, Value>,
     #[serde(default)]
     pub disabled_mcp_servers: Vec<String>,
     /// Only the servers named here, none of the profile or the engine.
@@ -181,13 +186,39 @@ pub(crate) struct Spawn {
     #[serde(default)]
     pub compaction_threshold: Option<Threshold>,
 }
-/// A server that a caller adds to its session. Programs come from the profile alone.
-#[derive(Deserialize, Serialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Server {
-    url: String,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
+pub(crate) fn valid_server(name: &str, s: &Value, owner: bool) -> bool {
+    let plain = |v: &str| !v.is_empty() && v.len() <= 4096 && !v.contains(char::is_control);
+    let map = |field: &str| {
+        s.get(field).is_none_or(|v| {
+            v.as_object().is_some_and(|m| {
+                m.iter()
+                    .all(|(k, v)| plain(k) && v.as_str().is_some_and(plain))
+            })
+        })
+    };
+    let Some(fields) = s.as_object() else {
+        return false;
+    };
+    key(name)
+        && if let Some(url) = s["url"].as_str() {
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "url" | "headers"))
+                && plain(url)
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && map("headers")
+        } else {
+            owner
+                && fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "command" | "args" | "env"))
+                && s["command"].as_str().is_some_and(plain)
+                && map("env")
+                && s.get("args").is_none_or(|v| {
+                    v.as_array()
+                        .is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(plain)))
+                })
+        }
 }
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -211,10 +242,7 @@ impl Spawn {
     /// What the caller set of the settings that only some engines honour.
     pub fn settings(&self) -> Result<Map<String, Value>> {
         let plain = |s: &str| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control);
-        let server = |(name, s): (&String, &Server)| {
-            let web = s.url.starts_with("http://") || s.url.starts_with("https://");
-            key(name) && web && plain(&s.url) && s.headers.iter().all(|(k, v)| plain(k) && plain(v))
-        };
+        let server = |(name, s): (&String, &Value)| valid_server(name, s, true);
         let off = &self.disabled_mcp_servers;
         if self.mcp_servers.len().max(off.len()) > 32
             || self.extra_roots.len() > ROOTS
@@ -623,6 +651,7 @@ pub(crate) enum Status {
     Queued,
     Starting,
     Running,
+    Idle,
     Done,
     Failed,
 }
@@ -658,6 +687,18 @@ pub(crate) struct Session {
     /// The validated launch options, kept for a delayed start or a resume.
     #[serde(default)]
     pub spawn: Value,
+    #[serde(default)]
+    pub spawned_by: Value,
+    #[serde(default)]
+    pub step_count: u64,
+    #[serde(default)]
+    pub current_activity: Option<String>,
+    #[serde(default)]
+    pub last_output_at_ms: Option<i64>,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    #[serde(default)]
+    pub dispatch: Value,
     pub status: Status,
     #[serde(default)]
     pub pid: Option<u32>,
@@ -755,6 +796,12 @@ impl Session {
             updated_at_ms: 0,
             ended_at_ms: None,
             spawn: Value::Null,
+            spawned_by: Value::Null,
+            step_count: 0,
+            current_activity: None,
+            last_output_at_ms: None,
+            files_changed: vec![],
+            dispatch: Value::Null,
             status: Status::Starting,
             pid: None,
             logger_pid: None,
@@ -910,6 +957,39 @@ impl Session {
             "queue":ticket.map(|ticket| json!({"ticket":ticket,"messages":self.messages.len()})),
             "title":self.spawn["title"],"route":self.route,"exit_code":self.exit_code,"notice":self.notice,
             "final_response":self.final_response,"error":self.error,"error_detail":self.error_detail});
+        let reference = self.native_session.as_deref().and_then(|id| {
+            let id = if self.engine == "omp" && id.ends_with(".jsonl") {
+                let stem = id.strip_suffix(".jsonl")?;
+                stem.get(stem.len().checked_sub(36)?..)?
+            } else {
+                id
+            };
+            if id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            {
+                return None;
+            }
+            Some(match self.engine.as_str() {
+                "agy" => json!({"conversation_id":id}),
+                "codex" => json!({"thread_id":id}),
+                "claude" | "kimi" | "omp" | "doubao" => json!({"session_id":id}),
+                _ => return None,
+            })
+        });
+        let alive = self.pid.is_some() && self.exit_code.is_none() && !self.archived;
+        v["process_alive"] = json!(alive);
+        v["turn_open"] =
+            json!(!self.archived && matches!(self.status, Status::Running | Status::Starting));
+        v["spawned_by"] = self.spawned_by.clone();
+        v["conversation_ref"] = json!(reference);
+        v["approval_principle_group"] = json!(self.group);
+        v["step_count"] = json!(self.step_count);
+        v["files_changed"] = json!(self.files_changed);
+        v["current_activity"] = json!(self.current_activity);
+        v["effective_model_label"] = json!(self.model.as_deref().map(crate::discovery::label));
         v.as_object_mut()
             .unwrap()
             .extend(json!(&self.binding).as_object().unwrap().clone());

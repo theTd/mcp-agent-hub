@@ -58,6 +58,13 @@ impl Signals {
     }
 }
 
+#[derive(Default)]
+struct DisplaySettings {
+    cwd: String,
+    review: Value,
+    reviewer_available: bool,
+    catalogs: HashMap<String, String>,
+}
 pub struct Store {
     db: Connection,
     changed: Signals,
@@ -65,6 +72,7 @@ pub struct Store {
     /// The desktop may read and operate every session. Others see their own.
     admin: String,
     pub(crate) review: Value,
+    display: Arc<Mutex<DisplaySettings>>,
 }
 
 pub struct Receipt<'a> {
@@ -165,6 +173,21 @@ impl Store {
             handle TEXT NOT NULL, sid TEXT NOT NULL, actor TEXT NOT NULL, cid TEXT NOT NULL,
             reason TEXT NOT NULL, PRIMARY KEY(handle,actor,cid))",
         )?;
+        if !tx
+            .prepare("SELECT * FROM undelivered LIMIT 0")?
+            .column_names()
+            .contains(&"at_ms")
+        {
+            tx.execute_batch("ALTER TABLE undelivered ADD COLUMN at_ms INTEGER; UPDATE undelivered SET at_ms=CAST(unixepoch('subsec')*1000 AS INTEGER);
+                UPDATE sessions AS s SET image=json_set(image,
+                  '$.last_output_at_ms',coalesce((SELECT max(updated_at_ms) FROM transcript_items WHERE sid=s.sid),json_extract(image,'$.updated_at_ms')),
+                  '$.step_count',(SELECT count(*) FROM transcript_items WHERE sid=s.sid AND kind='tool'),
+                  '$.files_changed',json((SELECT json_group_array(DISTINCT j.value)
+                    FROM transcript_items t,json_each(t.payload,'$.files_changed') j
+                    WHERE t.sid=s.sid AND j.type='text' AND j.value<>'')));")?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS undelivered_sid ON undelivered(sid);
+            CREATE TABLE IF NOT EXISTS restart_result(id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL);")?;
         tx.execute("CREATE INDEX IF NOT EXISTS unconfirmed_by_session ON receipts(json_extract(body,'$.session_id'))
             WHERE json_extract(body,'$.state')='unconfirmed'",[])?;
         tx.execute("DELETE FROM usage WHERE at_ms<?", [now_ms() - WEEK_MS])?;
@@ -180,6 +203,7 @@ impl Store {
             source,
             admin: admin.into(),
             review: Value::Null,
+            display: Arc::default(),
         })
     }
 
@@ -193,6 +217,7 @@ impl Store {
             source: self.source.clone(),
             admin: self.admin.clone(),
             review: self.review.clone(),
+            display: self.display.clone(),
         })
     }
     pub fn open_gate(
@@ -267,6 +292,12 @@ impl Store {
             .insert(tx)
         })
     }
+    pub fn recent_reviews(&self, actor: &str, limit: usize, hours: i64) -> Result<Value> {
+        if !self.admin(actor) {
+            return Err(Error(403, "owner_only"));
+        }
+        crate::critic::recent(&self.db, limit, hours)
+    }
     pub fn review(&self, actor: &str, sid: &str, turn: &str) -> Result<Option<Value>> {
         let prelaunch = sid.starts_with("prelaunch-") && turn == "gate";
         if !prelaunch {
@@ -306,9 +337,51 @@ impl Store {
     pub fn by_handle(&self, actor: &str, handle: &str) -> Result<Session> {
         self.load("SELECT image FROM sessions WHERE handle=?", actor, handle)
     }
-    /// The caller's view, with the place in the queue at this moment.
+    /// Publish the projection inputs to WAL readers without locking the writer.
+    pub fn update_display(&self, set: &crate::config::Switches, api: bool) {
+        let cwd = set
+            .profiles
+            .values()
+            .find(|p| p.enabled)
+            .or_else(|| set.profiles.values().next())
+            .map(|p| p.cwd.display().to_string())
+            .unwrap_or_default();
+        let catalogs = set
+            .profiles
+            .iter()
+            .filter(|(_, p)| !crate::discovery::levels(&p.engine).is_empty())
+            .map(|(id, p)| (id.clone(), crate::discovery::key(p)))
+            .collect();
+        *self.display.lock().unwrap() = DisplaySettings {
+            cwd,
+            review: set.approval.review.clone(),
+            reviewer_available: api || set.approval.agent.is_some(),
+            catalogs,
+        };
+    }
+    pub fn default_cwd(&self) -> String {
+        self.display.lock().unwrap().cwd.clone()
+    }
+    fn principles(&self, s: &Session) -> Result<Value> {
+        let context = json!({"session_id":s.binding.session_id,"group":s.group,"now_ms":now_ms()});
+        let mut items = ledger::principles(&self.db, &context)?;
+        for p in &mut items {
+            p.as_object_mut().ok_or(UNAVAILABLE)?.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "principle_id" | "decision" | "subject_kind" | "subject_family" | "text"
+                )
+            });
+        }
+        Ok(json!({"count":items.len(),"items":items}))
+    }
     pub fn show(&self, s: &Session) -> Result<Value> {
         let mut v = s.wait();
+        if let Some(requests) = v.get_mut("requests").and_then(Value::as_array_mut) {
+            for r in requests {
+                r["active_principles"] = self.principles(s)?;
+            }
+        }
         v["needs_takeover"] = json!(s.owner.is_empty());
         v["paused"] = json!(self.stopped(s)?);
         if let Some(ticket) = v["queue"]["ticket"].as_i64() {
@@ -318,6 +391,13 @@ impl Store {
                 [ticket],
                 |r| r.get::<_, i64>(0),
             )?);
+        }
+        if s.status == Status::Queued {
+            let total:i64=self.db.query_row("SELECT count(*) FROM sessions WHERE archived=0 AND (json_extract(image,'$.ticket') IS NOT NULL OR json_extract(image,'$.messages[0].ticket') IS NOT NULL)",[],|r|r.get(0))?;
+            v["current_activity"] = json!(format!(
+                "排队中（第 {} 位，共 {} 个）",
+                v["queue"]["position"], total
+            ));
         }
         Ok(v)
     }
@@ -376,16 +456,26 @@ impl Store {
         }
         Ok(body)
     }
+    // Feed retries can update these projections without a new revision. Keep
+    // that evidence on session rows and archives, not on repeatable wait replies.
+    fn wait_member(&self, actor: &str, handle: &str) -> Result<Value> {
+        let mut body = self.show(&self.by_handle(actor, handle)?)?;
+        let fields = body.as_object_mut().ok_or(UNAVAILABLE)?;
+        for key in ["step_count", "files_changed", "current_activity"] {
+            fields.remove(key);
+        }
+        Ok(body)
+    }
     pub fn wait(&self, actor: &str, handle: &str) -> Result<Value> {
         if !handle.starts_with(GROUP) {
-            return self.show(&self.by_handle(actor, handle)?);
+            return self.wait_member(actor, handle);
         }
         let (mode, handles) = self.group(actor, handle)?;
         let mut members = vec![];
         let mut requests = vec![];
         let mut ended = 0;
         for handle in &handles {
-            let v = self.show(&self.by_handle(actor, handle)?)?;
+            let v = self.wait_member(actor, handle)?;
             requests.extend(v["requests"].as_array().into_iter().flatten().cloned());
             // An answer on its way is not an end, unless nothing can confirm it any more.
             ended += usize::from(match v["state"].as_str() {
@@ -412,9 +502,36 @@ impl Store {
     fn row(&self, s: &Session, admin: bool) -> Result<Value> {
         let mut v = self.show(s)?;
         v["task"] = json!(s.task);
+        v["last_output_at_ms"] = json!(s.last_output_at_ms);
         for name in ["cwd", "thinking_level", "approval_mode"] {
             v[name] = s.spawn[name].clone();
         }
+        crate::insights::git_identity::attach(&mut v);
+        let sid = &s.binding.session_id;
+        let (n, since): (i64, Option<i64>) = self.db.query_row(
+            "SELECT count(DISTINCT cid),min(at_ms) FROM undelivered WHERE sid=?",
+            [sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        v["undelivered_count"] = json!(n);
+        v["undelivered_since_ms"] = json!(since);
+        let (_, mut policy) = ledger::session(&self.db, sid)?;
+        let display = self.display.lock().unwrap();
+        let available = display.reviewer_available;
+        policy["review"] = display.review.clone();
+        if let (Some(key), Some(id)) = (display.catalogs.get(&s.agent_type), s.model.as_deref()) {
+            if let Some(label) = crate::discovery::display(key, id) {
+                v["effective_model_label"] = json!(label);
+            }
+        }
+        drop(display);
+        let requested = policy["approval_reviewer"] == true;
+        let reason = crate::policy::reviewer(&policy, &s.engine)
+            .err()
+            .or_else(|| (!available).then_some("reviewer_unavailable"));
+        v["approval_reviewer"] = json!({"enabled":requested});
+        v["approval_reviewer_status"] =
+            json!({"requested":requested,"active":reason.is_none(),"reason":reason});
         v["created_at_ms"] = json!(s.created_at_ms);
         v["updated_at_ms"] = json!(s.updated_at_ms);
         v["ended_at_ms"] = json!(s.ended_at_ms);
@@ -464,7 +581,32 @@ impl Store {
             let s: Session = serde_json::from_str(&raw?).map_err(|_| UNAVAILABLE)?;
             sessions.push(self.row(&s, admin)?);
         }
-        Ok(json!({"v":1,"seq":seq,"total":total,"sessions":sessions}))
+        let mut q=self.db.prepare("SELECT e.seq,e.sid,e.kind,substr(coalesce(json_extract(e.payload,'$.text'),json_extract(e.payload,'$.message'),json_extract(e.payload,'$.reason'),e.kind),1,256),e.at_ms FROM events e JOIN sessions s ON e.sid=s.sid WHERE s.owner=? OR ? ORDER BY e.seq DESC LIMIT 30")?;
+        let mut events=q.query_map(params![actor,admin],|r|Ok(json!({"seq":r.get::<_,i64>(0)?,"session_id":r.get::<_,String>(1)?,"type":r.get::<_,String>(2)?,"content":crate::policy::scan::redact(&r.get::<_,String>(3)?),"timestamp":r.get::<_,i64>(4)? as f64/1000.})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        events.reverse();
+        let restart: Option<String> = if admin {
+            self.db
+                .query_row("SELECT body FROM restart_result", [], |r| r.get(0))
+                .optional()?
+        } else {
+            None
+        };
+        let restart = restart.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let mut q=self.db.prepare("SELECT sid,json_extract(image,'$.dispatch.stage'),json_extract(image,'$.dispatch.at_ms'),datetime(json_extract(image,'$.dispatch.at_ms')/1000,'unixepoch','localtime') FROM sessions WHERE archived=0 AND (owner=? OR ?) AND json_extract(image,'$.engine')='doubao' AND json_extract(image,'$.dispatch.stage') IS NOT NULL AND json_extract(image,'$.pid') IS NOT NULL AND json_extract(image,'$.exit_code') IS NULL ORDER BY 3 DESC")?;
+        let affected = q
+            .query_map(params![actor, admin], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let degraded=affected.first().map(|(_,stage,at,date)|json!({"degraded":true,"source":"dispatch_lifecycle","detected_at":*at as f64/1000.,"detected_at_text":date,"stage":stage,"reason":stage,"worker":"doubao","affected_sessions":affected.len(),"affected_session_ids":affected.iter().map(|a|&a.0).collect::<Vec<_>>(),"recovery_command":"doubao service restart"}));
+        Ok(
+            json!({"v":1,"seq":seq,"total":total,"sessions":sessions,"recent_events":events,"default_cwd":if admin {self.default_cwd()} else {String::new()},"restart_result":restart,"doubao_dispatch_degraded":degraded}),
+        )
     }
     /// Counts for the desktop. The position is read first, so a change in
     /// between is told twice and never missed.
@@ -587,35 +729,38 @@ impl Store {
         use crate::insights::feed::{build_feed, version_token, FeedVersionInput, StoredItem};
         let s = self.session(actor, sid)?;
         let view = s.view();
-        let (pending_req, pending_waiting_on): (Option<Value>, Option<&'static str>) = if s.archived
-        {
-            (None, None)
-        } else {
-            let w = s.wait();
-            match w["state"].as_str() {
-                Some("ask") => (
-                    w["requests"].as_array().and_then(|a| a.first()).cloned(),
-                    Some("parent"),
-                ),
-                Some("unconfirmed") => {
-                    let req = s
-                        .request
-                        .as_ref()
-                        .filter(|r| r.claim.is_some())
-                        .and_then(|r| serde_json::to_value(r).ok())
-                        .or_else(|| {
-                            s.replaced.first().map(|old| {
-                                json!({
-                                    "request_id": old.request_id,
-                                    "session_id": s.binding.session_id,
+        let (mut pending_req, pending_waiting_on): (Option<Value>, Option<&'static str>) =
+            if s.archived {
+                (None, None)
+            } else {
+                let w = s.wait();
+                match w["state"].as_str() {
+                    Some("ask") => (
+                        w["requests"].as_array().and_then(|a| a.first()).cloned(),
+                        Some("parent"),
+                    ),
+                    Some("unconfirmed") => {
+                        let req = s
+                            .request
+                            .as_ref()
+                            .filter(|r| r.claim.is_some())
+                            .and_then(|r| serde_json::to_value(r).ok())
+                            .or_else(|| {
+                                s.replaced.first().map(|old| {
+                                    json!({
+                                        "request_id": old.request_id,
+                                        "session_id": s.binding.session_id,
+                                    })
                                 })
-                            })
-                        });
-                    (req, Some("confirmation"))
+                            });
+                        (req, Some("confirmation"))
+                    }
+                    _ => (None, None),
                 }
-                _ => (None, None),
-            }
-        };
+            };
+        if let Some(r) = &mut pending_req {
+            r["active_principles"] = self.principles(&s)?;
+        }
         let max_event_seq: i64 = self.db.query_row(
             "SELECT coalesce(max(seq), 0) FROM events WHERE sid=?",
             [sid],
@@ -642,6 +787,11 @@ impl Store {
             insights: &s.insights,
             limit,
         });
+        let version = if pending_req.is_some() {
+            digest(&(&version, &pending_req))
+        } else {
+            version
+        };
         if since == Some(version.as_str()) {
             return Ok(json!({
                 "v": 1,
@@ -732,6 +882,7 @@ impl Store {
              DO UPDATE SET payload=excluded.payload, updated_at_ms=excluded.updated_at_ms",
         )?;
         let mut wrote = false;
+        let mut tool_changed = false;
         for item in items {
             let (Some(item_key), Some(kind)) =
                 (item["key"].as_str(), item["kind"].as_str())
@@ -741,6 +892,7 @@ impl Store {
             let op = item["op"].as_str().unwrap_or("set");
             let at_ms = item["at_ms"].as_i64().unwrap_or(now);
             let incoming = &item["payload"];
+            tool_changed |= kind == "tool" || incoming.get("files_changed").is_some();
             let payload = if matches!(op, "tool_call" | "tool_result") {
                 let existing: Option<String> = read_old
                     .query_row(params![sid, instance, turn, item_key], |r| r.get(0))
@@ -767,6 +919,14 @@ impl Store {
         drop(read_old);
         drop(upsert);
         if wrote {
+            Self::record_output(&tx, sid, instance, turn, now)?;
+            if tool_changed {
+                tx.execute("UPDATE sessions SET image=json_set(image,
+                '$.step_count',max(coalesce(json_extract(image,'$.step_count'),0),(SELECT count(*) FROM transcript_items WHERE sid=?1 AND kind='tool')),
+                '$.files_changed',json((SELECT json_group_array(DISTINCT j.value) FROM transcript_items t,json_each(t.payload,'$.files_changed') j WHERE t.sid=?1 AND j.type='text' AND j.value<>'')),
+                '$.current_activity',CASE WHEN json_extract(image,'$.status')='running' AND turn=?2 THEN coalesce((SELECT substr(coalesce(nullif(json_extract(payload,'$.title'),''),json_extract(payload,'$.name')),1,128) FROM transcript_items WHERE sid=?1 AND turn=?2 AND kind='tool' AND json_extract(payload,'$.status')='running' ORDER BY seq DESC LIMIT 1),'运行中') ELSE json_extract(image,'$.current_activity') END)
+                WHERE sid=?1",params![sid,turn])?;
+            }
             tx.execute(
                 "INSERT INTO transcript_meta(sid, gen) VALUES(?1, 1)
                  ON CONFLICT(sid) DO UPDATE SET gen = gen + 1",
@@ -880,6 +1040,28 @@ impl Store {
         rows.map(|raw| serde_json::from_str(&raw?).map_err(|_| UNAVAILABLE))
             .collect()
     }
+    /// Terminal output is sampled separately from state changes.
+    pub fn printed(&self, b: &Binding, at: i64) -> Result<()> {
+        Self::record_output(&self.db, &b.session_id, &b.session_instance, &b.turn_id, at)
+    }
+    // Terminal samples and transcript retries can arrive after a turn closes,
+    // or after a new turn has begun in the same process.
+    fn record_output(
+        db: &Connection,
+        sid: &str,
+        instance: &str,
+        turn: &str,
+        at: i64,
+    ) -> Result<()> {
+        db.execute(
+            "UPDATE sessions SET image=json_set(image,'$.last_output_at_ms',?1)
+             WHERE sid=?2 AND instance=?3 AND turn=?4 AND archived=0
+             AND json_extract(image,'$.status') NOT IN ('done','failed')
+             AND coalesce(json_extract(image,'$.last_output_at_ms'),0)<?1",
+            params![at, sid, instance, turn],
+        )?;
+        Ok(())
+    }
     /// Waiters of a session that survived a restart need a sender again.
     pub fn announce(&self, s: &Session) {
         let seq = *self.changed.seq.borrow();
@@ -894,13 +1076,19 @@ impl Store {
             serde_json::from_str(&raw).map_err(|_| UNAVAILABLE)
         })
     }
-    pub fn configure(&mut self, settings: &Value, receipt: Receipt) -> Result<()> {
+    pub fn configure(
+        &mut self,
+        settings: &Value,
+        receipt: Receipt,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO settings VALUES(1,?)",
             [settings.to_string()],
         )?;
         receipt.insert(&tx)?;
+        before_commit()?;
         Ok(tx.commit()?)
     }
     pub fn create_group(
@@ -961,6 +1149,19 @@ impl Store {
     }
     /// Settle what the last process left open. Its restart has happened, and how
     /// far the desktop got with a request only the desktop knows.
+    pub fn ack_restart(&mut self, actor: &str, id: &str) -> Result<()> {
+        if !self.admin(actor) {
+            return Err(Error(403, "owner_only"));
+        }
+        if self.db.execute(
+            "DELETE FROM restart_result WHERE json_extract(body,'$.restart_id')=?",
+            [id],
+        )? != 1
+        {
+            return Err(Error(409, "stale_restart_id"));
+        }
+        Ok(())
+    }
     pub fn restarted(&mut self) -> Result<()> {
         let tx = self.db.transaction()?;
         let open = {
@@ -987,6 +1188,17 @@ impl Store {
             }
             desktop::settle(&mut body, |sid| now.get(sid).cloned());
             body["state"] = json!("restarted");
+            if let Some((kept, lost)) = desktop::lost(&body) {
+                let date: String =
+                    tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", [], |r| {
+                        r.get(0)
+                    })?;
+                let summary = json!({"restart_id":body["command_id"],"finished_at":date,"target_count":kept+lost.len(),"restored_count":kept,"failed_count":lost.len(),"skipped_count":0,"failed_sessions":lost.iter().map(|sid|json!({"session_id":sid,"code":"lost"})).collect::<Vec<_>>()});
+                tx.execute(
+                    "INSERT OR REPLACE INTO restart_result VALUES(1,?)",
+                    [summary.to_string()],
+                )?;
+            }
             tx.execute(
                 "UPDATE receipts SET body=? WHERE rowid=?",
                 params![body.to_string(), row],
@@ -1111,6 +1323,20 @@ impl Store {
             payload["feedback"] = told.collect();
         }
         s.updated_at_ms = now_ms();
+        // The settling event is the last activity. Later bookkeeping (including
+        // archive) must not move the timestamp forward.
+        if !s.archived && (!s.settled() || s.ended_at_ms.is_none()) {
+            s.last_output_at_ms = Some(s.updated_at_ms);
+        } else if s.last_output_at_ms.is_none() {
+            s.last_output_at_ms = Some(s.ended_at_ms.unwrap_or(s.updated_at_ms));
+        }
+        if s.settled() || s.archived || s.status == Status::Idle {
+            s.current_activity = None;
+        } else if let Some(r) = &s.request {
+            s.current_activity = Some(r.tool.chars().take(128).collect());
+        } else if kind == "started" {
+            s.current_activity = Some("运行中".into());
+        }
         s.ended_at_ms = s
             .settled()
             .then(|| s.ended_at_ms.unwrap_or(s.updated_at_ms));
@@ -1153,7 +1379,8 @@ impl Store {
                 ],
             )?;
         } else if tx.execute(
-            "UPDATE sessions SET image=?,revision=revision+1,archived=?,instance=?,turn=?
+            "UPDATE sessions SET image=json_set(?1,'$.step_count',max(coalesce(json_extract(image,'$.step_count'),0),json_extract(?1,'$.step_count')),
+            '$.files_changed',coalesce(json_extract(image,'$.files_changed'),json_extract(?1,'$.files_changed'))),revision=revision+1,archived=?,instance=?,turn=?
                 WHERE sid=? AND owner=? AND instance=? AND turn=? AND revision=? AND archived=?",
             params![
                 image.to_string(),
@@ -1226,16 +1453,17 @@ impl Store {
                 .or(s.error.as_deref())
                 .unwrap_or("session_closed");
             tx.execute(
-                "INSERT OR IGNORE INTO undelivered(handle,sid,actor,cid,reason)
-                SELECT ?1,?2,?3,?4,?5 UNION ALL
-                SELECT handle,?2,?3,?4,?5 FROM groups WHERE EXISTS(
+                "INSERT OR IGNORE INTO undelivered(handle,sid,actor,cid,reason,at_ms)
+                SELECT ?1,?2,?3,?4,?5,?6 UNION ALL
+                SELECT handle,?2,?3,?4,?5,?6 FROM groups WHERE EXISTS(
                     SELECT 1 FROM json_each(groups.members) WHERE value=?1)",
                 params![
                     s.wait_handle,
                     b.session_id,
                     origin.actor,
                     origin.command_id,
-                    reason
+                    reason,
+                    now_ms()
                 ],
             )?;
         }
@@ -1259,6 +1487,12 @@ impl Store {
             body["revision"] = json!(old + 1);
             body["command_id"] = json!(origin.command_id);
             body["state"] = json!(state);
+            if kind == "interject_sent" {
+                body["mode"] = json!("interject");
+            }
+            if kind == "message_queued" {
+                body["fallback_reason"] = json!("queued_until_turn_end");
+            }
             body["accepted"] = json!(!matches!(state, "failed" | "cancelled"));
             if kind == "message_dropped" {
                 body["reason"] = payload["reason"].clone();

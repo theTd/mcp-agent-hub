@@ -102,6 +102,7 @@ pub fn began_in(path: &Path) -> io::Result<Option<String>> {
 /// The record of the main conversation or of one of its subagents.
 #[derive(Default)]
 pub struct Record {
+    pub(super) interjections: crate::engines::Interjections,
     pub(super) evidence: crate::insights::Evidence,
     observing: bool,
     tail: Tail,
@@ -191,9 +192,8 @@ impl Record {
 
     fn row(&mut self, row: &Value) -> io::Result<()> {
         let kind = row["type"].as_str().unwrap_or_default();
-        // R4-3: Subsequent typed non-meta non-tool-result user rows are confirmed external direct
-        // TUI input (even when promptId is absent/null); classify them in user() with direct:true
-        // instead of emitting an ordinary non-direct echo first.
+        // Classify subsequent typed prompts in user(), where authorized echoes
+        // and direct console input can be distinguished even without promptId.
         let direct_typed_user = kind == "user"
             && self.prompted
             && row["promptSource"] == "typed"
@@ -299,9 +299,15 @@ impl Record {
                 && row["sessionId"] == self.session
                 && row["isSidechain"] != true
             {
-                self.evidence.observe_direct_user("claude", row);
+                if self.interjections.accept(&text) {
+                    self.evidence.observe("claude", row);
+                } else {
+                    self.evidence.observe_direct_user("claude", row);
+                    self.observing = false;
+                }
+            } else {
+                self.observing = false;
             }
-            self.observing = false;
         }
         self.prompts
             .extend(row["promptId"].as_str().map(String::from));

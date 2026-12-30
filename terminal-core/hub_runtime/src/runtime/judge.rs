@@ -64,7 +64,7 @@ pub(super) fn context(s: &Session, set: Option<&Switches>, data: &Path) -> Value
         "engine":s.engine,"cwd":s.spawn["cwd"],"extra_roots":s.spawn["extra_roots"],
         "engine_private":private,"forbidden":[data],
         "group":s.group,
-        "task":{"title":s.spawn["title"],"text":s.task,
+        "task":{"review_notes":s.spawn["approval_reviewer_notes"],"title":s.spawn["title"],"text":s.task,
             "turn_id":s.intent.as_ref().map(|i| &i.turn_id),"message":s.intent.as_ref().map(|i| &i.text)},
         "screen_matched":request.is_some_and(|r| !r.incomplete_command)})
 }
@@ -201,7 +201,10 @@ impl Runtime {
         request: Value,
         verdict: Option<(String, Option<String>)>,
     ) -> Result<Option<Instant>> {
-        let review = self.set.approval.review.clone();
+        let mut review = self.set.approval.review.clone();
+        if let Some(n) = s.spawn["approval_reviewer_max_auto_approvals"].as_u64() {
+            review["max_auto_approvals_per_session"] = json!(n);
+        }
         let mut advice = self.store.advise(&context, &review, &request)?;
         let sid = s.binding.session_id.clone();
         let target = json!({"session_id":sid,"request_id":request["request_id"]});
@@ -287,14 +290,17 @@ impl Runtime {
         request: &Value,
         mut advice: Value,
     ) -> Result<Option<Instant>> {
-        let review = self.set.approval.review.clone();
+        let mut review = self.set.approval.review.clone();
+        if let Some(n) = s.spawn["approval_reviewer_max_auto_approvals"].as_u64() {
+            review["max_auto_approvals_per_session"] = json!(n);
+        }
         let backend = self
             .review_backend
             .as_ref()
             .filter(|b| b.enabled())
             .cloned();
         let agent = self.set.approval.agent.clone().unwrap_or_default();
-        if backend.is_none() && (agent.is_empty() || self.review_backend.is_some()) {
+        if backend.is_none() && agent.is_empty() {
             advice["reason"] = json!("reviewer_unavailable");
             return self.release(s, context, request, advice);
         };

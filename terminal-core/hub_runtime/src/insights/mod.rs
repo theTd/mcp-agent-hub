@@ -2,12 +2,13 @@
 //! participate in authorization, approval, completion or recovery.
 mod checkout;
 pub(crate) mod feed;
+pub(crate) mod git_identity;
 mod native;
 #[cfg(test)]
 mod tests;
 
 use crate::policy::scan::{hidden, redact};
-pub(crate) use checkout::git;
+pub(crate) use checkout::{git,local as pin_local_directory};
 use serde_json::{json, Value};
 use std::time::Duration;
 

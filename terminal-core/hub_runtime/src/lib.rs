@@ -1,8 +1,11 @@
 //! Single-owner Hub runtime for the Windows terminal workspace.
 mod api;
+mod cache;
+mod caller;
 mod config;
 pub mod contract;
 mod critic;
+mod discovery;
 // The desktop app compiles the same file and uses its other half.
 #[allow(dead_code)]
 mod desktop;

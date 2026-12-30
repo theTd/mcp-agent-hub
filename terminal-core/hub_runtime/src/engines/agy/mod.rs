@@ -138,6 +138,7 @@ struct Agy {
     seen: Option<i64>,
     /// The engine recorded this turn's prompt.
     bound: bool,
+    interjections: super::Interjections,
     evidence: crate::insights::Evidence,
     account_tokens: Vec<(i64, u64)>,
     observing: bool,
@@ -390,6 +391,17 @@ impl Agy {
         let content = row["content"].as_str().unwrap_or_default();
         let status = row["status"].as_str().unwrap_or_default();
         if let Some(text) = prompt(row) {
+            if self.observing
+                && self.end.is_none()
+                && self.replying.is_none()
+                && self.mark.after.is_none_or(|after| step > after)
+                && self.interjections.accept(text)
+            {
+                self.evidence.observe("agy", row);
+                self.answer = None;
+                self.fault = None;
+                return Ok(());
+            }
             let continuation = self.submitted
                 && self
                     .replying
@@ -937,7 +949,9 @@ impl super::Adapter for Agy {
         // A command line holds 32K characters, more of them for quotes and
         // backslashes. The composer takes longer texts.
         let text = launch.mark.text.clone();
-        if text.encode_utf16().count() + text.matches(['"', '\\']).count() < 28 * 1024 {
+        if !text.is_empty()
+            && text.encode_utf16().count() + text.matches(['"', '\\']).count() < 28 * 1024
+        {
             launch.push(&["-i", &text]);
             next.typist = Typist::started();
         }
@@ -1222,12 +1236,31 @@ impl super::Adapter for Agy {
         Ok(keys.into_bytes())
     }
 
+    fn steer(&mut self, b: &Binding, _: &str, text: &str, shown: &str) -> io::Result<Vec<u8>> {
+        self.check(b)?;
+        if self.end.is_none()
+            && self.bound
+            && self.waiting.is_empty()
+            && !self.visiting
+            && self.replying.is_none()
+            && screen::read(shown).is_none()
+            && screen::composer(shown).as_deref() == Some("")
+        {
+            self.interjections.stage(text)
+        } else {
+            Err(ResourceBusy.into())
+        }
+    }
     fn follow_up(&mut self, binding: &Binding, text: &str) -> io::Result<Vec<u8>> {
         if self.instance != binding.session_instance
             || self.mark.session != binding.session_id
             || self.mark.turn == binding.turn_id
         {
             return Err(InvalidInput.into());
+        }
+        if self.mark.text.is_empty() {
+            self.mark.start_idle_turn(&self.root, binding, text)?;
+            return Ok(vec![]);
         }
         if self.end.is_none() || self.tail.is_none() {
             return Err(fail(ResourceBusy, "Antigravity is still in another turn"));
@@ -1272,6 +1305,9 @@ impl super::Adapter for Agy {
             Some("input_refused") => {
                 if binding.session_id != self.mark.session {
                     return Err(InvalidInput.into());
+                }
+                if self.interjections.rollback(&command["input"]) {
+                    return Ok(json!({}));
                 }
                 let (_, answer) = self
                     .proposed

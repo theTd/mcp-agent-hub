@@ -19,7 +19,7 @@ async fn main() {
         Some("import") => hub_runtime::import::run(&args[1..]),
         None | Some("--help" | "-h") => {
             println!("hub serve --help");
-            println!("hub account login --profile FILE --data-dir DIR --account ID");
+            println!("hub account login --profile FILE --data-dir DIR --account ID [--online [--hub-url http://127.0.0.1:PORT]]");
             cli::run(args).await
         }
         _ => cli::run(args).await,

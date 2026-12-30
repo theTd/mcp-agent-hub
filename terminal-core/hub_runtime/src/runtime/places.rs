@@ -116,7 +116,13 @@ impl Runtime {
         if profile.engine != s.engine {
             return Err(Error(409, "profile_changed"));
         }
-        profile.model(s.model.as_deref())?;
+        if !s
+            .model
+            .as_deref()
+            .is_some_and(|m| self.store.admin(&s.owner) && crate::discovery::known(profile, m))
+        {
+            profile.model(s.model.as_deref())?;
+        }
         self.directory(profile, s.spawn["cwd"].as_str())?;
         for root in engines::strings(&s.spawn["extra_roots"]) {
             if self.root(profile, root)? != Path::new(root) {

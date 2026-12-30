@@ -5,7 +5,7 @@ mod decision;
 mod ledger;
 #[cfg(test)]
 pub(crate) mod tests;
-pub(crate) use ledger::{init, lookup, refund, Permit};
+pub(crate) use ledger::{init, lookup, recent, refund, Permit};
 
 use crate::contract::{
     digest, id, now_ms, Binding, Error, Result, Session, INVALID, REVIEWER, STALE,
@@ -422,9 +422,12 @@ impl Batch {
         if let Some(backend) = self.backend {
             for (i, data) in self.jobs {
                 let b = backend.clone();
-                set.spawn(
-                    async move { (i, decision::review(b, data).await.unwrap_or_else(fault)) },
-                );
+                set.spawn(async move {
+                    let start = std::time::Instant::now();
+                    let mut row = decision::review(b, data).await.unwrap_or_else(fault);
+                    row["latency_ms"] = json!(start.elapsed().as_millis());
+                    (i, row)
+                });
             }
         }
         while !set.is_empty() {

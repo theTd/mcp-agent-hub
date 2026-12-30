@@ -5,7 +5,7 @@ use crate::contract::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub(super) fn home(data: Option<&Path>, id: &str) -> Result<PathBuf> {
+pub(crate) fn home(data: Option<&Path>, id: &str) -> Result<PathBuf> {
     // Both callers have a generated or validated 20-character hex ID.
     let data = data.ok_or(Error(409, "account_root_missing"))?;
     Ok(data.join(format!("c{}", &id[..4])))

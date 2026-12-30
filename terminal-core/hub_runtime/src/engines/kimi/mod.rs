@@ -68,6 +68,7 @@ struct Open {
 
 #[derive(Default)]
 struct Kimi {
+    interjections: super::Interjections,
     evidence: crate::insights::Evidence,
     observing: Option<i64>,
     instance: String,
@@ -295,6 +296,16 @@ impl Kimi {
                         self.evidence.clear();
                         self.answer.clear();
                         self.step.clear();
+                    }
+                    Some("user")
+                        if self.bound && self.end.is_none() && self.interjections.accept(&text) =>
+                    {
+                        self.observing = Some(id);
+                        self.resting = false;
+                        self.answer.clear();
+                        self.step.clear();
+                        self.evidence.reset_rolling();
+                        self.evidence.observe("kimi", row);
                     }
                     Some("user") if self.bound => {
                         self.evidence.observe_direct_user("kimi", row);
@@ -892,12 +903,29 @@ impl super::Adapter for Kimi {
         Ok(keys.into_bytes())
     }
 
+    fn steer(&mut self, b: &Binding, _: &str, text: &str, shown: &str) -> io::Result<Vec<u8>> {
+        self.check(b)?;
+        if self.end.is_none()
+            && self.bound
+            && self.open.is_empty()
+            && panel::read(shown).is_none()
+            && panel::composer(shown).as_deref() == Some("")
+        {
+            self.interjections.stage(text)
+        } else {
+            Err(ResourceBusy.into())
+        }
+    }
     fn follow_up(&mut self, binding: &Binding, text: &str) -> io::Result<Vec<u8>> {
         if self.instance != binding.session_instance
             || self.mark.session != binding.session_id
             || self.mark.turn == binding.turn_id
         {
             return Err(InvalidInput.into());
+        }
+        if self.mark.text.is_empty() {
+            self.mark.start_idle_turn(&self.root, binding, text)?;
+            return Ok(vec![]);
         }
         if self.end.is_none() || self.owner == 0 {
             return Err(fail(ResourceBusy, "Kimi is still in another turn"));
@@ -947,6 +975,9 @@ impl super::Adapter for Kimi {
             Some("input_refused") => {
                 if binding.session_id != self.mark.session {
                     return Err(InvalidInput.into());
+                }
+                if self.interjections.rollback(&command["input"]) {
+                    return Ok(json!({}));
                 }
                 let (_, answer) = self
                     .proposed

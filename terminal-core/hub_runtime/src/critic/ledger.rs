@@ -82,6 +82,7 @@ pub(crate) struct Permit {
 }
 impl Permit {
     pub(super) fn new(s: Spec, epoch: &str, mut body: Value) -> Self {
+        body["review_id"] = json!(id("review-"));
         body["session_id"] = json!(s.binding.session_id);
         body["turn_id"] = json!(s.binding.turn_id);
         Self {
@@ -162,4 +163,62 @@ pub(crate) fn lookup(
         params![sid,turn,actor,owner], |r|r.get(0)).optional()?;
     raw.map(|s| parse_object(s.as_bytes()).map_err(|_| UNAVAILABLE))
         .transpose()
+}
+
+pub(crate) fn recent(db: &Connection, limit: usize, hours: i64) -> Result<Value> {
+    if !(1..=500).contains(&limit) || !(1..=87600).contains(&hours) {
+        return Err(crate::contract::INVALID);
+    }
+    let mut q=db.prepare("SELECT sid,turn,body FROM routing_reviews WHERE claimed_sid IS NULL AND json_extract(body,'$.reviewed_at_ms')>=? ORDER BY json_extract(body,'$.reviewed_at_ms') DESC,rowid DESC")?;
+    let mut rows = q.query([now_ms() - hours * 3600000])?;
+    let (mut pass, mut warning, mut high, mut error, mut overridden) = (0usize, 0, 0, 0, 0);
+    let mut items = vec![];
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(2)?;
+        let v = parse_object(raw.as_bytes())?;
+        let verdict = match v["verdict"].as_str() {
+            Some("WARNING") => {
+                warning += 1;
+                "WARNING"
+            }
+            Some("HIGH_RISK") => {
+                high += 1;
+                "HIGH_RISK"
+            }
+            Some("MATCH" | "UNCERTAIN" | "OVERRIDE") => {
+                pass += 1;
+                "PASS"
+            }
+            _ => {
+                error += 1;
+                "ERROR"
+            }
+        };
+        overridden += usize::from(v["overridden"] == true);
+        if items.len() >= limit {
+            continue;
+        }
+        let selected = &v["selected"];
+        let safe = |v: &Value| {
+            v.as_str()
+                .filter(|s| !super::backend::sensitive(s))
+                .map(|s| s.chars().take(512).collect::<String>())
+        };
+        let reason = safe(&v["reason"]);
+        let sid: String = row.get(0)?;
+        let turn: String = row.get(1)?;
+        items.push(json!({"review_id":safe(&v["review_id"]).unwrap_or_else(||format!("{sid}/{turn}")),
+            "session_id":sid,"turn_id":turn,"created_at":v["reviewed_at_ms"].as_f64().unwrap_or_default()/1000.,
+            "verdict":verdict,"agent_type":safe(&selected["agent_type"]),"model":safe(&selected["effective_model"]),
+            "thinking_level":safe(&selected["effective_thinking_level"]),"overridden":v["overridden"]==true,
+            "override_reason":safe(&v["disposition"]["reason"]),"summary":reason.as_deref().unwrap_or_default(),
+            "reasons":reason.iter().collect::<Vec<_>>(),"latency_ms":v["latency_ms"].as_u64(),"error_code":safe(&v["reason_code"])}));
+    }
+    let blocked = warning + high;
+    let total = blocked + pass + error;
+    Ok(
+        json!({"v":1,"window_hours":hours,"limit":limit,"total":total,"items":items,
+        "summary":{"total":total,"pass":pass,"warning":warning,"high_risk":high,"overridden":overridden,"error":error,
+        "block_rate":blocked as f64/total.max(1) as f64,"override_rate":overridden as f64/blocked.max(1) as f64}}),
+    )
 }

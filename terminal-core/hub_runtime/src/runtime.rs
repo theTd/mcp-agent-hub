@@ -171,6 +171,7 @@ impl Runtime {
         let set = config.load_settings(&settings)?;
         store.restore_accounts(&set.accounts.usage)?;
         store.review = set.approval.review.clone();
+        store.update_display(&set, review_backend.as_ref().is_some_and(|b| b.enabled()));
         let mut feed_backlog = Vec::new();
         recover(
             &mut store,
@@ -318,13 +319,54 @@ impl Runtime {
                 );
             }
         }
+        if fields.get("leaf_worker") == Some(&json!(false))
+            && fields
+                .get("task")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            fields.insert("task".into(), json!(""));
+        }
         let spec: Spawn = serde_json::from_value(launch).map_err(|_| INVALID)?;
         let profile = self.set.profiles.get(&spec.agent_type).ok_or(INVALID)?;
         let features = engines::features(&profile.engine);
         if features.interactive && !self.store.admin(actor) {
             return Err(Error(403, "owner_only"));
         }
-        if !features.interactive || !spec.task.is_empty() {
+        if !self.store.admin(actor)
+            && (spec.env.is_some()
+                || spec.extra_args.is_some()
+                || spec.approval_reviewer_notes.is_some()
+                || spec.approval_reviewer_max_auto_approvals.is_some()
+                || spec
+                    .mcp_servers
+                    .values()
+                    .any(|v| v.get("command").is_some()))
+        {
+            return Err(INVALID);
+        }
+        if spec
+            .approval_reviewer_max_auto_approvals
+            .is_some_and(|v| v > 1000)
+            || spec
+                .approval_reviewer_notes
+                .as_ref()
+                .is_some_and(|v| v.chars().count() > 2000 || v.contains('\0'))
+            || spec
+                .env
+                .iter()
+                .flatten()
+                .any(|(k, v)| !engines::settable(k) || v.contains(char::is_control))
+            || spec.extra_args.iter().flatten().any(|a| {
+                a.is_empty()
+                    || a.contains(char::is_control)
+                    || crate::config::reserved_arg(&profile.engine, a)
+                    || (profile.engine == "codex" && crate::config::codex_transport(a))
+            })
+        {
+            return Err(INVALID);
+        }
+        if spec.leaf_worker || !spec.task.is_empty() {
             text(&spec.task)?;
         }
         match spec.approval_mode.as_deref() {
@@ -336,7 +378,12 @@ impl Runtime {
         if !profile.valid_level(spec.thinking_level.as_deref()) {
             return Err(INVALID);
         }
-        let model = profile.model(spec.model.as_deref())?;
+        let model = match spec.model.as_deref() {
+            Some(id) if self.store.admin(actor) && crate::discovery::known(profile, id) => {
+                Some(id.into())
+            }
+            _ => profile.model(spec.model.as_deref())?,
+        };
         let mut effort = None;
         if profile.engine == "agy" {
             if let Some(name) = spec.model.as_deref() {
@@ -386,6 +433,19 @@ impl Runtime {
             "title":spec.title.or(title),"approval_mode":mode,"mode_source":source,
             "thinking_level":thinking,"cwd":cwd});
         s.spawn.as_object_mut().unwrap().extend(settings);
+        for field in [
+            "env",
+            "extra_args",
+            "approval_reviewer_notes",
+            "approval_reviewer_max_auto_approvals",
+        ] {
+            if !payload[field].is_null() {
+                s.spawn[field] = payload[field].clone();
+            }
+        }
+        if actor == REVIEWER {
+            s.spawned_by = json!({"process":"审批代理","pid":null});
+        }
         let approval_reviewer = match spec.approval_reviewer {
             Some(choice) => choice,
             None if actor != REVIEWER && !features.interactive => {
@@ -451,7 +511,7 @@ impl Runtime {
             .is_some_and(|id| id != crate::routing::DEFAULT)
             && self
                 .set
-                .signed_in(&s.agent_type, picked.as_deref())
+                .launch_profile(&s.agent_type, picked.as_deref(), &s.spawn)
                 .is_none()
         {
             return Err(Error(409, "account_profile_incompatible"));
@@ -483,6 +543,14 @@ impl Runtime {
         kind: &str,
         from: Option<(Binding, bool)>,
     ) -> Result<Value> {
+        // Serialize a new account reference with the online login busy check.
+        // Once committed, the non-archived session itself protects the home.
+        let _account_guard = s
+            .account
+            .as_deref()
+            .filter(|id| self.set.accounts.managed.contains_key(*id))
+            .map(|id| crate::config::accounts::account_lock(&self.data, id))
+            .transpose()?;
         self.store.dispatchable(&s)?;
         let interactive = engines::features(&s.engine).interactive;
         // The previous terminal of a resumed session leaves first.
@@ -541,7 +609,9 @@ impl Runtime {
             &s.engine,
             worker::notifier(signal.clone(), self.wake.clone()),
         );
-        let profile = self.set.signed_in(&s.agent_type, s.account.as_deref());
+        let profile = self
+            .set
+            .launch_profile(&s.agent_type, s.account.as_deref(), &s.spawn);
         let (Some(engine), Some(mut profile)) = (engine, profile) else {
             // The profile was checked before the commit. Report a late change.
             let mut w = Worker::new(s, Box::new(engines::Missing));
@@ -558,6 +628,28 @@ impl Runtime {
         worker.usage = self.set.accounts.usage.clone();
         worker.pid = 0;
         let mut spawn = s.spawn.clone();
+        // Only runtime ownership, never a caller-provided flag, grants stdio.
+        if self.store.admin(&s.owner)
+            && spawn["mcp_servers"]
+                .as_object()
+                .is_some_and(|m| m.values().any(|v| v["command"].is_string()))
+        {
+            spawn["owner_stdio"] = json!(true);
+        }
+        if s.engine == "codex"
+            && !profile["mcp_servers"]
+                .as_object()
+                .is_none_or(|v| v.is_empty())
+        {
+            let overrides = spawn["mcp_servers"].take();
+            spawn["mcp_servers"] = profile["mcp_servers"].clone();
+            if let Some(m) = overrides.as_object() {
+                spawn["mcp_servers"]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(m.clone());
+            }
+        }
         if s.owner == REVIEWER {
             // Decided by who owns it. No caller can ask for it, or for less.
             spawn["toolless"] = json!(true);
@@ -713,6 +805,10 @@ impl Runtime {
         let from = (s.binding.clone(), false);
         let event = json!({"command_id":message.origin.command_id,"text":message.text});
         s.finish.push((message.origin.clone(), "starting"));
+        if s.status == Status::Idle {
+            s.task = message.text.clone();
+            s.spawn["task"] = json!(message.text);
+        }
         s.next_turn(Some(message.origin), message.text.clone());
         s.message_origin = s.launching.clone();
         self.store.advance(s, "turn_started", event, None, from)?;
@@ -946,7 +1042,11 @@ impl Runtime {
     }
     fn message(c: &Command) -> Result<&str> {
         let raw = c.payload["text"].as_str().ok_or(INVALID)?;
-        if c.payload.as_object().map(|o| o.len()) != Some(1) {
+        let intent = c.action == "send_to_subagent" && c.payload.get("intent").is_some();
+        if intent && !matches!(c.payload["intent"].as_str(), Some("queue" | "interject")) {
+            return Err(INVALID);
+        }
+        if c.payload.as_object().map(|o| o.len()) != Some(1 + usize::from(intent)) {
             return Err(INVALID);
         }
         text(raw)?;
@@ -967,6 +1067,65 @@ impl Runtime {
         {
             return Err(Error(503, "queue_full"));
         }
+        let interject =
+            c.payload["intent"] == "interject" && !s.settled() && s.status != Status::Idle;
+        let mut claimed = false;
+        if interject
+            && s.status == Status::Running
+            && s.request.is_none()
+            && s.messages.is_empty()
+            && self.store.check_turn(&s).is_ok()
+        {
+            let w = self
+                .workers
+                .get_mut(&s.binding.session_instance)
+                .ok_or(STALE)?;
+            if w.ready()
+                && !w.awaiting_answer
+                && w.binding == s.binding
+                && w.interrupt.is_none()
+                && w.facts.is_none()
+            {
+                let pending = reply(&s, c, "unconfirmed");
+                self.store.save(
+                    &mut s,
+                    "interject_claimed",
+                    json!({"command_id":c.command_id}),
+                    Some(Receipt {
+                        actor,
+                        command: c,
+                        body: &pending,
+                    }),
+                    None,
+                )?;
+                claimed = true;
+                let screen = w.screen(&self.core).unwrap_or_default();
+                let sent = lock(&w.engine).steer(&s.binding, &c.command_id, raw, &screen);
+                if sent
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+                {
+                    return Ok(pending);
+                }
+                if sent.is_ok_and(|bytes| w.direct(&self.core, &bytes)) {
+                    w.dirty = true;
+                    s.input_count = w.input_count;
+                    s.finish.push((Origin::new(actor, c), "accepted"));
+                    self.store.save(
+                        &mut s,
+                        "interject_sent",
+                        json!({"text":raw,"command_id":c.command_id}),
+                        None,
+                        None,
+                    )?;
+                    self.wake.notify_one();
+                    return self
+                        .store
+                        .receipt(actor, &c.command_id, None)?
+                        .ok_or(UNKNOWN);
+                }
+            }
+        }
         self.ticket += 1;
         let ticket = self.ticket;
         s.messages.push(Message {
@@ -974,15 +1133,26 @@ impl Runtime {
             ticket,
             text: raw.into(),
         });
-        let body = reply(&s, c, "queued");
+        let mut body = reply(&s, c, "queued");
+        if interject {
+            body["fallback_reason"] = json!("queued_until_turn_end");
+        }
+        if claimed {
+            s.finish.push((Origin::new(actor, c), "queued"));
+        }
         let receipt = Receipt {
             actor,
             command: c,
             body: &body,
         };
         let event = json!({"command_id":c.command_id,"ticket":ticket});
-        self.store
-            .save(&mut s, "message_queued", event, Some(receipt), None)?;
+        self.store.save(
+            &mut s,
+            "message_queued",
+            event,
+            (!claimed).then_some(receipt),
+            None,
+        )?;
         self.enqueue(ticket, &s, true);
         // An idle session begins at once. A failed commit leaves it queued.
         let _ = self.dispatch();
@@ -1093,6 +1263,10 @@ impl Runtime {
             worker.interrupt = Some(c.command_id.clone());
         }
         let sent = bytes.is_ok_and(|bytes| worker.direct(&self.core, &bytes));
+        if sent && s.status == Status::Idle && worker.interactive() {
+            s.status = Status::Running;
+            worker.settled = false;
+        }
         s.input_count = worker.input_count;
         worker.dirty = true;
         self.wake.notify_one();
@@ -1116,7 +1290,10 @@ impl Runtime {
         if s.archived {
             return Err(Error(409, "already_archived"));
         }
-        let idle = s.settled() && !s.owes() && s.request.is_none() && s.replaced.is_empty();
+        let idle = (s.settled() || s.status == Status::Idle)
+            && !s.owes()
+            && s.request.is_none()
+            && s.replaced.is_empty();
         if !idle && c.action == "collect_and_terminate" {
             return Err(Error(409, "still_running"));
         }
@@ -1363,6 +1540,59 @@ impl Runtime {
         }
         let settings = self.config.amend(&self.set, &self.settings, &c.payload)?;
         let set = self.config.load_settings(&settings)?;
+        if let Some(create) = c
+            .payload
+            .get("create_profile")
+            .filter(|v| v["home"].is_null() && v["template"].is_null())
+        {
+            let home = &set.profiles[create["id"].as_str().ok_or(INVALID)?].home;
+            crate::config::accounts::safe(home)?;
+            io(fs::create_dir_all(home))?;
+        }
+        let mut remove = None;
+        let _delete_guard;
+        if let Some(id) = c
+            .payload
+            .pointer("/accounts/delete/account")
+            .and_then(Value::as_str)
+        {
+            if self
+                .store
+                .active()?
+                .iter()
+                .any(|s| s.account.as_deref() == Some(id))
+                || self
+                    .workers
+                    .values()
+                    .any(|w| w.slot.account.as_deref() == Some(id))
+            {
+                return Err(Error(409, "account_in_use"));
+            }
+            _delete_guard = crate::config::accounts::account_lock(&self.data, id)?;
+            let codex = self.set.accounts.accounts[id].engine == "codex";
+            let path = if codex {
+                crate::config::layout::home(Some(&self.data), id)?
+            } else {
+                self.data.join("accounts").join(id)
+            };
+            if crate::config::accounts::safe(&path)? {
+                if self.set.accounts.accounts[id].home.as_ref() != Some(&path)
+                    || !path.is_dir()
+                    || set
+                        .profiles
+                        .values()
+                        .any(|p| p.home.starts_with(&path) || p.cwd.starts_with(&path))
+                    || set
+                        .accounts
+                        .accounts
+                        .values()
+                        .any(|a| a.home.as_ref() == Some(&path))
+                {
+                    return Err(Error(409, "account_conflict"));
+                }
+                remove = Some((path, codex.then_some(id)));
+            }
+        }
         let body = json!({"v":1,"command_id":c.command_id,"state":"accepted","accepted":true,
             "routing_revision":set.routing.revision});
         let receipt = Receipt {
@@ -1370,8 +1600,30 @@ impl Runtime {
             command: c,
             body: &body,
         };
-        self.store.configure(&settings, receipt)?;
+        self.store.configure(&settings, receipt, move || {
+            if let Some((path, short_id)) = remove {
+                let mut pins = Vec::new();
+                crate::insights::pin_local_directory(path.parent().ok_or(INVALID)?, &mut pins)
+                    .ok_or(Error(409, "account_home_unsafe"))?;
+                // All ancestors and the literal child were checked for reparse points.
+                // remove_dir_all on Windows unlinks nested reparse points without descending.
+                if crate::config::accounts::safe(&path)? {
+                    if let Some(id) = short_id {
+                        if !crate::config::accounts::plain(&path) {
+                            return Err(Error(409, "account_home_unsafe"));
+                        }
+                        crate::config::accounts::check_owner(&path, id)?;
+                    }
+                    io(fs::remove_dir_all(&path))?;
+                }
+            }
+            Ok(())
+        })?;
         self.store.review = set.approval.review.clone();
+        self.store.update_display(
+            &set,
+            self.review_backend.as_ref().is_some_and(|b| b.enabled()),
+        );
         (self.settings, self.set) = (settings, set);
         self.wake.notify_one();
         Ok(body)
@@ -1444,13 +1696,50 @@ impl Runtime {
         Ok(json!({"url":url,"session_instance":instance,"expires_at":expires_at,"input":input}))
     }
     /// Everything the owner has set, and what of the old settings has no effect.
+    pub fn reviewer_probe(&self, actor: &str) -> Result<(Option<crate::critic::Backend>, Value)> {
+        self.owner(actor, &Value::Null)?;
+        if let Some(b) = self.review_backend.as_ref().filter(|b| b.enabled()) {
+            let info = b.summary();
+            return Ok((
+                Some(b.clone()),
+                json!({"mode":"api","model":info["model"],"protocol":info["protocol"]}),
+            ));
+        }
+        let Some(id) = &self.set.approval.agent else {
+            return Ok((
+                None,
+                json!({"ok":false,"mode":"none","latency_ms":0,"model":null,"protocol":null,"error_code":"not_configured","detail":"尚未配置外部审批 API 或本机评审 Agent"}),
+            ));
+        };
+        let p = self.set.profiles.get(id);
+        let code = match p {
+            None => Some("profile_missing"),
+            Some(p) if !engines::toolless(&p.engine) => Some("agent_not_toolless"),
+            Some(p) if !p.executable.is_file() => Some("executable_missing"),
+            _ => self.set.refuses(id, None, None),
+        };
+        Ok((
+            None,
+            json!({"mode":"agent","protocol":"agent","model":p.and_then(|p|p.model.as_ref()),"agent":id,"latency_ms":0,"ok":code.is_none(),"error_code":code,"detail":code}),
+        ))
+    }
     pub fn settings(&self, actor: &str) -> Result<Value> {
         self.owner(actor, &Value::Null)?;
         let mut settings = self.set.view(&self.quotas()?);
+        for (id, p) in &self.set.profiles {
+            let mut profile = json!(p);
+            profile.as_object_mut().unwrap().remove("path");
+            profile["editable"] = json!(true);
+            if let Some(template) = self.set.templates.get(id) {
+                profile["template"] = json!(template);
+            }
+            settings["profiles"][id] = profile;
+        }
+        settings["approval"]["backend"] = json!(self.review_backend.as_ref().map(|b| b.summary()));
         if let Some(backend) = &self.review_backend {
             settings["approval"]["review"]["backend"] = backend.settings();
         }
-        Ok(json!({"v":1,"settings":settings,
+        Ok(json!({"v":1,"can_edit_profiles":true,"settings":settings,
             "not_applied":self.config.unused,"load":self.load()}))
     }
     /// Open turns and waiting ones, by engine and by group of models.
@@ -1485,6 +1774,10 @@ impl Runtime {
         rows.collect()
     }
     /// The profiles, and the guide for choosing among them in `cwd`.
+    pub fn scan_targets(&self, actor: &str) -> Result<Vec<Profile>> {
+        self.owner(actor, &Value::Null)?;
+        Ok(self.set.profiles.values().cloned().collect())
+    }
     pub fn profiles(&self, actor: &str, cwd: Option<&str>) -> Result<Value> {
         let admin = self.store.admin(actor);
         let profiles = self
@@ -1500,7 +1793,7 @@ impl Runtime {
                 let models = p.model.iter().chain(&p.models).filter(|m| self.set.offers(p, m));
                 let models = models.collect::<std::collections::BTreeSet<_>>();
                 let notes = engine.map(|e| e.model_notes.iter().filter(|(m, _)| models.contains(m)));
-                json!({"id":id,"engine":p.engine,"enabled":p.enabled,"available":reason.is_none(),
+                let mut row=json!({"id":id,"engine":p.engine,"enabled":p.enabled,"available":reason.is_none(),
                     "reason":reason,"model":p.model,"models":models,
                     "model_notes":notes.map(|n| n.collect::<BTreeMap<_, _>>()),
                     "name":p.name,"description":p.description,"when_to_use":p.when_to_use,
@@ -1510,12 +1803,21 @@ impl Runtime {
                         "user_rules_can_skip_hub_cards":matches!(p.engine.as_str(), "kimi" | "agy")},
                     "running":self.workers.values().filter(open).count(),
                     "queued":self.queue.values().filter(|q| q.slot.profile == *id).count(),
-                    "limit":effective_limit(p, &self.set.concurrency)})
+                    "limit":effective_limit(p, &self.set.concurrency)});
+                if admin {
+                    let mut fields=json!(p);
+                    fields.as_object_mut().unwrap().remove("path");
+                    row.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+                    row["editable"]=json!(true);
+                    row["removable"]=json!(self.set.templates.contains_key(id) || self.settings["created"][id] == true);
+                }
+                crate::discovery::attach(&mut row,p,|id|self.set.offers(p,id));
+                row
             })
             .collect::<Vec<_>>();
         let guide = self.set.routing.effective(cwd, &self.quotas()?);
         Ok(
-            json!({"v":1,"profiles":profiles,"concurrency":self.set.concurrency,"load":self.load(),"routing":guide}),
+            json!({"v":1,"default_cwd":if admin {self.store.default_cwd()} else {String::new()},"can_edit_profiles":admin,"profiles":profiles,"concurrency":self.set.concurrency,"load":self.load(),"routing":guide}),
         )
     }
     /// Compact MCP projection of `profiles`: omits disabled profiles/engines,
@@ -1682,6 +1984,13 @@ impl Runtime {
                 w.request_size(&rec.resize_requests);
                 if rec.alive {
                     w.printed(now);
+                    if w.output_at
+                        .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(500))
+                    {
+                        if self.store.printed(&w.binding, now_ms()).is_ok() {
+                            w.output_at = Some(now);
+                        }
+                    }
                 } else {
                     w.exit = Some((rec.pid, rec.exit_code));
                     w.dirty = true;

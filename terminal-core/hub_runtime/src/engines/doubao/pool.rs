@@ -115,7 +115,10 @@ pub fn specs(profile: &Value, spawn: &Value) -> io::Result<BTreeMap<String, Spec
             if name.is_empty() || name.len() > 64 || !name.bytes().all(known) {
                 return Err(refuse("MCP server names use A-Z a-z 0-9 _ - only"));
             }
-            all.insert(name.clone(), spec(name, raw, trusted)?);
+            all.insert(
+                name.clone(),
+                spec(name, raw, trusted || spawn["owner_stdio"] == true)?,
+            );
         }
     }
     Ok(all)

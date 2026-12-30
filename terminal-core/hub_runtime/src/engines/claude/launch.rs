@@ -225,7 +225,10 @@ fn mcp(profile: &Value, spawn: &Value) -> io::Result<(Map<String, Value>, Vec<St
             return Err(refuse("mcp_servers"));
         }
         for (name, spec) in listed.as_object().into_iter().flatten() {
-            servers.insert(name.clone(), server(name, spec, trusted)?);
+            servers.insert(
+                name.clone(),
+                server(name, spec, trusted || spawn["owner_stdio"] == true)?,
+            );
         }
         let off = &source["disabled_mcp_servers"];
         if !off.is_null()
@@ -409,7 +412,10 @@ pub fn argv(plan: &Plan) -> io::Result<Vec<String>> {
     } else {
         "--session-id"
     };
-    argv.extend([flag.into(), plan.session.into(), plan.task.clone()]);
+    argv.extend([flag.into(), plan.session.into()]);
+    if !plan.task.is_empty() {
+        argv.push(plan.task.clone());
+    }
     let units = |arg: &String| arg.encode_utf16().count() + arg.matches(['"', '\\']).count() + 3;
     if argv.iter().map(units).sum::<usize>() > COMMAND_LINE {
         return Err(refuse("command line too long"));

@@ -70,6 +70,14 @@ impl Runtime {
     }
 
     pub fn prepare(&mut self, actor: &str, c: Command) -> Result<Admission> {
+        self.prepare_from(actor, c, None)
+    }
+    pub fn prepare_from(
+        &mut self,
+        actor: &str,
+        c: Command,
+        peer: Option<crate::caller::Peer>,
+    ) -> Result<Admission> {
         c.validate()?;
         if !c.target.is_null() {
             return Err(INVALID);
@@ -121,6 +129,20 @@ impl Runtime {
                 None => {}
             }
             let mut s = self.plan(actor, &t.payload, &pending)?;
+            if let Some(p) = &peer {
+                let parent = p.ancestors.iter().find_map(|pid| {
+                    self.workers
+                        .values()
+                        .find(|w| w.pid == *pid && w.exit.is_none() && !w.leaving())
+                });
+                if let Some(parent) =
+                    parent.and_then(|w| self.store.session(actor, &w.binding.session_id).ok())
+                {
+                    s.spawned_by = json!({"session_id":parent.binding.session_id,"title":parent.spawn["title"].as_str().unwrap_or(&parent.agent_type)});
+                } else if !c.command_id.starts_with("web-") {
+                    s.spawned_by = json!({"process":p.process,"pid":p.pid});
+                }
+            }
             if c.action == "spawn_subagents" {
                 s.group = Some(format!("{actor}/{}", c.command_id));
             }

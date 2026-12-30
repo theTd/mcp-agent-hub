@@ -146,6 +146,8 @@ enum Proposal {
 
 #[derive(Default)]
 pub struct Omp {
+    idle: bool,
+    interjections: crate::engines::Interjections,
     evidence: crate::insights::Evidence,
     binding: Binding,
     root: PathBuf,
@@ -247,6 +249,7 @@ impl Omp {
     }
     fn begin(&mut self, b: &Binding, input: &str) {
         self.evidence = Default::default();
+        self.interjections = Default::default();
         self.binding = b.clone();
         self.calls.clear();
         self.resolved.clear();
@@ -376,6 +379,13 @@ impl Omp {
                     Some([part]) if part["type"] == "text" => part["text"].as_str(),
                     _ => msg["content"].as_str(),
                 };
+                if self.expected.is_none()
+                    && !self.conflict
+                    && input.is_some_and(|text| self.interjections.accept(text))
+                {
+                    self.evidence.observe("omp", &row);
+                    return Ok(());
+                }
                 if self
                     .typing
                     .as_ref()
@@ -841,7 +851,10 @@ impl Adapter for Omp {
         );
         self.begin(b, &input);
         self.checkpoint(true)?;
-        argv.push(input);
+        self.idle = spawn["task"] == "";
+        if !self.idle {
+            argv.push(input);
+        }
         let cwd = Path::new(text(spawn, "cwd")?);
         let mut vars = environment(profile, &self.root)?;
         let home = PathBuf::from(&vars["HOME"]);
@@ -1018,17 +1031,34 @@ impl Adapter for Omp {
         Ok(key.into())
     }
 
+    fn steer(&mut self, b: &Binding, _: &str, text: &str, shown: &str) -> io::Result<Vec<u8>> {
+        self.refresh()?;
+        if b == &self.binding
+            && !self.conflict
+            && self.expected.is_none()
+            && self.outcome.is_none()
+            && self.typing.is_none()
+            && self.pending.is_empty()
+            && self.events.partial.is_empty()
+            && composer(shown).as_deref() == Some("")
+        {
+            self.interjections.stage(text)
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
     fn follow_up(&mut self, b: &Binding, text: &str) -> io::Result<Vec<u8>> {
         self.refresh()?;
         if b.session_instance != self.binding.session_instance
             || b.session_id != self.binding.session_id
             || b.task_id != self.binding.task_id
             || b.turn_id == self.binding.turn_id
-            || !self.finished()
+            || (!self.idle && !self.finished())
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         crate::contract::text(text).map_err(|_| io::ErrorKind::InvalidInput)?;
+        self.idle = false;
         self.begin(b, text);
         self.typing = Some(Typing {
             text: lines(text),
@@ -1043,6 +1073,9 @@ impl Adapter for Omp {
         // Only after the writer has proved a proposal was never queued. A
         // fresh observation must still re-establish focus and the whole draft.
         if *b == self.binding && command["action"] == "input_refused" {
+            if self.interjections.rollback(&command["input"]) {
+                return Ok(json!({}));
+            }
             let input = text(command, "input")?;
             match self.proposed {
                 Some(Proposal::Interrupt) if input == "\x1b" => self.early = true,
@@ -1181,6 +1214,20 @@ mod tests {
     fn framed(input: &str) -> String {
         let rule = "─".repeat(40);
         format!("old\n{rule}\n❯ {input}\n{rule}\n status")
+    }
+
+    #[test]
+    fn r1_steer_keeps_native_completion_and_evidence() {
+        let dir = Temp::new();
+        let (mut omp, _) = dir.ready();
+        omp.outcome = None;
+        let b = omp.binding.clone();
+        crate::engines::steer_note(&mut omp, &b, &framed(""));
+        fs::write(dir.0.join("native.jsonl"),r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"mid-turn note"}]}}
+{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"after note"}]}}
+"#).unwrap();
+        let result = omp.observe(&b, 42, &framed("")).unwrap();
+        crate::engines::assert_steered(&mut omp, &result);
     }
 
     #[test]

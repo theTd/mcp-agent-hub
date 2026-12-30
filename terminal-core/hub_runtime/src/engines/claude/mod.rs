@@ -105,6 +105,7 @@ impl Card {
 
 /// A follow-up on its way through the composer.
 struct Typing {
+    pending_paste: Option<String>,
     since: Instant,
     shown: Option<(String, Instant)>,
     entered: bool,
@@ -513,6 +514,11 @@ impl Live {
         } else if typing.since.elapsed() > TYPING {
             let code = ["follow_up_not_accepted", "follow_up_unconfirmed"];
             return Some(json!({"error":code[usize::from(typing.entered)]}));
+        } else if typing.pending_paste.is_some() {
+            if blocked(screen).is_none() && composer(screen).as_deref() == Some("") {
+                typing.since = Instant::now();
+                return Some(json!({"input":typing.pending_paste.take()}));
+            }
         } else if !typing.entered {
             match (&typing.shown, shown) {
                 (Some((old, at)), Some(new)) if *old == new => {
@@ -663,12 +669,24 @@ impl Live {
         }
         // A delivered answer without a trace of its own ends with its turn.
         let open = self.cards.iter().any(|card| card.sent.is_none());
-        if open || !self.early.is_empty() || self.main.outcome().is_none() {
+        if open
+            || !self.early.is_empty()
+            || (self.main.outcome().is_none() && !self.main.words.is_empty())
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         // A pasted message without Enter. `!` would run a shell command without
         // asking, and `/` a Claude command.
-        let words = typed(words);
+        let booting = !self.started && !self.main.prompted();
+        let words = if booting {
+            format!(
+                "[Hub Session: session_id={}]\n{}",
+                b.session_id,
+                typed(words)
+            )
+        } else {
+            typed(words)
+        };
         self.cards.clear();
         self.main.next_turn(dense(&words));
         self.agents.clear();
@@ -676,13 +694,17 @@ impl Live {
         self.resolved = None;
         self.esc = None;
         self.cleared = false;
+        let paste = format!("\x1b[200~{words}\x1b[201~");
         self.typing = Some(Typing {
+            pending_paste: booting.then(|| paste.clone()),
             since: Instant::now(),
             shown: None,
             entered: false,
         });
         self.save()?;
-        let paste = format!("\x1b[200~{words}\x1b[201~");
+        if booting {
+            return Ok(vec![]);
+        }
         self.proposed = Some(paste.clone());
         Ok(paste.into_bytes())
     }
@@ -798,6 +820,11 @@ impl Adapter for Claude {
             b.session_id,
             text(spawn, "task")?
         );
+        let task = if spawn["task"] == "" {
+            String::new()
+        } else {
+            task
+        };
         live.main.words = dense(&task);
         let argv = launch::argv(&launch::Plan {
             profile,
@@ -861,6 +888,23 @@ impl Adapter for Claude {
             .map(|()| vec![])
     }
 
+    fn steer(&mut self, b: &Binding, _: &str, text: &str, shown: &str) -> io::Result<Vec<u8>> {
+        let live = self.live.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        live.refresh()?;
+        if live.binding == *b
+            && live.started
+            && !live.review
+            && live.cards.is_empty()
+            && live.early.is_empty()
+            && live.typing.is_none()
+            && live.main.outcome().is_none()
+            && composer(shown).as_deref() == Some("")
+        {
+            live.main.interjections.stage(&typed(text))
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
     fn follow_up(&mut self, b: &Binding, words: &str) -> io::Result<Vec<u8>> {
         let live = self.live.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         live.follow_up(b, words)
@@ -870,6 +914,9 @@ impl Adapter for Claude {
         let live = self.live.as_mut().filter(|live| live.binding == *b);
         let live = live.ok_or(io::ErrorKind::WouldBlock)?;
         if command["action"] == "input_refused" {
+            if live.main.interjections.rollback(&command["input"]) {
+                return Ok(json!({}));
+            }
             let input = text(command, "input")?;
             if live.proposed.as_deref() != Some(input) {
                 return Err(refuse("input"));

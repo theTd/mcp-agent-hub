@@ -1329,3 +1329,51 @@ fn live() {
         other => panic!("unknown case {other}"),
     }
 }
+
+#[test]
+fn r1_steer_keeps_native_completion_and_evidence() {
+    let mut d = Desk::new();
+    d.live.main.words = "go".into();
+    d.see("");
+    let b = d.live.binding.clone();
+    let live = std::mem::replace(
+        &mut d.live,
+        Live::new(&b, &d.dir, d.dir.join("projects"), "W:\\a", "S"),
+    );
+    let mut claude = Claude { live: Some(live) };
+    crate::engines::steer_note(&mut claude, &b, &shows(""));
+    d.rows(&[
+        prompt("mid-turn note"),
+        say(
+            "z",
+            "end_turn",
+            json!([{"type":"text","text":"after note"}]),
+        ),
+        end(),
+    ]);
+    let result = claude.observe(&b, 7, "").unwrap();
+    crate::engines::assert_steered(&mut claude, &result);
+}
+
+#[test]
+fn r1_idle_first_turn_waits_for_composer() {
+    let dir = crate::engines::records::tests::Dir::new();
+    for name in ["home/.claude/projects", "runs", "work"] {
+        fs::create_dir_all(dir.0.join(name)).unwrap();
+    }
+    let p =
+        json!({"executable":"C:/x/claude.exe","cwd":dir.0.join("work"),"home":dir.0.join("home")});
+    let mut c = Claude::default();
+    let mut b = Binding::new("claude");
+    c.launch(&p, &json!({"task":""}), &dir.0.join("runs"), &b)
+        .unwrap();
+    b.turn_id = "turn-one".into();
+    assert!(c.follow_up(&b, "hello").unwrap().is_empty());
+    for screen in ["starting", "Yes, I trust", &shows("draft")] {
+        assert!(c.observe(&b, 7, screen).unwrap()["input"].is_null());
+    }
+    let initial = c.observe(&b, 7, &shows("")).unwrap();
+    let paste = initial["input"].as_str().unwrap();
+    assert!(paste.starts_with("\x1b[200~") && paste.ends_with("hello\x1b[201~"));
+    assert!(c.observe(&b, 7, &shows("")).unwrap()["input"].is_null());
+}

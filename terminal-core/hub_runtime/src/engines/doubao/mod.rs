@@ -402,6 +402,7 @@ pub struct Doubao {
     cwd: PathBuf,
     env: HashMap<String, String>,
     record: Option<Record>,
+    bootstrap: Option<String>,
     bridge: Option<Bridge>,
     /// Where this turn starts in the native files (with copy-truncate anchors).
     marks: BTreeMap<PathBuf, Mark>,
@@ -1457,6 +1458,7 @@ impl Adapter for Doubao {
             parts.push(note(&names, &file)?);
             self.bridge = Some(bridge);
         }
+        self.bootstrap = task.is_empty().then(|| parts.join(" "));
         parts.push(task.into());
         let text = parts.join(" ");
         let text = if resumed.is_some() {
@@ -1480,6 +1482,9 @@ impl Adapter for Doubao {
             None => Record::new(root, &self.session, resumed),
         });
         self.begin(binding, text)?;
+        if task.is_empty() {
+            self.phase = Phase::Ended;
+        }
         if let Some(record) = self.record.as_mut().filter(|_| lost.is_some()) {
             // Until this process sends it, any prompt of ours since then is it.
             record.begin(resumed.map_or(&marker(&self.session), |_| TURN));
@@ -1521,6 +1526,24 @@ impl Adapter for Doubao {
         self.answer(request, decision, screen)
     }
 
+    fn steer(&mut self, b: &Binding, _: &str, text: &str, shown: &str) -> io::Result<Vec<u8>> {
+        let screen = Screen::new(shown);
+        if self.mine(b)
+            && self.phase == Phase::Running
+            && self.open.is_none()
+            && !self.carded()
+            && screen.card().is_none()
+            && screen.free()
+        {
+            self.record
+                .as_mut()
+                .ok_or(io::ErrorKind::NotConnected)?
+                .interjections
+                .stage(text)
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
     fn follow_up(&mut self, binding: &Binding, text: &str) -> io::Result<Vec<u8>> {
         if binding.session_instance != self.instance
             || binding.session_id != self.session
@@ -1533,7 +1556,12 @@ impl Adapter for Doubao {
             watch.reused();
         }
         self.old_failure = self.failure.take().map(|(_, row, _)| row);
-        self.begin(binding, tagged(binding, text))?;
+        let prompt = match &self.bootstrap {
+            Some(prefix) if !prefix.is_empty() => flatten(&format!("{prefix} {text}")),
+            _ => tagged(binding, text),
+        };
+        self.begin(binding, prompt)?;
+        self.bootstrap = None;
         // `observe` offers it once the composer is ready.
         Ok(Vec::new())
     }
@@ -1542,6 +1570,13 @@ impl Adapter for Doubao {
         if command["action"] == "input_refused" {
             if !self.mine(binding) || self.phase == Phase::Ended {
                 return Err(refuse("stale turn"));
+            }
+            if self
+                .record
+                .as_mut()
+                .is_some_and(|r| r.interjections.rollback(&command["input"]))
+            {
+                return Ok(json!({}));
             }
             let (_, write) = self
                 .proposed

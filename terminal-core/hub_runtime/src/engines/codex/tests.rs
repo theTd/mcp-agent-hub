@@ -1640,6 +1640,10 @@ impl Loopback {
                         peer.inputs.push(p);
                         json!({"turn":{"id":format!("N{}",peer.inputs.len())}})
                     }
+                    "turn/steer" => {
+                        peer.inputs.push(p);
+                        json!({"turnId":"N1"})
+                    }
                     "fixture/drain" => {
                         for event in peer.events.drain(..) {
                             ws.send(tungstenite::Message::text(event.to_string()))
@@ -2030,4 +2034,38 @@ fn control_socket_matches_across_windows_directory_junction() {
 
     let _ = fs::remove_dir(&junction_home);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r1_steer_keeps_native_completion_and_evidence() {
+    let fx = Loopback::new();
+    let b = Binding::new("codex");
+    let mut adapter = with_wake(Arc::new(|| {}));
+    adapter
+        .launch(&fx.profile, &json!({"task":"first"}), &fx.root, &b)
+        .unwrap();
+    adapter.observe(&b, 7, "").unwrap();
+    fx.emit(vec![
+        started("T", "N1", "N1"),
+        event("item/started", "N1", user(&b.turn_id, "first")),
+    ]);
+    adapter.observe(&b, 7, "").unwrap();
+    assert!(adapter
+        .steer(&b, "note", "mid-turn note", "")
+        .unwrap()
+        .is_empty());
+    let sent = lock(&fx.peer).inputs.last().unwrap().clone();
+    assert_eq!(sent["expectedTurnId"], "N1");
+    assert_eq!(sent["clientUserMessageId"], "note");
+    assert_eq!(sent["input"][0]["text"], "mid-turn note");
+    let mut echo = user("note", "mid-turn note");
+    echo["item"]["id"] = json!("steer");
+    let answer = json!({"id":"a","type":"agentMessage","text":"after note"});
+    fx.emit(vec![
+        event("item/started", "N1", echo),
+        event("item/completed", "N1", json!({"item":answer})),
+        completed("N1", "completed", json!([answer])),
+    ]);
+    let result = adapter.observe(&b, 7, "").unwrap();
+    crate::engines::assert_steered(&mut *adapter, &result);
 }

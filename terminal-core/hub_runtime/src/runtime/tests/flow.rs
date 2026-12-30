@@ -6,6 +6,7 @@ mod choices;
 mod delivery;
 mod desktop;
 mod endings;
+mod parity;
 mod places;
 use super::*;
 use crate::engines::{environment, Adapter, Features};
@@ -696,7 +697,7 @@ fn the_owner_alone_switches_profiles_and_opens_a_shell() {
         let profiles = |r: &Rig, actor| r.rt.profiles(actor, None).unwrap().to_string();
         assert!(!profiles(r, "parent").contains("shell"));
         let profiles = profiles(r, "desktop");
-        assert!(profiles.contains("shell") && !profiles.contains("cmd.exe"));
+        assert!(profiles.contains("shell") && profiles.contains("cmd.exe"));
         let bypass = task(json!({"approval_mode":"bypass"}));
         assert_eq!(
             r.call("parent", "s", "spawn_subagent", None, bypass),
@@ -719,7 +720,7 @@ fn the_owner_alone_switches_profiles_and_opens_a_shell() {
             r.call("parent", "off", "configure", None, off.clone()),
             Err(Error(403, "owner_only"))
         );
-        let bad = json!({"profiles":{"w":{"executable":"C:/x.exe"}}});
+        let bad = json!({"profiles":{"w":{"executable":"relative.exe"}}});
         assert_eq!(
             r.call("desktop", "bad", "configure", None, bad),
             Err(INVALID)

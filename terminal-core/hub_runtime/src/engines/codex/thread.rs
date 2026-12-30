@@ -102,6 +102,7 @@ pub struct Thread {
     guest: Option<String>,
     /// `clientUserMessageId` of our input. It is what names the native turn.
     client: String,
+    pub(super) interjections: HashSet<String>,
     pub(super) evidence: crate::insights::Evidence,
     /// Input was under way when the connection broke.
     doubt: bool,
@@ -315,7 +316,10 @@ impl Thread {
     fn item(&mut self, thread: &str, turn: &str, item: &Value, done: bool) {
         if self.observing(thread, turn) {
             if text(item, "type") == "userMessage" {
-                let direct = !self.client.is_empty() && text(item, "clientId") != self.client;
+                let client = text(item, "clientId");
+                let direct = !self.client.is_empty()
+                    && client != self.client
+                    && !self.interjections.contains(client);
                 self.evidence.codex_user_message(item, direct);
             } else {
                 self.evidence.codex_item(item, done);

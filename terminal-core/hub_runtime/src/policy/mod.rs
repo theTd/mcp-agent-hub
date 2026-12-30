@@ -377,7 +377,7 @@ pub(crate) fn default_reviewer(review: &Value, engine: &str) -> bool {
 pub(crate) fn needs_principle(settings: &Value, engine: &str) -> bool {
     reviewer(settings, engine).is_ok() && settings["review"]["require_parent_principle"] != false
 }
-fn reviewer(settings: &Value, engine: &str) -> Result<(), &'static str> {
+pub(crate) fn reviewer(settings: &Value, engine: &str) -> Result<(), &'static str> {
     if settings["approval_reviewer"] != true {
         Err("not_opted_in")
     } else if settings["review"]["enabled"] != true || review::limits(&settings["review"]).is_none()

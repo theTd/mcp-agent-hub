@@ -531,6 +531,28 @@ impl Routing {
             Err(Error(409, "preset_in_use"))
         }
     }
+    // Only work sent under this revision counts, so an edit ends the detour.
+    fn active_fallback(&self, id: &str, quotas: &[Quota], now: i64) -> Option<(&String, i64)> {
+        let spare = self.policy.fallbacks.get(id)?;
+        let until = quotas
+            .iter()
+            .filter(|q| q.preset.as_deref() == Some(id) && q.revision == self.revision)
+            .map(|q| q.at_ms.saturating_add(self.policy.fallback_minutes.ms()))
+            .max()?;
+        (until > now).then_some((spare, until))
+    }
+
+    pub(crate) fn failovers(&self, quotas: &[Quota]) -> Value {
+        let now = now_ms();
+        let mut active = json!({});
+        for source in self.policy.fallbacks.keys() {
+            if let Some((id, until)) = self.active_fallback(source, quotas, now) {
+                active[source] = json!({"id":id,"until_ms":until});
+            }
+        }
+        active
+    }
+
     /// The guide for work in `cwd` at this moment.
     pub fn effective(&self, cwd: Option<&str>, quotas: &[Quota]) -> Value {
         let Some(mut id) = self.active.as_ref() else {
@@ -554,14 +576,7 @@ impl Routing {
         if let Some((_, bound)) = nearest {
             (id, source, until) = (bound, "project", None);
         }
-        // Only work that was sent under this very revision counts, so any edit ends the detour.
-        let ran_out = quotas
-            .iter()
-            .filter(|q| q.preset.as_ref() == Some(id) && q.revision == self.revision)
-            .map(|q| q.at_ms + self.policy.fallback_minutes.ms())
-            .max()
-            .filter(|until| *until > now);
-        if let (Some(spare), Some(end)) = (self.policy.fallbacks.get(id), ran_out) {
+        if let Some((spare, end)) = self.active_fallback(id, quotas, now) {
             (id, source, until) = (spare, "fallback", Some(end));
         }
         let Some(preset) = self.items.iter().find(|p| &p.id == id) else {

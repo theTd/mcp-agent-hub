@@ -1994,3 +1994,30 @@ fn cancel_before_kill_never_sends_enter_and_defers_interrupted_until_written() {
     rec_after.recover(&runs, &rig.binding, &json!({})).unwrap();
     assert_eq!(rec_after.halted.as_deref(), Some("interrupted"));
 }
+
+#[test]
+fn r1_steer_keeps_native_completion_and_evidence() {
+    let mut rig = Rig::new();
+    rig.running();
+    rig.recorded();
+    rig.see(100, BUSY);
+    crate::engines::steer_note(&mut rig.doubao, &rig.binding, BUSY);
+    rig.says("user", "mid-turn note");
+    rig.says("assistant", "after note");
+    rig.doubao.since = Some(Instant::now() - ms(4000));
+    rig.doubao.settled = Some(Instant::now() - ms(1500));
+    let result = rig.doubao.observe(&rig.binding, 7, IDLE).unwrap();
+    crate::engines::assert_steered(&mut rig.doubao, &result);
+}
+
+#[test]
+fn r1_idle_first_turn_retains_bridge_and_identity() {
+    let mut rig = Rig::new();
+    rig.profile["mcp_servers"] = json!({"db":{"url":"http://127.0.0.1:9/mcp"}});
+    rig.launch(json!({"task":""})).unwrap();
+    rig.next_turn("hello");
+    let first = &rig.doubao.text;
+    assert!(first.starts_with(&marker(&rig.binding.session_id)));
+    assert!(first.contains("bridge.json") && first.contains("db") && first.ends_with("hello"));
+    rig.doubao.close();
+}
