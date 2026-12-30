@@ -238,29 +238,69 @@ fn search_dirs(engine: &str, host: &HostDirs) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     match engine {
         "codex" => {
+            // Prefer the native Rust binary matching this host architecture shipped inside
+            // the npm global package over `codex.cmd` (avoiding a foreign-arch binary
+            // shadowing a usable executable on `PATH`).
+            let native_vendor: &[&str] = if cfg!(target_arch = "aarch64") {
+                &[
+                    "npm",
+                    "node_modules",
+                    "@openai",
+                    "codex",
+                    "node_modules",
+                    "@openai",
+                    "codex-win32-arm64",
+                    "vendor",
+                    "aarch64-pc-windows-msvc",
+                    "bin",
+                ]
+            } else {
+                &[
+                    "npm",
+                    "node_modules",
+                    "@openai",
+                    "codex",
+                    "node_modules",
+                    "@openai",
+                    "codex-win32-x64",
+                    "vendor",
+                    "x86_64-pc-windows-msvc",
+                    "bin",
+                ]
+            };
+            dirs.extend(under(&host.app_data, native_vendor));
             dirs.extend(host.path.iter().cloned());
             dirs.extend(under(&host.app_data, &["npm"]));
             dirs.extend(under(&host.local_app_data, &["Programs"]));
             dirs.extend(under(&host.user_profile, &[".cargo", "bin"]));
             dirs.extend(under(&host.user_profile, &["scoop", "shims"]));
         }
-        "claude" | "omp" => {
+        "claude" => {
+            dirs.extend(under(&host.user_profile, &[".local", "bin"]));
+            dirs.extend(under(&host.app_data, &["npm"]));
+            dirs.extend(host.path.iter().cloned());
+        }
+        "omp" => {
+            dirs.extend(under(&host.local_app_data, &["omp"]));
             dirs.extend(under(&host.user_profile, &[".local", "bin"]));
             dirs.extend(under(&host.app_data, &["npm"]));
             dirs.extend(host.path.iter().cloned());
         }
         "kimi" => {
+            dirs.extend(under(&host.user_profile, &[".kimi-code", "bin"]));
             dirs.extend(under(&host.user_profile, &[".local", "bin"]));
             dirs.extend(under(&host.local_app_data, &["Programs"]));
             dirs.extend(under(&host.user_profile, &["scoop", "shims"]));
             dirs.extend(host.path.iter().cloned());
         }
         "agy" => {
+            dirs.extend(under(&host.local_app_data, &["agy", "bin"]));
             dirs.extend(under(&host.local_app_data, &["Programs"]));
             dirs.extend(under(&host.app_data, &["npm"]));
             dirs.extend(host.path.iter().cloned());
         }
         "doubao" => {
+            dirs.extend(under(&host.local_app_data, &["doubao_cli", "app", "current"]));
             dirs.extend(under(&host.local_app_data, &["Programs"]));
             dirs.extend(under(&host.user_profile, &[".local", "bin"]));
             dirs.extend(host.path.iter().cloned());
@@ -722,6 +762,38 @@ mod tests {
     fn every_listed_install_folder_and_path_is_probed_for_its_engine() {
         // (engine, base, folder parts, program file): each location the first start checks.
         let cases: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "codex",
+                "APPDATA",
+                if cfg!(target_arch = "aarch64") {
+                    &[
+                        "npm",
+                        "node_modules",
+                        "@openai",
+                        "codex",
+                        "node_modules",
+                        "@openai",
+                        "codex-win32-arm64",
+                        "vendor",
+                        "aarch64-pc-windows-msvc",
+                        "bin",
+                    ]
+                } else {
+                    &[
+                        "npm",
+                        "node_modules",
+                        "@openai",
+                        "codex",
+                        "node_modules",
+                        "@openai",
+                        "codex-win32-x64",
+                        "vendor",
+                        "x86_64-pc-windows-msvc",
+                        "bin",
+                    ]
+                },
+                "codex.exe",
+            ),
             ("codex", "PATH", &[], "codex.exe"),
             ("codex", "PATH", &[], "codex.cmd"),
             ("codex", "APPDATA", &["npm"], "codex.exe"),
@@ -733,18 +805,22 @@ mod tests {
             ("claude", "USERPROFILE", &[".local", "bin"], "claude.cmd"),
             ("claude", "APPDATA", &["npm"], "claude.cmd"),
             ("claude", "PATH", &[], "claude.exe"),
+            ("omp", "LOCALAPPDATA", &["omp"], "omp.exe"),
             ("omp", "USERPROFILE", &[".local", "bin"], "omp.exe"),
             ("omp", "USERPROFILE", &[".local", "bin"], "omp.cmd"),
             ("omp", "APPDATA", &["npm"], "omp.cmd"),
             ("omp", "PATH", &[], "omp.exe"),
+            ("kimi", "USERPROFILE", &[".kimi-code", "bin"], "kimi.exe"),
             ("kimi", "USERPROFILE", &[".local", "bin"], "kimi.exe"),
             ("kimi", "LOCALAPPDATA", &["Programs"], "kimi.exe"),
             ("kimi", "USERPROFILE", &["scoop", "shims"], "kimi.exe"),
             ("kimi", "PATH", &[], "kimi.exe"),
+            ("agy", "LOCALAPPDATA", &["agy", "bin"], "agy.exe"),
             ("agy", "LOCALAPPDATA", &["Programs"], "agy.exe"),
             ("agy", "LOCALAPPDATA", &["Programs"], "agy.cmd"),
             ("agy", "APPDATA", &["npm"], "agy.cmd"),
             ("agy", "PATH", &[], "agy.exe"),
+            ("doubao", "LOCALAPPDATA", &["doubao_cli", "app", "current"], "doubao.exe"),
             ("doubao", "LOCALAPPDATA", &["Programs"], "doubao.exe"),
             ("doubao", "USERPROFILE", &[".local", "bin"], "doubao.exe"),
             ("doubao", "PATH", &[], "doubao.exe"),
@@ -814,6 +890,83 @@ mod tests {
         assert_eq!(find_executable(&dirs, &files), Some(first.join("codex.exe")));
         // Relative folders are never searched.
         assert_eq!(find_executable(&[PathBuf::from("relative")], &files), None);
+    }
+
+    #[test]
+    fn codex_prefers_npm_vendor_exe_over_cmd_shim_on_path() {
+        let mut fake = FakeHost::new();
+        let shim = fake.place("APPDATA", &["npm"], "codex.cmd");
+        let (native_vendor, foreign_vendor): (&[&str], &[&str]) = if cfg!(target_arch = "aarch64")
+        {
+            (
+                &[
+                    "npm",
+                    "node_modules",
+                    "@openai",
+                    "codex",
+                    "node_modules",
+                    "@openai",
+                    "codex-win32-arm64",
+                    "vendor",
+                    "aarch64-pc-windows-msvc",
+                    "bin",
+                ],
+                &[
+                    "npm",
+                    "node_modules",
+                    "@openai",
+                    "codex",
+                    "node_modules",
+                    "@openai",
+                    "codex-win32-x64",
+                    "vendor",
+                    "x86_64-pc-windows-msvc",
+                    "bin",
+                ],
+            )
+        } else {
+            (
+                &[
+                    "npm",
+                    "node_modules",
+                    "@openai",
+                    "codex",
+                    "node_modules",
+                    "@openai",
+                    "codex-win32-x64",
+                    "vendor",
+                    "x86_64-pc-windows-msvc",
+                    "bin",
+                ],
+                &[
+                    "npm",
+                    "node_modules",
+                    "@openai",
+                    "codex",
+                    "node_modules",
+                    "@openai",
+                    "codex-win32-arm64",
+                    "vendor",
+                    "aarch64-pc-windows-msvc",
+                    "bin",
+                ],
+            )
+        };
+        // A foreign-architecture vendor binary must NOT shadow `PATH`.
+        fake.place("APPDATA", foreign_vendor, "codex.exe");
+        fake.host.path.insert(0, shim.parent().unwrap().to_path_buf());
+        let (_dir0, _root0, profile0) = first_run(&fake.host);
+        assert_eq!(
+            Path::new(profile0["profiles"]["codex"]["executable"].as_str().unwrap()),
+            shim.as_path()
+        );
+        // Once the matching host-architecture vendor `.exe` exists, it wins over `codex.cmd`.
+        let native = fake.place("APPDATA", native_vendor, "codex.exe");
+        let (_dir, _root, profile) = first_run(&fake.host);
+        assert_eq!(
+            Path::new(profile["profiles"]["codex"]["executable"].as_str().unwrap()),
+            native.as_path()
+        );
     }
 
     #[test]
