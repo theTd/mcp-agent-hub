@@ -1,6 +1,7 @@
 //! Read projections. Only a bound adapter may feed a turn; these values never
 //! participate in authorization, approval, completion or recovery.
 mod checkout;
+pub(crate) mod feed;
 mod native;
 #[cfg(test)]
 mod tests;
@@ -136,6 +137,17 @@ pub(crate) struct Evidence {
     truncated: bool,
     unpaired: bool,
     dirty: bool,
+    feed_delta: Vec<Value>,
+    kimi_turn: String,
+    kimi_step: u64,
+    kimi_think: feed::BoundedText,
+    kimi_text: feed::BoundedText,
+    claude_msg_id: String,
+    claude_think: feed::BoundedText,
+    claude_text: feed::BoundedText,
+    claude_seen_uuids: std::collections::HashSet<String>,
+    row_seq: u64,
+    omp_calls: std::collections::HashMap<String, String>,
 }
 
 impl Evidence {
@@ -147,6 +159,20 @@ impl Evidence {
             dirty,
             ..Self::default()
         };
+    }
+
+    /// Reset rolling context/actions for an in-turn native continuation (e.g. Kimi background
+    /// callback) while preserving already accepted undrained transcript feed deltas (R2-4).
+    pub(crate) fn reset_rolling(&mut self) {
+        let dirty =
+            self.dirty || !self.context.is_null() || !self.actions.is_empty() || self.unpaired;
+        self.context = Value::Null;
+        self.actions.clear();
+        self.truncated = false;
+        self.unpaired = false;
+        self.dirty = dirty;
+        self.kimi_think.clear();
+        self.kimi_text.clear();
     }
 
     /// Called before an adapter seals a possibly empty set of observations.
@@ -185,6 +211,30 @@ impl Evidence {
                 source,
             );
         }
+    }
+
+    /// Drain bounded structured transcript feed deltas for the current turn.
+    /// Read projection only: never enters control-plane `observe()` facts.
+    pub(crate) fn take_feed(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.feed_delta)
+    }
+
+    pub(super) fn push_feed(&mut self, delta: Value) {
+        // Coalesce repeated streaming updates for the exact same key+op in one observe batch.
+        if let (Some(k), Some(op)) = (delta["key"].as_str(), delta["op"].as_str()) {
+            if op == "set" {
+                if let Some(prev) = self
+                    .feed_delta
+                    .iter_mut()
+                    .rev()
+                    .find(|d| d["key"].as_str() == Some(k) && d["op"].as_str() == Some("set"))
+                {
+                    *prev = delta;
+                    return;
+                }
+            }
+        }
+        self.feed_delta.push(delta);
     }
 
     fn missing_id(&mut self) {

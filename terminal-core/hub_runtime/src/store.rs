@@ -158,6 +158,7 @@ impl Store {
             tx.execute_batch(V4)?;
         }
         tx.execute_batch(control::SCHEMA)?;
+        crate::insights::feed::init_schema(&tx)?;
         crate::critic::init(&tx)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS undelivered(
@@ -573,6 +574,233 @@ impl Store {
         v["transcript"] = s.transcript();
         v["events"] = Value::Array(events);
         Ok(v)
+    }
+    /// Structured real-time transcript feed for the console's 「记录」 view.
+    /// Caller owns the snapshot transaction (e.g. `api::read` wraps calls in `Store::snapshot`).
+    pub fn feed(
+        &self,
+        actor: &str,
+        sid: &str,
+        limit: usize,
+        since: Option<&str>,
+    ) -> Result<Value> {
+        use crate::insights::feed::{build_feed, version_token, FeedVersionInput, StoredItem};
+        let s = self.session(actor, sid)?;
+        let view = s.view();
+        let (pending_req, pending_waiting_on): (Option<Value>, Option<&'static str>) = if s.archived
+        {
+            (None, None)
+        } else {
+            let w = s.wait();
+            match w["state"].as_str() {
+                Some("ask") => (
+                    w["requests"].as_array().and_then(|a| a.first()).cloned(),
+                    Some("parent"),
+                ),
+                Some("unconfirmed") => {
+                    let req = s
+                        .request
+                        .as_ref()
+                        .filter(|r| r.claim.is_some())
+                        .and_then(|r| serde_json::to_value(r).ok())
+                        .or_else(|| {
+                            s.replaced.first().map(|old| {
+                                json!({
+                                    "request_id": old.request_id,
+                                    "session_id": s.binding.session_id,
+                                })
+                            })
+                        });
+                    (req, Some("confirmation"))
+                }
+                _ => (None, None),
+            }
+        };
+        let max_event_seq: i64 = self.db.query_row(
+            "SELECT coalesce(max(seq), 0) FROM events WHERE sid=?",
+            [sid],
+            |r| r.get(0),
+        )?;
+        let feed_gen: i64 = self.db.query_row(
+            "SELECT coalesce((SELECT gen FROM transcript_meta WHERE sid=?), 0)",
+            [sid],
+            |r| r.get(0),
+        )?;
+        let status_str = view["status"].as_str().unwrap_or_default();
+        let version = version_token(&FeedVersionInput {
+            instance: &s.binding.session_instance,
+            turn: &s.binding.turn_id,
+            revision: s.revision,
+            status: status_str,
+            archived: s.archived,
+            pending_request_id: pending_req
+                .as_ref()
+                .and_then(|r| r["request_id"].as_str()),
+            pending_waiting_on,
+            max_event_seq,
+            feed_gen,
+            insights: &s.insights,
+            limit,
+        });
+        if since == Some(version.as_str()) {
+            return Ok(json!({
+                "v": 1,
+                "session_id": sid,
+                "unchanged": true,
+                "version": version,
+            }));
+        }
+        let events = self.events(actor, sid, 0, i64::MAX as usize)?;
+        let total_items: i64 = self.db.query_row(
+            "SELECT count(*) FROM transcript_items WHERE sid=?",
+            [sid],
+            |r| r.get(0),
+        )?;
+        // NB-1: Order by `(at_ms, seq)` matching `build_feed`'s chronological timeline.
+        // For normal sessions (<= 2000 items), load all items so visible `hidden_count`
+        // excludes deduplicated entries accurately; bound runaway >2000-item sessions.
+        const EXACT_ITEM_CAP: i64 = 2000;
+        let fetch_cap: i64 = if total_items <= EXACT_ITEM_CAP {
+            total_items.max(1)
+        } else {
+            (limit.max(crate::insights::feed::FEED_MAX_LIMIT) + 256) as i64
+        };
+        let mut stmt = self.db.prepare(
+            "SELECT seq, instance, turn, item_key, kind, payload, at_ms
+             FROM transcript_items WHERE sid=?1 ORDER BY at_ms DESC, seq DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![sid, fetch_cap])?;
+        let mut items = Vec::new();
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(5)?;
+            let payload = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+            items.push(StoredItem {
+                seq: r.get(0)?,
+                instance: r.get(1)?,
+                turn: r.get(2)?,
+                item_key: r.get(3)?,
+                kind: r.get(4)?,
+                payload,
+                at_ms: r.get(6)?,
+            });
+        }
+        items.reverse();
+        let skipped_items = (total_items as usize).saturating_sub(items.len());
+        Ok(build_feed(
+            &view,
+            &s.task,
+            &s.insights,
+            pending_req.as_ref(),
+            pending_waiting_on,
+            &events,
+            &items,
+            skipped_items,
+            limit,
+            version,
+        ))
+    }
+    /// Upsert bounded structured transcript items without bumping `sessions.revision` or
+    /// spamming `events`. Idempotent on `(sid, instance, turn, item_key)` across replays.
+    pub(crate) fn save_feed(
+        &mut self,
+        sid: &str,
+        instance: &str,
+        turn: &str,
+        items: &[Value],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE sid=?)",
+            [sid],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        let now = now_ms();
+        let mut read_old = tx.prepare(
+            "SELECT payload FROM transcript_items
+             WHERE sid=?1 AND instance=?2 AND turn=?3 AND item_key=?4",
+        )?;
+        let mut upsert = tx.prepare(
+            "INSERT INTO transcript_items(sid,instance,turn,item_key,kind,payload,at_ms,updated_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(sid,instance,turn,item_key)
+             DO UPDATE SET payload=excluded.payload, updated_at_ms=excluded.updated_at_ms",
+        )?;
+        let mut wrote = false;
+        for item in items {
+            let (Some(item_key), Some(kind)) =
+                (item["key"].as_str(), item["kind"].as_str())
+            else {
+                continue;
+            };
+            let op = item["op"].as_str().unwrap_or("set");
+            let at_ms = item["at_ms"].as_i64().unwrap_or(now);
+            let incoming = &item["payload"];
+            let payload = if matches!(op, "tool_call" | "tool_result") {
+                let existing: Option<String> = read_old
+                    .query_row(params![sid, instance, turn, item_key], |r| r.get(0))
+                    .optional()?;
+                let existing_val = existing
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                crate::insights::feed::merge_item_payload(existing_val.as_ref(), incoming, op)
+            } else {
+                incoming.clone()
+            };
+            upsert.execute(params![
+                sid,
+                instance,
+                turn,
+                item_key,
+                kind,
+                payload.to_string(),
+                at_ms,
+                now,
+            ])?;
+            wrote = true;
+        }
+        drop(read_old);
+        drop(upsert);
+        if wrote {
+            tx.execute(
+                "INSERT INTO transcript_meta(sid, gen) VALUES(?1, 1)
+                 ON CONFLICT(sid) DO UPDATE SET gen = gen + 1",
+                [sid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// Persist `s.insights` (context window & rolling recent_actions) into `sessions.image`
+    /// without bumping `revision` or inserting empty `insights` events.
+    pub(crate) fn save_insights(&mut self, s: &Session) -> Result<()> {
+        let b = &s.binding;
+        let tx = self.db.transaction()?;
+        let changed = tx.execute(
+            "UPDATE sessions SET image=json_set(image,'$.insights',json(?1))
+             WHERE sid=?2 AND instance=?3 AND turn=?4 AND revision=?5 AND archived=0",
+            params![
+                s.insights.to_string(),
+                b.session_id,
+                b.session_instance,
+                b.turn_id,
+                s.revision,
+            ],
+        )?;
+        if changed == 1 {
+            tx.execute(
+                "INSERT INTO transcript_meta(sid, gen) VALUES(?1, 1)
+                 ON CONFLICT(sid) DO UPDATE SET gen = gen + 1",
+                [&b.session_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     /// What the policy says about one card now. Its answer is judged again when it is committed.
     pub(crate) fn needs_principle(&self, s: &Session) -> Result<bool> {

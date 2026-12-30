@@ -74,6 +74,8 @@ pub struct Runtime {
     queue: BTreeMap<i64, Waiting>,
     /// Sessions whose conversation is to be taken up again, and when.
     relinks: BTreeMap<String, i64>,
+    /// Unresolved transcript projection items transferred from retiring/recovery workers (R2-2).
+    feed_retries: FeedRetries,
     ticket: i64,
     watcher: Option<Watch>,
     wake: Arc<Notify>,
@@ -169,13 +171,24 @@ impl Runtime {
         let set = config.load_settings(&settings)?;
         store.restore_accounts(&set.accounts.usage)?;
         store.review = set.approval.review.clone();
-        recover(&mut store, &runs, |s| {
-            if s.owner.is_empty() {
-                Value::Null
-            } else {
-                trusted(&set, s)
-            }
-        })?;
+        let mut feed_backlog = Vec::new();
+        recover(
+            &mut store,
+            &runs,
+            |s| {
+                if s.owner.is_empty() {
+                    Value::Null
+                } else {
+                    trusted(&set, s)
+                }
+            },
+            &mut feed_backlog,
+        )?;
+        let mut feed_retries = FeedRetries::default();
+        feed_retries.adopt(feed_backlog, Instant::now());
+        if !feed_retries.pending.is_empty() {
+            wake.notify_one();
+        }
         store.restore_accounts(&set.accounts.usage)?;
         let watcher = Watch::start(&runs, wake.clone()).ok();
         let signal = wake.clone();
@@ -204,6 +217,7 @@ impl Runtime {
             workers: HashMap::new(),
             services: Default::default(),
             relinks: BTreeMap::new(),
+            feed_retries,
             queue: BTreeMap::new(),
             ticket: 0,
             watcher,
@@ -504,7 +518,11 @@ impl Runtime {
             command: c,
             body: &body,
         });
-        let payload = json!({"command_id":c.command_id});
+        let payload = if kind == "resume" {
+            json!({"command_id": c.command_id, "text": s.spawn["task"]})
+        } else {
+            json!({"command_id": c.command_id})
+        };
         match from {
             None => self.store.save(&mut s, &event, payload, receipt, None)?,
             Some(from) => self.store.advance(&mut s, &event, payload, receipt, from)?,
@@ -797,7 +815,7 @@ impl Runtime {
             command: c,
             body: &body,
         };
-        let payload = json!({"command_id":c.command_id});
+        let payload = json!({"command_id": c.command_id});
         self.store
             .save(&mut s, event, payload, Some(receipt), None)?;
         self.queue
@@ -1686,7 +1704,7 @@ impl Runtime {
         };
         let (store, core, runs) = (&mut self.store, &self.core, &self.runs);
         let (dismissed, orphans) = (&mut self.dismissed, &mut self.orphans);
-        let (relinks, wake) = (&mut self.relinks, &self.wake);
+        let (relinks, feed_retries, wake) = (&mut self.relinks, &mut self.feed_retries, &self.wake);
         self.workers.retain(|id, w| {
             if let Some(Effect::Running(rx)) = &w.pending {
                 match rx.try_recv() {
@@ -1705,6 +1723,7 @@ impl Runtime {
                 w.dirty = true;
             }
             if matches!(w.pending, Some(Effect::Closed)) {
+                feed_retries.adopt(w.take_feed_pending(), now);
                 return false;
             }
             let named = |name: &String| changes.names.contains(name);
@@ -1722,6 +1741,7 @@ impl Runtime {
                 }
                 match done {
                     Ok(true) => {
+                        feed_retries.adopt(w.take_feed_pending(), now);
                         if let Some(judge) = w.judge.take() {
                             orphans
                                 .push(json!({"session_id":w.binding.session_id,"now_ms":now_ms()}));
@@ -1730,7 +1750,12 @@ impl Runtime {
                         w.leave(wake, runs.join(id).join("tmp"));
                         return true;
                     }
-                    Ok(false) => w.failures = 0,
+                    Ok(false) => {
+                        w.failures = 0;
+                        if w.settled && w.feed_needs_handoff() {
+                            feed_retries.adopt(w.take_feed_pending(), now);
+                        }
+                    }
                     Err(e) => {
                         if w.failures == 0 {
                             eprintln!("hub observation {id}: {}, retrying", e.1);
@@ -1743,6 +1768,7 @@ impl Runtime {
             soonest(w.due);
             true
         });
+        soonest(self.feed_retries.flush(&mut self.store));
         if lost && self.workers.values().any(|w| !w.settled) {
             soonest(Some(now + Duration::from_millis(750)));
         }
@@ -1899,8 +1925,14 @@ impl Runtime {
                 }
             }
         });
+        let mut backlog = Vec::new();
+        for w in self.workers.values_mut() {
+            backlog.extend(w.take_feed_pending());
+        }
         let set = &self.set;
-        recover(&mut self.store, &self.runs, |s| trusted(set, s))?;
+        recover(&mut self.store, &self.runs, |s| trusted(set, s), &mut backlog)?;
+        self.feed_retries.adopt(backlog, Instant::now());
+        self.feed_retries.flush_now(&mut self.store);
         self.core.shutdown();
         Ok(())
     }

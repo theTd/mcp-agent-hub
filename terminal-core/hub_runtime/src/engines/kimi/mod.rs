@@ -297,13 +297,14 @@ impl Kimi {
                         self.step.clear();
                     }
                     Some("user") if self.bound => {
+                        self.evidence.observe_direct_user("kimi", row);
                         self.observing = None;
                         self.end = Some(Err("unexpected_user_input".into()));
                     }
                     // A callback may continue only a suspended turn.
                     Some("task") if self.resting && self.end.is_none() => {
                         self.observing = Some(id);
-                        self.evidence.clear();
+                        self.evidence.reset_rolling();
                         self.resting = false;
                         self.step.clear();
                     }
@@ -316,9 +317,7 @@ impl Kimi {
                 if id.is_none() || id != self.observing || self.resting {
                     return Ok(());
                 }
-                if event["type"] != "content.part" {
-                    self.evidence.observe("kimi", row);
-                }
+                self.evidence.observe("kimi", row);
                 match event["type"].as_str() {
                     Some("step.begin") => self.step.clear(),
                     Some("content.part") if event["part"]["type"] == "text" => self
@@ -1038,6 +1037,10 @@ impl super::Adapter for Kimi {
     fn poll(&self) -> Option<Duration> {
         let soon = !self.bound || self.asked.is_some();
         Some(Duration::from_millis(if soon { 250 } else { 1000 }))
+    }
+
+    fn take_feed(&mut self) -> Vec<Value> {
+        self.evidence.take_feed()
     }
 }
 

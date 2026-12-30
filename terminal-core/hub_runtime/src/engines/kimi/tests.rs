@@ -905,3 +905,168 @@ fn regression_recovery_reads_helper_confirmation_even_when_main_has_ended() {
     assert_eq!(facts["final_response"], "final");
     assert!(facts["input"].is_null());
 }
+
+#[test]
+fn r2_4_kimi_background_continuation_preserves_feed_across_batching() {
+    let run_scenario = |split_observe: bool| -> (String, Vec<Value>) {
+        let mut run = Run::begun("bg task");
+        let call = json!({
+            "type": "context.append_loop_event",
+            "event": {
+                "type": "tool.call",
+                "turnId": "0",
+                "payload": {"call_id": "k_c1", "name": "Bash", "args": {"command": "echo part0"}}
+            }
+        });
+        let res = json!({
+            "type": "context.append_loop_event",
+            "event": {
+                "type": "tool.result",
+                "turnId": "0",
+                "payload": {"call_id": "k_c1", "name": "Bash", "output": "part0_done"}
+            }
+        });
+        run.row("main", call);
+        run.row("main", res);
+        run.say(0, "waiting on background job");
+        run.end(0, "completed", "background");
+
+        let mut all_feed = Vec::new();
+        if split_observe {
+            let mid = run.see("");
+            assert!(mid["final_response"].is_null());
+            all_feed.extend(run.kimi.take_feed());
+        }
+
+        // Background callback opens native turn 1 immediately in the wire log.
+        run.row(
+            "main",
+            json!({"type": "turn.prompt", "input": [], "origin": {"kind": "task"}, "turnId": 1}),
+        );
+        run.say(1, "FINAL_BG_ANSWER");
+        run.end(1, "completed", "none");
+
+        let done = run.see("");
+        all_feed.extend(run.kimi.take_feed());
+        (
+            done["final_response"].as_str().unwrap_or_default().to_owned(),
+            all_feed,
+        )
+    };
+
+    let (ans_split, feed_split) = run_scenario(true);
+    let (ans_batch, feed_batch) = run_scenario(false);
+    assert_eq!(ans_split, "FINAL_BG_ANSWER");
+    assert_eq!(ans_batch, "FINAL_BG_ANSWER");
+
+    // Persist both into Store::feed and require identical structured entries!
+    let materialize = |deltas: &[Value], final_ans: &str| -> Vec<Value> {
+        let dir = std::env::temp_dir().join(crate::contract::id("kimi-r2-4-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store =
+            crate::store::Store::open(&dir.join("runtime.db"), "owner", Default::default())
+                .unwrap();
+        let mut s = crate::contract::Session::new("owner", "kimi", "kimi", "bg task");
+        s.status = crate::contract::Status::Running;
+        let sid = s.binding.session_id.clone();
+        let inst = s.binding.session_instance.clone();
+        let turn = s.binding.turn_id.clone();
+        store
+            .save(&mut s, "spawn_accepted", json!({}), None, None)
+            .unwrap();
+        store.save_feed(&sid, &inst, &turn, deltas).unwrap();
+        s.status = crate::contract::Status::Done;
+        s.final_response = Some(final_ans.into());
+        store
+            .save(
+                &mut s,
+                "turn_ended",
+                json!({"error": null, "final_response": final_ans}),
+                None,
+                None,
+            )
+            .unwrap();
+        let out = store.feed("owner", &sid, 80, None).unwrap();
+        let entries: Vec<Value> = out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                json!({
+                    "kind": e["kind"],
+                    "text": e["text"],
+                    "call_id": e["tool"]["call_id"],
+                    "output": e["tool"]["output"],
+                    "status": e["tool"]["status"],
+                })
+            })
+            .collect();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        entries
+    };
+
+    let entries_split = materialize(&feed_split, &ans_split);
+    let entries_batch = materialize(&feed_batch, &ans_batch);
+    assert_eq!(entries_split, entries_batch);
+    assert_eq!(
+        entries_batch
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect::<Vec<_>>(),
+        vec!["task", "tool", "assistant", "final"]
+    );
+    assert_eq!(entries_batch[1]["call_id"], "k_c1");
+    assert_eq!(entries_batch[1]["output"], "part0_done");
+    assert_eq!(entries_batch[2]["text"], "waiting on background job");
+}
+
+#[test]
+fn r3_2_kimi_repeated_direct_user_input_survives_hub_echo_suppression() {
+    let mut run = Run::begun("check logs");
+    // Initial Hub prompt was already matched & bound by Run::begun without emitting a user delta.
+    // Now user directly types the EXACT SAME text "check logs" in Kimi TUI!
+    run.prompt(1, "check logs");
+    let out = run.see("");
+    assert_eq!(out["error"], "unexpected_user_input");
+    let deltas = run.kimi.take_feed();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0]["payload"]["direct"], true);
+
+    let dir = std::env::temp_dir().join(crate::contract::id("kimi-r3-2-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store =
+        crate::store::Store::open(&dir.join("runtime.db"), "owner", Default::default()).unwrap();
+    let mut s = crate::contract::Session::new("owner", "kimi", "kimi", "check logs");
+    s.status = crate::contract::Status::Running;
+    let sid = s.binding.session_id.clone();
+    let inst = s.binding.session_instance.clone();
+    let turn = s.binding.turn_id.clone();
+    store
+        .save(&mut s, "spawn_accepted", json!({}), None, None)
+        .unwrap();
+    store.save_feed(&sid, &inst, &turn, &deltas).unwrap();
+
+    let feed = store.feed("owner", &sid, 80, None).unwrap();
+    let entries = feed["entries"].as_array().unwrap();
+    let tasks: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["kind"] == "task")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    let direct_users: Vec<(&str, &str)> = entries
+        .iter()
+        .filter(|e| e["kind"] == "parent")
+        .map(|e| {
+            (
+                e["origin"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(tasks, vec!["check logs"]);
+    assert_eq!(direct_users, vec![("user", "check logs")]);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

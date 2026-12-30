@@ -54,6 +54,12 @@ pub trait Adapter: Send {
     /// `pid` is 0 after the process ended: report only what is on record.
     fn observe(&mut self, binding: &Binding, pid: u32, screen: &str) -> io::Result<Value>;
 
+    /// Drain bounded structured transcript feed deltas observed since the last call.
+    /// Read projection only: never participates in control-plane decisions.
+    fn take_feed(&mut self) -> Vec<Value> {
+        Vec::new()
+    }
+
     /// Verify that this exact request is still open and return the bytes that
     /// answer it. Return nothing if a hook or daemon took the answer. An error
     /// states that no answer was delivered. Only `resolved` confirms one.

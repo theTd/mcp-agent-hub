@@ -958,6 +958,11 @@ impl Adapter for Claude {
         let live = self.live.as_ref();
         live.is_some_and(|live| !live.started || live.stopping() || live.typing.is_some())
     }
+    fn take_feed(&mut self) -> Vec<Value> {
+        self.live
+            .as_mut()
+            .map_or_else(Vec::new, |live| live.main.evidence.take_feed())
+    }
     fn close(&mut self) {
         if let Some(live) = self.live.take() {
             // Its headers may hold a token. Claude has read it long ago.

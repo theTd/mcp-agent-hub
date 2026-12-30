@@ -465,8 +465,8 @@ fn crash_at_handoff() {
                 "unconfirmed"
             }
         );
-        recover(&mut store, &dir, |_| Value::Null).unwrap();
-        recover(&mut store, &dir, |_| Value::Null).unwrap();
+        recover(&mut store, &dir, |_| Value::Null, &mut Vec::new()).unwrap();
+        recover(&mut store, &dir, |_| Value::Null, &mut Vec::new()).unwrap();
         assert!(store.active().unwrap().is_empty());
         let receipt = store
             .receipt("parent", "answer", Some(&c))
@@ -641,7 +641,7 @@ fn logger_recovery_never_guesses_the_root_or_rebinds_a_child() {
             let mut rows: Vec<_> = session.lines().take(2).collect();
             rows.extend(DONE.lines().last());
             fs::write(root.join("sessions/test.jsonl"), rows.join("\n") + "\n").unwrap();
-            recover(&mut rt.store, &rt.runs, |_| Value::Null).unwrap();
+            recover(&mut rt.store, &rt.runs, |_| Value::Null, &mut Vec::new()).unwrap();
             let v = rt.store.archive(&s.owner, &s.binding.session_id).unwrap();
             assert_eq!(v["error"], json!(error));
             assert_eq!(

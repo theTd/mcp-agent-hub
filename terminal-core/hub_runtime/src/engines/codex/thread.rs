@@ -239,8 +239,14 @@ impl Thread {
             }
             "item/fileChange/patchUpdated" => {
                 let key = (thread.into(), turn.into(), text(p, "itemId").into());
-                if let Some(item) = self.items.get_mut(&key) {
+                let updated = self.items.get_mut(&key).map(|item| {
                     item["changes"] = p["changes"].clone();
+                    item.clone()
+                });
+                if let Some(updated) = updated {
+                    if self.observing(thread, turn) {
+                        self.evidence.codex_item(&updated, false);
+                    }
                     self.revise(key);
                 }
             }
@@ -308,7 +314,12 @@ impl Thread {
 
     fn item(&mut self, thread: &str, turn: &str, item: &Value, done: bool) {
         if self.observing(thread, turn) {
-            self.evidence.codex_item(item, done);
+            if text(item, "type") == "userMessage" {
+                let direct = !self.client.is_empty() && text(item, "clientId") != self.client;
+                self.evidence.codex_user_message(item, direct);
+            } else {
+                self.evidence.codex_item(item, done);
+            }
         }
         let id = text(item, "id");
         let mine = self.mine(thread, turn);

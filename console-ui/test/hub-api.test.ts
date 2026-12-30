@@ -717,7 +717,10 @@ describe('records', () => {
       event(1, 'turn_ended', { final_response: '第一次' }), event(2, 'message_queued'), event(3, 'turn_started', { text: '再来' }),
       event(4, 'answer_claimed', { request_id: 'gone' }), event(5, 'turn_ended', { final_response: '第二次' }),
     ] } } });
-    expect((await api.transcript('two')).entries.map((entry: any) => entry.text)).toEqual(['第一次', '后续消息：再来', '第二次']);
+    const entries = (await api.transcript('two')).entries;
+    expect(entries.map((entry: any) => [entry.kind, entry.text])).toEqual([
+      ['final', '第一次'], ['parent', '再来'], ['final', '第二次'],
+    ]);
   });
 
   it('shows the terminal text an imported record carries', async () => {
@@ -736,24 +739,74 @@ describe('records', () => {
     expect(await api.archiveScrollback('b')).toEqual({ text: '', plain: true });
   });
 
-  it('lists what an open session has been through, reading only what is new', async () => {
+  it('lists what an open session has been through, reading only what is new and filtering internal noise', async () => {
     const request = demoRequest('a', 'r1');
-    const events = [event(1, 'started'), event(2, 'approval_requested', request), event(3, 'answer_claimed', { ...request, claim: { decision: 'approve' } }),
-      event(4, 'approval_resolved', { request_id: 'r1', approved: true })];
+    const events = [event(1, 'started'), event(2, 'insights'), event(3, 'approval_requested', request),
+      event(4, 'approval_published', { request_id: 'r1' }),
+      event(5, 'answer_claimed', { ...request, claim: { decision: 'approve' } }),
+      event(6, 'approval_resolved', { request_id: 'r1', approved: true }),
+      event(7, 'resume_accepted', { command_id: 'web-9', text: '继续上次的工作' })];
     await load({ sessions: [{ session_id: 'a', task: '检查', events, requests: [demoRequest('a', 'r2')] }] });
     await api.listSessions();
     const first = await api.transcript('a');
     expect(first.entries.map((entry: any) => [entry.kind, entry.pending ?? null])).toEqual([
-      ['task', null], ['notice', null], ['interaction', false], ['interaction', true]]);
-    expect(first.entries[2]).toMatchObject({ resolution: { text: '已批准' } });
+      ['task', null], ['interaction', false], ['parent', null], ['interaction', true]]);
+    expect(first.entries[1]).toMatchObject({ resolution: { text: '已批准' } });
+    expect(first.entries[2]).toMatchObject({ origin: 'console', text: '继续上次的工作' });
     expect(await api.transcript('a', 80, first.version)).toMatchObject({ unchanged: true });
-    hub.set('a', { events: [...events, event(5, 'approval_requested', demoRequest('a', 'r2')), event(6, 'turn_ended', { error: 'engine_exited' })],
+    hub.set('a', { events: [...events, event(8, 'approval_requested', demoRequest('a', 'r2')), event(9, 'turn_ended', { error: 'engine_exited' })],
       status: 'failed', error: 'engine_exited', error_detail: 'HTTP 500 upstream' });
     await api.listSessions();
     const { entries } = await api.transcript('a', 80, first.version);
-    expect(entries.map((entry: any) => entry.id)).toEqual(['task', 'steps', 'r1', 'r2', 'e6']);
+    expect(entries.map((entry: any) => entry.id)).toEqual(['task', 'r1', 'e7', 'r2', 'e9']);
     expect(entries[4].text).toBe('引擎意外退出：HTTP 500 upstream');
-    expect(hub.calls.filter((call: any) => call.path.endsWith('/events')).at(-1).search).toBe('?after=4&limit=1000');
+    expect(hub.calls.filter((call: any) => call.path.endsWith('/events')).at(-1).search).toBe('?after=7&limit=1000');
+  });
+
+  it('uses /api/sessions/{id}/feed for live structured tools, thinking, context_window and atomic approvals', async () => {
+    const pending = demoRequest('a', 'r-live');
+    let rev = 1;
+    await load({
+      sessions: [{ session_id: 'a', engine: 'codex', task: '检查' }],
+      feeds: (id: string, query: URLSearchParams) => {
+        if (id !== 'a') return null;
+        const version = `f1:v${rev}`;
+        if (query.get('since') === version) return { v: 1, session_id: 'a', unchanged: true, version };
+        return {
+          v: 1, session_id: 'a', engine: 'codex', status: 'running', archived: false, version,
+          context_window: { used_tokens: 42_000, window_tokens: 258_400, source: 'token_count' },
+          pending_request: rev === 2 ? pending : null,
+          pending_waiting_on: rev === 2 ? 'parent' : null,
+          entries: [
+            { id: 'task', kind: 'task', text: '检查', timestamp: 10 },
+            { id: 'i1:think:1', kind: 'thinking', text: '先看改动', timestamp: 11 },
+            {
+              id: 'i2:tool:c1', kind: 'tool', timestamp: 12,
+              tool: {
+                name: 'edit_file', title: 'src/a.rs', status: 'ok', input: '{"path":"src/a.rs"}', output: 'ok',
+                diff: { kind: 'edit', before: 'old', after: 'new' }, files_changed: ['src/a.rs'], duration_ms: 120,
+              },
+            },
+            ...(rev === 2 ? [{ id: 'r-live', kind: 'interaction', timestamp: 13, pending: true, waiting_on: 'parent', request: pending }] : []),
+          ],
+          hidden_count: 0, has_more: false, limit: Number(query.get('limit') ?? 80),
+        };
+      },
+    });
+    await api.listSessions();
+    const first = await api.transcript('a');
+    expect(first.context_window).toEqual({ used_tokens: 42_000, window_tokens: 258_400, source: 'token_count' });
+    expect(first.entries.map((entry: any) => entry.kind)).toEqual(['task', 'thinking', 'tool']);
+    expect(first.entries[2].tool).toMatchObject({ name: 'edit_file', status: 'ok', files_changed: ['src/a.rs'] });
+    expect(await api.transcript('a', 80, first.version)).toEqual({ unchanged: true, version: first.version });
+
+    // Even before listSessions() refreshes, /feed brings the live pending card in sync immediately.
+    rev = 2;
+    const second = await api.transcript('a', 80, first.version);
+    expect(second.status).toBe('waiting_parent');
+    expect(second.pending_interaction).toMatchObject({ request_id: 'r-live', waiting_on: 'parent' });
+    expect(second.entries.at(-1)).toMatchObject({ kind: 'interaction', pending: true, interaction: { request_id: 'r-live' } });
+    expect(hub.calls.some((call: any) => call.path === '/api/sessions/a/events')).toBe(false);
   });
 
   it('keeps the live record in step with the list and never opens a terminal elsewhere', async () => {

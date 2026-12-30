@@ -772,6 +772,43 @@ async fn transcript(
     .map(Json)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedQuery {
+    limit: Option<usize>,
+    since: Option<String>,
+}
+async fn feed(
+    State(h): State<Hub>,
+    Extension(actor): Extension<String>,
+    Path(id): Path<String>,
+    Query(q): Query<FeedQuery>,
+) -> Result<Json<Value>> {
+    let limit = q.limit.unwrap_or(crate::insights::feed::FEED_DEFAULT_LIMIT);
+    if !(crate::insights::feed::FEED_MIN_LIMIT..=crate::insights::feed::FEED_MAX_LIMIT)
+        .contains(&limit)
+    {
+        return Err(INVALID);
+    }
+    let since = q.since.filter(|s| !s.is_empty());
+    if id.starts_with("legacy_") && *actor == *h.owner {
+        let data = h.data.clone();
+        let old = blocking(move || import::detail(&data, &id))
+            .await?
+            .ok_or(UNKNOWN)?;
+        return Ok(Json(crate::insights::feed::build_legacy_feed(
+            &old,
+            limit,
+            since.as_deref(),
+        )));
+    }
+    read(&h.reader, move |store| {
+        store.feed(&actor, &id, limit, since.as_deref())
+    })
+    .await
+    .map(Json)
+}
+
 async fn git(
     State(h): State<Hub>,
     Extension(actor): Extension<String>,
@@ -1260,33 +1297,7 @@ pub async fn serve(args: &[String]) -> std::result::Result<bool, String> {
             tokio::time::sleep(GATHER).await;
         }
     });
-    let router = Router::new()
-        .route("/api/commands", post(command))
-        .route("/api/commands/{id}", get(receipt))
-        .route("/api/sessions", get(sessions))
-        .route("/api/sessions/{id}/screen", get(screen))
-        .route("/api/sessions/{id}/approvals", get(approvals))
-        .route("/api/sessions/{id}/terminal-ticket", post(ticket))
-        .route("/api/sessions/{id}/events", get(events))
-        .route("/api/sessions/{id}/git", get(git))
-        .route("/api/sessions/{id}/transcript", get(transcript))
-        .route("/api/approvals", get(decisions))
-        .route("/api/dispatch-pauses", get(pauses))
-        .route("/api/routing-critic", get(critic).put(enable))
-        .route("/api/routing-critic/probe", post(probe))
-        .route("/api/sessions/{id}/routing-review", get(routing_review))
-        .route("/api/settings", get(settings))
-        .route("/api/profiles", get(profiles))
-        .route("/api/archive/{id}", get(archive))
-        .route("/api/wait/{handle}", get(wait))
-        .route("/mcp", post(mcp))
-        .route("/api/desktop/summary", get(summary))
-        .route("/health", get(health))
-        .route("/", get(asset))
-        .route("/static/{*path}", get(asset))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(middleware::from_fn_with_state(h.clone(), guard))
-        .with_state(h.clone());
+    let router = build_router(h.clone());
     let line = format!("{}\n", json!({"v":1,"base_url":base}));
     let (tx, rx) = tokio::sync::oneshot::channel();
     match pipe {
@@ -1344,4 +1355,261 @@ pub async fn serve(args: &[String]) -> std::result::Result<bool, String> {
     }
     stopped.map_err(|e| e.1.to_owned())?;
     Ok(h.restart.load(Ordering::Relaxed))
+}
+
+fn build_router(h: Hub) -> Router {
+    Router::new()
+        .route("/api/commands", post(command))
+        .route("/api/commands/{id}", get(receipt))
+        .route("/api/sessions", get(sessions))
+        .route("/api/sessions/{id}/screen", get(screen))
+        .route("/api/sessions/{id}/approvals", get(approvals))
+        .route("/api/sessions/{id}/terminal-ticket", post(ticket))
+        .route("/api/sessions/{id}/events", get(events))
+        .route("/api/sessions/{id}/git", get(git))
+        .route("/api/sessions/{id}/transcript", get(transcript))
+        .route("/api/sessions/{id}/feed", get(feed))
+        .route("/api/approvals", get(decisions))
+        .route("/api/dispatch-pauses", get(pauses))
+        .route("/api/routing-critic", get(critic).put(enable))
+        .route("/api/routing-critic/probe", post(probe))
+        .route("/api/sessions/{id}/routing-review", get(routing_review))
+        .route("/api/settings", get(settings))
+        .route("/api/profiles", get(profiles))
+        .route("/api/archive/{id}", get(archive))
+        .route("/api/wait/{handle}", get(wait))
+        .route("/mcp", post(mcp))
+        .route("/api/desktop/summary", get(summary))
+        .route("/health", get(health))
+        .route("/", get(asset))
+        .route("/static/{*path}", get(asset))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn_with_state(h.clone(), guard))
+        .with_state(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn b1_feed_http_route_serves_live_since_updated_archived_and_auth() {
+        let dir = std::env::temp_dir().join(crate::contract::id("feed-http-"));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let owner_token = "owner-feed-token-0123456789abcdef";
+        let other_token = "other-feed-token-0123456789abcdef";
+        let cfg_json = json!({
+            "v": 1,
+            "actor": "owner",
+            "token": owner_token,
+            "clients": [{"actor": "other", "token": other_token}],
+            "profiles": {
+                "shell": {
+                    "engine": "omp",
+                    "executable": format!("{manifest}/Cargo.toml"),
+                    "cwd": manifest,
+                    "home": manifest,
+                    "model": "a/x"
+                }
+            }
+        });
+        let mut config = Config::parse(cfg_json.to_string().as_bytes()).unwrap();
+        let (owner, limits) = (config.actor.clone(), config.limits);
+        let clients: Vec<(String, [u8; 32])> = config
+            .credentials()
+            .into_iter()
+            .map(|(actor, token)| (actor, Sha256::digest(token).into()))
+            .collect();
+        let listener = listen(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let changes = Signals::default();
+        let wake = Arc::new(Notify::new());
+        let rt = Runtime::open(config, &dir, wake, changes.clone()).unwrap();
+        let reader = rt.store.reader().unwrap();
+        let h = Hub {
+            reader: Arc::new(Mutex::new(reader)),
+            stopping: watch::channel(false).0,
+            requests: Arc::new(Semaphore::new(limits.requests)),
+            waiters: Arc::new(Semaphore::new(limits.waiters)),
+            dropped: rt.drops.total.clone(),
+            runtime: Arc::new(Mutex::new(rt)),
+            changes,
+            base: base.clone(),
+            clients: Arc::new(clients),
+            owner: owner.into(),
+            data: Arc::new(dir.clone()),
+            imported: Default::default(),
+            assets: None,
+            restart: Arc::default(),
+            desktop: false,
+        };
+
+        // Seed a live session with structured thinking + running tool + context_window.
+        let mut s = Session::new("owner", "codex", "codex", "inspect repo");
+        s.status = Status::Running;
+        let sid = s.binding.session_id.clone();
+        let inst = s.binding.session_instance.clone();
+        let turn = s.binding.turn_id.clone();
+        {
+            let mut rt = h.runtime.lock().await;
+            rt.store
+                .save(&mut s, "spawn_accepted", json!({}), None, None)
+                .unwrap();
+            rt.store
+                .save(&mut s, "started", json!({"pid": 1}), None, None)
+                .unwrap();
+            s.insights = json!({
+                "session_instance": inst,
+                "turn_id": turn,
+                "context_window": {"used_tokens": 9000, "window_tokens": 200000}
+            });
+            rt.store.save_insights(&s).unwrap();
+            let think = crate::insights::feed::delta_thinking("t1", "checking files", 1000).unwrap();
+            let call = crate::insights::feed::delta_tool_call(
+                "c1",
+                "edit_file",
+                &json!({"path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+                1100,
+                "",
+            );
+            rt.store
+                .save_feed(&sid, &inst, &turn, &[think, call])
+                .unwrap();
+        }
+
+        let router = build_router(h.clone());
+        let stop_srv = h.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { stop_srv.stopped().await })
+                .await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{base}/api/sessions/{sid}/feed");
+
+        // 1. Missing auth -> 401
+        let unauth = client.get(&url).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Different actor -> 404 unknown
+        let foreign = client
+            .get(&url)
+            .bearer_auth(other_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+
+        // 3. Invalid limit -> 400 invalid
+        let bad_limit = client
+            .get(format!("{url}?limit=5"))
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Live authenticated read -> 200 (must NOT 503 with nested tx!)
+        let resp = client
+            .get(&url)
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["archived"], false);
+        assert_eq!(body["context_window"]["used_tokens"], 9000);
+        let kinds: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, vec!["task", "thinking", "tool"]);
+        assert_eq!(body["entries"][2]["tool"]["status"], "running");
+        let v1 = body["version"].as_str().unwrap().to_owned();
+
+        // 5. Same `since` -> 200 unchanged: true
+        let resp_same = client
+            .get(format!("{url}?since={v1}"))
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_same.status(), StatusCode::OK);
+        let same_body: Value = resp_same.json().await.unwrap();
+        assert_eq!(same_body["unchanged"], true);
+        assert_eq!(same_body["version"], v1);
+
+        // 6. Persist tool result -> `since=v1` returns 200 with updated tool & new version
+        {
+            let mut rt = h.runtime.lock().await;
+            let res = crate::insights::feed::delta_tool_result(
+                "c1",
+                "edit_file",
+                &json!("updated"),
+                None,
+                false,
+                1400,
+            );
+            rt.store.save_feed(&sid, &inst, &turn, &[res]).unwrap();
+        }
+        let resp_upd = client
+            .get(format!("{url}?since={v1}"))
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_upd.status(), StatusCode::OK);
+        let upd_body: Value = resp_upd.json().await.unwrap();
+        assert!(upd_body.get("unchanged").is_none());
+        assert_ne!(upd_body["version"], v1);
+        assert_eq!(upd_body["entries"][2]["tool"]["status"], "ok");
+        assert_eq!(upd_body["entries"][2]["tool"]["output"], "updated");
+
+        // 7. Archived session -> 200 with archived: true and preserved structured entries
+        {
+            let mut rt = h.runtime.lock().await;
+            s.status = Status::Done;
+            s.final_response = Some("all done".into());
+            rt.store
+                .save(
+                    &mut s,
+                    "turn_ended",
+                    json!({"error": null, "final_response": "all done"}),
+                    None,
+                    None,
+                )
+                .unwrap();
+            s.archive();
+            rt.store
+                .save(&mut s, "archived", json!({}), None, None)
+                .unwrap();
+        }
+        let resp_arch = client
+            .get(&url)
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_arch.status(), StatusCode::OK);
+        let arch_body: Value = resp_arch.json().await.unwrap();
+        assert_eq!(arch_body["archived"], true);
+        let arch_kinds: Vec<&str> = arch_body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        assert_eq!(arch_kinds, vec!["task", "thinking", "tool", "final"]);
+
+        h.stopping.send_replace(true);
+        let _ = server.await;
+        let _ = run(&h.runtime, Runtime::shutdown).await;
+        drop(h);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

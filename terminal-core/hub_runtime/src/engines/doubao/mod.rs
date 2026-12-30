@@ -1678,6 +1678,12 @@ impl Adapter for Doubao {
         })
     }
 
+    fn take_feed(&mut self) -> Vec<Value> {
+        self.record
+            .as_mut()
+            .map_or_else(Vec::new, |r| r.evidence.take_feed())
+    }
+
     fn close(&mut self) {
         if let Some(mut bridge) = self.bridge.take() {
             bridge.close();

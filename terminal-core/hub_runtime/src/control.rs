@@ -419,6 +419,8 @@ impl Store {
         )?;
         let seq = tx.last_insert_rowid();
         tx.execute("DELETE FROM events WHERE sid=?", [sid])?;
+        tx.execute("DELETE FROM transcript_items WHERE sid=?", [sid])?;
+        tx.execute("DELETE FROM transcript_meta WHERE sid=?", [sid])?;
         if tx.execute(
             "DELETE FROM sessions WHERE sid=? AND owner=? AND instance=?
                        AND turn=? AND revision=? AND archived=1",

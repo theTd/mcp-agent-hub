@@ -359,11 +359,12 @@ function decisionText(claim, approved = claim?.decision !== 'deny') {
 /** Bookkeeping that the record's header and its other rows already tell. */
 const QUIET = new Set([
   'spawn_accepted', 'started', 'dequeued', 'message_queued', 'engine_input', 'queue_ended', 'close_requested', 'archived',
+  'insights', 'approval_published', 'feedback_observed', 'approvals_configured', 'engine_notice',
 ]);
 const EVENT_TEXT = {
   spawn_queued: '引擎已满，进入排队', resume_accepted: '会话已恢复', resume_queued: '恢复请求进入排队',
   turn_started: '后续消息', feedback_started: '拒绝并反馈', message_dropped: '排队的后续消息没有送达',
-  needs_takeover: '控制者已解除，等待接管', handoff: '已移交给新的控制者',
+  needs_takeover: '控制者已解除，等待接管', handoff: '已移交给新的控制者', queue_cancelled: '排队已取消',
   // Kinds of the imported history.
   approval_request: '请求审批', user_message: '用户消息', assistant_message: '回复', tool_result: '工具结果',
   turn_completed: '轮次结束', turn_aborted: '轮次中止',
@@ -403,6 +404,10 @@ export function archiveEntries(record) {
       const card = cards.get(payload.request_id);
       if (card) card.resolution = null;
       entries.push(notice(id, '答复没有送达终端', at, 'warn'));
+    } else if (['turn_started', 'resume_accepted', 'resume_queued'].includes(event.kind)
+      && typeof payload.text === 'string' && payload.text.trim()) {
+      const origin = String(payload.command_id ?? '').startsWith('web-') ? 'console' : 'parent';
+      entries.push({ id, kind: 'parent', origin, text: payload.text, timestamp: at });
     } else if (event.kind === 'turn_ended') {
       endedAt = at;
       if (payload.error) entries.push(notice(id, endText(payload.error), at, 'error'));
@@ -441,10 +446,8 @@ export const isShell = (row) => row.engine === 'pwsh';
 /** A session that is not archived yet: its Hub events, then what waits for an answer now. */
 export function liveEntries(row, interaction, events = []) {
   const entries = archiveEntries({ ...row, events });
-  if (row.status !== 'queued' && row.status !== 'starting') {
-    const steps = isShell(row) ? '这是 PowerShell 会话，请在「终端」里操作。'
-      : '这里列出任务、审批和答复。逐步的执行过程见「终端」。';
-    entries.splice(row.task ? 1 : 0, 0, notice('steps', steps, null));
+  if (isShell(row) && row.status !== 'queued' && row.status !== 'starting') {
+    entries.splice(row.task ? 1 : 0, 0, notice('steps', '这是 PowerShell 会话，请在「终端」里操作。', null));
   }
   if (interaction) {
     const card = {
@@ -457,6 +460,70 @@ export function liveEntries(row, interaction, events = []) {
   const error = failureText(row);
   if (error && !entries.some((entry) => entry.text === error)) entries.push(notice('error', error, null, 'error'));
   return entries;
+}
+
+function feedResolution(entry) {
+  const ts = entry.resolution_ts ?? entry.timestamp ?? null;
+  if (entry.resolution_state === 'claimed') {
+    return { by: 'auto', text: `${decisionText(entry.claim)}（引擎未确认）`, timestamp: ts };
+  }
+  if (entry.resolution_state === 'resolved') {
+    return { by: 'auto', text: decisionText(entry.claim, entry.approved), timestamp: ts };
+  }
+  if (entry.resolution_state === 'superseded') {
+    return { by: 'auto', text: '请求已更新，未答复', timestamp: ts };
+  }
+  return entry.resolution ?? null;
+}
+
+/** Map `GET /api/sessions/{id}/feed` into the shape `transcript-view.js` and `Workspace.tsx` consume. */
+export function toFeed(data, { deliveries = [], seenAtFor = (_req, fallback) => fallback ?? Date.now() / 1000 } = {}) {
+  const engine = data.engine ?? '';
+  const interaction = data.pending_request
+    ? toInteraction(data.pending_request, {
+      waitingOn: data.pending_waiting_on ?? 'parent',
+      seenAt: seenAtFor(data.pending_request),
+      engine,
+    })
+    : null;
+  const entries = list(data.entries).map((entry) => {
+    if (entry.kind === 'interaction' && entry.request) {
+      const resolution = feedResolution(entry);
+      return {
+        id: entry.id,
+        kind: 'interaction',
+        timestamp: entry.timestamp ?? null,
+        pending: Boolean(entry.pending),
+        interaction: toInteraction(entry.request, {
+          waitingOn: entry.waiting_on ?? 'parent',
+          seenAt: seenAtFor(entry.request, entry.timestamp ?? 0),
+          engine,
+        }),
+        ...(resolution ? { resolution } : {}),
+      };
+    }
+    if (entry.kind === 'notice' && entry.end_code) {
+      return {
+        id: entry.id,
+        kind: 'notice',
+        tone: entry.tone || 'error',
+        text: failureText({ error: entry.end_code, error_detail: entry.error_detail }),
+        timestamp: entry.timestamp ?? null,
+      };
+    }
+    return entry;
+  });
+  const live = !data.archived;
+  return {
+    status: live && isShell(data) ? 'idle' : toSession(data, { interaction }).status,
+    pending_interaction: interaction,
+    context_window: data.context_window ?? null,
+    entries,
+    hidden_count: data.hidden_count ?? 0,
+    has_more: Boolean(data.has_more),
+    limit: data.limit,
+    steer_deliveries: deliveries,
+  };
 }
 
 // --------------------------------------------------------------------------------- settings

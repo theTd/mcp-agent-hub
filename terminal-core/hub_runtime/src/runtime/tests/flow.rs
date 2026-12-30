@@ -27,10 +27,10 @@ pub fn script() -> Box<dyn Adapter> {
 }
 /// One that finds the files of an ended process, with what its owner trusts.
 pub fn script_again(profile: &Value) -> Box<dyn Adapter> {
-    Box::new(Script(PathBuf::new(), profile.clone()))
+    Box::new(Script(PathBuf::new(), profile.clone(), Vec::new()))
 }
 #[derive(Default)]
-struct Script(PathBuf, Value);
+struct Script(PathBuf, Value, Vec<Value>);
 impl Adapter for Script {
     fn launch(
         &mut self,
@@ -78,7 +78,17 @@ impl Adapter for Script {
                 facts[name] = json!(value);
             }
         }
+        let feed_path = self.0.join("feed.json");
+        if let Ok(raw) = fs::read(&feed_path) {
+            fs::remove_file(feed_path)?;
+            if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&raw) {
+                self.2.extend(items);
+            }
+        }
         Ok(facts)
+    }
+    fn take_feed(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.2)
     }
     fn respond(
         &mut self,
@@ -812,5 +822,185 @@ fn a_caller_adds_servers_by_address_and_only_what_the_engine_honours() {
             );
             assert_eq!(got.unwrap_err().1, code, "{n}");
         }
+    });
+}
+
+#[test]
+fn r2_2_terminal_and_recovery_projection_failures_recover_via_runtime_owner() {
+    // Part A: Real Runtime + Worker exit/retirement path with transcript_items blocked.
+    rig(config(), |r| {
+        let sid = r.spawn("s1", json!({}));
+        r.running(&sid);
+        let inst = r.session(&sid).binding.session_instance.clone();
+        let root = r.dir.join("runs").join(&inst);
+
+        // Block ONLY transcript_items inserts (normal sessions/events stay writable).
+        let raw = rusqlite::Connection::open(r.dir.join("runtime.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER block_tx_r2_2 BEFORE INSERT ON transcript_items
+             BEGIN SELECT RAISE(ABORT, 'injected_r2_2'); END;",
+        )
+        .unwrap();
+
+        // Deliver a tool delta alongside final_response and immediately exit the process.
+        let delta = crate::insights::feed::delta_tool_call(
+            "c_term",
+            "Bash",
+            &json!({"command": "echo terminal"}),
+            1000,
+            "",
+        );
+        fs::write(root.join("feed.json"), json!([delta]).to_string()).unwrap();
+        r.finish(&sid, "final ok");
+        let settled_rev = r.session(&sid).revision;
+
+        // Archive and wait until the worker has fully retired and been removed from `rt.workers`.
+        r.act("arch1", "collect_and_terminate", &sid).unwrap();
+        r.until("worker retired and removed", |r| r.rt.workers.is_empty());
+        assert!(r.session(&sid).archived);
+        let archived_rev = r.session(&sid).revision;
+        assert!(archived_rev > settled_rev);
+
+        // Unresolved batch MUST now live in Runtime's own retry owner with a future backoff deadline.
+        assert_eq!(r.rt.feed_retries.pending.len(), 1);
+        assert!(r.rt.feed_retries.due.is_some());
+
+        // Restore projection storage. Pumping BEFORE backoff deadline must respect backoff!
+        raw.execute_batch("DROP TRIGGER block_tx_r2_2;").unwrap();
+        r.rt.feed_retries.due = Some(Instant::now() + Duration::from_secs(30));
+        r.rt.pump().unwrap();
+        assert_eq!(
+            r.rt.feed_retries.pending.len(),
+            1,
+            "ordinary pump before deadline must not bypass retry backoff"
+        );
+
+        // Once backoff deadline arrives, normal Runtime::pump() drains and persists the item!
+        r.rt.feed_retries.due = Some(Instant::now() - Duration::from_millis(1));
+        r.rt.pump().unwrap();
+        assert!(r.rt.feed_retries.pending.is_empty());
+        assert_eq!(r.session(&sid).revision, archived_rev);
+
+        let feed = r.rt.store.feed("parent", &sid, 80, None).unwrap();
+        let tools: Vec<&Value> = feed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["tool"]["call_id"], "c_term");
+        drop(raw);
+    });
+
+    // Part B: Startup Runtime::open recovery with transcript_items blocked adopts unresolved
+    // backlog from temporary recovery workers into Runtime::feed_retries and recovers via pump().
+    within(|dir| {
+        let cfg = config();
+        let (sid, inst) = {
+            let mut rt = start(&cfg, dir);
+            let mut r = Rig { rt: &mut rt, dir };
+            let sid = r.spawn("s2", json!({}));
+            r.running(&sid);
+            let inst = r.session(&sid).binding.session_instance.clone();
+            // Simulate abrupt Hub crash without clean shutdown (drop without retiring session).
+            rt.core.kill_all(Duration::from_secs(2)).unwrap();
+            (sid, inst)
+        };
+        // Write recovery evidence (facts + feed) and block transcript_items before reopening Runtime.
+        let root = dir.join("runs").join(&inst);
+        let rec_delta = crate::insights::feed::delta_tool_call(
+            "c_rec",
+            "Read",
+            &json!({"file_path": "src/recovered.rs"}),
+            2000,
+            "",
+        );
+        fs::write(root.join("feed.json"), json!([rec_delta]).to_string()).unwrap();
+        fs::write(
+            root.join("facts.json"),
+            json!({"final_response": "recovered answer"}).to_string(),
+        )
+        .unwrap();
+        let raw = rusqlite::Connection::open(dir.join("runtime.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER block_tx_rec BEFORE INSERT ON transcript_items
+             BEGIN SELECT RAISE(ABORT, 'injected_rec'); END;",
+        )
+        .unwrap();
+
+        let mut rt = start(&cfg, dir);
+        assert_eq!(rt.store.session("parent", &sid).unwrap().archived, true);
+        assert_eq!(
+            rt.store
+                .session("parent", &sid)
+                .unwrap()
+                .final_response
+                .as_deref(),
+            Some("recovered answer")
+        );
+        assert_eq!(rt.feed_retries.pending.len(), 1);
+        let rev_after_rec = rt.store.session("parent", &sid).unwrap().revision;
+
+        raw.execute_batch("DROP TRIGGER block_tx_rec;").unwrap();
+        rt.feed_retries.due = Some(Instant::now() - Duration::from_millis(1));
+        rt.pump().unwrap();
+        assert!(rt.feed_retries.pending.is_empty());
+        assert_eq!(
+            rt.store.session("parent", &sid).unwrap().revision,
+            rev_after_rec
+        );
+        let feed = rt.store.feed("parent", &sid, 80, None).unwrap();
+        let tools: Vec<&Value> = feed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["tool"]["call_id"], "c_rec");
+        drop(raw);
+    });
+}
+
+#[test]
+fn b7_real_runtime_resume_accepted_and_queued_persists_prompts() {
+    rig(config(), |r| {
+        // 1. Complete and archive session A with native_session so it is resumable.
+        let a = r.spawn("a1", task(json!({"task": "first task"})));
+        r.running(&a);
+        r.finish(&a, "answer 1");
+        r.act("arch-a", "collect_and_terminate", &a).unwrap();
+        r.until("a worker gone", |r| r.rt.workers.is_empty());
+
+        // 2. Immediate resume (`resume_accepted`) carries payload.text into feed!
+        r.say("res-imm", "resume_subagent", &a, "immediate resume prompt")
+            .unwrap();
+        r.running(&a);
+        r.finish(&a, "answer 2");
+        r.act("arch-a2", "collect_and_terminate", &a).unwrap();
+        r.until("a2 worker gone", |r| r.rt.workers.is_empty());
+
+        // 3. Occupy the single concurrency slot with session B, then resume A (`resume_queued`)!
+        let b = r.spawn("b1", task(json!({"task": "blocker"})));
+        r.running(&b);
+        let queued = r
+            .say("res-q", "resume_subagent", &a, "queued resume prompt")
+            .unwrap();
+        assert_eq!(queued["state"], "queued");
+
+        let feed = r.rt.store.feed("parent", &a, 80, None).unwrap();
+        let prompts: Vec<&str> = feed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "parent")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        assert_eq!(
+            prompts,
+            vec!["immediate resume prompt", "queued resume prompt"]
+        );
+        r.finish(&b, "b done");
     });
 }

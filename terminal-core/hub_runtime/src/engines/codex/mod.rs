@@ -798,6 +798,12 @@ impl super::Adapter for Codex {
         false
     }
 
+    fn take_feed(&mut self) -> Vec<Value> {
+        self.thread
+            .as_ref()
+            .map_or_else(Vec::new, |t| lock(t).evidence.take_feed())
+    }
+
     fn close(&mut self) {
         self.detach();
     }

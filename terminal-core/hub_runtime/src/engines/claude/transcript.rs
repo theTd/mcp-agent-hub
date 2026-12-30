@@ -279,6 +279,14 @@ impl Record {
             self.observing =
                 !self.foreign && !self.words.is_empty() && row["sessionId"] == self.session;
         } else if row["promptSource"] == "typed" {
+            if self.observing
+                && !self.side
+                && row["sessionId"] == self.session
+                && row["isSidechain"] != true
+                && !self.knows(&row["promptId"])
+            {
+                self.evidence.observe_direct_user("claude", row);
+            }
             self.observing = false;
         }
         self.prompts
@@ -584,6 +592,192 @@ pub mod tests {
         feed(&mut side, &[prompt("x")]);
         assert!(!side.prompted, "main rows are not a subagent's");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn r2_3_claude_multi_row_content_blocks_survive_and_dedup_final() {
+        let rows = [
+            prompt("go"),
+            json!({
+                "type": "assistant", "sessionId": "S", "uuid": "u1",
+                "message": {"id": "m1", "content": [{"type": "thinking", "thinking": "think A"}]}
+            }),
+            json!({
+                "type": "assistant", "sessionId": "S", "uuid": "u2",
+                "message": {"id": "m1", "content": [{"type": "thinking", "thinking": "think B"}]}
+            }),
+            json!({
+                "type": "assistant", "sessionId": "S", "uuid": "u3",
+                "message": {"id": "m1", "content": [{"type": "text", "text": "part A"}]}
+            }),
+            json!({
+                "type": "assistant", "sessionId": "S", "uuid": "u4",
+                "message": {"id": "m1", "content": [{"type": "text", "text": "part B"}]}
+            }),
+            say("m1", "tool_use", tool("A", "Bash", json!({"command": "ls"}))),
+            result("A", json!("ok")),
+            say("m2", "end_turn", text("one")),
+            say("m2", "end_turn", text("two")),
+            end(),
+        ];
+
+        let run_case = |drain_each_row: bool, replay: bool| {
+            let dir = std::env::temp_dir().join(crate::contract::id("claude-r2-3-"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut store =
+                crate::store::Store::open(&dir.join("runtime.db"), "owner", Default::default())
+                    .unwrap();
+            let mut s = crate::contract::Session::new("owner", "claude", "claude", "go");
+            s.status = crate::contract::Status::Running;
+            let sid = s.binding.session_id.clone();
+            let inst = s.binding.session_instance.clone();
+            let turn = s.binding.turn_id.clone();
+            store
+                .save(&mut s, "spawn_accepted", json!({}), None, None)
+                .unwrap();
+
+            let mut r = Record::new("S", false);
+            r.next_turn(dense("go"));
+            for row in &rows {
+                r.row(row).unwrap();
+                if drain_each_row {
+                    let deltas = r.evidence.take_feed();
+                    store.save_feed(&sid, &inst, &turn, &deltas).unwrap();
+                }
+            }
+            let deltas = r.evidence.take_feed();
+            store.save_feed(&sid, &inst, &turn, &deltas).unwrap();
+
+            if replay {
+                let mut r2 = Record::new("S", false);
+                r2.next_turn(dense("go"));
+                for row in &rows {
+                    r2.row(row).unwrap();
+                }
+                let deltas2 = r2.evidence.take_feed();
+                store.save_feed(&sid, &inst, &turn, &deltas2).unwrap();
+            }
+
+            let final_text = r.outcome().unwrap().unwrap();
+            assert_eq!(final_text, "one\ntwo");
+            s.status = crate::contract::Status::Done;
+            s.final_response = Some(final_text.clone());
+            store
+                .save(
+                    &mut s,
+                    "turn_ended",
+                    json!({"error": null, "final_response": final_text}),
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let out = store.feed("owner", &sid, 80, None).unwrap();
+            let entries = out["entries"].as_array().unwrap();
+            let think: Vec<&str> = entries
+                .iter()
+                .filter(|e| e["kind"] == "thinking")
+                .filter_map(|e| e["text"].as_str())
+                .collect();
+            let asst: Vec<&str> = entries
+                .iter()
+                .filter(|e| e["kind"] == "assistant")
+                .filter_map(|e| e["text"].as_str())
+                .collect();
+            let finals: Vec<&str> = entries
+                .iter()
+                .filter(|e| e["kind"] == "final")
+                .filter_map(|e| e["text"].as_str())
+                .collect();
+
+            assert_eq!(think, vec!["think A\n\nthink B"]);
+            assert_eq!(asst, vec!["part A\npart B"]);
+            assert_eq!(finals, vec!["one\ntwo"]);
+
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        // Tested batched, per-row drained, and after full replay!
+        run_case(false, false);
+        run_case(true, false);
+        run_case(true, true);
+    }
+
+    #[test]
+    fn r3_4_claude_over_6000_char_multi_block_final_is_not_duplicated() {
+        let part1 = "a".repeat(3500);
+        let part2 = "b".repeat(3500);
+        let rows = [
+            prompt("go"),
+            say("m_long", "end_turn", text(&part1)),
+            say("m_long", "end_turn", text(&part2)),
+            end(),
+        ];
+        let dir = std::env::temp_dir().join(crate::contract::id("claude-r3-4-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store =
+            crate::store::Store::open(&dir.join("runtime.db"), "owner", Default::default())
+                .unwrap();
+        let mut s = crate::contract::Session::new("owner", "claude", "claude", "go");
+        s.status = crate::contract::Status::Running;
+        let sid = s.binding.session_id.clone();
+        let inst = s.binding.session_instance.clone();
+        let turn = s.binding.turn_id.clone();
+        store
+            .save(&mut s, "spawn_accepted", json!({}), None, None)
+            .unwrap();
+
+        let mut r = Record::new("S", false);
+        r.next_turn(dense("go"));
+        for row in &rows {
+            r.row(row).unwrap();
+        }
+        let final_text = r.outcome().unwrap().unwrap();
+        assert_eq!(final_text.len(), 7001);
+        store
+            .save_feed(&sid, &inst, &turn, &r.evidence.take_feed())
+            .unwrap();
+        // Replay pass
+        let mut r2 = Record::new("S", false);
+        r2.next_turn(dense("go"));
+        for row in &rows {
+            r2.row(row).unwrap();
+        }
+        store
+            .save_feed(&sid, &inst, &turn, &r2.evidence.take_feed())
+            .unwrap();
+
+        s.status = crate::contract::Status::Done;
+        s.final_response = Some(final_text.clone());
+        store
+            .save(
+                &mut s,
+                "turn_ended",
+                json!({"error": null, "final_response": final_text}),
+                None,
+                None,
+            )
+            .unwrap();
+        s.archive();
+        store
+            .save(&mut s, "archived", json!({}), None, None)
+            .unwrap();
+
+        let out = store.feed("owner", &sid, 80, None).unwrap();
+        let entries = out["entries"].as_array().unwrap();
+        let asst_count = entries.iter().filter(|e| e["kind"] == "assistant").count();
+        let finals: Vec<&str> = entries
+            .iter()
+            .filter(|e| e["kind"] == "final")
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        assert_eq!(asst_count, 0, "truncated >6000-char assistant projection must deduplicate against final");
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].len(), 7001);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -411,6 +411,9 @@ impl Agy {
                 self.evidence.clear();
             }
             if self.bound && !self.observing {
+                if self.mark.after.is_none_or(|after| step > after) {
+                    self.evidence.observe_direct_user("agy", row);
+                }
                 self.end = Some(Err("unexpected_user_input".into()));
             }
             // Helpers go on meanwhile.
@@ -1395,6 +1398,10 @@ impl super::Adapter for Agy {
     fn poll(&self) -> Option<Duration> {
         let soon = !self.bound || self.asked.is_some() || !self.calls.is_empty();
         Some(Duration::from_millis(if soon { 250 } else { 1000 }))
+    }
+
+    fn take_feed(&mut self) -> Vec<Value> {
+        self.evidence.take_feed()
     }
 }
 

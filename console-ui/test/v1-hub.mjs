@@ -46,7 +46,7 @@ function merge(base, change) {
 
 const groupOf = (model) => model.split('/')[0];
 
-export function createV1Hub({ token = 'test-token', sessions = [], archives = {}, profiles, concurrency, terminalUrl,
+export function createV1Hub({ token = 'test-token', sessions = [], archives = {}, feeds = null, profiles, concurrency, terminalUrl,
   settings = {}, owner = true, wired = true, clients = ['owner', 'agent-b'], pauses = [], critic, reviews = {}, git = {} } = {}) {
   let seq = 1;
   let made = 0;
@@ -412,6 +412,10 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
     if (method === 'GET' && kind === 'sessions' && extra === 'events') {
       const row = rows.get(id) ?? refuse(404, 'unknown');
       return { v: 1, events: (row.events ?? []).filter((event) => event.seq > Number(url.searchParams.get('after') ?? 0)) };
+    }
+    if (method === 'GET' && kind === 'sessions' && extra === 'feed' && feeds) {
+      const value = typeof feeds === 'function' ? feeds(id, url.searchParams) : feeds[id];
+      return value ?? refuse(404, 'unknown');
     }
     if (method === 'GET' && kind === 'settings') {
       if (!owner) refuse(403, 'owner_only');

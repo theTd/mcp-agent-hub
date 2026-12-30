@@ -192,8 +192,15 @@ pub(super) struct Worker {
     pub pending: Option<Effect>,
     /// One observation that is not fully committed. No other is made until it is.
     pub facts: Option<Value>,
-    /// Coalesce native evidence between ordinary commits. Never sample frames.
+/// Coalesce native evidence between ordinary commits. Never sample frames.
     projection: Option<(Instant, Value, i64)>,
+    /// Bounded structured transcript items awaiting commit to `transcript_items`,
+    /// tagged with their originating binding so retries never cross turns.
+    feed_pending: Vec<(Binding, Value)>,
+    feed_retry: Option<Instant>,
+    feed_failures: u32,
+    feed_overflow_dropped: usize,
+    feed_exhausted: bool,
     sent: HashSet<(Option<u64>, String)>,
     /// Input that was certainly not written, until that is on record.
     unsent: Vec<Value>,
@@ -257,6 +264,11 @@ impl Worker {
             pending: None,
             facts: None,
             projection: None,
+            feed_pending: Vec::new(),
+            feed_retry: None,
+            feed_failures: 0,
+            feed_overflow_dropped: 0,
+            feed_exhausted: false,
             sent: HashSet::new(),
             unsent: vec![],
             input_count: s.input_count,
@@ -308,6 +320,17 @@ impl Worker {
         };
         self.pending = Some(Effect::start(wake.clone(), work, Effect::Closed));
         wake.notify_one();
+    }
+    /// Transfer any unresolved transcript projection items to a longer-lived retry owner (R2-2).
+    pub(super) fn take_feed_pending(&mut self) -> Vec<(Binding, Value)> {
+        self.feed_retry = None;
+        self.feed_failures = 0;
+        self.feed_exhausted = false;
+        std::mem::take(&mut self.feed_pending)
+    }
+    /// True when unresolved items exist without a worker-scoped retry scheduled (e.g. ending/archived).
+    pub(super) fn feed_needs_handoff(&self) -> bool {
+        !self.feed_pending.is_empty() && self.feed_retry.is_none() && !self.feed_exhausted
     }
     /// The live process begins another turn. The caller has committed it.
     pub fn next_turn(&mut self, s: &Session, text: &str, core: &Core) {
@@ -818,7 +841,7 @@ fn apply(
                 let at = w
                     .projection
                     .as_ref()
-                    .map_or_else(|| Instant::now() + Duration::from_secs(1), |p| p.0);
+                    .map_or_else(|| Instant::now() + Duration::from_millis(250), |p| p.0);
                 w.projection = Some((at, v.clone(), s.revision));
             }
         }
@@ -972,6 +995,218 @@ fn last_words(store: &mut Store, s: &mut Session, w: &mut Worker, core: &Core) -
     apply(store, s, w, None, &facts)
 }
 
+const FEED_WRITE_BATCH: usize = 64;
+const FEED_BACKLOG_CAP: usize = 512;
+const FEED_MAX_AUTO_RETRIES: u32 = 24;
+
+/// Runtime-owned retry queue for transcript projection batches whose worker retired
+/// or whose initial recovery write failed transiently (R2-2, R3-1).
+#[derive(Default)]
+pub(super) struct FeedRetries {
+    pub pending: Vec<(Binding, Value)>,
+    pub due: Option<Instant>,
+    pub failures: u32,
+    pub overflow_dropped: usize,
+    pub exhausted: bool,
+}
+
+impl FeedRetries {
+    pub fn adopt(&mut self, items: Vec<(Binding, Value)>, now: Instant) {
+        if items.is_empty() {
+            return;
+        }
+        self.pending.extend(items);
+        self.exhausted = false;
+        if self.failures > 0 {
+            cap_failed_backlog(&mut self.pending, &mut self.overflow_dropped);
+        }
+        self.due = Some(self.due.map_or(now + RETRY, |old| old.min(now + RETRY)));
+    }
+
+    pub fn flush(&mut self, store: &mut Store) -> Option<Instant> {
+        flush_feed_queue(
+            store,
+            &mut self.pending,
+            &mut self.due,
+            &mut self.failures,
+            &mut self.overflow_dropped,
+            &mut self.exhausted,
+            true,
+        );
+        self.due
+    }
+
+    pub fn flush_now(&mut self, store: &mut Store) {
+        self.due = None;
+        self.exhausted = false;
+        flush_feed_queue(
+            store,
+            &mut self.pending,
+            &mut self.due,
+            &mut self.failures,
+            &mut self.overflow_dropped,
+            &mut self.exhausted,
+            false,
+        );
+    }
+}
+
+fn facts_binding_matches(facts: &Value, b: &Binding) -> bool {
+    facts.as_object().is_some_and(|m| m.is_empty())
+        || (facts["session_instance"] == b.session_instance && facts["turn_id"] == b.turn_id)
+}
+
+/// Queue accepted deltas without pre-write truncation (R2-1): healthy observations persist
+/// every delta in bounded SQLite batches; overflow capping applies only to failed backlogs.
+fn queue_feed(pending: &mut Vec<(Binding, Value)>, b: &Binding, items: Vec<Value>) {
+    for item in items {
+        pending.push((b.clone(), item));
+    }
+}
+
+/// Evict failed-backlog overflow by complete logical item `(sid, instance, turn, item_key)`
+/// from the session holding the most queued deltas (R3-1). Never splits interleaved
+/// `(tool_call, tool_result)` pairs and isolates smaller/archived sessions from noisy peers.
+fn cap_failed_backlog(pending: &mut Vec<(Binding, Value)>, overflow_dropped: &mut usize) {
+    if pending.len() <= FEED_BACKLOG_CAP {
+        return;
+    }
+    let mut dropped_now = 0usize;
+    while pending.len() > FEED_BACKLOG_CAP {
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (b, _) in pending.iter() {
+            *counts.entry(b.session_id.as_str()).or_default() += 1;
+        }
+        let Some((victim_sid, _)) = counts
+            .into_iter()
+            .max_by(|(sid_a, cnt_a), (sid_b, cnt_b)| cnt_a.cmp(cnt_b).then_with(|| sid_b.cmp(sid_a)))
+        else {
+            break;
+        };
+        let victim_sid = victim_sid.to_owned();
+        let Some((victim_binding, victim_key)) = pending
+            .iter()
+            .find(|(b, _)| b.session_id == victim_sid)
+            .map(|(b, v)| (b.clone(), v["key"].as_str().map(str::to_owned)))
+        else {
+            break;
+        };
+        let before = pending.len();
+        if let Some(ref k) = victim_key {
+            pending.retain(|(b, v)| !(*b == victim_binding && v["key"].as_str() == Some(k.as_str())));
+        } else if let Some(pos) = pending.iter().position(|(b, _)| *b == victim_binding) {
+            pending.remove(pos);
+        }
+        let removed = before.saturating_sub(pending.len());
+        if removed == 0 {
+            break;
+        }
+        dropped_now += removed;
+    }
+    if dropped_now > 0 {
+        *overflow_dropped = overflow_dropped.saturating_add(dropped_now);
+        eprintln!(
+            "hub transcript backlog overflow: evicted {dropped_now} failed deltas (total dropped: {})",
+            *overflow_dropped
+        );
+    }
+}
+
+fn flush_feed_queue(
+    store: &mut Store,
+    pending: &mut Vec<(Binding, Value)>,
+    due: &mut Option<Instant>,
+    failures: &mut u32,
+    overflow_dropped: &mut usize,
+    exhausted: &mut bool,
+    allow_retry: bool,
+) {
+    if pending.is_empty() {
+        *due = None;
+        *failures = 0;
+        *exhausted = false;
+        return;
+    }
+    if *exhausted {
+        return;
+    }
+    // R2-2: Strictly respect scheduled backoff deadlines independently of dirty notifications.
+    if due.is_some_and(|at| at > Instant::now()) {
+        return;
+    }
+    while !pending.is_empty() {
+        let head = pending[0].0.clone();
+        let chunk_len = pending
+            .iter()
+            .take(FEED_WRITE_BATCH)
+            .take_while(|(b, _)| *b == head)
+            .count();
+        let batch: Vec<Value> = pending[..chunk_len]
+            .iter()
+            .map(|(_, item)| item.clone())
+            .collect();
+        match store.save_feed(&head.session_id, &head.session_instance, &head.turn_id, &batch) {
+            Ok(()) => {
+                pending.drain(..chunk_len);
+                *failures = 0;
+                *due = None;
+                *exhausted = false;
+            }
+            Err(_) => {
+                cap_failed_backlog(pending, overflow_dropped);
+                *failures = failures.saturating_add(1);
+                if allow_retry && *failures <= FEED_MAX_AUTO_RETRIES {
+                    let delay = RETRY * (1u32 << failures.saturating_sub(1).min(4));
+                    *due = Some(Instant::now() + delay);
+                } else {
+                    *due = None;
+                    if allow_retry {
+                        *exhausted = true;
+                        eprintln!(
+                            "hub transcript projection retries exhausted after {} attempts ({} pending deltas)",
+                            *failures,
+                            pending.len()
+                        );
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Persist out-of-band read projections without ever stalling control-plane progress.
+fn flush_projections(store: &mut Store, s: &Session, w: &mut Worker, ending: bool) {
+    flush_feed_queue(
+        store,
+        &mut w.feed_pending,
+        &mut w.feed_retry,
+        &mut w.feed_failures,
+        &mut w.feed_overflow_dropped,
+        &mut w.feed_exhausted,
+        !ending && !s.archived && !w.retired,
+    );
+    if let Some((at, revision)) = w.projection.as_ref().map(|(at, _, r)| (*at, *r)) {
+        if s.revision != revision || s.archived {
+            w.projection = None;
+        } else if at <= Instant::now() || ending {
+            match store.save_insights(s) {
+                Ok(()) => w.projection = None,
+                Err(_) if ending => w.projection = None,
+                Err(_) => {
+                    let next_at = Instant::now() + RETRY;
+                    if let Some((due, _, _)) = &mut w.projection {
+                        *due = next_at;
+                    }
+                    w.due = Some(w.due.map_or(next_at, |t| t.min(next_at)));
+                }
+            }
+        } else {
+            w.due = Some(w.due.map_or(at, |t| t.min(at)));
+        }
+    }
+}
+
 /// Without `core` the process has ended: only what is on record counts.
 pub(super) fn observe(
     store: &mut Store,
@@ -1003,6 +1238,7 @@ pub(super) fn observe(
         }
         let before = s.revision;
         let fresh = w.facts.is_none();
+        let mut drained = Vec::new();
         if fresh {
             let engine = w.engine.clone();
             let mut engine = lock(&engine);
@@ -1012,9 +1248,16 @@ pub(super) fn observe(
             };
             let pid = core.map_or(0, |_| w.pid);
             match engine.observe(&w.binding, pid, &screen) {
-                Ok(facts) => w.facts = Some(facts),
-                Err(_) if late => break,
+                Ok(facts) => {
+                    w.facts = Some(facts);
+                    drained = engine.take_feed();
+                }
+                Err(_) if late => {
+                    let _ = engine.take_feed();
+                    break;
+                }
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    let _ = engine.take_feed();
                     s.fail("invalid_engine_record");
                     return store.save(s, "invalid_engine_record", json!({}), None, None);
                 }
@@ -1025,30 +1268,42 @@ pub(super) fn observe(
             w.due = engine.poll().map(|after| Instant::now() + after);
         }
         let mut facts = w.facts.take().unwrap();
+        let allow_feed = !late
+            && !s.settled()
+            && !s.archived
+            && s.binding == w.binding
+            && facts["late_question"] != true
+            && facts_binding_matches(&facts, &w.binding);
         if let Err(e) = apply(store, s, w, core, &facts) {
+            if allow_feed && !drained.is_empty() {
+                queue_feed(&mut w.feed_pending, &w.binding, drained);
+            }
             w.take_back(&mut facts);
             w.facts = Some(facts);
             return Err(e);
+        }
+        if allow_feed
+            && !drained.is_empty()
+            && s.error.as_deref() != Some("invalid_engine_record")
+        {
+            queue_feed(&mut w.feed_pending, &w.binding, drained);
         }
         // What was left of an earlier look says nothing about this moment.
         if fresh && s.revision == before {
             break;
         }
     }
-    if let Some((at, _, revision)) = &w.projection {
-        if s.revision != *revision {
-            w.projection = None;
-        } else if *at <= Instant::now() || core.is_none() {
-            store.save(s, "insights", json!({}), None, None)?;
-            w.projection = None;
-        } else {
-            w.due = Some(w.due.map_or(*at, |t| t.min(*at)));
-        }
-    }
+    flush_projections(store, s, w, core.is_none());
     if s.settled() && !(s.async_question() && s.request.as_ref().is_some_and(|r| r.claim.is_some()))
     {
         w.due = w.pending.as_ref().map(|_| Instant::now());
         w.watches = false;
+    }
+    if let Some(retry_at) = w.feed_retry {
+        w.due = Some(w.due.map_or(retry_at, |t| t.min(retry_at)));
+    }
+    if let Some((proj_at, _, _)) = &w.projection {
+        w.due = Some(w.due.map_or(*proj_at, |t| t.min(*proj_at)));
     }
     w.awaiting_answer = s.request.is_some() || !s.replaced.is_empty();
     w.held = s
@@ -1195,10 +1450,21 @@ pub(super) fn step(
 }
 
 /// What the engine recorded before this Hub started.
-fn last_look(store: &mut Store, s: &mut Session, runs: &Path, profile: &Value) -> Result<()> {
+fn last_look(
+    store: &mut Store,
+    s: &mut Session,
+    runs: &Path,
+    profile: &Value,
+    backlog: &mut Vec<(Binding, Value)>,
+) -> Result<()> {
     let mut engine = engines::for_recovery(&s.engine, profile).ok_or(UNKNOWN)?;
     match engine.recover(runs, &s.binding, &json!(s)) {
-        Ok(()) => observe(store, s, &mut Worker::new(s, engine), None),
+        Ok(()) => {
+            let mut w = Worker::new(s, engine);
+            let res = observe(store, s, &mut w, None);
+            backlog.extend(w.take_feed_pending());
+            res
+        }
         Err(e) => match e.kind() {
             io::ErrorKind::InvalidData => {
                 s.fail("invalid_engine_record");
@@ -1217,6 +1483,7 @@ pub(super) fn recover(
     store: &mut Store,
     runs: &Path,
     trusted: impl Fn(&Session) -> Value,
+    backlog: &mut Vec<(Binding, Value)>,
 ) -> Result<()> {
     for mut s in store.active()? {
         if s.status == Status::Queued {
@@ -1225,12 +1492,12 @@ pub(super) fn recover(
         let mut looked = Ok(());
         if !s.settled() && !s.opening() {
             let profile = trusted(&s);
-            looked = last_look(store, &mut s, runs, &profile);
+            looked = last_look(store, &mut s, runs, &profile, backlog);
             for _ in 0..4 {
                 // A log that is busy now may be free in a moment.
                 if looked == Err(UNREADABLE) {
                     std::thread::sleep(Duration::from_millis(100));
-                    looked = last_look(store, &mut s, runs, &profile);
+                    looked = last_look(store, &mut s, runs, &profile, backlog);
                 }
             }
         }
@@ -1561,5 +1828,444 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(written2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn b4_projection_failure_never_stalls_control_plane_and_rejects_mismatched_binding() {
+        struct StubEngine {
+            facts: Vec<Value>,
+            feeds: Vec<Vec<Value>>,
+        }
+        impl Adapter for StubEngine {
+            fn launch(
+                &mut self,
+                _: &Value,
+                _: &Value,
+                _: &Path,
+                _: &Binding,
+            ) -> io::Result<conpty_session::SpawnRequest> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn observe(&mut self, _: &Binding, _: u32, _: &str) -> io::Result<Value> {
+                if self.facts.is_empty() {
+                    Ok(json!({}))
+                } else {
+                    Ok(self.facts.remove(0))
+                }
+            }
+            fn take_feed(&mut self) -> Vec<Value> {
+                if self.feeds.is_empty() {
+                    Vec::new()
+                } else {
+                    self.feeds.remove(0)
+                }
+            }
+            fn respond(&mut self, _: &Binding, _: &Value, _: &str, _: &str) -> io::Result<Vec<u8>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn close(&mut self) {}
+        }
+
+        let dir = std::env::temp_dir().join(crate::contract::id("worker-b4-"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("runtime.db");
+        let mut store = Store::open(&db_path, "owner", Signals::default()).unwrap();
+
+        // Part A: transcript_items write failure must NOT prevent final_response settlement,
+        // and must recover idempotently once storage is restored.
+        let mut s = Session::new("owner", "codex", "codex", "do work");
+        s.status = Status::Running;
+        store
+            .save(&mut s, "started", json!({"pid": 1}), None, None)
+            .unwrap();
+        let sid = s.binding.session_id.clone();
+        let inst = s.binding.session_instance.clone();
+        let turn = s.binding.turn_id.clone();
+        let tool_delta = crate::insights::feed::delta_tool_call(
+            "c1",
+            "Read",
+            &json!({"file_path": "src/main.rs"}),
+            1000,
+            "",
+        );
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER block_tx BEFORE INSERT ON transcript_items
+             BEGIN SELECT RAISE(ABORT, 'injected_projection_failure'); END;",
+        )
+        .unwrap();
+
+        let mut w = Worker::new(
+            &s,
+            Box::new(StubEngine {
+                facts: vec![json!({
+                    "session_instance": inst,
+                    "turn_id": turn,
+                    "final_response": "settled cleanly"
+                })],
+                feeds: vec![vec![tool_delta]],
+            }),
+        );
+        observe(&mut store, &mut s, &mut w, None).unwrap();
+        assert_eq!(s.status, Status::Done);
+        assert_eq!(s.final_response.as_deref(), Some("settled cleanly"));
+        let rev_after_settle = s.revision;
+        assert_eq!(w.feed_pending.len(), 1);
+        assert_eq!(w.feed_pending[0].0, s.binding);
+        assert!(w.feed_failures >= 1);
+
+        // Restore projection table and observe again: settles no second time, recovers feed item!
+        raw.execute_batch("DROP TRIGGER block_tx;").unwrap();
+        observe(&mut store, &mut s, &mut w, None).unwrap();
+        assert_eq!(s.revision, rev_after_settle);
+        assert!(w.feed_pending.is_empty());
+        assert_eq!(w.feed_failures, 0);
+        let feed = store.feed("owner", &sid, 80, None).unwrap();
+        let tools: Vec<&Value> = feed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["tool"]["call_id"], "c1");
+
+        // Part B: Mismatched binding facts MUST discard feed deltas without persisting foreign rows.
+        let mut s2 = Session::new("owner", "codex", "codex", "task two");
+        s2.status = Status::Running;
+        store
+            .save(&mut s2, "started", json!({"pid": 2}), None, None)
+            .unwrap();
+        let sid2 = s2.binding.session_id.clone();
+        let foreign_delta = crate::insights::feed::delta_tool_call(
+            "c_foreign",
+            "Bash",
+            &json!({"command": "echo foreign"}),
+            2000,
+            "",
+        );
+        let mut w2 = Worker::new(
+            &s2,
+            Box::new(StubEngine {
+                facts: vec![json!({
+                    "session_instance": "wrong-instance",
+                    "turn_id": "wrong-turn",
+                    "final_response": "hijack"
+                })],
+                feeds: vec![vec![foreign_delta]],
+            }),
+        );
+        observe(&mut store, &mut s2, &mut w2, None).unwrap();
+        assert_eq!(s2.status, Status::Running);
+        assert!(w2.feed_pending.is_empty());
+        let feed2 = store.feed("owner", &sid2, 80, None).unwrap();
+        assert!(!feed2["entries"].to_string().contains("c_foreign"));
+
+        // Part C: Legitimate empty control facts (`{}`) still persist valid feed-only deltas.
+        let rev_before = s2.revision;
+        let valid_delta = crate::insights::feed::delta_thinking("th1", "step 1", 2100).unwrap();
+        let mut w3 = Worker::new(
+            &s2,
+            Box::new(StubEngine {
+                facts: vec![json!({})],
+                feeds: vec![vec![valid_delta]],
+            }),
+        );
+        observe(&mut store, &mut s2, &mut w3, None).unwrap();
+        assert_eq!(s2.revision, rev_before);
+        let feed2_after = store.feed("owner", &sid2, 80, None).unwrap();
+        assert!(feed2_after["entries"].to_string().contains("step 1"));
+
+        drop(raw);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_1_large_healthy_observation_preserves_all_deltas_past_256() {
+        struct BurstEngine {
+            batches: Vec<Vec<Value>>,
+        }
+        impl Adapter for BurstEngine {
+            fn launch(
+                &mut self,
+                _: &Value,
+                _: &Value,
+                _: &Path,
+                _: &Binding,
+            ) -> io::Result<conpty_session::SpawnRequest> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn observe(&mut self, _: &Binding, _: u32, _: &str) -> io::Result<Value> {
+                Ok(json!({}))
+            }
+            fn take_feed(&mut self) -> Vec<Value> {
+                if self.batches.is_empty() {
+                    Vec::new()
+                } else {
+                    self.batches.remove(0)
+                }
+            }
+            fn respond(&mut self, _: &Binding, _: &Value, _: &str, _: &str) -> io::Result<Vec<u8>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn close(&mut self) {}
+        }
+
+        let dir = std::env::temp_dir().join(crate::contract::id("worker-r2-1-"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("runtime.db");
+
+        // 1. Single observation draining 135 completed tool calls (270 deltas > 256).
+        let mut batch1 = Vec::with_capacity(270);
+        for i in 0..135usize {
+            let cid = format!("call_{i:03}");
+            batch1.push(crate::insights::feed::delta_tool_call(
+                &cid,
+                "Bash",
+                &json!({"command": format!("echo step_{i}")}),
+                10_000 + (i as i64) * 10,
+                "",
+            ));
+            batch1.push(crate::insights::feed::delta_tool_result(
+                &cid,
+                "Bash",
+                &json!(format!("out_{i}")),
+                None,
+                false,
+                10_005 + (i as i64) * 10,
+            ));
+        }
+        // 2. Second observation draining 260 distinct assistant items (> 256).
+        let mut batch2 = Vec::with_capacity(260);
+        for i in 0..260usize {
+            batch2.push(
+                crate::insights::feed::delta_assistant(
+                    &format!("msg_{i:03}"),
+                    &format!("update #{i}"),
+                    20_000 + (i as i64) * 10,
+                )
+                .unwrap(),
+            );
+        }
+
+        let sid = {
+            let mut store = Store::open(&db_path, "owner", Signals::default()).unwrap();
+            let mut s = Session::new("owner", "claude", "claude", "large recovery");
+            s.status = Status::Running;
+            store
+                .save(&mut s, "started", json!({"pid": 1}), None, None)
+                .unwrap();
+            let sid = s.binding.session_id.clone();
+
+            let mut w = Worker::new(
+                &s,
+                Box::new(BurstEngine {
+                    batches: vec![batch1, batch2],
+                }),
+            );
+            observe(&mut store, &mut s, &mut w, None).unwrap();
+            assert!(w.feed_pending.is_empty());
+            observe(&mut store, &mut s, &mut w, None).unwrap();
+            assert!(w.feed_pending.is_empty());
+
+            s.status = Status::Done;
+            s.archive();
+            store
+                .save(&mut s, "archived", json!({}), None, None)
+                .unwrap();
+            sid
+        };
+
+        // Reopen database and verify EVERY paired tool and assistant message survived!
+        let store = Store::open(&db_path, "owner", Signals::default()).unwrap();
+        let feed = store.feed("owner", &sid, 400, None).unwrap();
+        let entries = feed["entries"].as_array().unwrap();
+        let tools: Vec<&Value> = entries.iter().filter(|e| e["kind"] == "tool").collect();
+        let msgs: Vec<&Value> = entries.iter().filter(|e| e["kind"] == "assistant").collect();
+        assert_eq!(tools.len(), 135, "none of the 135 tool calls may be dropped");
+        assert_eq!(tools[0]["tool"]["call_id"], "call_000");
+        assert_eq!(tools[0]["tool"]["title"], "echo step_0");
+        assert_eq!(tools[0]["tool"]["output"], "out_0");
+        assert_eq!(tools[0]["tool"]["status"], "ok");
+        assert_eq!(tools[134]["tool"]["call_id"], "call_134");
+        assert_eq!(tools[134]["tool"]["output"], "out_134");
+        assert_eq!(msgs.len(), 260, "all 260 distinct assistant items must survive");
+        assert_eq!(msgs[0]["text"], "update #0");
+        assert_eq!(msgs[259]["text"], "update #259");
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_1_failed_backlog_eviction_preserves_pairs_isolates_sessions_and_tracks_exhaustion() {
+        let dir = std::env::temp_dir().join(crate::contract::id("worker-r3-1-"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("runtime.db");
+        let mut store = Store::open(&db_path, "owner", Signals::default()).unwrap();
+
+        let mut noisy = Session::new("owner", "codex", "codex", "noisy");
+        noisy.status = Status::Running;
+        store
+            .save(&mut noisy, "started", json!({"pid": 1}), None, None)
+            .unwrap();
+        let noisy_b = noisy.binding.clone();
+
+        let mut quiet = Session::new("owner", "codex", "codex", "quiet");
+        quiet.status = Status::Done;
+        quiet.archive();
+        store
+            .save(&mut quiet, "archived", json!({}), None, None)
+            .unwrap();
+        let quiet_b = quiet.binding.clone();
+
+        // Build >512 failed backlog with interleaved parallel calls A/B on noisy session
+        // plus an identical call ID "A" on the separate quiet archived session.
+        let mut items: Vec<(Binding, Value)> = Vec::new();
+        items.push((
+            noisy_b.clone(),
+            crate::insights::feed::delta_tool_call(
+                "A",
+                "Bash",
+                &json!({"command": "echo noisy_A"}),
+                1000,
+                "",
+            ),
+        ));
+        items.push((
+            noisy_b.clone(),
+            crate::insights::feed::delta_tool_call(
+                "B",
+                "Bash",
+                &json!({"command": "echo noisy_B"}),
+                1001,
+                "",
+            ),
+        ));
+        items.push((
+            noisy_b.clone(),
+            crate::insights::feed::delta_tool_result("A", "Bash", &json!("out_A"), None, false, 1002),
+        ));
+        items.push((
+            noisy_b.clone(),
+            crate::insights::feed::delta_tool_result("B", "Bash", &json!("out_B"), None, false, 1003),
+        ));
+        // Quiet session uses the exact same native call ID "A" — must never be evicted or paired with noisy!
+        items.push((
+            quiet_b.clone(),
+            crate::insights::feed::delta_tool_call(
+                "A",
+                "Read",
+                &json!({"file_path": "quiet.rs"}),
+                1004,
+                "",
+            ),
+        ));
+        items.push((
+            quiet_b.clone(),
+            crate::insights::feed::delta_tool_result("A", "Read", &json!("quiet_ok"), None, false, 1005),
+        ));
+        for i in 0..512usize {
+            items.push((
+                noisy_b.clone(),
+                crate::insights::feed::delta_assistant(
+                    &format!("m{i}"),
+                    &format!("noisy msg {i}"),
+                    2000 + i as i64,
+                )
+                .unwrap(),
+            ));
+        }
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER block_tx_r3_1 BEFORE INSERT ON transcript_items
+             BEGIN SELECT RAISE(ABORT, 'injected_r3_1'); END;",
+        )
+        .unwrap();
+
+        let mut retries = FeedRetries::default();
+        retries.adopt(items, Instant::now());
+        retries.due = Some(Instant::now() - Duration::from_millis(1));
+        retries.flush(&mut store);
+
+        assert!(retries.overflow_dropped >= 2, "overflow must be observable");
+        assert!(retries.pending.len() <= FEED_BACKLOG_CAP);
+        // Quiet session's pair MUST survive completely intact!
+        let quiet_left: Vec<&Value> = retries
+            .pending
+            .iter()
+            .filter(|(b, _)| *b == quiet_b)
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(quiet_left.len(), 2);
+        // Noisy session's interleaved pair A must be evicted atomically (zero orphan result A!).
+        let noisy_a: Vec<&Value> = retries
+            .pending
+            .iter()
+            .filter(|(b, v)| *b == noisy_b && v["key"] == "tool:A")
+            .map(|(_, v)| v)
+            .collect();
+        assert!(
+            noisy_a.is_empty(),
+            "interleaved tool_result A must not survive without tool_call A"
+        );
+
+        // Restore storage and verify both sessions recover cleanly with complete tool records!
+        raw.execute_batch("DROP TRIGGER block_tx_r3_1;").unwrap();
+        retries.due = Some(Instant::now() - Duration::from_millis(1));
+        retries.flush(&mut store);
+        assert!(retries.pending.is_empty());
+
+        let quiet_feed = store.feed("owner", &quiet_b.session_id, 80, None).unwrap();
+        let q_tools: Vec<&Value> = quiet_feed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "tool")
+            .collect();
+        assert_eq!(q_tools.len(), 1);
+        assert_eq!(q_tools[0]["tool"]["title"], "quiet.rs");
+        assert_eq!(q_tools[0]["tool"]["output"], "quiet_ok");
+
+        let noisy_feed = store.feed("owner", &noisy_b.session_id, 400, None).unwrap();
+        for e in noisy_feed["entries"].as_array().unwrap() {
+            if e["kind"] == "tool" {
+                assert!(
+                    !e["tool"]["title"].as_str().unwrap_or("").is_empty(),
+                    "every surviving tool must retain its call title/input: {e}"
+                );
+            }
+        }
+
+        // Verify clean retry exhaustion stops hammering SQLite after FEED_MAX_AUTO_RETRIES.
+        raw.execute_batch(
+            "CREATE TRIGGER block_tx_exhaust BEFORE INSERT ON transcript_items
+             BEGIN SELECT RAISE(ABORT, 'still_broken'); END;",
+        )
+        .unwrap();
+        let mut ex = FeedRetries::default();
+        ex.adopt(
+            vec![(
+                quiet_b.clone(),
+                crate::insights::feed::delta_thinking("t_ex", "persist me", 9000).unwrap(),
+            )],
+            Instant::now(),
+        );
+        for _ in 0..(FEED_MAX_AUTO_RETRIES + 5) {
+            if ex.due.is_some() {
+                ex.due = Some(Instant::now() - Duration::from_millis(1));
+            }
+            ex.flush(&mut store);
+        }
+        assert!(ex.exhausted);
+        assert!(ex.due.is_none());
+        assert_eq!(ex.failures, FEED_MAX_AUTO_RETRIES + 1);
+
+        drop(raw);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

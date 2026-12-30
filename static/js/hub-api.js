@@ -5,7 +5,7 @@
 // so a lost answer is looked up instead of being sent twice.
 import {
   archiveEntries, closeAction, codeText, groupOf, isAlive, isShell, liveEntries, needsWait, scopeText, toAccounts,
-  toApprovals, toCatalog, toDelivery, toInteraction, toReviewer, toSession,
+  toApprovals, toCatalog, toDelivery, toFeed, toInteraction, toReviewer, toSession,
 } from './hub-view.js';
 
 const PAGE = 200;
@@ -399,13 +399,63 @@ async function eventsOf(id, signal) {
   }
 }
 
+let feedSupported = null; // `false` only if an older/mock Hub lacks `/api/sessions/{id}/feed`
+
+function splitSince(since, deliveriesKey) {
+  if (!since || since[0] !== '[') return '';
+  try {
+    const [serverVersion, prevDeliveries] = JSON.parse(since);
+    return typeof serverVersion === 'string' && prevDeliveries === deliveriesKey ? serverVersion : '';
+  } catch {
+    return '';
+  }
+}
+
 async function transcript(id, limit = 80, since = '', signal) {
   const row = rows.get(id);
   const live = Boolean(row) && !row.archived;
+  const deliveries = live ? session(id).steer_deliveries : [];
+  const deliveriesKey = JSON.stringify(deliveries.map((item) => [item.submit_id, item.state]));
+
+  if (feedSupported !== false) {
+    const serverSince = splitSince(since, deliveriesKey);
+    const qs = new URLSearchParams({ limit: String(limit), ...(serverSince ? { since: serverSince } : {}) });
+    try {
+      const data = await get(`/api/sessions/${enc(id)}/feed?${qs}`, { signal });
+      feedSupported = true;
+      const version = JSON.stringify([data.version ?? '', deliveriesKey]);
+      if (data.unchanged) return { unchanged: true, version };
+      if (data.pending_request?.request_id) {
+        const rid = data.pending_request.request_id;
+        const seenAt = requests.get(rid)?.seenAt ?? Date.now() / 1000;
+        requests.set(rid, { request: data.pending_request, seenAt });
+      }
+      return {
+        version,
+        ...toFeed(data, {
+          deliveries,
+          seenAtFor: (req, fallback) => {
+            const rid = req?.request_id;
+            const known = rid ? requests.get(rid)?.seenAt : undefined;
+            if (known !== undefined) return known;
+            const at = fallback || Date.now() / 1000;
+            if (rid) requests.set(rid, { request: req, seenAt: at });
+            return at;
+          },
+        }),
+      };
+    } catch (error) {
+      if (feedSupported === null && error.status === 404 && !error.code) {
+        feedSupported = false;
+      } else {
+        throw error;
+      }
+    }
+  }
+
   const record = live ? row : await archive(id, signal);
   const events = live ? await eventsOf(id, signal) : record.events;
   const interaction = live ? interactionFor(id) : null;
-  const deliveries = live ? session(id).steer_deliveries : [];
   const version = JSON.stringify([record.session_instance, record.revision, events?.at(-1)?.seq, interaction?.request_id,
     interaction?.waiting_on, deliveries.map((item) => item.state)]);
   if (since === version) return { unchanged: true, version };
@@ -414,6 +464,7 @@ async function transcript(id, limit = 80, since = '', signal) {
     version,
     status: live && isShell(row) ? 'idle' : toSession(record, { interaction }).status,
     pending_interaction: interaction,
+    context_window: record.context_window ?? null,
     entries: entries.slice(-limit),
     hidden_count: Math.max(0, entries.length - limit),
     has_more: entries.length > limit,

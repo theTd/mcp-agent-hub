@@ -383,6 +383,9 @@ impl Omp {
                     || self.expected.is_none()
                     || input.map(|s| digest(&lines(s))) != self.expected
                 {
+                    if self.expected.is_none() && !self.conflict {
+                        self.evidence.observe_direct_user("omp", &row);
+                    }
                     self.conflict = true;
                     return Ok(());
                 }
@@ -1118,6 +1121,13 @@ impl Adapter for Omp {
     }
     fn watches_screen(&self) -> bool {
         !self.pending.is_empty() || self.typing.is_some()
+    }
+    fn take_feed(&mut self) -> Vec<Value> {
+        if self.logger.is_some() {
+            self.evidence.take_feed()
+        } else {
+            Vec::new()
+        }
     }
 }
 

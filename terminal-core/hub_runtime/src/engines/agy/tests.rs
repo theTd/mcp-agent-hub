@@ -1500,3 +1500,59 @@ fn native_error_resets_stale_screen_diagnostic_timers() {
     run.plan(4, "HUB_BATCHED_OK", Value::Null);
     assert_eq!(run.see(&idle(""))["final_response"], "HUB_BATCHED_OK");
 }
+
+#[test]
+fn r3_2_agy_repeated_direct_user_input_survives_hub_echo_suppression() {
+    let mut run = Run::begun();
+    let initial_deltas = run.agy.take_feed();
+    let task_text = crate::insights::feed::strip_hub_task_suffixes(&run.agy.mark.text);
+    // User directly types the exact same text in AGY TUI!
+    run.user(1, &task_text);
+    let out = run.see("");
+    assert_eq!(out["error"], "unexpected_user_input");
+    let direct_deltas = run.agy.take_feed();
+    assert_eq!(direct_deltas.len(), 1);
+    assert_eq!(direct_deltas[0]["payload"]["direct"], true);
+
+    let dir = std::env::temp_dir().join(crate::contract::id("agy-r3-2-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store =
+        crate::store::Store::open(&dir.join("runtime.db"), "owner", Default::default()).unwrap();
+    let mut s = crate::contract::Session::new("owner", "agy", "agy", &task_text);
+    s.status = crate::contract::Status::Running;
+    let sid = s.binding.session_id.clone();
+    let inst = s.binding.session_instance.clone();
+    let turn = s.binding.turn_id.clone();
+    store
+        .save(&mut s, "spawn_accepted", json!({}), None, None)
+        .unwrap();
+    store
+        .save_feed(&sid, &inst, &turn, &initial_deltas)
+        .unwrap();
+    store
+        .save_feed(&sid, &inst, &turn, &direct_deltas)
+        .unwrap();
+
+    let feed = store.feed("owner", &sid, 80, None).unwrap();
+    let entries = feed["entries"].as_array().unwrap();
+    let tasks: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["kind"] == "task")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    let direct_users: Vec<(&str, &str)> = entries
+        .iter()
+        .filter(|e| e["kind"] == "parent")
+        .map(|e| {
+            (
+                e["origin"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(tasks, vec![task_text.as_str()]);
+    assert_eq!(direct_users, vec![("user", task_text.as_str())]);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

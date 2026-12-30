@@ -901,6 +901,19 @@ class ImportTests(unittest.TestCase):
                 self.assertEqual((sessions["sessions"], sessions["total"]), (shown["sessions"], 5))
                 self.assertEqual(self.http("/api/sessions?limit=2&offset=1")["sessions"], shown["sessions"][1:3])
                 self.assertEqual(self.http("/api/archive/legacy_codex-a"), detail)
+                feed = self.http("/api/sessions/legacy_codex-a/feed")
+                self.assertEqual((feed["archived"], feed["read_only"], feed["pending_request"]), (True, True, None))
+                kinds = [e["kind"] for e in feed["entries"]]
+                self.assertEqual(kinds, ["task", "assistant", "interaction", "tool", "tool", "final"])
+                tools = [e["tool"]["input"] for e in feed["entries"] if e["kind"] == "tool"]
+                self.assertEqual(tools, ["echo 1 中文", "echo 2 中文"])
+                asst = [e["text"] for e in feed["entries"] if e["kind"] == "assistant"]
+                self.assertEqual(asst, ["message of codex-a"])
+                ask = next(e for e in feed["entries"] if e["kind"] == "interaction")
+                self.assertEqual((ask["id"], ask["pending"], ask["resolution_state"], ask["approved"]),
+                                 ("req-codex-a", False, "resolved", True))
+                self.assertEqual(self.http(f"/api/sessions/legacy_codex-a/feed?since={feed['version']}")["unchanged"], True)
+                self.http("/api/sessions/legacy_codex-a/feed", actor="other", expected=404)
                 self.assertEqual(self.http("/api/sessions", actor="other")["sessions"], [])
                 self.http("/api/archive/legacy_codex-a", actor="other", expected=404)
                 for n, (action, payload) in enumerate({

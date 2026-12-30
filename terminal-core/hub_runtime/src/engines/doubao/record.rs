@@ -1020,7 +1020,7 @@ impl Record {
 
     fn apply(&mut self, path: &Path, row: &Value, allow_user_bind: bool) {
         let main = self.main.as_deref() == Some(path);
-        if main && self.armed {
+        if main && self.armed && row["role"] != "user" {
             self.evidence.observe("doubao", row);
         }
         let said = text(&row["content"]);
@@ -1033,6 +1033,8 @@ impl Record {
                 if ours {
                     self.main = Some(path.into());
                     self.evidence.clear();
+                } else if main && self.armed {
+                    self.evidence.observe_direct_user("doubao", row);
                 }
                 if ours || main {
                     // After somebody else's prompt the answers are theirs.
