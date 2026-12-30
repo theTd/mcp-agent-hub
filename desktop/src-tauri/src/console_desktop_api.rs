@@ -27,7 +27,7 @@ use webview2_com::{take_pwstr, WebResourceRequestedEventHandler};
 use windows::core::{Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::System::Com::IStream;
 
-use crate::desktop_app_bridge::AppRequest;
+use crate::desktop_app_bridge::{valid_account_id, AppRequest, AppTargets};
 use crate::hub_api::{Answer, HubApi, LinkError, Outgoing};
 use crate::hub_config;
 use crate::hub_profile::Token;
@@ -206,7 +206,7 @@ fn admit(call: &Call, access: &Access) -> Result<Admitted, Reply> {
     match (method, path) {
         ("GET", "/api/hub/desktop-update/status") => Ok(Route::Status),
         ("POST", "/api/hub/desktop-update/request") => body(call).map(Route::Update),
-        ("POST", "/api/hub/desktop-update/app-request") => body(call).map(Route::App),
+        ("POST", "/api/hub/desktop-update/app-request") => app_request(call).map(Route::App),
         ("GET", "/api/hub/ui-theme") => Ok(Route::Theme),
         ("POST", "/api/hub/ui-theme") => body(call).map(Route::SaveTheme),
         _ if own => Err(Reply::error(404, "not_found", "桌面没有这个接口")),
@@ -220,6 +220,18 @@ fn admit(call: &Call, access: &Access) -> Result<Admitted, Reply> {
 
 fn foreign_origin() -> Reply {
     Reply::error(403, "foreign_origin", "请求来自其他页面")
+}
+
+/// An app request as the page may send it. An account is named only by its 20 digit lowercase hex
+/// id; anything else is refused here, before a request exists that could be recorded or run.
+fn app_request(call: &Call) -> Result<AppRequest, Reply> {
+    let request: AppRequest = body(call)?;
+    if let AppRequest::AccountLogin { account_id } = &request {
+        if !valid_account_id(account_id) {
+            return Err(Reply::error(400, "invalid_request", "请求内容无效"));
+        }
+    }
+    Ok(request)
 }
 
 /// Send the request on, over a verified connection.
@@ -258,8 +270,16 @@ fn answer(route: Route, app: &AppHandle, shell: &Arc<HubShell>) -> Reply {
                 return Reply::error(503, "unavailable", "无法生成请求编号");
             };
             let (shell, receipt) = (shell.clone(), id.clone());
+            // The hub's own program, profile, data directory and origin, as this app started it.
+            // Account sign-in runs that hub's local command; the page never names a file.
+            let hub = shell.hub_paths();
             tauri::async_runtime::spawn_blocking(move || {
-                let result = request.run(shell.log_dir(), &hub_config::config_file_path());
+                let config = hub_config::config_file_path();
+                let result = request.run(&AppTargets {
+                    logs: shell.log_dir(),
+                    config: &config,
+                    hub: hub.as_ref(),
+                });
                 shell.desktop_app().record(receipt, &request, result);
             });
             Reply::ok(202, json!({"request_id": id}))
@@ -770,6 +790,43 @@ mod tests {
         );
         assert!(theme(r#"{"preference":"sepia"}"#).is_err());
         assert!(theme(r#"{"preference":"dark","path":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn account_login_admits_only_an_exact_twenty_digit_lowercase_hex_account_id() {
+        let request = "/api/hub/desktop-update/app-request";
+        let id = "0123456789abcdef0123";
+        let valid = format!(r#"{{"action":"account_login","account_id":"{id}"}}"#);
+        assert_eq!(
+            admit(&call("POST", request, &valid), &access()),
+            Ok(Admitted::Desktop(Route::App(AppRequest::AccountLogin {
+                account_id: id.into()
+            })))
+        );
+        for body in [
+            r#"{"action":"account_login","account_id":"0123456789ABCDEF0123"}"#,
+            r#"{"action":"account_login","account_id":"0123456789abcdef012"}"#,
+            r#"{"action":"account_login","account_id":"0123456789abcdef01234"}"#,
+            r#"{"action":"account_login","account_id":"0123456789abcdef012g"}"#,
+            r#"{"action":"account_login","account_id":"../0123456789abcdef01"}"#,
+            r#"{"action":"account_login","account_id":"0123456789abcdef0123","path":"C:/x"}"#,
+            r#"{"action":"account_login","account_id":"0123456789abcdef0123","extra":1}"#,
+            r#"{"action":"account_login"}"#,
+            r#"{"action":"account_login","account_id":"0123456789abcdef 123"}"#,
+            r#"{"action":"account_login","account_id":null}"#,
+        ] {
+            let error = admit(&call("POST", request, body), &access()).expect_err("admitted");
+            assert_eq!(
+                (error.status, &error.body["code"]),
+                (400, &json!("invalid_request")),
+                "{body}"
+            );
+        }
+        // Without the page's capability even a well-formed id is refused before admission.
+        assert_eq!(
+            refused(&with(call("POST", request, &valid), "Authorization", None)),
+            401
+        );
     }
 
     const PAGE: &str = r#"<!doctype html><script src="/static/app.js"></script><script>

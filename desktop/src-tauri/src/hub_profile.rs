@@ -61,6 +61,12 @@ impl std::fmt::Debug for Token {
 /// The token of the existing profile, or of the default profile written on the first start. An
 /// existing profile is never rewritten: it carries the user's engine settings.
 pub fn ensure(config: &HubConfig) -> Result<Token, String> {
+    ensure_with(config, &HostDirs::from_environment())
+}
+
+/// [`ensure`] with the folders engines are looked for passed in, so tests never depend on what
+/// happens to be installed on the machine running them.
+fn ensure_with(config: &HubConfig, host: &HostDirs) -> Result<Token, String> {
     let private = config.profile.parent().ok_or("服务配置路径无效")?;
     let root = private.parent().ok_or("服务配置路径无效")?;
     for dir in [private, &config.data_dir] {
@@ -70,7 +76,7 @@ pub fn ensure(config: &HubConfig) -> Result<Token, String> {
     if update_store::safe_metadata(&config.profile)?.is_none() {
         let (owner, client) = (Token::random()?, Token::random()?);
         // Written inside the restricted directory, so the file is private from its first byte.
-        update_store::write_json(&config.profile, &default_profile(root, &owner, &client)?)
+        update_store::write_json(&config.profile, &default_profile(root, &owner, &client, host)?)
             .map_err(|e| format!("无法写入 {}：{e}", config.profile.display()))?;
     }
     // A file from elsewhere may carry permissions of its own, which the directory's do not replace.
@@ -93,23 +99,191 @@ fn read_token(path: &Path) -> Result<Token, String> {
         .ok_or_else(|| invalid("token 必须是至少 16 个可见 ASCII 字符"))
 }
 
-fn default_profile(root: &Path, owner: &Token, client: &Token) -> Result<Value, String> {
-    let (cwd, home) = (
-        root.join("workspace"),
-        root.join("engine-home").join("pwsh"),
-    );
+fn default_profile(
+    root: &Path,
+    owner: &Token,
+    client: &Token,
+    host: &HostDirs,
+) -> Result<Value, String> {
+    let cwd = root.join("workspace");
     update_store::ensure_dir(&cwd)?;
-    update_store::ensure_dir(&home)?;
+    let pwsh_home = root.join("engine-home").join("pwsh");
+    update_store::ensure_dir(&pwsh_home)?;
+    let mut profiles = serde_json::Map::new();
+    profiles.insert(
+        "pwsh".into(),
+        json!({
+            "engine": "pwsh", "enabled": true, "executable": windows_powershell()?,
+            "cwd": cwd, "home": pwsh_home,
+        }),
+    );
+    for program in &INSTALLED_ENGINES {
+        let dirs = search_dirs(program.engine, host);
+        let Some(executable) = find_executable(&dirs, program.files) else {
+            continue;
+        };
+        let home = root.join("engine-home").join(program.engine);
+        // An engine whose own home cannot be prepared is left out; the other profiles still work.
+        if update_store::ensure_dir(&home).is_err() {
+            continue;
+        }
+        profiles.insert(
+            program.engine.into(),
+            json!({
+                "engine": program.engine,
+                "enabled": true,
+                "executable": executable,
+                "cwd": cwd,
+                "home": home,
+                "name": program.name,
+                "description": program.description,
+            }),
+        );
+    }
     Ok(json!({
         "v": 1,
         "actor": DESKTOP_ACTOR,
         "token": owner.as_str(),
         "clients": [{"actor": CLIENT_ACTOR, "token": client.as_str()}],
-        "profiles": {"pwsh": {
-            "engine": "pwsh", "enabled": true, "executable": windows_powershell()?, "cwd": cwd, "home": home,
-        }},
+        "profiles": profiles,
         "concurrency": {"max_queue": 100},
     }))
+}
+
+/// An AI CLI a first start offers when its program is already installed: the engine id the hub
+/// knows it by, what the console shows for it, and the file names it is installed as on Windows.
+struct InstalledEngine {
+    engine: &'static str,
+    name: &'static str,
+    description: &'static str,
+    files: &'static [&'static str],
+}
+
+/// Engines seeded on a first start when found installed. `pwsh` is not among them: it ships with
+/// Windows and is always seeded, whether or not any agent CLI is installed.
+const INSTALLED_ENGINES: [InstalledEngine; 6] = [
+    InstalledEngine {
+        engine: "codex",
+        name: "Codex",
+        description: "Codex CLI",
+        files: &["codex.exe", "codex.cmd"],
+    },
+    InstalledEngine {
+        engine: "claude",
+        name: "Claude",
+        description: "Claude Code CLI",
+        files: &["claude.exe", "claude.cmd"],
+    },
+    InstalledEngine {
+        engine: "omp",
+        name: "OMP",
+        description: "Oh My Pi CLI",
+        files: &["omp.exe", "omp.cmd"],
+    },
+    InstalledEngine {
+        engine: "kimi",
+        name: "Kimi",
+        description: "Kimi CLI",
+        files: &["kimi.exe"],
+    },
+    InstalledEngine {
+        engine: "agy",
+        name: "AGY",
+        description: "Antigravity CLI",
+        files: &["agy.exe", "agy.cmd"],
+    },
+    InstalledEngine {
+        engine: "doubao",
+        name: "豆包",
+        description: "豆包 CLI",
+        files: &["doubao.exe"],
+    },
+];
+
+/// The folders where this user's engine programs may be installed, read once from the environment:
+/// the standard Windows folders and every folder on `PATH`.
+struct HostDirs {
+    path: Vec<PathBuf>,
+    app_data: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+}
+
+impl HostDirs {
+    fn from_environment() -> Self {
+        let non_empty = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty())
+        };
+        Self {
+            path: std::env::var_os("PATH")
+                .map(|value| std::env::split_paths(&value).collect())
+                .unwrap_or_default(),
+            app_data: non_empty("APPDATA"),
+            local_app_data: non_empty("LOCALAPPDATA"),
+            user_profile: non_empty("USERPROFILE"),
+        }
+    }
+}
+
+/// Every folder searched for `engine`, in order: the folders its installer uses on Windows and the
+/// folders on the user's `PATH`. A folder without the program simply yields nothing.
+fn search_dirs(engine: &str, host: &HostDirs) -> Vec<PathBuf> {
+    let under = |base: &Option<PathBuf>, parts: &[&str]| -> Option<PathBuf> {
+        let mut path = base.clone()?;
+        path.extend(parts);
+        Some(path)
+    };
+    let mut dirs = Vec::new();
+    match engine {
+        "codex" => {
+            dirs.extend(host.path.iter().cloned());
+            dirs.extend(under(&host.app_data, &["npm"]));
+            dirs.extend(under(&host.local_app_data, &["Programs"]));
+            dirs.extend(under(&host.user_profile, &[".cargo", "bin"]));
+            dirs.extend(under(&host.user_profile, &["scoop", "shims"]));
+        }
+        "claude" | "omp" => {
+            dirs.extend(under(&host.user_profile, &[".local", "bin"]));
+            dirs.extend(under(&host.app_data, &["npm"]));
+            dirs.extend(host.path.iter().cloned());
+        }
+        "kimi" => {
+            dirs.extend(under(&host.user_profile, &[".local", "bin"]));
+            dirs.extend(under(&host.local_app_data, &["Programs"]));
+            dirs.extend(under(&host.user_profile, &["scoop", "shims"]));
+            dirs.extend(host.path.iter().cloned());
+        }
+        "agy" => {
+            dirs.extend(under(&host.local_app_data, &["Programs"]));
+            dirs.extend(under(&host.app_data, &["npm"]));
+            dirs.extend(host.path.iter().cloned());
+        }
+        "doubao" => {
+            dirs.extend(under(&host.local_app_data, &["Programs"]));
+            dirs.extend(under(&host.user_profile, &[".local", "bin"]));
+            dirs.extend(host.path.iter().cloned());
+        }
+        _ => {}
+    }
+    dirs
+}
+
+/// A path the hub's profile validation accepts: absolute and free of `;` and `"`.
+fn usable_in_profile(path: &Path) -> bool {
+    path.is_absolute() && path.to_str().is_some_and(|text| !text.contains([';', '"']))
+}
+
+/// The first program file found in `dirs` (already in priority order), checking each candidate
+/// with `Path::is_file()` only. Nothing is executed and no file's content is read.
+fn find_executable(dirs: &[PathBuf], files: &[&str]) -> Option<PathBuf> {
+    dirs.iter().filter(|dir| usable_in_profile(dir)).find_map(|dir| {
+        files
+            .iter()
+            .map(|file| dir.join(file))
+            .find(|candidate| usable_in_profile(candidate) && candidate.is_file())
+    })
 }
 
 /// The Windows PowerShell that ships with the system, so a clean machine has one terminal profile.
@@ -423,5 +597,250 @@ mod tests {
             assert!(!error.contains("secret"), "{error}");
             assert_eq!(fs::read_to_string(&cfg.profile).unwrap(), text);
         }
+    }
+
+    /// A host whose install folders are temporary directories, so no test depends on what is
+    /// really installed on the machine running it.
+    struct FakeHost {
+        _dir: tempfile::TempDir,
+        host: HostDirs,
+    }
+
+    impl FakeHost {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path();
+            let host = HostDirs {
+                path: vec![base.join("path")],
+                app_data: Some(base.join("roaming")),
+                local_app_data: Some(base.join("local")),
+                user_profile: Some(base.join("user")),
+            };
+            Self { _dir: dir, host }
+        }
+
+        /// Writes a stand-in program under one of the host's standard folders and returns its path.
+        fn place(&self, base: &str, folder: &[&str], file: &str) -> PathBuf {
+            let mut dir = match base {
+                "PATH" => self.host.path[0].clone(),
+                "APPDATA" => self.host.app_data.clone().unwrap(),
+                "LOCALAPPDATA" => self.host.local_app_data.clone().unwrap(),
+                "USERPROFILE" => self.host.user_profile.clone().unwrap(),
+                other => panic!("unknown base folder {other}"),
+            };
+            dir.extend(folder);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(file);
+            fs::write(&path, b"stand-in program").unwrap();
+            path
+        }
+    }
+
+    /// The profile a first start writes against `host`, with the state root next to it.
+    fn first_run(host: &HostDirs) -> (tempfile::TempDir, PathBuf, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = update_store::resolve_real_root(dir.path()).unwrap();
+        ensure_with(&config(&root), host).unwrap();
+        let profile = serde_json::from_slice(&fs::read(root.join("private").join("hub-profile.json")).unwrap()).unwrap();
+        (dir, root, profile)
+    }
+
+    #[test]
+    fn a_first_start_without_installed_engines_seeds_only_pwsh() {
+        let fake = FakeHost::new();
+        // Unrelated programs in every probed folder must not be taken for an engine.
+        for base in ["PATH", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+            fake.place(base, &[], "notepad.exe");
+            fake.place(base, &["npm"], "other.cmd");
+        }
+        let (_dir, root, profile) = first_run(&fake.host);
+        let profiles = profile["profiles"].as_object().unwrap();
+        assert_eq!(profiles.len(), 1, "{:?}", profiles.keys().collect::<Vec<_>>());
+        assert!(profiles.contains_key("pwsh"));
+        assert!(root.join("workspace").is_dir());
+        assert!(root.join("engine-home").join("pwsh").is_dir());
+        for engine in ["codex", "claude", "omp", "kimi", "agy", "doubao"] {
+            assert!(!root.join("engine-home").join(engine).exists(), "{engine}");
+        }
+    }
+
+    #[test]
+    fn installed_engines_are_seeded_with_isolated_homes_and_a_valid_schema() {
+        let fake = FakeHost::new();
+        let placed = [
+            ("codex", fake.place("APPDATA", &["npm"], "codex.cmd")),
+            ("claude", fake.place("USERPROFILE", &[".local", "bin"], "claude.exe")),
+            ("omp", fake.place("USERPROFILE", &[".local", "bin"], "omp.cmd")),
+            ("kimi", fake.place("USERPROFILE", &["scoop", "shims"], "kimi.exe")),
+            ("agy", fake.place("LOCALAPPDATA", &["Programs"], "agy.exe")),
+            ("doubao", fake.place("LOCALAPPDATA", &["Programs"], "doubao.exe")),
+        ];
+        let (_dir, root, profile) = first_run(&fake.host);
+        let profiles = profile["profiles"].as_object().unwrap();
+        assert_eq!(
+            profiles.len(),
+            7,
+            "pwsh and the six installed engines: {:?}",
+            profiles.keys().collect::<Vec<_>>()
+        );
+        let workspace = root.join("workspace");
+        let mut homes = std::collections::BTreeSet::new();
+        for (engine, executable) in &placed {
+            let entry = profiles.get(*engine).unwrap_or_else(|| panic!("{engine} missing"));
+            assert_eq!(entry["engine"], *engine);
+            assert_eq!(entry["enabled"], json!(true));
+            assert_eq!(
+                Path::new(entry["executable"].as_str().unwrap()),
+                executable.as_path(),
+                "{engine}"
+            );
+            let cwd = Path::new(entry["cwd"].as_str().unwrap());
+            assert!(cwd.is_absolute() && cwd == workspace && cwd.is_dir(), "{engine}");
+            let home = Path::new(entry["home"].as_str().unwrap());
+            assert_eq!(home, root.join("engine-home").join(engine));
+            assert!(home.is_absolute() && home.is_dir(), "{engine}");
+            homes.insert(home.to_path_buf());
+            assert!(entry["name"].as_str().is_some_and(|name| !name.is_empty()), "{engine}");
+            assert!(entry["description"].as_str().is_some_and(|text| !text.is_empty()), "{engine}");
+            // Exactly the fields the hub's profile schema knows; any other would fail its parse.
+            let mut fields: Vec<&str> =
+                entry.as_object().unwrap().keys().map(String::as_str).collect();
+            fields.sort_unstable();
+            assert_eq!(
+                fields,
+                ["cwd", "description", "enabled", "engine", "executable", "home", "name"],
+                "{engine}"
+            );
+        }
+        homes.insert(root.join("engine-home").join("pwsh"));
+        assert_eq!(homes.len(), 7, "every engine gets a home of its own");
+        let pwsh = profiles.get("pwsh").unwrap();
+        assert!(Path::new(pwsh["executable"].as_str().unwrap()).is_file());
+    }
+
+    #[test]
+    fn every_listed_install_folder_and_path_is_probed_for_its_engine() {
+        // (engine, base, folder parts, program file): each location the first start checks.
+        let cases: &[(&str, &str, &[&str], &str)] = &[
+            ("codex", "PATH", &[], "codex.exe"),
+            ("codex", "PATH", &[], "codex.cmd"),
+            ("codex", "APPDATA", &["npm"], "codex.exe"),
+            ("codex", "APPDATA", &["npm"], "codex.cmd"),
+            ("codex", "LOCALAPPDATA", &["Programs"], "codex.exe"),
+            ("codex", "USERPROFILE", &[".cargo", "bin"], "codex.exe"),
+            ("codex", "USERPROFILE", &["scoop", "shims"], "codex.exe"),
+            ("claude", "USERPROFILE", &[".local", "bin"], "claude.exe"),
+            ("claude", "USERPROFILE", &[".local", "bin"], "claude.cmd"),
+            ("claude", "APPDATA", &["npm"], "claude.cmd"),
+            ("claude", "PATH", &[], "claude.exe"),
+            ("omp", "USERPROFILE", &[".local", "bin"], "omp.exe"),
+            ("omp", "USERPROFILE", &[".local", "bin"], "omp.cmd"),
+            ("omp", "APPDATA", &["npm"], "omp.cmd"),
+            ("omp", "PATH", &[], "omp.exe"),
+            ("kimi", "USERPROFILE", &[".local", "bin"], "kimi.exe"),
+            ("kimi", "LOCALAPPDATA", &["Programs"], "kimi.exe"),
+            ("kimi", "USERPROFILE", &["scoop", "shims"], "kimi.exe"),
+            ("kimi", "PATH", &[], "kimi.exe"),
+            ("agy", "LOCALAPPDATA", &["Programs"], "agy.exe"),
+            ("agy", "LOCALAPPDATA", &["Programs"], "agy.cmd"),
+            ("agy", "APPDATA", &["npm"], "agy.cmd"),
+            ("agy", "PATH", &[], "agy.exe"),
+            ("doubao", "LOCALAPPDATA", &["Programs"], "doubao.exe"),
+            ("doubao", "USERPROFILE", &[".local", "bin"], "doubao.exe"),
+            ("doubao", "PATH", &[], "doubao.exe"),
+        ];
+        for (engine, base, folder, file) in cases {
+            let fake = FakeHost::new();
+            let executable = fake.place(base, folder, file);
+            let dir = tempfile::tempdir().unwrap();
+            let root = update_store::resolve_real_root(dir.path()).unwrap();
+            let (owner, client) = (Token::random().unwrap(), Token::random().unwrap());
+            let profile = default_profile(&root, &owner, &client, &fake.host).unwrap();
+            let profiles = profile["profiles"].as_object().unwrap();
+            assert_eq!(profiles.len(), 2, "{engine} in {base} {folder:?} {file}");
+            let entry = profiles
+                .get(*engine)
+                .unwrap_or_else(|| panic!("{engine} in {base} {folder:?} {file} was not detected"));
+            assert_eq!(
+                Path::new(entry["executable"].as_str().unwrap()),
+                executable.as_path(),
+                "{engine} in {base} {folder:?} {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_outside_its_engines_own_folders_is_not_detected() {
+        let cases: &[(&str, &str, &[&str], &str)] = &[
+            ("codex", "USERPROFILE", &[".local", "bin"], "codex.exe"),
+            ("claude", "LOCALAPPDATA", &["Programs"], "claude.exe"),
+            ("omp", "USERPROFILE", &["scoop", "shims"], "omp.exe"),
+            ("kimi", "APPDATA", &["npm"], "kimi.exe"),
+            ("agy", "USERPROFILE", &[".local", "bin"], "agy.exe"),
+            ("doubao", "APPDATA", &["npm"], "doubao.exe"),
+        ];
+        for (engine, base, folder, file) in cases {
+            let fake = FakeHost::new();
+            fake.place(base, folder, file);
+            let dir = tempfile::tempdir().unwrap();
+            let root = update_store::resolve_real_root(dir.path()).unwrap();
+            let (owner, client) = (Token::random().unwrap(), Token::random().unwrap());
+            let profile = default_profile(&root, &owner, &client, &fake.host).unwrap();
+            let profiles = profile["profiles"].as_object().unwrap();
+            assert_eq!(profiles.len(), 1, "{engine} in {base} {folder:?} {file}");
+            assert!(profiles.contains_key("pwsh"));
+        }
+    }
+
+    #[test]
+    fn discovery_checks_file_metadata_in_priority_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let dirs = [first.clone(), second.clone()];
+        let files = ["codex.exe", "codex.cmd"];
+        assert_eq!(find_executable(&dirs, &files), None);
+        // A directory named like the program is not a program.
+        fs::create_dir(first.join("codex.exe")).unwrap();
+        assert_eq!(find_executable(&dirs, &files), None);
+        // The earlier folder wins; within one folder the `.exe` wins over the `.cmd` shim.
+        fs::write(second.join("codex.cmd"), b"").unwrap();
+        assert_eq!(find_executable(&dirs, &files), Some(second.join("codex.cmd")));
+        fs::remove_dir(first.join("codex.exe")).unwrap();
+        fs::write(first.join("codex.cmd"), b"").unwrap();
+        assert_eq!(find_executable(&dirs, &files), Some(first.join("codex.cmd")));
+        fs::write(first.join("codex.exe"), b"").unwrap();
+        assert_eq!(find_executable(&dirs, &files), Some(first.join("codex.exe")));
+        // Relative folders are never searched.
+        assert_eq!(find_executable(&[PathBuf::from("relative")], &files), None);
+    }
+
+    #[test]
+    fn an_existing_profile_is_never_rewritten_even_when_engines_are_installed() {
+        let fake = FakeHost::new();
+        for file in ["codex.exe", "claude.cmd", "kimi.exe", "doubao.exe"] {
+            fake.place("PATH", &[], file);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = update_store::resolve_real_root(dir.path()).unwrap();
+        let cfg = config(&root);
+        fs::create_dir(cfg.profile.parent().unwrap()).unwrap();
+        let text = r#"{"v":1,"actor":"operator","token":"synthetic-token-0001","clients":[{"actor":"parent","token":"synthetic-client-0002"}],"profiles":{"mine":{"engine":"codex","enabled":true,"executable":"C:/tools/codex.exe","cwd":"C:/work","home":"C:/home"}}}"#;
+        fs::write(&cfg.profile, text).unwrap();
+
+        assert_eq!(
+            ensure_with(&cfg, &fake.host).unwrap().as_str(),
+            "synthetic-token-0001"
+        );
+        assert_eq!(fs::read_to_string(&cfg.profile).unwrap(), text);
+        assert!(
+            !root.join("engine-home").exists(),
+            "no engine home is prepared for an existing profile"
+        );
+        assert!(
+            !root.join("workspace").exists(),
+            "the existing profile alone decides the engines"
+        );
     }
 }

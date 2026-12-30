@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::console_desktop_api::Access;
-use crate::desktop_app_bridge::DesktopApp;
+use crate::desktop_app_bridge::{DesktopApp, HubPaths};
 use crate::console_access;
 use crate::hub_api::{HubApi, RestartError};
 use crate::hub_config::{self, HubConfig};
@@ -494,6 +494,19 @@ impl HubShell {
 
     pub fn desktop_app(&self) -> MutexGuard<'_, DesktopApp> {
         self.desktop_app.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The exact program, profile and data directory of the hub this app supervises, and the origin
+    /// it serves on, while it owns that hub. `None` while starting, after a failure or when stopped.
+    pub fn hub_paths(&self) -> Option<HubPaths> {
+        let st = self.st();
+        let cfg = st.config.as_ref().filter(|_| st.mode == HubMode::Owned)?;
+        Some(HubPaths {
+            hub_exe: cfg.hub_exe.clone(),
+            profile: cfg.profile.clone(),
+            data_dir: cfg.data_dir.clone(),
+            hub_url: cfg.origin(),
+        })
     }
 
     /// The only page `console_desktop_api` answers, and the hub it forwards to.
@@ -1441,6 +1454,32 @@ mod tests {
             receive.recv_timeout(Duration::from_secs(2)).unwrap(),
             HubMode::Owned
         );
+    }
+
+    #[test]
+    fn the_account_login_paths_are_the_owned_hubs_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = HubShell::new(dir.path().to_path_buf());
+        assert_eq!(shell.hub_paths(), None, "no hub yet");
+        shell.st().config = Some(cfg(4444));
+        assert_eq!(shell.hub_paths(), None, "still starting");
+        shell.st().mode = HubMode::Owned;
+        let paths = shell.hub_paths().unwrap();
+        assert_eq!(
+            paths,
+            HubPaths {
+                hub_exe: PathBuf::from("C:/hub/hub.exe"),
+                profile: PathBuf::from("C:/hub/private/hub-profile.json"),
+                data_dir: PathBuf::from("C:/hub/data"),
+                hub_url: "http://127.0.0.1:4444".into(),
+            }
+        );
+        // `--hub-url` carries the origin only: no path, query, credential or token.
+        assert_eq!(paths.hub_url, shell.st().config.as_ref().unwrap().origin());
+        assert_eq!(paths.hub_url, "http://127.0.0.1:4444");
+        assert!(!paths.hub_url.contains('@') && !paths.hub_url.contains('?') && !paths.hub_url.contains('#'));
+        shell.st().mode = HubMode::Failed;
+        assert_eq!(shell.hub_paths(), None, "a failed shell owns no hub");
     }
 
     #[test]
