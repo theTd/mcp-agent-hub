@@ -1723,7 +1723,7 @@ impl Runtime {
                 w.dirty = true;
             }
             if matches!(w.pending, Some(Effect::Closed)) {
-                feed_retries.adopt(w.take_feed_pending(), now);
+                feed_retries.adopt_worker(w, now);
                 return false;
             }
             let named = |name: &String| changes.names.contains(name);
@@ -1741,7 +1741,7 @@ impl Runtime {
                 }
                 match done {
                     Ok(true) => {
-                        feed_retries.adopt(w.take_feed_pending(), now);
+                        feed_retries.adopt_worker(w, now);
                         if let Some(judge) = w.judge.take() {
                             orphans
                                 .push(json!({"session_id":w.binding.session_id,"now_ms":now_ms()}));
@@ -1753,7 +1753,7 @@ impl Runtime {
                     Ok(false) => {
                         w.failures = 0;
                         if w.settled && w.feed_needs_handoff() {
-                            feed_retries.adopt(w.take_feed_pending(), now);
+                            feed_retries.adopt_worker(w, now);
                         }
                     }
                     Err(e) => {
@@ -1927,7 +1927,7 @@ impl Runtime {
         });
         let mut backlog = Vec::new();
         for w in self.workers.values_mut() {
-            backlog.extend(w.take_feed_pending());
+            self.feed_retries.adopt_worker(w, Instant::now());
         }
         let set = &self.set;
         recover(&mut self.store, &self.runs, |s| trusted(set, s), &mut backlog)?;

@@ -1545,8 +1545,8 @@ fn r3_3_legacy_conflicting_ids_and_over_limit_unclipped_matching() {
     let long_in_1 = format!("{long_in_prefix}_ONE");
     let long_in_2 = format!("{long_in_prefix}_TWO");
     let long_msg_prefix = "m".repeat(6100);
-    let long_msg_1 = format!("{long_msg_prefix}_ALPHA");
-    let long_msg_2 = format!("{long_msg_prefix}_BETA");
+    let long_msg_1 = format!("{long_msg_prefix}_AAAAA");
+    let long_msg_2 = format!("{long_msg_prefix}_BBBBB");
 
     let fixture = json!({
         "session_id": "legacy_r3_3",

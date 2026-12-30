@@ -183,10 +183,25 @@ impl Record {
         result
     }
 
+    fn is_tool_result_row(row: &Value) -> bool {
+        row["message"]["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p["type"] == "tool_result"))
+    }
+
     fn row(&mut self, row: &Value) -> io::Result<()> {
         let kind = row["type"].as_str().unwrap_or_default();
+        // R4-3: Subsequent typed non-meta non-tool-result user rows are confirmed external direct
+        // TUI input (even when promptId is absent/null); classify them in user() with direct:true
+        // instead of emitting an ordinary non-direct echo first.
+        let direct_typed_user = kind == "user"
+            && self.prompted
+            && row["promptSource"] == "typed"
+            && row["isMeta"] != true
+            && !Self::is_tool_result_row(row);
         if self.observing
             && !self.side
+            && !direct_typed_user
             && row["sessionId"] == self.session
             && row["isSidechain"] != true
             && self.knows(&row["promptId"])
@@ -283,7 +298,6 @@ impl Record {
                 && !self.side
                 && row["sessionId"] == self.session
                 && row["isSidechain"] != true
-                && !self.knows(&row["promptId"])
             {
                 self.evidence.observe_direct_user("claude", row);
             }
@@ -778,6 +792,68 @@ pub mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_3_claude_repeated_direct_input_survives_with_null_and_explicit_prompt_id() {
+        for explicit_ids in [false, true] {
+            let mut p1 = prompt("check logs");
+            let mut p2 = prompt("check logs");
+            if explicit_ids {
+                p1["promptId"] = json!("pid-1");
+                p2["promptId"] = json!("pid-2");
+                p2["uuid"] = json!("u-direct-2");
+            }
+            let mut r = Record::new("S", false);
+            r.next_turn(dense("check logs"));
+            r.row(&p1).unwrap();
+            r.row(&p2).unwrap();
+            let deltas = r.evidence.take_feed();
+            assert_eq!(
+                deltas.len(),
+                1,
+                "explicit_ids={explicit_ids}: expected exactly one direct user delta, got {deltas:?}"
+            );
+            assert_eq!(deltas[0]["payload"]["direct"], true);
+
+            let dir = std::env::temp_dir().join(crate::contract::id("claude-r4-3-"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut store =
+                crate::store::Store::open(&dir.join("runtime.db"), "owner", Default::default())
+                    .unwrap();
+            let mut s = crate::contract::Session::new("owner", "claude", "claude", "check logs");
+            s.status = crate::contract::Status::Running;
+            let sid = s.binding.session_id.clone();
+            let inst = s.binding.session_instance.clone();
+            let turn = s.binding.turn_id.clone();
+            store
+                .save(&mut s, "spawn_accepted", json!({}), None, None)
+                .unwrap();
+            store.save_feed(&sid, &inst, &turn, &deltas).unwrap();
+
+            let feed = store.feed("owner", &sid, 80, None).unwrap();
+            let entries = feed["entries"].as_array().unwrap();
+            let tasks: Vec<&str> = entries
+                .iter()
+                .filter(|e| e["kind"] == "task")
+                .filter_map(|e| e["text"].as_str())
+                .collect();
+            let users: Vec<(&str, &str)> = entries
+                .iter()
+                .filter(|e| e["kind"] == "parent")
+                .map(|e| {
+                    (
+                        e["origin"].as_str().unwrap_or(""),
+                        e["text"].as_str().unwrap_or(""),
+                    )
+                })
+                .collect();
+            assert_eq!(tasks, vec!["check logs"]);
+            assert_eq!(users, vec![("user", "check logs")]);
+
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

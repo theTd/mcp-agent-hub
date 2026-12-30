@@ -200,7 +200,7 @@ pub(super) struct Worker {
     feed_retry: Option<Instant>,
     feed_failures: u32,
     feed_overflow_dropped: usize,
-    feed_exhausted: bool,
+    feed_evicted: EvictedCalls,
     sent: HashSet<(Option<u64>, String)>,
     /// Input that was certainly not written, until that is on record.
     unsent: Vec<Value>,
@@ -268,7 +268,7 @@ impl Worker {
             feed_retry: None,
             feed_failures: 0,
             feed_overflow_dropped: 0,
-            feed_exhausted: false,
+            feed_evicted: EvictedCalls::default(),
             sent: HashSet::new(),
             unsent: vec![],
             input_count: s.input_count,
@@ -325,18 +325,24 @@ impl Worker {
     pub(super) fn take_feed_pending(&mut self) -> Vec<(Binding, Value)> {
         self.feed_retry = None;
         self.feed_failures = 0;
-        self.feed_exhausted = false;
         std::mem::take(&mut self.feed_pending)
+    }
+    /// Transfer retained evicted-call metadata alongside unresolved pending items (R4-2).
+    pub(super) fn take_feed_evicted(&mut self) -> EvictedCalls {
+        std::mem::take(&mut self.feed_evicted)
     }
     /// True when unresolved items exist without a worker-scoped retry scheduled (e.g. ending/archived).
     pub(super) fn feed_needs_handoff(&self) -> bool {
-        !self.feed_pending.is_empty() && self.feed_retry.is_none() && !self.feed_exhausted
+        !self.feed_pending.is_empty() && self.feed_retry.is_none()
     }
     /// The live process begins another turn. The caller has committed it.
     pub fn next_turn(&mut self, s: &Session, text: &str, core: &Core) {
         self.binding = s.binding.clone();
         self.facts = None;
         self.projection = None;
+        // R4-1: A fresh turn clears any low-frequency failure cooldown so recovery resumes promptly.
+        self.feed_retry = None;
+        self.feed_failures = 0;
         self.sent.clear();
         self.feedback_proofs.clear();
         self.answered_async.clear();
@@ -998,9 +1004,149 @@ fn last_words(store: &mut Store, s: &mut Session, w: &mut Worker, core: &Core) -
 const FEED_WRITE_BATCH: usize = 64;
 const FEED_BACKLOG_CAP: usize = 512;
 const FEED_MAX_AUTO_RETRIES: u32 = 24;
+const FEED_COOLDOWN: Duration = Duration::from_secs(30);
+const FEED_EVICTED_META_CAP: usize = 256;
+
+#[derive(Clone, Debug)]
+struct EvictedCall {
+    name: String,
+    title: String,
+    started_at: Option<Value>,
+}
+
+type EvictKey = (String, String, String, String);
+
+fn evict_key(b: &Binding, key: &str) -> EvictKey {
+    (
+        b.session_id.clone(),
+        b.session_instance.clone(),
+        b.turn_id.clone(),
+        key.to_owned(),
+    )
+}
+
+/// Bounded per-(Binding, item_key) metadata for outstanding tool calls evicted during a
+/// prolonged failed-write backlog so a later-arriving `tool_result` retains tool identity
+/// and explicitly marks input omission instead of turning into an anonymous orphan (R4-2).
+#[derive(Default)]
+pub(super) struct EvictedCalls {
+    map: std::collections::HashMap<EvictKey, EvictedCall>,
+    order: std::collections::VecDeque<EvictKey>,
+}
+
+impl EvictedCalls {
+    fn remember(&mut self, b: &Binding, key: &str, payload: &Value) {
+        let map_key = evict_key(b, key);
+        if !self.map.contains_key(&map_key) {
+            if self.order.len() >= FEED_EVICTED_META_CAP {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+            self.order.push_back(map_key.clone());
+        }
+        self.map.insert(
+            map_key,
+            EvictedCall {
+                name: payload["name"].as_str().unwrap_or("tool").to_owned(),
+                title: payload["title"].as_str().unwrap_or_default().to_owned(),
+                started_at: payload
+                    .get("started_at")
+                    .filter(|v| !v.is_null())
+                    .cloned(),
+            },
+        );
+    }
+
+    fn take(&mut self, b: &Binding, key: &str) -> Option<EvictedCall> {
+        let map_key = evict_key(b, key);
+        let found = self.map.remove(&map_key)?;
+        if let Some(pos) = self.order.iter().position(|k| *k == map_key) {
+            self.order.remove(pos);
+        }
+        Some(found)
+    }
+
+    fn extend_from(&mut self, mut other: EvictedCalls) {
+        while let Some(k) = other.order.pop_front() {
+            if let Some(v) = other.map.remove(&k) {
+                if !self.map.contains_key(&k) {
+                    if self.order.len() >= FEED_EVICTED_META_CAP {
+                        if let Some(old) = self.order.pop_front() {
+                            self.map.remove(&old);
+                        }
+                    }
+                    self.order.push_back(k.clone());
+                }
+                self.map.insert(k, v);
+            }
+        }
+    }
+
+    fn enrich_if_evicted(&mut self, b: &Binding, item: &mut Value) {
+        if item["op"] != "tool_result" {
+            return;
+        }
+        let Some(key) = item["key"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let Some(meta) = self.take(b, &key) else {
+            return;
+        };
+        if let Some(payload) = item["payload"].as_object_mut() {
+            let empty_name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map_or(true, str::is_empty);
+            if empty_name && !meta.name.is_empty() {
+                payload.insert("name".into(), json!(meta.name));
+            }
+            if payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map_or(true, str::is_empty)
+                && !meta.title.is_empty()
+            {
+                payload.insert("title".into(), json!(meta.title));
+            }
+            if payload.get("started_at").map_or(true, Value::is_null) {
+                if let Some(started) = meta.started_at {
+                    payload.insert("started_at".into(), started);
+                }
+            }
+            if payload.get("duration_ms").is_none() {
+                if let (Some(s), Some(e)) = (
+                    payload.get("started_at").and_then(Value::as_f64),
+                    payload.get("ended_at").and_then(Value::as_f64),
+                ) {
+                    if e >= s {
+                        payload.insert(
+                            "duration_ms".into(),
+                            json!(((e - s) * 1000.0).round() as u64),
+                        );
+                    }
+                }
+            }
+            payload
+                .entry("input".to_owned())
+                .or_insert_with(|| json!("（写入重试队列溢出期间已省略工具入参）"));
+            payload.insert("call_evicted".into(), json!(true));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    /// Active worker: exponential backoff then low-frequency recovery cooldown (never permanent stall, R4-1).
+    ActiveCooldown,
+    /// Retired/recovery runtime queue: bounded attempts then discard dead backlog with diagnostic.
+    RetireExhaust,
+    /// Best-effort single pass without scheduling retries.
+    Immediate,
+}
 
 /// Runtime-owned retry queue for transcript projection batches whose worker retired
-/// or whose initial recovery write failed transiently (R2-2, R3-1).
+/// or whose initial recovery write failed transiently (R2-2, R3-1, R4-2).
 #[derive(Default)]
 pub(super) struct FeedRetries {
     pub pending: Vec<(Binding, Value)>,
@@ -1008,6 +1154,7 @@ pub(super) struct FeedRetries {
     pub failures: u32,
     pub overflow_dropped: usize,
     pub exhausted: bool,
+    evicted: EvictedCalls,
 }
 
 impl FeedRetries {
@@ -1015,12 +1162,24 @@ impl FeedRetries {
         if items.is_empty() {
             return;
         }
-        self.pending.extend(items);
+        for (b, mut item) in items {
+            self.evicted.enrich_if_evicted(&b, &mut item);
+            self.pending.push((b, item));
+        }
         self.exhausted = false;
         if self.failures > 0 {
-            cap_failed_backlog(&mut self.pending, &mut self.overflow_dropped);
+            cap_failed_backlog(
+                &mut self.pending,
+                &mut self.evicted,
+                &mut self.overflow_dropped,
+            );
         }
         self.due = Some(self.due.map_or(now + RETRY, |old| old.min(now + RETRY)));
+    }
+
+    pub fn adopt_worker(&mut self, w: &mut Worker, now: Instant) {
+        self.evicted.extend_from(w.take_feed_evicted());
+        self.adopt(w.take_feed_pending(), now);
     }
 
     pub fn flush(&mut self, store: &mut Store) -> Option<Instant> {
@@ -1031,7 +1190,8 @@ impl FeedRetries {
             &mut self.failures,
             &mut self.overflow_dropped,
             &mut self.exhausted,
-            true,
+            &mut self.evicted,
+            RetryPolicy::RetireExhaust,
         );
         self.due
     }
@@ -1046,7 +1206,8 @@ impl FeedRetries {
             &mut self.failures,
             &mut self.overflow_dropped,
             &mut self.exhausted,
-            false,
+            &mut self.evicted,
+            RetryPolicy::Immediate,
         );
     }
 }
@@ -1056,18 +1217,32 @@ fn facts_binding_matches(facts: &Value, b: &Binding) -> bool {
         || (facts["session_instance"] == b.session_instance && facts["turn_id"] == b.turn_id)
 }
 
-/// Queue accepted deltas without pre-write truncation (R2-1): healthy observations persist
-/// every delta in bounded SQLite batches; overflow capping applies only to failed backlogs.
-fn queue_feed(pending: &mut Vec<(Binding, Value)>, b: &Binding, items: Vec<Value>) {
-    for item in items {
-        pending.push((b.clone(), item));
+/// Queue accepted deltas without pre-write truncation when healthy (R2-1), enrich late
+/// results whose calls were previously evicted (R4-2), and keep memory bounded if the
+/// worker is currently in a failed-write state (R4-1).
+fn queue_feed(w: &mut Worker, items: Vec<Value>) {
+    let b = w.binding.clone();
+    for mut item in items {
+        w.feed_evicted.enrich_if_evicted(&b, &mut item);
+        w.feed_pending.push((b.clone(), item));
+    }
+    if w.feed_failures > 0 {
+        cap_failed_backlog(
+            &mut w.feed_pending,
+            &mut w.feed_evicted,
+            &mut w.feed_overflow_dropped,
+        );
     }
 }
 
 /// Evict failed-backlog overflow by complete logical item `(sid, instance, turn, item_key)`
-/// from the session holding the most queued deltas (R3-1). Never splits interleaved
-/// `(tool_call, tool_result)` pairs and isolates smaller/archived sessions from noisy peers.
-fn cap_failed_backlog(pending: &mut Vec<(Binding, Value)>, overflow_dropped: &mut usize) {
+/// from the session holding the most queued deltas (R3-1). Retains compact metadata for
+/// evicted outstanding `tool_call`s so late results remain identifiable (R4-2).
+fn cap_failed_backlog(
+    pending: &mut Vec<(Binding, Value)>,
+    evicted: &mut EvictedCalls,
+    overflow_dropped: &mut usize,
+) {
     if pending.len() <= FEED_BACKLOG_CAP {
         return;
     }
@@ -1093,7 +1268,24 @@ fn cap_failed_backlog(pending: &mut Vec<(Binding, Value)>, overflow_dropped: &mu
         };
         let before = pending.len();
         if let Some(ref k) = victim_key {
-            pending.retain(|(b, v)| !(*b == victim_binding && v["key"].as_str() == Some(k.as_str())));
+            let mut call_payload: Option<Value> = None;
+            let mut had_result = false;
+            pending.retain(|(b, v)| {
+                if *b == victim_binding && v["key"].as_str() == Some(k.as_str()) {
+                    if v["op"] == "tool_call" {
+                        call_payload = Some(v["payload"].clone());
+                    } else if v["op"] == "tool_result" {
+                        had_result = true;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            // R4-2: If an outstanding tool_call was evicted without its result yet, remember its identity.
+            if let Some(payload) = call_payload.filter(|_| !had_result) {
+                evicted.remember(&victim_binding, k, &payload);
+            }
         } else if let Some(pos) = pending.iter().position(|(b, _)| *b == victim_binding) {
             pending.remove(pos);
         }
@@ -1112,6 +1304,7 @@ fn cap_failed_backlog(pending: &mut Vec<(Binding, Value)>, overflow_dropped: &mu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_feed_queue(
     store: &mut Store,
     pending: &mut Vec<(Binding, Value)>,
@@ -1119,18 +1312,19 @@ fn flush_feed_queue(
     failures: &mut u32,
     overflow_dropped: &mut usize,
     exhausted: &mut bool,
-    allow_retry: bool,
+    evicted: &mut EvictedCalls,
+    policy: RetryPolicy,
 ) {
+    if policy == RetryPolicy::RetireExhaust && *exhausted {
+        return;
+    }
     if pending.is_empty() {
         *due = None;
         *failures = 0;
         *exhausted = false;
         return;
     }
-    if *exhausted {
-        return;
-    }
-    // R2-2: Strictly respect scheduled backoff deadlines independently of dirty notifications.
+    // R2-2 / R4-1: Strictly respect scheduled backoff / cooldown deadlines independently of dirty notifications.
     if due.is_some_and(|at| at > Instant::now()) {
         return;
     }
@@ -1153,20 +1347,43 @@ fn flush_feed_queue(
                 *exhausted = false;
             }
             Err(_) => {
-                cap_failed_backlog(pending, overflow_dropped);
+                cap_failed_backlog(pending, evicted, overflow_dropped);
                 *failures = failures.saturating_add(1);
-                if allow_retry && *failures <= FEED_MAX_AUTO_RETRIES {
-                    let delay = RETRY * (1u32 << failures.saturating_sub(1).min(4));
-                    *due = Some(Instant::now() + delay);
-                } else {
-                    *due = None;
-                    if allow_retry {
-                        *exhausted = true;
-                        eprintln!(
-                            "hub transcript projection retries exhausted after {} attempts ({} pending deltas)",
-                            *failures,
-                            pending.len()
-                        );
+                match policy {
+                    RetryPolicy::ActiveCooldown => {
+                        if *failures <= FEED_MAX_AUTO_RETRIES {
+                            let delay = RETRY * (1u32 << failures.saturating_sub(1).min(4));
+                            *due = Some(Instant::now() + delay);
+                        } else {
+                            if *failures == FEED_MAX_AUTO_RETRIES + 1 {
+                                eprintln!(
+                                    "hub transcript projection entering {}s recovery cooldown after {} failures ({} pending deltas)",
+                                    FEED_COOLDOWN.as_secs(),
+                                    *failures,
+                                    pending.len()
+                                );
+                            }
+                            *due = Some(Instant::now() + FEED_COOLDOWN);
+                        }
+                    }
+                    RetryPolicy::RetireExhaust => {
+                        if *failures <= FEED_MAX_AUTO_RETRIES {
+                            let delay = RETRY * (1u32 << failures.saturating_sub(1).min(4));
+                            *due = Some(Instant::now() + delay);
+                        } else {
+                            *due = None;
+                            *exhausted = true;
+                            let dropped = pending.len();
+                            pending.clear();
+                            *overflow_dropped = overflow_dropped.saturating_add(dropped);
+                            eprintln!(
+                                "hub transcript projection retries exhausted after {} attempts (dropped {} retired deltas)",
+                                *failures, dropped
+                            );
+                        }
+                    }
+                    RetryPolicy::Immediate => {
+                        *due = None;
                     }
                 }
                 break;
@@ -1177,14 +1394,21 @@ fn flush_feed_queue(
 
 /// Persist out-of-band read projections without ever stalling control-plane progress.
 fn flush_projections(store: &mut Store, s: &Session, w: &mut Worker, ending: bool) {
+    let mut unused_exhausted = false;
+    let policy = if !ending && !s.archived && !w.retired {
+        RetryPolicy::ActiveCooldown
+    } else {
+        RetryPolicy::Immediate
+    };
     flush_feed_queue(
         store,
         &mut w.feed_pending,
         &mut w.feed_retry,
         &mut w.feed_failures,
         &mut w.feed_overflow_dropped,
-        &mut w.feed_exhausted,
-        !ending && !s.archived && !w.retired,
+        &mut unused_exhausted,
+        &mut w.feed_evicted,
+        policy,
     );
     if let Some((at, revision)) = w.projection.as_ref().map(|(at, _, r)| (*at, *r)) {
         if s.revision != revision || s.archived {
@@ -1276,7 +1500,7 @@ pub(super) fn observe(
             && facts_binding_matches(&facts, &w.binding);
         if let Err(e) = apply(store, s, w, core, &facts) {
             if allow_feed && !drained.is_empty() {
-                queue_feed(&mut w.feed_pending, &w.binding, drained);
+                queue_feed(w, drained);
             }
             w.take_back(&mut facts);
             w.facts = Some(facts);
@@ -1286,7 +1510,7 @@ pub(super) fn observe(
             && !drained.is_empty()
             && s.error.as_deref() != Some("invalid_engine_record")
         {
-            queue_feed(&mut w.feed_pending, &w.binding, drained);
+            queue_feed(w, drained);
         }
         // What was left of an earlier look says nothing about this moment.
         if fresh && s.revision == before {
@@ -2230,17 +2454,27 @@ mod tests {
         assert_eq!(q_tools[0]["tool"]["title"], "quiet.rs");
         assert_eq!(q_tools[0]["tool"]["output"], "quiet_ok");
 
-        let noisy_feed = store.feed("owner", &noisy_b.session_id, 400, None).unwrap();
-        for e in noisy_feed["entries"].as_array().unwrap() {
-            if e["kind"] == "tool" {
-                assert!(
-                    !e["tool"]["title"].as_str().unwrap_or("").is_empty(),
-                    "every surviving tool must retain its call title/input: {e}"
-                );
-            }
+        // Verify directly against SQLite rows (not top-400 slice) that zero orphan tool rows exist.
+        let mut stmt = raw
+            .prepare("SELECT payload FROM transcript_items WHERE sid=? AND kind='tool'")
+            .unwrap();
+        let noisy_tool_payloads: Vec<Value> = stmt
+            .query_map([&noisy_b.session_id], |r| {
+                let s: String = r.get(0)?;
+                Ok(serde_json::from_str::<Value>(&s).unwrap())
+            })
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        for p in &noisy_tool_payloads {
+            assert!(
+                !p["title"].as_str().unwrap_or("").is_empty(),
+                "every surviving noisy tool row must retain its call title/input: {p}"
+            );
         }
+        drop(stmt);
 
-        // Verify clean retry exhaustion stops hammering SQLite after FEED_MAX_AUTO_RETRIES.
+        // Verify clean retired-queue retry exhaustion stops hammering SQLite and clears dead backlog.
         raw.execute_batch(
             "CREATE TRIGGER block_tx_exhaust BEFORE INSERT ON transcript_items
              BEGIN SELECT RAISE(ABORT, 'still_broken'); END;",
@@ -2262,7 +2496,217 @@ mod tests {
         }
         assert!(ex.exhausted);
         assert!(ex.due.is_none());
+        assert!(ex.pending.is_empty(), "exhausted retired backlog must not leak memory");
+        assert!(ex.overflow_dropped >= 1);
         assert_eq!(ex.failures, FEED_MAX_AUTO_RETRIES + 1);
+
+        drop(raw);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_1_and_r4_2_active_worker_cooldown_bounds_memory_recovers_and_reconstructs_evicted_call() {
+        struct ScriptedFeed {
+            steps: std::collections::VecDeque<(Value, Vec<Value>)>,
+        }
+        impl Adapter for ScriptedFeed {
+            fn launch(
+                &mut self,
+                _: &Value,
+                _: &Value,
+                _: &Path,
+                _: &Binding,
+            ) -> io::Result<conpty_session::SpawnRequest> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn observe(&mut self, _: &Binding, _: u32, _: &str) -> io::Result<Value> {
+                Ok(self
+                    .steps
+                    .front()
+                    .map(|(f, _)| f.clone())
+                    .unwrap_or_else(|| json!({})))
+            }
+            fn take_feed(&mut self) -> Vec<Value> {
+                self.steps.pop_front().map(|(_, d)| d).unwrap_or_default()
+            }
+            fn respond(&mut self, _: &Binding, _: &Value, _: &str, _: &str) -> io::Result<Vec<u8>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn close(&mut self) {}
+        }
+
+        let dir = std::env::temp_dir().join(crate::contract::id("worker-r4-12-"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("runtime.db");
+        let mut store = Store::open(&db_path, "owner", Signals::default()).unwrap();
+
+        let mut s = Session::new("owner", "codex", "codex", "active resilience");
+        s.status = Status::Running;
+        store
+            .save(&mut s, "started", json!({"pid": 1}), None, None)
+            .unwrap();
+        let sid = s.binding.session_id.clone();
+
+        // Separate session sharing identical native call_id "A" to prove strict binding isolation.
+        let mut s2 = Session::new("owner", "codex", "codex", "peer session");
+        s2.status = Status::Running;
+        store
+            .save(&mut s2, "started", json!({"pid": 2}), None, None)
+            .unwrap();
+        let sid2 = s2.binding.session_id.clone();
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER block_tx_r4 BEFORE INSERT ON transcript_items
+             BEGIN SELECT RAISE(ABORT, 'injected_r4'); END;",
+        )
+        .unwrap();
+
+        // 1. Queue outstanding `tool_call A` + 515 assistant items so `tool_call A` is evicted while
+        //    `tool_result A` has NOT arrived yet, then drive past FEED_MAX_AUTO_RETRIES failures!
+        let mut burst = Vec::with_capacity(516);
+        burst.push(crate::insights::feed::delta_tool_call(
+            "A",
+            "Bash",
+            &json!({"command": "long_running_build --release"}),
+            1000,
+            "",
+        ));
+        for i in 0..515usize {
+            burst.push(
+                crate::insights::feed::delta_assistant(
+                    &format!("m{i}"),
+                    &format!("progress {i}"),
+                    2000 + i as i64,
+                )
+                .unwrap(),
+            );
+        }
+        let mut steps = std::collections::VecDeque::new();
+        steps.push_back((json!({}), burst));
+        // Push 600 extra items in a later observation while in cooldown (must stay <= FEED_BACKLOG_CAP!).
+        let mut overflow_burst = Vec::with_capacity(600);
+        for i in 0..600usize {
+            overflow_burst.push(
+                crate::insights::feed::delta_assistant(
+                    &format!("over_{i}"),
+                    &format!("overflow {i}"),
+                    10_000 + i as i64,
+                )
+                .unwrap(),
+            );
+        }
+        steps.push_back((json!({}), overflow_burst));
+
+        let mut w = Worker::new(&s, Box::new(ScriptedFeed { steps }));
+        // Drive first observation + 25 consecutive failed retries -> enters 30s low-frequency cooldown!
+        let mut flush_calls = 0usize;
+        for _ in 0..=(FEED_MAX_AUTO_RETRIES + 1) {
+            w.feed_retry = None;
+            flush_projections(&mut store, &s, &mut w, false);
+            if flush_calls == 0 {
+                // Inject initial burst through queue_feed + flush_projections via observe on step 0
+                let drained = lock(&w.engine).take_feed();
+                queue_feed(&mut w, drained);
+                flush_projections(&mut store, &s, &mut w, false);
+            }
+            flush_calls += 1;
+        }
+        assert!(w.feed_failures > FEED_MAX_AUTO_RETRIES);
+        let cooldown_at = w.feed_retry.expect("active worker must schedule low-frequency cooldown");
+        assert!(
+            cooldown_at > Instant::now() + Duration::from_secs(20),
+            "cooldown must be low-frequency, not tight polling"
+        );
+        assert!(w.feed_pending.len() <= FEED_BACKLOG_CAP);
+
+        // 2. While in cooldown, receive 600 more deltas: memory MUST remain strictly <= FEED_BACKLOG_CAP
+        //    and failures MUST NOT increment before cooldown deadline!
+        let fails_before = w.feed_failures;
+        let drained_overflow = lock(&w.engine).take_feed();
+        queue_feed(&mut w, drained_overflow);
+        flush_projections(&mut store, &s, &mut w, false);
+        assert!(
+            w.feed_pending.len() <= FEED_BACKLOG_CAP,
+            "active worker memory must stay bounded even after exhaustion: {}",
+            w.feed_pending.len()
+        );
+        assert_eq!(
+            w.feed_failures, fails_before,
+            "ordinary observation during cooldown must not hammer SQLite"
+        );
+
+        // 3. Restore SQLite, advance cooldown, and deliver late `tool_result A` in a later observation!
+        raw.execute_batch("DROP TRIGGER block_tx_r4;").unwrap();
+        w.feed_retry = Some(Instant::now() - Duration::from_millis(1));
+        flush_projections(&mut store, &s, &mut w, false);
+        assert!(w.feed_pending.is_empty(), "active worker must recover once storage heals");
+        assert_eq!(w.feed_failures, 0);
+
+        let late_res = crate::insights::feed::delta_tool_result(
+            "A",
+            "",
+            &json!("build succeeded"),
+            None,
+            false,
+            25_000,
+        );
+        queue_feed(&mut w, vec![late_res]);
+        flush_projections(&mut store, &s, &mut w, false);
+        assert!(w.feed_pending.is_empty());
+
+        // Peer session uses the exact same native call ID "A" and MUST NOT inherit evicted metadata!
+        let peer_call = crate::insights::feed::delta_tool_call(
+            "A",
+            "Read",
+            &json!({"file_path": "peer.rs"}),
+            30_000,
+            "",
+        );
+        let peer_res = crate::insights::feed::delta_tool_result(
+            "A",
+            "Read",
+            &json!("peer contents"),
+            None,
+            false,
+            30_100,
+        );
+        store
+            .save_feed(
+                &sid2,
+                &s2.binding.session_instance,
+                &s2.binding.turn_id,
+                &[peer_call, peer_res],
+            )
+            .unwrap();
+
+        let feed1 = store.feed("owner", &sid, 400, None).unwrap();
+        let late_tool = feed1["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "tool" && e["tool"]["call_id"] == "A")
+            .expect("late result A must appear in recovered feed");
+        assert_eq!(late_tool["tool"]["name"], "Bash");
+        assert_eq!(late_tool["tool"]["title"], "long_running_build --release");
+        assert_eq!(late_tool["tool"]["output"], "build succeeded");
+        assert_eq!(late_tool["tool"]["call_evicted"], true);
+        assert!(late_tool["tool"]["input"]
+            .as_str()
+            .unwrap()
+            .contains("队列溢出"));
+
+        let feed2 = store.feed("owner", &sid2, 80, None).unwrap();
+        let peer_tool = feed2["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "tool" && e["tool"]["call_id"] == "A")
+            .unwrap();
+        assert_eq!(peer_tool["tool"]["name"], "Read");
+        assert_eq!(peer_tool["tool"]["title"], "peer.rs");
+        assert!(peer_tool["tool"].get("call_evicted").is_none());
 
         drop(raw);
         drop(store);
