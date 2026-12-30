@@ -104,6 +104,13 @@ impl Tail {
         }
     }
     fn rows(&mut self, path: &Path) -> io::Result<Option<Vec<Vec<u8>>>> {
+        self.read_lines(path, false)
+    }
+    /// Like `rows`, but preserves blank lines (for multi-paragraph `assignment.md` bodies).
+    fn lines(&mut self, path: &Path) -> io::Result<Option<Vec<Vec<u8>>>> {
+        self.read_lines(path, true)
+    }
+    fn read_lines(&mut self, path: &Path, keep_empty: bool) -> io::Result<Option<Vec<Vec<u8>>>> {
         if self.at > 0 && self.anchor.is_empty() {
             *self = Self::default();
             return Ok(None);
@@ -142,12 +149,19 @@ impl Tail {
         if self.partial.len() > MAX_ROW {
             return Err(invalid("oversized record row"));
         }
-        Ok(Some(
-            done.split(|b| *b == b'\n')
+        if done.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let body = done.strip_suffix(b"\n").unwrap_or(&done);
+        let out = if keep_empty {
+            body.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect()
+        } else {
+            body.split(|b| *b == b'\n')
                 .filter(|r| !r.trim_ascii().is_empty())
                 .map(<[u8]>::to_vec)
-                .collect(),
-        ))
+                .collect()
+        };
+        Ok(Some(out))
     }
 }
 
@@ -181,12 +195,29 @@ struct AssignSection {
     count: usize,
     /// Accumulated body of the current section (empty before the first heading).
     buf: String,
+    /// Whether at least one line has been appended to `buf` in this section.
+    has_line: bool,
     /// Whether the current section has already matched our active turn's prompt.
     matched: bool,
+    /// Interjection text tentatively correlated with this section; if subsequent
+    /// lines in the same section contradict it, correlation is immediately invalidated.
+    matched_interjection: Option<String>,
+}
+
+/// Provisional hold while an `assignment.md` timestamped heading is being correlated
+/// with a staged Hub interjection. While active, `armed` is `false` (nothing is
+/// exposed externally), `calls` stays intact so unresolved tools never vanish, and
+/// incoming trajectory assistant/tool events keep `answer` and buffered `rows` up to date.
+struct Provisional {
+    answer: Option<String>,
+    armed_by_assignment: bool,
+    partial_heading: bool,
+    rows: Vec<Value>,
 }
 
 pub struct Record {
     pub(super) interjections: crate::engines::Interjections,
+    assignment_interjections: VecDeque<String>,
     pub(super) evidence: crate::insights::Evidence,
     root: PathBuf,
     pub since: SystemTime,
@@ -204,6 +235,7 @@ pub struct Record {
     armed: bool,
     armed_by_assignment: bool,
     our_assignment_seen: bool,
+    provisional: Option<Provisional>,
     answer: Option<String>,
     calls: BTreeMap<(PathBuf, String), Call>,
     issued: usize,
@@ -468,6 +500,7 @@ impl Record {
             .collect();
         let mut record = Self {
             interjections: Default::default(),
+            assignment_interjections: VecDeque::new(),
             evidence: Default::default(),
             root,
             since: SystemTime::now(),
@@ -483,6 +516,7 @@ impl Record {
             armed: false,
             armed_by_assignment: false,
             our_assignment_seen: false,
+            provisional: None,
             answer: None,
             calls: BTreeMap::new(),
             results: VecDeque::new(),
@@ -561,6 +595,7 @@ impl Record {
     /// cannot hijack `main` on a follow-up.
     pub fn begin(&mut self, text: &str) {
         self.interjections = Default::default();
+        self.assignment_interjections.clear();
         self.probe = squash(text);
         self.evidence = Default::default();
         for (path, tail) in &self.files {
@@ -587,20 +622,48 @@ impl Record {
         self.armed = false;
         self.armed_by_assignment = false;
         self.our_assignment_seen = false;
+        self.provisional = None;
         self.answer = None;
         self.calls.clear();
         for section in self.sections.values_mut() {
             section.buf.clear();
+            section.has_line = false;
             section.matched = false;
+            section.matched_interjection = None;
         }
     }
 
     /// Restore the prompt probe and answer saved before an unstarted feedback prompt was aborted.
     pub fn restore(&mut self, text: &str, armed: bool, answer: Option<String>) {
         self.interjections = Default::default();
+        self.assignment_interjections.clear();
         self.probe = squash(text);
         self.armed = armed;
+        self.provisional = None;
         self.answer = answer;
+    }
+
+    /// Stage one mid-turn interjection paired 1-to-1 across `trajectory.jsonl` and `assignment.md`.
+    pub fn stage_interjection(&mut self, text: &str) -> io::Result<Vec<u8>> {
+        if self.assignment_interjections.len() >= 16 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let bytes = self.interjections.stage(text)?;
+        self.assignment_interjections
+            .push_back(crate::engines::records::message(text));
+        Ok(bytes)
+    }
+
+    pub fn rollback_interjection(&mut self, input: &Value) -> bool {
+        if self.interjections.rollback(input) {
+            self.assignment_interjections.pop_back();
+            return true;
+        }
+        false
+    }
+
+    pub fn has_pending_interjection(&self) -> bool {
+        !self.interjections.is_empty()
     }
 
     /// Whether `said` holds the whole prompt.
@@ -610,9 +673,12 @@ impl Record {
     pub fn armed(&self) -> bool {
         self.armed
     }
-    /// The final text of the turn that our prompt started.
+    /// The final text of the turn that our prompt started. Never expose an answer while
+    /// `assignment.md` has acknowledged a newer interjection ahead of `trajectory.jsonl`.
     pub fn answer(&self) -> Option<&str> {
-        self.answer.as_deref().filter(|_| self.armed)
+        self.answer
+            .as_deref()
+            .filter(|_| self.armed && self.assignment_interjections.len() >= self.interjections.len())
     }
     pub fn open_calls(&self) -> impl Iterator<Item = &Call> {
         self.calls.values()
@@ -819,16 +885,12 @@ impl Record {
         for path in self.assignment_files() {
             let tail = self.assignments.entry(path.clone()).or_default();
             let traj = path.with_file_name("trajectory.jsonl");
-            let (rows, partial) = match tail.rows(&path) {
+            let (rows, partial) = match tail.lines(&path) {
                 Ok(Some(rows)) => (rows, String::from_utf8_lossy(&tail.partial).into_owned()),
                 Ok(None) => {
                     self.sections.remove(&path);
                     if self.main.as_ref() == Some(&traj) {
-                        self.armed = false;
-                        self.armed_by_assignment = false;
-                        self.our_assignment_seen = false;
-                        self.answer = None;
-                        self.evidence.clear();
+                        self.invalidate_main_correlation(&traj);
                     }
                     continue;
                 }
@@ -847,16 +909,22 @@ impl Record {
                     &mut fresh_arm_candidates,
                 );
             }
-            if !partial.is_empty() {
-                if is_assignment_heading_prefix(&partial) {
+            if !partial.is_empty() && is_assignment_heading_prefix(&partial) {
+                let in_open_body = self.provisional.as_ref().is_some_and(|p| !p.partial_heading);
+                let unambiguous_heading = partial.trim_end_matches('\r').starts_with("## [");
+                if !(in_open_body && !unambiguous_heading) {
+                    // Finalize any completed section body before reacting to the next heading.
+                    self.finalize_assignment_section(&path, &traj, "", &mut fresh_arm_candidates);
                     if self.main.as_deref() == Some(&traj)
-                        && (self.armed_by_assignment || self.our_assignment_seen)
+                        && (self.armed_by_assignment
+                            || self.our_assignment_seen
+                            || self.provisional.is_some())
                     {
-                        self.disarm_main(&traj);
+                        self.enter_provisional_heading(&traj, true);
                     }
-                } else {
-                    self.check_assignment_match(&path, &traj, &partial, &mut fresh_arm_candidates);
                 }
+            } else {
+                self.finalize_assignment_section(&path, &traj, &partial, &mut fresh_arm_candidates);
             }
         }
         // Arm a fresh Turn 1 from assignment.md only when main identity is unambiguous.
@@ -893,12 +961,10 @@ impl Record {
             let rows = match tail.rows(&path) {
                 Ok(Some(rows)) => rows,
                 Ok(None) => {
-                    self.calls.retain(|(from, _), _| *from != path);
                     if self.main.as_ref() == Some(&path) {
-                        self.armed = false;
-                        self.armed_by_assignment = false;
-                        self.answer = None;
-                        self.evidence.clear();
+                        self.invalidate_main_correlation(&path);
+                    } else {
+                        self.calls.retain(|(from, _), _| *from != path);
                     }
                     continue;
                 }
@@ -940,12 +1006,44 @@ impl Record {
         }
         Ok(())
     }
+    fn invalidate_main_correlation(&mut self, traj: &Path) {
+        self.disarm_main(traj);
+        self.assignment_interjections.clear();
+        self.interjections = Default::default();
+        self.evidence.clear();
+    }
     fn disarm_main(&mut self, traj: &Path) {
         self.armed = false;
         self.armed_by_assignment = false;
         self.our_assignment_seen = false;
+        self.provisional = None;
         self.answer = None;
         self.calls.retain(|(from, _), _| from != traj);
+    }
+    /// A timestamped `## [...] 需求` heading appeared in `assignment.md`. If a staged
+    /// interjection expects an assignment section, hold the turn provisionally while
+    /// keeping `calls` intact; otherwise hard-disarm immediately.
+    fn enter_provisional_heading(&mut self, traj: &Path, partial: bool) {
+        if let Some(p) = &mut self.provisional {
+            if p.partial_heading {
+                p.partial_heading = partial;
+                return;
+            }
+            // A second heading before the first provisional body matched -> ownership lost.
+            self.invalidate_main_correlation(traj);
+            return;
+        }
+        if self.armed && !self.assignment_interjections.is_empty() {
+            self.provisional = Some(Provisional {
+                answer: self.answer.take(),
+                armed_by_assignment: self.armed_by_assignment,
+                partial_heading: partial,
+                rows: Vec::new(),
+            });
+            self.armed = false;
+        } else {
+            self.invalidate_main_correlation(traj);
+        }
     }
     fn apply_assignment_line(
         &mut self,
@@ -955,14 +1053,20 @@ impl Record {
         fresh_arm_candidates: &mut Vec<(PathBuf, PathBuf)>,
     ) {
         if is_assignment_heading(line) {
+            // Evaluate the previous section as a whole before starting the new heading.
+            self.finalize_assignment_section(path, traj, "", fresh_arm_candidates);
             let sec = self.sections.entry(path.into()).or_default();
             sec.count += 1;
             sec.buf.clear();
+            sec.has_line = false;
             sec.matched = false;
+            sec.matched_interjection = None;
             if self.main.as_deref() == Some(traj)
-                && (self.armed_by_assignment || self.our_assignment_seen)
+                && (self.armed_by_assignment
+                    || self.our_assignment_seen
+                    || self.provisional.is_some())
             {
-                self.disarm_main(traj);
+                self.enter_provisional_heading(traj, false);
             }
             return;
         }
@@ -971,13 +1075,16 @@ impl Record {
             // Header metadata before the first timestamped section never arms a turn.
             return;
         }
-        if !sec.buf.is_empty() {
+        if sec.has_line {
             sec.buf.push('\n');
         }
         sec.buf.push_str(line);
-        self.check_assignment_match(path, traj, "", fresh_arm_candidates);
+        sec.has_line = true;
     }
-    fn check_assignment_match(
+    /// Evaluate a section after all currently flushed lines have been accumulated.
+    /// Also re-validates any tentatively correlated interjection section so trailing
+    /// lines in a foreign body immediately invalidate ownership (B5).
+    fn finalize_assignment_section(
         &mut self,
         path: &Path,
         traj: &Path,
@@ -987,19 +1094,63 @@ impl Record {
         let Some(sec) = self.sections.get(path) else {
             return;
         };
-        if sec.count == 0 || sec.matched {
+        if sec.count == 0 {
             return;
         }
-        let matched_now = if extra.is_empty() {
-            self.asked(&sec.buf)
+        let full_text = if extra.is_empty() {
+            sec.buf.clone()
         } else {
             let mut full = sec.buf.clone();
-            if !full.is_empty() {
+            if sec.has_line {
                 full.push('\n');
             }
             full.push_str(extra);
-            self.asked(&full)
+            full
         };
+        if let Some(expected) = sec.matched_interjection.clone() {
+            if !crate::engines::records::same(&full_text, &expected) {
+                if let Some(s) = self.sections.get_mut(path) {
+                    s.matched_interjection = None;
+                    s.matched = false;
+                }
+                if self.main.as_deref() == Some(traj) {
+                    self.invalidate_main_correlation(traj);
+                }
+            }
+            return;
+        }
+        if sec.matched {
+            return;
+        }
+        if self.main.as_deref() == Some(traj)
+            && self.provisional.as_ref().is_some_and(|p| !p.partial_heading)
+            && self
+                .assignment_interjections
+                .front()
+                .is_some_and(|expected| crate::engines::records::same(&full_text, expected))
+        {
+            let expected = self.assignment_interjections.pop_front().unwrap();
+            let p = self.provisional.take().unwrap();
+            for row in &p.rows {
+                self.evidence.observe("doubao", row);
+            }
+            self.armed = true;
+            self.armed_by_assignment = p.armed_by_assignment;
+            self.our_assignment_seen = true;
+            // Restore the provisional answer ONLY if `trajectory.jsonl` has already caught up
+            // to this interjection (its user row cleared any pre-interjection Turn 1 answer).
+            self.answer = if self.assignment_interjections.len() >= self.interjections.len() {
+                p.answer
+            } else {
+                None
+            };
+            if let Some(sec) = self.sections.get_mut(path) {
+                sec.matched = true;
+                sec.matched_interjection = Some(expected);
+            }
+            return;
+        }
+        let matched_now = self.asked(&full_text);
         if !matched_now {
             return;
         }
@@ -1026,14 +1177,26 @@ impl Record {
         let main = self.main.as_deref() == Some(path);
         if main && self.armed && row["role"] != "user" {
             self.evidence.observe("doubao", row);
+        } else if main && row["role"] != "user" {
+            if let Some(p) = &mut self.provisional {
+                p.rows.push(row.clone());
+            }
         }
         let said = text(&row["content"]);
         match row["role"].as_str() {
             Some("user") if said.is_empty() => {}
             Some("user") => {
-                if main && self.armed && self.interjections.accept(&said) {
-                    self.evidence.observe("doubao", row);
+                if main
+                    && (self.armed || self.provisional.is_some())
+                    && self.interjections.accept(&said)
+                {
                     self.answer = None;
+                    if let Some(p) = &mut self.provisional {
+                        p.answer = None;
+                        p.rows.push(row.clone());
+                    } else {
+                        self.evidence.observe("doubao", row);
+                    }
                     return;
                 }
                 let can_bind =
@@ -1042,13 +1205,19 @@ impl Record {
                 if ours {
                     self.main = Some(path.into());
                     self.evidence.clear();
-                } else if main && self.armed {
+                } else if main && (self.armed || self.provisional.is_some()) {
                     self.evidence.observe_direct_user("doubao", row);
                 }
                 if ours || main {
                     // After somebody else's prompt the answers are theirs.
                     self.armed = ours;
                     self.armed_by_assignment = false;
+                    if !ours {
+                        self.our_assignment_seen = false;
+                    }
+                    self.provisional = None;
+                    self.assignment_interjections.clear();
+                    self.interjections = Default::default();
                     self.answer = None;
                     self.calls.retain(|(from, _), _| from != path);
                 }
@@ -1063,8 +1232,13 @@ impl Record {
                         call(raw, self.issued)
                     })
                     .collect();
+                let next_answer = (calls.is_empty() && !said.is_empty()).then_some(said);
                 if main && self.armed {
-                    self.answer = (calls.is_empty() && !said.is_empty()).then_some(said);
+                    self.answer = next_answer;
+                } else if main {
+                    if let Some(p) = &mut self.provisional {
+                        p.answer = next_answer;
+                    }
                 }
                 if calls.is_empty() {
                     self.calls.retain(|(from, _), _| from != path);
@@ -1096,6 +1270,9 @@ impl Record {
                 }
                 if main {
                     self.answer = None;
+                    if let Some(p) = &mut self.provisional {
+                        p.answer = None;
+                    }
                 }
             }
             _ => {}
@@ -1627,6 +1804,200 @@ pub mod tests {
             [("q".into(), "r [1]".into())]
         );
         assert!(rows(b"not logged in").is_none());
+    }
+
+    #[test]
+    fn staged_interjection_correlation_handles_all_flush_orders_and_invalidations() {
+        let fresh = |cid: &str, sid: &str| {
+            let dir = Scratch::new();
+            let sys = system(&dir.0, cid, "m_steer");
+            let assign = sys.join("assignment.md");
+            let traj = sys.join("trajectory.jsonl");
+            let p1 = format!("[Hub Session: session_id={sid}] sleep 15");
+            let mut record = Record::new(dir.0.clone(), sid, Some(cid));
+            record.begin(&p1);
+            fs::write(
+                &assign,
+                format!(
+                    "# Assignment\n- Agent ID: m_steer\n- Role: main\n- Assigned by: user\n\n## [2026-12-30T15:50:08Z] 需求\n{p1}\n"
+                ),
+            )
+            .unwrap();
+            record.refresh(0).unwrap();
+            assert!(record.armed());
+            (dir, assign, traj, record)
+        };
+
+        // 1. Heading-first, then foreign heading MUST immediately disarm (Defect #3a).
+        {
+            let (_dir, assign, traj, mut rec) = fresh("c1", "s1");
+            let note = "中途补充：\n请在最终回复末尾附上标记 DOUBAO_STEER_88！\n不要遗漏。";
+            rec.stage_interjection(note).unwrap();
+            append(&traj, &[say("old turn1 answer")]);
+            rec.refresh(0).unwrap();
+            assert_eq!(rec.answer(), Some("old turn1 answer"));
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            writeln!(f, "## [2026-12-30T15:50:32Z] 需求\n{note}").unwrap();
+            rec.refresh(0).unwrap();
+            // Assignment matched ahead of trajectory: armed again, but old Turn 1 answer AND
+            // any delayed pre-interjection assistant row X MUST NOT be exposed (B1)!
+            assert!(rec.armed());
+            assert_eq!(rec.answer(), None);
+            append(&traj, &[say("late X before user")]);
+            rec.refresh(0).unwrap();
+            assert_eq!(rec.answer(), None);
+            append(&traj, &[user(note), say("steered A")]);
+            rec.refresh(0).unwrap();
+            assert!(rec.armed() && rec.answer() == Some("steered A"));
+            // Foreign heading with assistant row MUST immediately disarm.
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            writeln!(f, "## [2026-12-30T15:51:00Z] 需求\nforeign prompt").unwrap();
+            append(&traj, &[say("foreign answer")]);
+            rec.refresh(0).unwrap();
+            assert!(!rec.armed());
+            assert_eq!(rec.answer(), None);
+        }
+
+        // 2. Two consecutive steers A then B with interleaved trajectory/assignment flushes (Defect #3b).
+        {
+            let (_dir, assign, traj, mut rec) = fresh("c2", "s2");
+            rec.stage_interjection("note A").unwrap();
+            rec.stage_interjection("note B").unwrap();
+            append(&traj, &[user("note A")]);
+            rec.refresh(0).unwrap();
+            assert!(rec.armed());
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            writeln!(f, "## [2026-12-30T15:50:32Z] 需求\nnote A").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(rec.armed());
+            append(&traj, &[user("note B"), say("final B")]);
+            rec.refresh(0).unwrap();
+            assert!(rec.armed() && rec.answer() == Some("final B"));
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            writeln!(f, "## [2026-12-30T15:50:40Z] 需求\nnote B").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(rec.armed());
+            assert_eq!(rec.answer(), Some("final B"));
+        }
+
+        // 3. Split partial heading + assistant answer arriving during provisional hold (Defect #4).
+        {
+            let (_dir, assign, traj, mut rec) = fresh("c3", "s3");
+            rec.stage_interjection("note split").unwrap();
+            append(&traj, &[user("note split"), say("old X")]);
+            rec.refresh(0).unwrap();
+            assert_eq!(rec.answer(), Some("old X"));
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            write!(f, "## [2026-12-30T15:50:32Z]").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(!rec.armed() && rec.answer().is_none());
+            // New assistant answer Y arrives while split heading is still open.
+            append(&traj, &[say("new Y")]);
+            rec.refresh(0).unwrap();
+            assert!(!rec.armed() && rec.answer().is_none());
+            // Complete heading + matching body -> MUST restore Y and commit provisional feed evidence (B4).
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            writeln!(f, " 需求\nnote split").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(rec.armed());
+            assert_eq!(rec.answer(), Some("new Y"));
+            let feed = rec.evidence.take_feed();
+            assert!(
+                feed.iter().any(|e| e["kind"] == "assistant" && e["payload"]["text"] == "new Y"),
+                "expected provisional assistant Y in feed: {feed:?}"
+            );
+        }
+
+        // 4. Trajectory or assignment file replacement (`Ok(None)`) invalidates provisional answer,
+        //    even if the rewritten assignment has valid metadata + matching section (Defect #2).
+        for replace_traj in [true, false] {
+            let (_dir, assign, traj, mut rec) = fresh("c4", "s4");
+            rec.stage_interjection("note trunc").unwrap();
+            append(&traj, &[user("note trunc"), say("ephemeral X")]);
+            rec.refresh(0).unwrap();
+            assert_eq!(rec.answer(), Some("ephemeral X"));
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            writeln!(f, "## [2026-12-30T15:50:32Z] 需求").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(!rec.armed());
+            if replace_traj {
+                fs::write(&traj, "").unwrap();
+                rec.refresh(0).unwrap();
+                let mut f = File::options().append(true).open(&assign).unwrap();
+                writeln!(f, "note trunc").unwrap();
+            } else {
+                fs::write(
+                    &assign,
+                    "# Assignment\n- Agent ID: m_steer\n- Role: main\n- Assigned by: user\n\n## [2026-12-30T15:50:32Z] 需求\nnote trunc\n",
+                )
+                .unwrap();
+            }
+            rec.refresh(0).unwrap();
+            assert!(!rec.armed());
+            assert_eq!(rec.answer(), None);
+        }
+
+        // 6. Ambiguous `#` markdown fragment & extended foreign body (B5).
+        {
+            // B5a: `# Summary` split right after `#` must NOT destroy provisional correlation.
+            let (_dir, assign, traj, mut rec) = fresh("c6a", "s6a");
+            rec.stage_interjection("# Summary").unwrap();
+            append(&traj, &[user("# Summary"), say("md answer")]);
+            rec.refresh(0).unwrap();
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            write!(f, "## [2026-12-30T15:50:32Z] 需求\n#").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(!rec.armed());
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            writeln!(f, " Summary").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(rec.armed());
+            assert_eq!(rec.answer(), Some("md answer"));
+
+            // B5b: foreign body `note A\nadditional instructions` in one refresh AND across two refreshes.
+            for split_body in [false, true] {
+                let (_dir, assign, traj, mut rec) = fresh("c6b", "s6b");
+                rec.stage_interjection("note A").unwrap();
+                append(&traj, &[user("note A"), say("ans")]);
+                rec.refresh(0).unwrap();
+                let mut f = File::options().append(true).open(&assign).unwrap();
+                if split_body {
+                    writeln!(f, "## [2026-12-30T15:50:32Z] 需求\nnote A").unwrap();
+                    rec.refresh(0).unwrap();
+                    let mut f2 = File::options().append(true).open(&assign).unwrap();
+                    writeln!(f2, "additional instructions").unwrap();
+                } else {
+                    writeln!(f, "## [2026-12-30T15:50:32Z] 需求\nnote A\nadditional instructions").unwrap();
+                }
+                rec.refresh(0).unwrap();
+                assert!(!rec.armed(), "split_body={split_body}");
+                assert_eq!(rec.answer(), None, "split_body={split_body}");
+            }
+        }
+
+        // 5. Multi-paragraph bodies with blank lines & CRLF match exact body and reject collapsed text (Defect #5).
+        {
+            let (_dir, assign, traj, mut rec) = fresh("c5", "s5");
+            let para = "first paragraph\n\nsecond paragraph";
+            rec.stage_interjection(para).unwrap();
+            append(&traj, &[user(para), say("para answer")]);
+            rec.refresh(0).unwrap();
+            let mut f = File::options().append(true).open(&assign).unwrap();
+            write!(f, "## [2026-12-30T15:50:32Z] 需求\r\nfirst paragraph\r\n\r\nsecond paragraph\r\n").unwrap();
+            rec.refresh(0).unwrap();
+            assert!(rec.armed());
+            assert_eq!(rec.answer(), Some("para answer"));
+
+            let (_dir2, assign2, traj2, mut rec2) = fresh("c5b", "s5b");
+            rec2.stage_interjection(para).unwrap();
+            append(&traj2, &[user(para), say("para answer")]);
+            rec2.refresh(0).unwrap();
+            let mut f2 = File::options().append(true).open(&assign2).unwrap();
+            writeln!(f2, "## [2026-12-30T15:50:32Z] 需求\nfirst paragraph\nsecond paragraph").unwrap();
+            rec2.refresh(0).unwrap();
+            assert!(!rec2.armed());
+            assert_eq!(rec2.answer(), None);
+        }
     }
 }
 

@@ -714,6 +714,19 @@ fn composer(screen: &str) -> Option<String> {
         return None;
     }
     let rule = |row: &str| row.chars().count() >= 20 && row.chars().all(|c| c == '─');
+    // OMP v19.8+ may embed a generated turn title inside the composer's top horizontal rule
+    // (e.g. `───...─── ⏱ SLEEP: ... ─`). Restrict titled matching to the upper border only;
+    // the lower border stays a plain `─` rule so a partial frame above a draft can never
+    // mistake the titled upper border for the lower border.
+    let top_rule = |row: &str| {
+        let trimmed = row.trim_end();
+        rule(trimmed)
+            || (trimmed.chars().count() >= 20
+                && trimmed.starts_with("───")
+                && trimmed.ends_with(" ─")
+                && !trimmed.contains(['╭', '╮', '╰', '╯', '┌', '┐', '└', '┘', '│'])
+                && trimmed.chars().filter(|&c| c == '─').count() >= 10)
+    };
     let (body, prefix, indent) = if let Some(i) = rows
         .iter()
         .rposition(|s| s.starts_with("╰─") && !s.ends_with('╯'))
@@ -725,8 +738,13 @@ fn composer(screen: &str) -> Option<String> {
         (&rows[i..], "╰─", "   ")
     } else {
         let bottom = rows.iter().rposition(|row| rule(row))?;
-        let top = rows[..bottom].iter().rposition(|row| rule(row))?;
-        if !(1..=2).contains(&(rows.len() - bottom - 1)) {
+        let top = rows[..bottom].iter().rposition(|row| top_rule(row))?;
+        let footer = &rows[bottom + 1..];
+        let titled = !rule(rows[top].trim_end());
+        if !(1..=2).contains(&footer.len())
+            || footer.iter().any(|line| line.trim_start().starts_with('❯'))
+            || (titled && !footer[0].trim_start().starts_with("π "))
+        {
             return None;
         }
         (&rows[top + 1..bottom], "❯", "  ")
@@ -1513,6 +1531,62 @@ mod tests {
         assert_eq!(composer(&format!("{CARD}\n")), None);
         let open = "╭──╮\n│ a │\n╰──╯\n π > model ▶───\n╰─ a\n\n    b\n\n";
         assert_eq!(composer(open).as_deref(), Some("a\n\n b"));
+        // Real OMP v19.8.16 titled top border captured from live terminal QA.
+        let titled_empty = format!(
+            "{}\n Update Available\n{}\n\n{} ⏱ SLEEP: Verify shell sleep then summarize ─\n❯\n{}\n π · DeepSeek Flash · repo · main\nTPS — tok/s · TTFT 2.2s",
+            "─".repeat(60),
+            "─".repeat(60),
+            "─".repeat(40),
+            "─".repeat(60),
+        );
+        assert_eq!(composer(&titled_empty).as_deref(), Some(""));
+        let titled_draft = titled_empty.replace("\n❯\n", "\n❯ hello\n  world\n");
+        assert_eq!(composer(&titled_draft).as_deref(), Some("hello\nworld"));
+        assert_eq!(composer(&format!("{CARD}\n{titled_empty}")), None);
+        // Partial frame where a titled upper border sits above an unsent draft:
+        // must never treat the titled line as the lower border or accept steer().
+        let partial_draft = format!(
+            "{}\n❯\n{} ⏱ SLEEP: title ─\n❯ unsent draft",
+            "─".repeat(40),
+            "─".repeat(24),
+        );
+        assert_eq!(composer(&partial_draft), None);
+        let generic_dashed = format!(
+            "{}\n❯\n{} some output ─\nstatus",
+            "─".repeat(40),
+            "─".repeat(24),
+        );
+        assert_eq!(composer(&generic_dashed), None);
+        // Generic titled line ABOVE cursor with non-OMP footer (e.g. a modal/menu):
+        // must NOT match the titled composer branch or allow steer().
+        let generic_above = format!(
+            "{} some output ─\n❯\n{}\nEsc to close",
+            "─".repeat(24),
+            "─".repeat(40),
+        );
+        assert_eq!(composer(&generic_above), None);
+        let footer_cursor = format!(
+            "{}\n❯\n{}\n❯ unsent draft",
+            "─".repeat(40),
+            "─".repeat(40),
+        );
+        assert_eq!(composer(&footer_cursor), None);
+        let dir_s = Temp::new();
+        let (mut omp_s, _) = dir_s.ready();
+        omp_s.outcome = None;
+        let bs = omp_s.binding.clone();
+        assert_eq!(
+            omp_s.steer(&bs, "s", "note", &partial_draft).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            omp_s.steer(&bs, "s", "note", &generic_above).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            omp_s.steer(&bs, "s", "note", &footer_cursor).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         let dir = Temp::new();
         let (mut omp, b) = dir.ready();
         let msg = "same start 12345678901234567890 middle 12345678901234567890 end";

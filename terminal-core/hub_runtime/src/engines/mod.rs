@@ -243,10 +243,23 @@ fn settings(engine: &str) -> &'static [&'static str] {
 /// Only a matching native echo may extend the current Hub turn. Keep the
 /// protected composer text, including any guard against slash/shell commands.
 #[derive(Default)]
-pub(crate) struct Interjections(std::collections::VecDeque<String>);
+pub(crate) struct Interjections(std::collections::VecDeque<(String, Vec<u8>)>);
 
 impl Interjections {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
     pub(crate) fn stage(&mut self, text: &str) -> io::Result<Vec<u8>> {
+        self.stage_encoded(text, |s| format!("{}\r", records::paste(s)))
+    }
+    pub(crate) fn stage_encoded(
+        &mut self,
+        text: &str,
+        encode: impl FnOnce(&str) -> String,
+    ) -> io::Result<Vec<u8>> {
         if self.0.len() >= 16 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -254,15 +267,15 @@ impl Interjections {
         if expected.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let bytes = submit_text(&expected);
-        self.0.push_back(expected);
+        let bytes = encode(&expected).into_bytes();
+        self.0.push_back((expected, bytes.clone()));
         Ok(bytes)
     }
     pub(crate) fn accept(&mut self, text: &str) -> bool {
         if self
             .0
             .front()
-            .is_some_and(|expected| records::same(text, expected))
+            .is_some_and(|(expected, _)| records::same(text, expected))
         {
             self.0.pop_front();
             return true;
@@ -271,8 +284,8 @@ impl Interjections {
     }
     // Adapter calls are serialized. A refused write can only be the newest one.
     pub(crate) fn rollback(&mut self, input: &Value) -> bool {
-        if let (Some(text), Some(keys)) = (self.0.back(), input.as_str()) {
-            if submit_text(text) == keys.as_bytes() {
+        if let (Some((_, sent)), Some(keys)) = (self.0.back(), input.as_str()) {
+            if sent.as_slice() == keys.as_bytes() {
                 self.0.pop_back();
                 return true;
             }
@@ -281,6 +294,7 @@ impl Interjections {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn submit_text(text: &str) -> Vec<u8> {
     format!("{}\r", records::paste(text)).into_bytes()
 }

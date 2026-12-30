@@ -7,7 +7,7 @@ mod tests;
 
 use super::records::{
     bypass, clean, cut, draws, fail, list, message, now_ms, paste, same, setting, since, Card,
-    Launch, Mark, Report, Tail, Typist,
+    Held, Launch, Mark, Report, Tail, Typist,
 };
 use crate::contract::Binding;
 use conpty_session::{job_tree, SpawnRequest};
@@ -112,6 +112,10 @@ struct Kimi {
     refused: bool,
     step: String,
     answer: String,
+    /// Turn 0's answer held briefly when a mid-turn interjection was staged so
+    /// Kimi's immediate follow-up `turn.prompt` can continue the same Hub turn.
+    pending_answer: Option<String>,
+    steer_wait: Held,
     end: Option<Result<String, String>>,
     told_native: bool,
     told_end: bool,
@@ -245,6 +249,8 @@ impl Kimi {
             self.evidence.clear();
             self.answer.clear();
             self.step.clear();
+            self.pending_answer = None;
+            self.steer_wait = Held::default();
             if !self.told_end {
                 self.end = None;
             }
@@ -265,6 +271,8 @@ impl Kimi {
                     self.loose = row["mode"] != "manual";
                 }
                 if self.asking && self.bound && row["mode"] != "manual" {
+                    self.pending_answer = None;
+                    self.steer_wait = Held::default();
                     self.end = Some(Err(LOOSE.into()));
                 }
             }
@@ -300,6 +308,8 @@ impl Kimi {
                     Some("user")
                         if self.bound && self.end.is_none() && self.interjections.accept(&text) =>
                     {
+                        self.pending_answer = None;
+                        self.steer_wait = Held::default();
                         self.observing = Some(id);
                         self.resting = false;
                         self.answer.clear();
@@ -307,9 +317,11 @@ impl Kimi {
                         self.evidence.reset_rolling();
                         self.evidence.observe("kimi", row);
                     }
-                    Some("user") if self.bound => {
+                    Some("user") if self.bound && !matches!(self.end, Some(Err(_))) => {
                         self.evidence.observe_direct_user("kimi", row);
                         self.observing = None;
+                        self.pending_answer = None;
+                        self.steer_wait = Held::default();
                         self.end = Some(Err("unexpected_user_input".into()));
                     }
                     // A callback may continue only a suspended turn.
@@ -455,13 +467,29 @@ impl Kimi {
                     Some("completed") if self.answer.is_empty() => {
                         Some(Err("Kimi ended the turn without an answer".into()))
                     }
+                    Some("completed") if !self.interjections.is_empty() => {
+                        // Kimi queues mid-turn keyboard input and starts the steered turn
+                        // milliseconds after the current turn emits `turn.ended`. Do NOT set
+                        // `self.resting = true` here: `resting` is strictly for native
+                        // background continuations (`origin.kind == "task"`).
+                        self.pending_answer = Some(self.answer.clone());
+                        None
+                    }
                     Some("completed") => Some(Ok(self.answer.clone())),
-                    Some("cancelled") => Some(Err("interrupted".into())),
-                    reason => Some(Err(format!(
-                        "{}: {}",
-                        error["code"].as_str().or(reason).unwrap_or("engine_error"),
-                        error["message"].as_str().unwrap_or("Kimi gave no reason")
-                    ))),
+                    Some("cancelled") => {
+                        self.pending_answer = None;
+                        self.steer_wait = Held::default();
+                        Some(Err("interrupted".into()))
+                    }
+                    reason => {
+                        self.pending_answer = None;
+                        self.steer_wait = Held::default();
+                        Some(Err(format!(
+                            "{}: {}",
+                            error["code"].as_str().or(reason).unwrap_or("engine_error"),
+                            error["message"].as_str().unwrap_or("Kimi gave no reason")
+                        )))
+                    }
                 };
             }
             _ => {}
@@ -763,6 +791,12 @@ impl super::Adapter for Kimi {
             self.attach(pid)?;
         }
         self.read()?;
+        if self.end.is_none() && self.pending_answer.is_some() {
+            let expired = pid == 0 || self.steer_wait.for_ms(true, 3000);
+            if expired {
+                self.end = Some(Ok(self.pending_answer.take().unwrap()));
+            }
+        }
         let mut out = Map::new();
         if self.asking && !self.told_native && self.owner != 0 && pid != 0 {
             out.insert("trace".into(),json!({"kind":"native_permissions","message":"Kimi Always Ask still honours explicit allow rules in user and trusted project settings."}));
@@ -994,7 +1028,7 @@ impl super::Adapter for Kimi {
             Some("interrupt") if !self.bound || self.end.is_some() => {
                 Err(fail(InvalidInput, "Kimi is not in a turn"))
             }
-            Some("interrupt") if self.resting => Err(fail(
+            Some("interrupt") if self.resting || self.pending_answer.is_some() => Err(fail(
                 Unsupported,
                 "only background tasks of the turn still run",
             )),
@@ -1006,6 +1040,7 @@ impl super::Adapter for Kimi {
                 self.read()?;
                 if self.end.is_some()
                     || self.resting
+                    || self.pending_answer.is_some()
                     || !self.open.is_empty()
                     || self.asked.is_some()
                     || panel::read(screen).is_some()
@@ -1066,7 +1101,7 @@ impl super::Adapter for Kimi {
     }
 
     fn poll(&self) -> Option<Duration> {
-        let soon = !self.bound || self.asked.is_some();
+        let soon = !self.bound || self.asked.is_some() || self.pending_answer.is_some();
         Some(Duration::from_millis(if soon { 250 } else { 1000 }))
     }
 

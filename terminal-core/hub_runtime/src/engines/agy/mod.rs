@@ -1246,7 +1246,8 @@ impl super::Adapter for Agy {
             && screen::read(shown).is_none()
             && screen::composer(shown).as_deref() == Some("")
         {
-            self.interjections.stage(text)
+            self.interjections
+                .stage_encoded(text, |s| typed(&format!("{}\r", paste(s))))
         } else {
             Err(ResourceBusy.into())
         }

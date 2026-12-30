@@ -87,14 +87,23 @@ impl Tasks {
             self.0.remove(id);
         }
         let task = sender.split_whitespace().next().unwrap_or_default();
+        // Legacy format: `Task finished with result:`
+        // AGY CLI 1.6.4+: `Task id "<task>" finished with result:`
+        let rest = text
+            .strip_prefix("Task id \"")
+            .and_then(|s| s.strip_prefix(task))
+            .and_then(|s| s.strip_prefix("\" "))
+            .or_else(|| text.strip_prefix("Task "));
         if id(task).is_some()
-            && [
-                "Task finished with result:",
-                "Task was canceled with result:",
-                "Task was cancelled with result:",
-            ]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
+            && rest.is_some_and(|body| {
+                [
+                    "finished with result:",
+                    "was canceled with result:",
+                    "was cancelled with result:",
+                ]
+                .iter()
+                .any(|prefix| body.starts_with(prefix))
+            })
         {
             return self.0.remove(task);
         }

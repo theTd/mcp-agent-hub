@@ -1005,6 +1005,39 @@ fn a_lost_turn_goes_on_only_when_nothing_in_it_is_open() {
         let stop = json!({"action":"interrupt"});
         rig.doubao.extra(&binding, &stop).unwrap();
     }));
+    // Trajectory-first interjection with an unresolved tool call followed by its
+    // assignment heading MUST keep `retryable == false` (Defect #1 regression).
+    assert!(!lost(|rig| {
+        let sys = system(&rig.root(), "c1", "m_1");
+        let assign = sys.join("assignment.md");
+        let traj = sys.join("trajectory.jsonl");
+        fs::write(
+            &assign,
+            format!(
+                "# Assignment\n- Agent ID: m_1\n- Role: main\n- Assigned by: user\n\n## [2026-12-30T15:50:08Z] 需求\n{}\n",
+                rig.doubao.text
+            ),
+        )
+        .unwrap();
+        rig.see(100, BUSY);
+        assert!(rig.doubao.record.as_ref().unwrap().armed());
+        let binding = rig.binding.clone();
+        rig.doubao.steer(&binding, "s1", "steer A", IDLE).unwrap();
+        append(
+            &traj,
+            &[
+                json!({"role":"user","content":"steer A"}),
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"t_open","function":{"name":"bash","arguments":"{\"command\":\"rm x\"}"}}]}),
+            ],
+        );
+        rig.see(200, BUSY);
+        let mut f = fs::OpenOptions::new().append(true).open(&assign).unwrap();
+        use std::io::Write;
+        writeln!(f, "## [2026-12-30T15:50:32Z] 需求\nsteer A").unwrap();
+        rig.see(300, BUSY);
+        assert!(rig.doubao.record.as_ref().unwrap().armed());
+        assert_eq!(rig.doubao.record.as_ref().unwrap().open_calls().count(), 1);
+    }));
 }
 
 #[test]
@@ -1133,6 +1166,21 @@ fn the_screen_answers_only_when_nothing_is_recorded() {
     let out = rig.see(5100, &screen);
     assert_eq!(out["final_response"], "from the screen");
     assert_eq!(out["trace"]["source"], "screen");
+
+    // Late-steer grace blocks screen fallback too until the steered answer wins (B3).
+    let mut rig2 = Rig::new();
+    rig2.running();
+    rig2.recorded();
+    let screen2 = format!("▍ {}\n\n◆ stale screen\n{IDLE}", rig2.doubao.text);
+    rig2.see(100, &screen2);
+    rig2.see(9900, &screen2);
+    let b2 = rig2.binding.clone();
+    rig2.doubao.steer(&b2, "s", "late steer", &screen2).unwrap();
+    // Crossing SCREEN (10s idle) during the 3s post-steer grace MUST NOT settle from screen.
+    assert_eq!(rig2.see(200, &screen2), json!({}));
+    rig2.says("user", "late steer");
+    rig2.says("assistant", "steered wins");
+    assert_eq!(rig2.see(100, &screen2)["final_response"], "steered wins");
 }
 
 #[test]
@@ -1997,6 +2045,16 @@ fn cancel_before_kill_never_sends_enter_and_defers_interrupted_until_written() {
 
 #[test]
 fn r1_steer_keeps_native_completion_and_evidence() {
+    // Steering before initial prompt ownership is recorded MUST refuse cleanly (WouldBlock)
+    // so runtime falls back to queue instead of discarding an accepted steer (B2).
+    let mut early = Rig::new();
+    early.running();
+    let eb = early.binding.clone();
+    assert_eq!(
+        early.doubao.steer(&eb, "early", "too early", BUSY).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
     let mut rig = Rig::new();
     rig.running();
     rig.recorded();

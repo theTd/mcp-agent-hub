@@ -1587,3 +1587,63 @@ fn r1_idle_first_turn_keeps_session_identity() {
     run.user(0, prompt);
     assert_eq!(run.see("")["native_session"], ID);
 }
+
+#[test]
+fn background_task_id_quoted_notice_releases_turn_and_steer_encodes_non_ascii() {
+    // Reproduces real AGY CLI 1.6.4 SYSTEM_MESSAGE: `Task id "<conv>/task-2" finished with result:`.
+    let mut run = Run::begun();
+    let start = format!(
+        "Created At: 2026-12-30T23:50:32+08:00\nTool is running as a background task with task id: {ID}/task-2\nTask Description: sleep"
+    );
+    run.plan(1, "", json!([bash("Start-Sleep -Seconds 15")]));
+    run.result(2, "RUNNING", &start, Value::Null);
+    run.plan(3, "waiting in background", Value::Null);
+    assert!(run.see(&idle(""))["final_response"].is_null());
+    run.row(json!({
+        "step_index": 4,
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "content": format!("[Message] timestamp=2026-12-30T15:50:49Z sender={ID}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{ID}/task-2\" finished with result:\nSTEP1_DONE")
+    }));
+    run.plan(5, "STEP1_DONE completed", Value::Null);
+    assert_eq!(
+        run.see(&idle(""))["final_response"],
+        "STEP1_DONE completed"
+    );
+
+    // Negative & cancellation cases for tasks::Tasks::notice:
+    // mismatched quoted ID must NOT clear the tracked task; both canceled/cancelled spellings must.
+    let mut t = tasks::Tasks::default();
+    t.result(&start, false);
+    assert!(!t.is_empty());
+    assert!(!t.notice(&format!(
+        "[Message] sender={ID}/task-2 priority=X content=Task id \"{ID}/task-999\" finished with result:\nspoof"
+    )));
+    assert!(!t.is_empty());
+    assert!(t.notice(&format!(
+        "[Message] sender={ID}/task-2 priority=X content=Task id \"{ID}/task-2\" was canceled with result:\nstopped"
+    )));
+    assert!(t.is_empty());
+    t.result(&start, false);
+    assert!(t.notice(&format!(
+        "[Message] sender={ID}/task-2 priority=X content=Task id \"{ID}/task-2\" was cancelled with result:\nstopped"
+    )));
+    assert!(t.is_empty());
+
+    // Non-ASCII smart quotes & supplementary-plane surrogate-pair emoji (`😀`) in steer() must be
+    // encoded via `typed()`, reject wrong rollback bytes, and roll back on exact emitted bytes.
+    let mut run2 = Run::begun();
+    let note = "中途补充：“AGY_STEER ✅😀”";
+    let sent = run2.agy.steer(&run2.b, "s1", note, &idle("")).unwrap();
+    let sent_str = String::from_utf8(sent).unwrap();
+    assert!(sent_str.contains("\u{1b}[0;0;55357;1;0;1_\u{1b}[0;0;56832;1;0;1_"), "expected UTF-16 surrogate pair for 😀 in {sent_str:?}");
+    assert!(run2
+        .agy
+        .extra(&run2.b, &json!({"action": "input_refused", "input": format!("{}\r", paste(note))}))
+        .is_err());
+    assert!(!run2.agy.interjections.is_empty());
+    run2.agy
+        .extra(&run2.b, &json!({"action": "input_refused", "input": sent_str}))
+        .unwrap();
+    assert!(run2.agy.interjections.is_empty());
+}

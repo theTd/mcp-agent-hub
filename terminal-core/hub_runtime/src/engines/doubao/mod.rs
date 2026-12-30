@@ -418,6 +418,10 @@ pub struct Doubao {
     since: Option<Instant>,
     /// Idle without a break since then.
     settled: Option<Instant>,
+    /// Latest clock passed to `step()`, used so `last_steer_at` aligns with simulated clocks.
+    last_now: Option<Instant>,
+    /// When the latest mid-turn interjection was staged, anchoring the post-steer grace window.
+    last_steer_at: Option<Instant>,
     /// The newest part stands in the composer since then.
     echo: Option<Instant>,
     named: bool,
@@ -516,6 +520,7 @@ impl Doubao {
         self.refused = None;
         self.open = None;
         self.seen = None;
+        self.last_steer_at = None;
         (self.interrupted, self.stopped, self.failure) = (false, false, None);
         self.ask(text)
     }
@@ -1028,6 +1033,7 @@ impl Doubao {
     }
 
     fn step(&mut self, pid: u32, text: &str, now: Instant) -> io::Result<Value> {
+        self.last_now = Some(now);
         let mut out = Map::new();
         self.proposed = None;
         if self.phase == Phase::Ended {
@@ -1173,6 +1179,17 @@ impl Doubao {
             }
             Phase::Running if quiet >= SETTLE => {
                 let long = quiet >= EXPORT;
+                let pending_steer = self
+                    .record
+                    .as_ref()
+                    .is_some_and(Record::has_pending_interjection);
+                if !pending_steer {
+                    self.last_steer_at = None;
+                }
+                let steer_grace = pending_steer
+                    && self
+                        .last_steer_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < EXPORT);
                 if self.interrupted {
                     let refused = screen.stop_failures() > 0;
                     let trace = json!({"source":"screen","stop_failed":refused});
@@ -1183,6 +1200,9 @@ impl Doubao {
                         Some((self.text.clone(), prev_armed, answer.clone()));
                     self.stopped = false;
                     self.ask(text)?;
+                } else if steer_grace {
+                    // Hold all normal answer-settlement paths (trajectory, export, screen, silent)
+                    // until the staged interjection is echoed or the post-steer grace expires (B3).
                 } else if let Some(answer) = answer {
                     self.finish(&mut out, answer, "trajectory");
                 } else if self.stopped && long {
@@ -1528,18 +1548,24 @@ impl Adapter for Doubao {
 
     fn steer(&mut self, b: &Binding, _: &str, text: &str, shown: &str) -> io::Result<Vec<u8>> {
         let screen = Screen::new(shown);
+        let armed = self.record.as_ref().is_some_and(Record::armed);
         if self.mine(b)
             && self.phase == Phase::Running
+            && armed
             && self.open.is_none()
             && !self.carded()
             && screen.card().is_none()
             && screen.free()
         {
-            self.record
+            let bytes = self
+                .record
                 .as_mut()
                 .ok_or(io::ErrorKind::NotConnected)?
-                .interjections
-                .stage(text)
+                .stage_interjection(text)?;
+            self.export = None;
+            self.next_export = None;
+            self.last_steer_at = Some(self.last_now.unwrap_or_else(Instant::now));
+            Ok(bytes)
         } else {
             Err(io::ErrorKind::WouldBlock.into())
         }
@@ -1574,8 +1600,15 @@ impl Adapter for Doubao {
             if self
                 .record
                 .as_mut()
-                .is_some_and(|r| r.interjections.rollback(&command["input"]))
+                .is_some_and(|r| r.rollback_interjection(&command["input"]))
             {
+                if !self
+                    .record
+                    .as_ref()
+                    .is_some_and(Record::has_pending_interjection)
+                {
+                    self.last_steer_at = None;
+                }
                 return Ok(json!({}));
             }
             let (_, write) = self

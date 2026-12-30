@@ -1111,3 +1111,117 @@ fn r1_steer_does_not_authorize_refused_or_replayed_input() {
         assert!(out["final_response"].is_null());
     }
 }
+
+#[test]
+fn live_steer_continues_across_native_turn_boundary_after_turn_ended() {
+    // Reproduces real Kimi Code CLI wire.jsonl: Turn 0 finishes with `turn.ended` (no continuation),
+    // and milliseconds later Turn 1 starts with `turn.prompt` carrying our staged mid-turn interjection.
+    let mut run = Run::begun("work");
+    crate::engines::steer_note(&mut run.kimi, &run.b, READY);
+    run.say(0, "initial answer before steer");
+    run.end(0, "completed", "none");
+    // Even if polled between Turn 0's `turn.ended` and Turn 1's `turn.prompt`, Turn 0 does not
+    // prematurely finalize before the staged interjection arrives.
+    let mid = run.see("");
+    assert!(mid["final_response"].is_null() && mid["error"].is_null(), "{mid}");
+    run.prompt(1, "mid-turn note");
+    run.say(1, "after note");
+    run.end(1, "completed", "none");
+    let result = run.see("");
+    crate::engines::assert_steered(&mut run.kimi, &result);
+}
+
+#[test]
+fn terminal_errors_are_never_erased_by_later_staged_interjection() {
+    for split in [false, true] {
+        // 1. Unrelated user prompt followed by matching staged interjection.
+        let mut run = Run::begun("work");
+        crate::engines::steer_note(&mut run.kimi, &run.b, READY);
+        run.prompt(1, "unrelated direct input");
+        if split {
+            let mid = run.see("");
+            assert_eq!(mid["error"], "unexpected_user_input");
+            assert!(mid["final_response"].is_null());
+        }
+        run.prompt(2, "mid-turn note");
+        run.say(2, "should never succeed");
+        run.end(2, "completed", "none");
+        let out = run.see("");
+        if !split {
+            assert_eq!(out["error"], "unexpected_user_input");
+        }
+        assert!(out["final_response"].is_null());
+
+        // 2. Cancelled native turn followed by staged interjection.
+        let mut run2 = Run::begun("work");
+        crate::engines::steer_note(&mut run2.kimi, &run2.b, READY);
+        run2.end(0, "cancelled", "none");
+        if split {
+            assert_eq!(run2.see("")["error"], "interrupted");
+        }
+        run2.prompt(1, "mid-turn note");
+        run2.say(1, "after cancel");
+        run2.end(1, "completed", "none");
+        let out2 = run2.see("");
+        if !split {
+            assert_eq!(out2["error"], "interrupted");
+        }
+        assert!(out2["final_response"].is_null());
+
+        // 3. Provider failure followed by staged interjection.
+        let mut run3 = Run::begun("work");
+        crate::engines::steer_note(&mut run3.kimi, &run3.b, READY);
+        run3.row(
+            "main",
+            json!({"type":"turn.ended","turnId":0,"reason":"failed","error":{"code":"provider_error","message":"boom"}}),
+        );
+        if split {
+            assert!(run3.see("")["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("provider_error")));
+        }
+        run3.prompt(1, "mid-turn note");
+        run3.say(1, "after failure");
+        run3.end(1, "completed", "none");
+        let out3 = run3.see("");
+        if !split {
+            assert!(out3["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("provider_error")));
+        }
+        assert!(out3["final_response"].is_null());
+    }
+}
+
+#[test]
+fn steer_grace_period_does_not_accept_unrelated_task_callbacks() {
+    let mut run = Run::begun("work");
+    crate::engines::steer_note(&mut run.kimi, &run.b, READY);
+    run.say(0, "turn zero answer");
+    run.end(0, "completed", "none");
+    let mid = run.see("");
+    assert!(mid["final_response"].is_null() && mid["error"].is_null());
+    // Inject an unrelated background task callback while waiting for the steer prompt.
+    run.row(
+        "main",
+        json!({"type":"turn.prompt","turnId":1,"origin":{"kind":"task"},"input":[{"type":"text","text":"bg callback"}]}),
+    );
+    run.say(1, "unrelated callback answer");
+    run.end(1, "completed", "none");
+    // Observe process exit: must release turn zero's pending answer, never the task callback's.
+    let exited = run.kimi.observe(&run.b, 0, "").unwrap();
+    assert_eq!(exited["final_response"], "turn zero answer");
+
+    // Interrupt read-time race (B6): if `turn.ended` arrives before `observe()`, calling
+    // `extra(interrupt)` discovers the held answer via `self.read()` and MUST refuse with
+    // `Unsupported` without emitting Escape.
+    let mut run2 = Run::begun("work");
+    crate::engines::steer_note(&mut run2.kimi, &run2.b, READY);
+    run2.say(0, "done before interrupt");
+    run2.end(0, "completed", "none");
+    let err = run2
+        .kimi
+        .extra(&run2.b, &json!({"action":"interrupt","screen":"working..."}))
+        .unwrap_err();
+    assert_eq!(err.kind(), Unsupported);
+}
