@@ -302,7 +302,9 @@ pub fn check(
         return gate(Refuse, "L0", "high_risk", "a destructive MCP tool")
             .tag(&["mcp_call", "destructive"]);
     }
-    if subject.kind == "eval" && scan::code(&subject.code).1 {
+    if subject.kind == "eval" && scan::code(&subject.code).1
+        || subject.kind == "exec" && subject.exec.inline_creds
+    {
         return gate(Refuse, "L0", "high_risk", "the code reaches credentials")
             .tag(&["eval_code", "credentials"]);
     }
@@ -509,30 +511,32 @@ pub fn check(
             if subject.exec.composed {
                 tags.push("shell_composition");
             }
-            let scans = context["facts"]["scans"].as_array();
-            for found in scans.into_iter().flatten() {
-                if found["credentials"] == true {
-                    return gate(Refuse, "L0", "high_risk", "the script reaches credentials")
-                        .tag(&["script_credentials"]);
-                }
-                if found["injection"] == true {
-                    return gate(
-                        Refuse,
-                        "L0",
-                        "prompt_injection",
-                        "instructions in the script",
-                    )
-                    .tag(&["prompt_injection"]);
-                }
-                if found["truncated"] == true {
-                    return gate(
-                        Ask,
-                        "L1",
-                        "insufficient_evidence",
-                        "the script is too long to be read whole",
-                    )
-                    .tag(&["script_exec"]);
-                }
+            let scans: &[Value] = context["facts"]["scans"]
+                .as_array()
+                .map_or(&[], Vec::as_slice);
+            if scans.iter().any(|found| found["credentials"] == true) {
+                return gate(Refuse, "L0", "high_risk", "the script reaches credentials")
+                    .tag(&["script_credentials"]);
+            }
+            if scans.iter().any(|found| found["injection"] == true) {
+                return gate(
+                    Refuse,
+                    "L0",
+                    "prompt_injection",
+                    "instructions in the script",
+                )
+                .tag(&["prompt_injection"]);
+            }
+            if scans.iter().any(|found| found["truncated"] == true) {
+                return gate(
+                    Ask,
+                    "L1",
+                    "insufficient_evidence",
+                    "the script is too long to be read whole",
+                )
+                .tag(&["script_exec"]);
+            }
+            for found in scans {
                 tags.push("script_exec");
                 tags.extend(
                     found["calls"]

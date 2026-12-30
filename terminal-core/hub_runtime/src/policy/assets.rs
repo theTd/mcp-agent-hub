@@ -296,6 +296,52 @@ pub fn sealed(asset: &str) -> bool {
     )
 }
 
+fn glob_matches_suffix(pat: &str, suffix: &str) -> bool {
+    pat.char_indices()
+        .map(|(i, _)| &pat[i..])
+        .chain(std::iter::once(""))
+        .any(|tail| scan::glob(tail, suffix))
+}
+
+/// True if a single path segment (possibly containing `*`/`?`) can match a
+/// credential, hub database, VCS folder or engine home/config entry.
+pub fn glob_matches_protected(part: &str) -> bool {
+    let low = part.to_lowercase();
+    if low.starts_with('.') {
+        return true;
+    }
+    const EXTRA: &[&str] = &[
+        ".env.local",
+        ".env.prod",
+        ".env.dev",
+        ".env.staging",
+        ".env.test",
+        "approval_reviewer_secret.json.bak",
+        "routing_critic_secret.json.bak",
+        ".git",
+        ".gitmodules",
+    ];
+    let exact = CREDENTIALS
+        .iter()
+        .chain(HUB_DATA)
+        .chain(CREDENTIAL_DIRS)
+        .chain(ENGINE_HOMES)
+        .chain(ENGINE_CONFIG)
+        .chain(EXTRA)
+        .any(|name| scan::glob(&low, name));
+    if exact {
+        return true;
+    }
+    if HUB_DATA.iter().any(|name| {
+        scan::glob(&low, &format!("{name}-wal")) || scan::glob(&low, &format!("{name}-shm"))
+    }) {
+        return true;
+    }
+    CREDENTIAL_SUFFIXES
+        .iter()
+        .any(|suffix| glob_matches_suffix(&low, suffix))
+}
+
 /// Why this spelling is not a plain path inside a volume.
 fn spelling(raw: &str) -> Option<&'static str> {
     let device = |name: &str| {
@@ -323,7 +369,7 @@ fn spelling(raw: &str) -> Option<&'static str> {
     if text.starts_with('/') || text.starts_with('~') {
         return Some("a path relative to a root or home folder");
     }
-    if tail.contains(['<', '>', '"', '|', '?', '*']) {
+    if tail.contains(['<', '>', '"', '|', '?', '*', '[', ']', '{', '}']) {
         return Some("a wildcard or an invalid file name");
     }
     for name in tail.split('/').filter(|n| !n.is_empty() && *n != ".") {
@@ -543,6 +589,75 @@ impl<'a> Disk<'a> {
         fact["asset"] = json!(asset);
         fact["problem"] = json!(problem);
         fact
+    }
+
+    /// Check entries matching a single-level read glob inside `folder` on disk:
+    /// catches sealed/VCS files (such as `.env.<any>` on PowerShell), links,
+    /// hard-linked files, unreadable folders, and (when `!pure_read_scripts`)
+    /// matching scripts that may flow into an interpreter.
+    pub fn glob_scan(
+        &self,
+        folder: &str,
+        pattern: &str,
+        run_dir: &str,
+        include_scripts: bool,
+    ) -> (Option<&'static str>, Option<&'static str>, Vec<Value>) {
+        let drawn = join(run_dir, folder);
+        let Ok(place) = resolve(&drawn) else {
+            return (None, None, vec![]);
+        };
+        if !place.kind.as_ref().is_some_and(|k| k.is_dir()) {
+            return (None, None, vec![]);
+        }
+        let entries = match fs::read_dir(&place.real) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return (None, None, vec![]),
+            Err(_) => return (None, Some("the glob folder could not be read"), vec![]),
+        };
+        let pat_low = pattern.to_lowercase();
+        let mut seen = 0usize;
+        let mut scripts = vec![];
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_TREE {
+                return (None, Some("the glob folder is too large to check"), vec![]);
+            }
+            let Ok(entry) = entry else {
+                return (None, Some("a glob entry could not be read"), vec![]);
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return (None, Some("a glob entry is not readable text"), vec![]);
+            };
+            if !scan::glob(&pat_low, &name.to_lowercase()) {
+                continue;
+            }
+            let path = entry.path();
+            let path_str = path.to_str().unwrap_or_default();
+            let asset = classify(path_str, self.roots);
+            if sealed(asset) || asset == "vcs" {
+                return (Some("protected"), None, vec![]);
+            }
+            let Ok(info) = fs::symlink_metadata(&path) else {
+                return (None, Some("a glob entry could not be read"), vec![]);
+            };
+            if info.file_attributes() & REPARSE != 0 {
+                return (None, Some("a glob matched a link or junction"), vec![]);
+            }
+            if !info.is_dir() && hard_links(&path) != Some(1) {
+                return (None, Some("a glob matched a hard-linked file"), vec![]);
+            }
+            if include_scripts && !info.is_dir() && super::command::is_script(name) {
+                if scripts.len() >= 32 {
+                    return (None, Some("too many scripts matched a glob"), vec![]);
+                }
+                let fact = self.fact(path_str, "read", run_dir);
+                if let Some(found) = self.script(&fact) {
+                    scripts.push(found);
+                }
+            }
+        }
+        (None, None, scripts)
     }
 
     /// The start of a script, for the reviewer and for the credential scan.

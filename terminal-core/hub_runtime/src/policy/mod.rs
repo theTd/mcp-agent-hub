@@ -46,20 +46,47 @@ pub fn inspect(context: &Value, request: &Value) -> Value {
     let roots = assets::Roots::of(context);
     let disk = assets::Disk::new(&roots);
     let dir = subject.run_dir.as_str();
-    let targets: Vec<Value> = subject
+    let mut targets: Vec<Value> = subject
         .targets
         .iter()
         .map(|(value, direction)| disk.fact(value, direction, dir))
         .collect();
-    let scans: Vec<Value> = targets
+    let mut scans: Vec<Value> = targets
         .iter()
         .filter(|f| {
             subject.kind == "exec"
                 && f["value"].as_str().is_some_and(command::is_script)
-                && matches!(f["direction"].as_str(), Some("exec" | "read" | "unknown"))
+                && (matches!(f["direction"].as_str(), Some("exec" | "unknown"))
+                    || (!subject.exec.pure_read_scripts
+                        && f["direction"].as_str() == Some("read")))
         })
         .filter_map(|f| disk.script(f))
         .collect();
+    if subject.kind == "exec" {
+        let include_scripts = !subject.exec.pure_read_scripts;
+        for (folder, pattern) in &subject.exec.read_globs {
+            let (tree, problem, glob_scripts) =
+                disk.glob_scan(folder, pattern, dir, include_scripts);
+            if let Some(mark) = tree {
+                for f in &mut targets {
+                    if f["value"] == folder.as_str() && f["direction"] == "read" {
+                        f["tree"] = json!(mark);
+                    }
+                }
+            }
+            if let Some(why) = problem {
+                for f in &mut targets {
+                    if f["value"] == folder.as_str()
+                        && f["direction"] == "read"
+                        && f["problem"].is_null()
+                    {
+                        f["problem"] = json!(why);
+                    }
+                }
+            }
+            scans.extend(glob_scripts);
+        }
+    }
     json!({"at_ms":context["now_ms"],"subject_hash":subject.hash,"roots_ok":disk.complete,
         "run_dir":disk.fact(dir, "exec", dir),
         "path":subject::field(request, "path").as_str().map(|p| disk.fact(p, "read", dir)),

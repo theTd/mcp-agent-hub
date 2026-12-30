@@ -246,6 +246,10 @@ pub fn prefix<'a>(settings: &'a Value, request: &Value, subject: &Subject) -> Op
         || reserved(request)
         || !matches!(subject.engine.as_str(), "omp" | "agy")
         || command.contains(COMPOSED)
+        || (!matches!(
+            subject.tool.as_str(),
+            "powershell" | "pwsh" | "run_command" | "cmd"
+        ) && command.contains('\\'))
         || command.contains(|c: char| c.is_control() || scan::hidden(c))
     {
         return None;
