@@ -159,6 +159,7 @@ describe('sessionLabel / statusLabel / statusTone', () => {
 
   it('names every status the hub emits', () => {
     expect(statusLabel('waiting_parent')).toBe('等待主 Agent');
+    expect(statusLabel('idle')).toBe('待命');
     expect(statusLabel('crashed')).toBe('异常退出');
     expect(statusLabel('queued')).toBe('排队中');
     expect(statusLabel('unknown')).toBe('unknown');

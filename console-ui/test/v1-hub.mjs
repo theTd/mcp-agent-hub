@@ -5,10 +5,11 @@
  */
 const PAYLOAD_FIELDS = {
   spawn_subagent: ['agent_type', 'leaf_worker', 'title', 'task', 'approval_mode', 'approval_reviewer', 'cwd', 'model', 'thinking_level',
-    'auto_approve_once_prefixes', 'mcp_servers', 'disabled_mcp_servers', 'strict_mcp_config', 'extra_roots', 'compaction_threshold'],
-  send_to_subagent: ['text'], resume_subagent: ['text'],
+    'auto_approve_once_prefixes', 'mcp_servers', 'disabled_mcp_servers', 'strict_mcp_config', 'extra_roots', 'compaction_threshold',
+    'env', 'extra_args', 'approval_reviewer_notes', 'approval_reviewer_max_auto_approvals'],
+  send_to_subagent: ['text', 'intent'], resume_subagent: ['text'],
   cancel_queue: [], interrupt_subagent: [], collect_and_terminate: [], terminate_subagent: [],
-  respond_to_subagent: ['decision', 'deny_reason', 'approval_principle', 'text', 'principle_one_off'],
+  respond_to_subagent: ['decision', 'deny_reason', 'approval_principle', 'text', 'principle_one_off', 'principle_group_scope'],
   configure_approvals: ['approval_reviewer', 'gate_mode', 'rules', 'auto_approve_once_prefixes', 'revoke_principles'],
   configure: ['profiles', 'create_profile', 'remove_profile', 'concurrency', 'approval', 'engines', 'accounts', 'routing', 'idle_timeout_minutes'],
 };
@@ -17,7 +18,8 @@ const LATER_FIELDS = {
   pause_dispatch: ['expected_revision'], resume_dispatch: ['expected_revision'], release_control: ['expected_revision'],
   handoff: ['expected_revision', 'owner'], delete_archive: ['expected_revision'], clear_session_draft: ['expected_revision'],
 };
-const PROFILE_FIELDS = ['enabled', 'model', 'thinking_level', 'name', 'description', 'when_to_use'];
+const PROFILE_FIELDS = ['enabled', 'model', 'thinking_level', 'name', 'description', 'when_to_use',
+  'executable', 'cwd', 'home', 'roots', 'env', 'args', 'bypass_approvals', 'max_concurrency', 'mcp_servers', 'models', 'loopback_proxy'];
 
 /** What only some engines take, and the unit of a compaction threshold. */
 const ENGINE_FIELDS = {
@@ -31,6 +33,8 @@ class Refusal extends Error {
   constructor(status, code) { super(code); this.status = status; this.code = code; }
 }
 const refuse = (status, code) => { throw new Refusal(status, code); };
+/** A 204 with no body: the restart-result acknowledgement. */
+const NO_CONTENT = Symbol('no_content');
 
 const can = (fields) => ({ follow_up: true, resume: true, interrupt: true, interactive: false, bypass: false, ...fields });
 
@@ -47,7 +51,8 @@ function merge(base, change) {
 const groupOf = (model) => model.split('/')[0];
 
 export function createV1Hub({ token = 'test-token', sessions = [], archives = {}, feeds = null, profiles, concurrency, terminalUrl,
-  settings = {}, owner = true, wired = true, clients = ['owner', 'agent-b'], pauses = [], critic, reviews = {}, git = {} } = {}) {
+  settings = {}, owner = true, wired = true, clients = ['owner', 'agent-b'], pauses = [], critic, reviews = {}, git = {},
+  recent_events = [], default_cwd = '', doubao_dispatch_degraded = null, restart_result = null, routingRecent, reviewerProbe } = {}) {
   let seq = 1;
   let made = 0;
   const used = new Set(); // ids of profiles made here
@@ -57,6 +62,13 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
   const rows = new Map();
   const hub = {
     token, calls, rows, archives, reviews, git,
+    recent_events, default_cwd, doubao_dispatch_degraded, restart_result,
+    reviewerProbe: reviewerProbe ?? { ok: true, latency_ms: 5, mode: 'external_api', protocol: 'chat_completions', model: 'demo', error_code: null, detail: null },
+    routingRecent: routingRecent ?? {
+      v: 1, window_hours: 168, limit: 50, total: 0,
+      summary: { total: 0, pass: 0, warning: 0, high_risk: 0, overridden: 0, error: 0, block_rate: 0, override_rate: 0 }, items: [],
+    },
+    acked: [],
     /** The dispatch scopes that were ever paused, and the routing review of the trusted file. */
     pauses: pauses.map((pause) => ({ scope_kind: 'scope', paused: true, scope_revision: 1, ...pause })),
     critic: critic ?? { configured: true, enabled: true, model: 'demo-critic', protocol: 'chat_completions', reasoning_effort: null,
@@ -180,8 +192,15 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
       return { state: 'accepted' };
     }
     const { id, template, ...fields } = created;
-    if (!/^[\w.:-]{1,95}$/.test(id ?? '') || Object.keys(fields).some((key) => !PROFILE_FIELDS.includes(key))) refuse(400, 'invalid');
+    if (!/^[\w.:-]{1,95}$/.test(id ?? '') || Object.keys(fields).some((key) => ![...PROFILE_FIELDS, 'engine'].includes(key))) refuse(400, 'invalid');
     if (used.has(id) || hub.profiles.some((item) => item.id === id)) refuse(409, 'profile_exists');
+    if (template === undefined) {
+      // A profile written from scratch for an engine: it needs the engine, executable and cwd.
+      if (!['omp', 'pwsh', 'claude', 'codex', 'doubao'].includes(fields.engine) || !fields.executable || !fields.cwd) refuse(400, 'invalid');
+      used.add(id);
+      hub.profiles.push({ ...fields, id, ...(fields.engine === 'omp' || fields.engine === 'pwsh' ? {} : {}), template: undefined });
+      return { state: 'accepted' };
+    }
     const source = hub.profiles.find((item) => item.id === template && item.enabled && !item.template) ?? refuse(400, 'profile_template_invalid');
     used.add(id);
     hub.profiles.push({ ...source, ...fields, id, template });
@@ -195,8 +214,15 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
       Object.assign(hub.profiles.find((item) => item.id === id) ?? refuse(400, 'invalid'), change);
     }
     hub.concurrency = { model_groups: {}, ...merge(hub.concurrency, limits) };
-    const { accounts: logins = {}, add, clear_cooldown: rested, ...shared } = accounts ?? {};
-    if ((add || rested) && !wired) refuse(400, 'invalid');
+    const { accounts: logins = {}, add, delete: dropped, clear_cooldown: rested, ...shared } = accounts ?? {};
+    if ((add || rested || dropped) && !wired) refuse(400, 'invalid');
+    if (dropped) {
+      const login = hub.settings.accounts.accounts[dropped.account] ?? refuse(404, 'invalid');
+      if (!login.managed || login.engine !== dropped.engine) refuse(400, 'invalid');
+      if (Object.values(hub.settings.accounts.bindings?.[dropped.engine] ?? {}).includes(dropped.account)) refuse(409, 'account_bound');
+      delete hub.settings.accounts.accounts[dropped.account];
+      hub.settings.accounts.pools[dropped.engine] = (hub.settings.accounts.pools?.[dropped.engine] ?? []).filter((id) => id !== dropped.account);
+    }
     if (add) {
       if (Object.keys(add).some((key) => !['engine', 'name'].includes(key)) || !['codex', 'agy'].includes(add.engine)) refuse(400, 'invalid');
       made += 1;
@@ -279,11 +305,13 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
     }
     if (action === 'spawn_subagent') {
       const profile = hub.profiles.find((item) => item.id === payload.agent_type) ?? refuse(400, 'invalid');
-      if ((!payload.task?.trim() && !profile.capabilities.interactive) || typeof payload.leaf_worker !== 'boolean') refuse(400, 'invalid');
+      if (typeof payload.leaf_worker !== 'boolean' || typeof payload.task !== 'string') refuse(400, 'invalid');
       const takes = ENGINE_FIELDS[profile.engine] ?? {};
       if (PARTIAL.some((key) => key in payload && !takes[key])
         || (payload.compaction_threshold && payload.compaction_threshold.unit !== takes.compaction_threshold)) refuse(400, 'setting_unsupported');
-      if (Object.values(payload.mcp_servers ?? {}).some((server) => !/^https?:/.test(server.url) || 'command' in server)) refuse(400, 'invalid');
+      if (Object.values(payload.mcp_servers ?? {}).some((server) => !server || typeof server !== 'object'
+        || (!server.url && !server.command) || (server.url && server.command))) refuse(400, 'invalid');
+      if (payload.env !== undefined && (payload.env === null || typeof payload.env !== 'object' || Array.isArray(payload.env))) refuse(400, 'invalid');
       if (!profile.enabled) refuse(409, 'profile_disabled');
       if (hub.settings.engines[profile.engine]?.enabled === false) refuse(409, 'engine_disabled');
       if (payload.cwd === 'X:/outside') refuse(400, 'cwd_not_allowed');
@@ -370,7 +398,9 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
     const all = [...rows.values()].filter((row) => (archived === null || String(row.archived) === archived)
       && (!q || `${row.title ?? ''}\n${row.task ?? ''}`.toLowerCase().includes(q))).sort((a, b) => Number(a.archived) - Number(b.archived));
     const offset = Number(query.get('offset') ?? 0);
-    return { v: 1, seq, total: all.length, sessions: all.slice(offset, offset + Number(query.get('limit') ?? 200)).map(view) };
+    return { v: 1, seq, total: all.length, sessions: all.slice(offset, offset + Number(query.get('limit') ?? 200)).map(view),
+      recent_events: hub.recent_events, default_cwd: hub.default_cwd,
+      doubao_dispatch_degraded: hub.doubao_dispatch_degraded, restart_result: hub.restart_result };
   }
 
   /** The owner's reads that come with the later modules. `undefined`: none of them. */
@@ -378,12 +408,17 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
     if (kind === 'routing-critic' || kind === 'dispatch-pauses') {
       if (!owner) refuse(403, 'owner_only');
       if (kind === 'dispatch-pauses') return { v: 1, actor: 'owner', clients, pauses: hub.pauses };
+      if (method === 'GET' && id === 'recent') return hub.routingRecent;
       if (method === 'POST' && id === 'probe') return hub.probe;
       if (method === 'PUT') {
         if (Object.keys(body).join() !== 'enabled' || !hub.critic.configured) refuse(400, 'invalid');
         hub.critic.enabled = body.enabled;
       }
       return hub.critic;
+    }
+    if (kind === 'approval-reviewer' && id === 'probe' && method === 'POST') {
+      if (!owner) refuse(403, 'owner_only');
+      return hub.reviewerProbe;
     }
     if (kind !== 'sessions' || !['git', 'routing-review'].includes(extra)) return undefined;
     if (!rows.has(id)) refuse(404, 'unknown');
@@ -422,12 +457,20 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
       return { v: 1, not_applied: [], load: load(), settings: { ...hub.settings, concurrency: hub.concurrency,
         profiles: Object.fromEntries(hub.profiles.map(({ id: name, engine, model, models, enabled, template }) => [name, { engine, model, models, enabled, ...(template ? { template } : {}) }])) } };
     }
-    if (method === 'GET' && kind === 'profiles') {
-      return { v: 1, concurrency: hub.concurrency, load: load(), routing: effective(), profiles: hub.profiles.map(({ template, ...profile }) => ({
-        ...profile, models: profile.models.filter((model) => offers(profile.engine, model)),
-        ...(hub.settings.engines[profile.engine]?.enabled === false ? { available: false, reason: 'engine_disabled' } : {}), running: running(profile.engine), queued: [...rows.values()].filter((row) => row.agent_type === profile.id && row.status === 'queued').length,
-        limit: limit(profile.engine),
-      })) };
+    const profilesView = () => ({ v: 1, default_cwd: hub.default_cwd, concurrency: hub.concurrency, load: load(), routing: effective(), profiles: hub.profiles.map(({ template, ...profile }) => ({
+      ...profile, models: profile.models.filter((model) => offers(profile.engine, model)),
+      ...(hub.settings.engines[profile.engine]?.enabled === false ? { available: false, reason: 'engine_disabled' } : {}), running: running(profile.engine), queued: [...rows.values()].filter((row) => row.agent_type === profile.id && row.status === 'queued').length,
+      limit: limit(profile.engine),
+    })) });
+    if (method === 'POST' && kind === 'profiles' && id === 'rescan') {
+      if (!owner) refuse(403, 'owner_only');
+      return profilesView();
+    }
+    if (method === 'GET' && kind === 'profiles') return profilesView();
+    if (method === 'POST' && kind === 'hub' && id === 'restart-result' && extra === 'ack') {
+      if (!owner) refuse(403, 'owner_only');
+      hub.acked.push(body);
+      return NO_CONTENT;
     }
     if (method === 'GET' && kind === 'wait') {
       return wait([...rows.values()].find((row) => row.wait_handle === id) ?? refuse(404, 'unknown'));
@@ -447,7 +490,8 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
     calls.push({ method, path: url.pathname, search: url.search, body });
     try {
       if (authorization !== `Bearer ${hub.token}`) refuse(401, 'unauthorized');
-      return { status: 200, body: await route(method, url, body, signal) };
+      const value = await route(method, url, body, signal);
+      return value === NO_CONTENT ? { status: 204, body: null } : { status: 200, body: value };
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       if (!error.code) return { status: error.status, body: {} };
@@ -465,6 +509,7 @@ export function createV1Hub({ token = 'test-token', sessions = [], archives = {}
       hub.loseNextAnswer = false;
       throw new TypeError('Failed to fetch');
     }
+    if (status === 204) return new Response(null, { status });
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   };
   return hub;

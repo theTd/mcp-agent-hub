@@ -112,6 +112,7 @@ export function sessionLabel(session: HubSession): string {
 }
 
 const STATUS_LABELS: Readonly<Record<string, string>> = {
+  idle: '待命',
   starting: '启动中',
   running: '运行中',
   resumed: '已恢复',

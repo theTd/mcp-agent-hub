@@ -74,12 +74,15 @@ export const ENGINE_ORDER: readonly string[] = ['omp', 'kimi', 'agy', 'codex', '
 export interface EngineModel {
   id: string;
   label?: string | null;
+  /** The friendly name discovery reported for this model. */
+  display_name?: string | null;
   /** `false` = switched off in the engine catalog; the option stays visible but cannot be picked. */
   enabled?: boolean;
   group?: string | null;
   note?: string | null;
   thinking_levels?: readonly string[] | null;
   default_thinking_level?: string | null;
+  context_window?: number | null;
 }
 
 export interface ModelGroupSummary {
@@ -106,6 +109,8 @@ export interface EngineInfo {
     thinking?: string | null;
   } | null;
   models?: readonly EngineModel[] | null;
+  /** Thinking levels the engine (or discovered models) accept. */
+  thinking_levels?: readonly string[] | null;
   model_groups?: readonly ModelGroupSummary[] | null;
   disabled_model_groups?: readonly string[] | null;
   all_discovered_models?: readonly string[] | null;
@@ -144,12 +149,14 @@ export function engineModels(
     seen.add(id);
     out.push({
       id,
-      label: model.label ?? null,
+      label: model.label ?? model.display_name ?? null,
+      display_name: model.display_name ?? model.label ?? null,
       enabled: model.enabled !== false,
       group: model.group ?? null,
       note: model.note ?? null,
       thinking_levels: model.thinking_levels ?? null,
       default_thinking_level: model.default_thinking_level ?? null,
+      ...(model.context_window != null ? { context_window: model.context_window } : {}),
     });
   }
   return out;
@@ -274,13 +281,30 @@ export interface ProfileRecipe {
   bypass_approvals?: boolean;
   /** Why it cannot start now. */
   unavailable?: string | null;
-  /** The trusted profile that this one was made from here. Only such a profile can be deleted here. */
+  /** The trusted profile that this one was made from here. */
   template?: string | null;
+  /** `true` when the Hub lets the owner edit every field of this profile here. */
+  editable?: boolean;
+  /** Whether the Hub allows deleting this row; absent on older Hubs (derived profiles only). */
+  removable?: boolean;
+  /** Owner-editable fields; present only when `editable`. */
+  executable?: string | null;
+  cwd?: string | null;
+  home?: string | null;
+  roots?: readonly string[] | null;
+  env?: Readonly<Record<string, string>> | null;
+  args?: readonly string[] | null;
+  max_concurrency?: number | null;
+  mcp_servers?: Readonly<Record<string, unknown>> | null;
+  models?: readonly string[] | null;
+  loopback_proxy?: string | null;
   [key: string]: unknown;
 }
 
 export interface ProfileDraft {
   isNew: boolean;
+  /** Whether the owner may edit the command, directories, environment and approval here. */
+  editable: boolean;
   id: string;
   name: string;
   /** Only a new profile chooses one; it brings the engine, the command and the approval mode. */
@@ -291,6 +315,18 @@ export interface ProfileDraft {
   description: string;
   defaultModel: string;
   defaultThinking: string;
+  /** Owner-editable fields. Lines for lists, `KEY=VALUE` for env, JSON for MCP servers. */
+  bypassApprovals: boolean;
+  executable: string;
+  cwd: string;
+  home: string;
+  roots: string;
+  env: string;
+  args: string;
+  maxConcurrency: string;
+  mcpServers: string;
+  models: string;
+  loopbackProxy: string;
 }
 
 export interface ProfileSavePayload {
@@ -302,6 +338,20 @@ export interface ProfileSavePayload {
   description: string;
   default_model: string;
   default_thinking_level: string;
+  /** New profiles chosen by engine instead of a template. */
+  engine?: string;
+  editable?: boolean;
+  executable?: string | null;
+  cwd?: string | null;
+  home?: string | null;
+  roots?: readonly string[];
+  env?: Readonly<Record<string, string>>;
+  args?: readonly string[];
+  bypass_approvals?: boolean;
+  max_concurrency?: number | null;
+  mcp_servers?: Readonly<Record<string, unknown>>;
+  models?: readonly string[];
+  loopback_proxy?: string | null;
 }
 
 export interface ProfileSaveOptions {
@@ -309,11 +359,32 @@ export interface ProfileSaveOptions {
   createOnly?: boolean;
 }
 
-export type ProfileFieldErrors = Partial<Record<'id' | 'template', string>>;
+export type ProfileFieldErrors = Partial<Record<
+  'id' | 'template' | 'engine' | 'executable' | 'cwd' | 'home' | 'maxConcurrency' | 'mcpServers' | 'env' | 'loopbackProxy',
+  string
+>>;
+
+const listText = (value: unknown): string[] =>
+  (Array.isArray(value) ? value.map((entry) => String(entry ?? '')).filter(Boolean) : []);
+
+/** `KEY=VALUE` lines of the form, as the object the Hub stores. */
+export function parseEnvText(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const at = trimmed.indexOf('=');
+    if (at <= 0) continue;
+    out[trimmed.slice(0, at).trim()] = trimmed.slice(at + 1);
+  }
+  return out;
+}
 
 export function profileDraftFromRecipe(id: string, recipe: ProfileRecipe): ProfileDraft {
+  const env = recipe.env && typeof recipe.env === 'object' && !Array.isArray(recipe.env) ? recipe.env : {};
   return {
     isNew: false,
+    editable: recipe.editable === true,
     id,
     name: String(recipe.name ?? ''),
     template: recipe.template ?? '',
@@ -323,6 +394,18 @@ export function profileDraftFromRecipe(id: string, recipe: ProfileRecipe): Profi
     description: String(recipe.description ?? ''),
     defaultModel: String(recipe.default_model ?? ''),
     defaultThinking: String(recipe.default_thinking_level ?? ''),
+    bypassApprovals: recipe.bypass_approvals === true,
+    executable: String(recipe.executable ?? ''),
+    cwd: String(recipe.cwd ?? ''),
+    home: String(recipe.home ?? ''),
+    roots: listText(recipe.roots).join('\n'),
+    env: Object.entries(env).map(([key, value]) => `${key}=${String(value ?? '')}`).join('\n'),
+    args: listText(recipe.args).join('\n'),
+    maxConcurrency: recipe.max_concurrency != null ? String(recipe.max_concurrency) : '',
+    mcpServers: recipe.mcp_servers && Object.keys(recipe.mcp_servers).length
+      ? JSON.stringify(recipe.mcp_servers, null, 2) : '',
+    models: listText(recipe.models).join('\n'),
+    loopbackProxy: String(recipe.loopback_proxy ?? ''),
   };
 }
 
@@ -333,15 +416,41 @@ export function profileTemplates(recipes: Readonly<Record<string, ProfileRecipe>
 
 export function newProfileDraft(template: string, recipes: Readonly<Record<string, ProfileRecipe>>): ProfileDraft {
   return {
-    isNew: true, id: '', name: '', template, engine: recipes[template]?.engine ?? '', enabled: true,
+    isNew: true, editable: true, id: '', name: '', template, engine: recipes[template]?.engine ?? '', enabled: true,
     whenToUse: '', description: '', defaultModel: '', defaultThinking: '',
+    bypassApprovals: false, executable: '', cwd: '', home: '', roots: '', env: '', args: '',
+    maxConcurrency: '', mcpServers: '', models: '', loopbackProxy: '',
+  };
+}
+
+function profileOwnerFields(draft: ProfileDraft): Partial<ProfileSavePayload> {
+  const max = draft.maxConcurrency.trim();
+  let mcp: Record<string, unknown> | undefined;
+  if (draft.mcpServers.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(draft.mcpServers);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) mcp = parsed as Record<string, unknown>;
+    } catch { /* reported by validation */ }
+  }
+  return {
+    executable: draft.executable.trim() || null,
+    cwd: draft.cwd.trim() || null,
+    home: draft.home.trim() || null,
+    roots: draft.roots.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+    env: parseEnvText(draft.env),
+    args: draft.args.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+    bypass_approvals: draft.bypassApprovals,
+    max_concurrency: max ? Number(max) : null,
+    mcp_servers: mcp ?? {},
+    models: draft.models.split(/\r?\n|,/).map((id) => id.trim()).filter(Boolean),
+    loopback_proxy: draft.loopbackProxy.trim() || null,
   };
 }
 
 export function profilePayload(draft: ProfileDraft): ProfileSavePayload {
-  return {
+  const base: ProfileSavePayload = {
     id: draft.id.trim(),
-    ...(draft.isNew ? { template: draft.template } : {}),
+    ...(draft.isNew && draft.template ? { template: draft.template } : {}),
     enabled: draft.enabled,
     name: draft.name.trim(),
     when_to_use: draft.whenToUse.trim(),
@@ -349,14 +458,60 @@ export function profilePayload(draft: ProfileDraft): ProfileSavePayload {
     default_model: draft.defaultModel,
     default_thinking_level: draft.defaultThinking.trim(),
   };
+  if (draft.isNew) {
+    const owner = profileOwnerFields(draft);
+    return {
+      ...base,
+      ...(!draft.template ? { engine: draft.engine.trim() } : {}),
+      ...(draft.bypassApprovals ? { bypass_approvals: true } : {}),
+      ...(owner.executable ? { executable: owner.executable } : {}),
+      ...(owner.cwd ? { cwd: owner.cwd } : {}),
+      ...(owner.home ? { home: owner.home } : {}),
+      ...(owner.roots?.length ? { roots: owner.roots } : {}),
+      ...(Object.keys(owner.env ?? {}).length ? { env: owner.env } : {}),
+      ...(owner.args?.length ? { args: owner.args } : {}),
+      ...(owner.max_concurrency != null ? { max_concurrency: owner.max_concurrency } : {}),
+      ...(Object.keys(owner.mcp_servers ?? {}).length ? { mcp_servers: owner.mcp_servers } : {}),
+      ...(owner.models?.length ? { models: owner.models } : {}),
+      ...(owner.loopback_proxy ? { loopback_proxy: owner.loopback_proxy } : {}),
+    };
+  }
+  // A trusted-file profile keeps its launch fields to the file itself; an owner-editable profile
+  // sends them all, and the Hub merges an empty value back to the file's own.
+  if (draft.editable) return { ...base, ...profileOwnerFields(draft) };
+  return base;
 }
 
 export function validateNewProfile(draft: ProfileDraft, recipes: Readonly<Record<string, ProfileRecipe>>): ProfileFieldErrors {
-  const id = draft.id.trim();
-  const idError = !id ? '请填写 Profile ID'
-    : !/^[A-Za-z0-9._:-]{1,128}$/.test(id) ? 'ID 只能用英文字母、数字和 . _ : -，最多 128 个字符'
-      : recipes[id] ? `ID「${id}」已存在，请换一个` : undefined;
-  return { ...(draft.template ? {} : { template: '请选择一个模板' }), ...(idError ? { id: idError } : {}) };
+  const errors: ProfileFieldErrors = {};
+  if (draft.isNew) {
+    const id = draft.id.trim();
+    if (!id) errors.id = '请填写 Profile ID';
+    else if (!/^[A-Za-z0-9._:-]{1,95}$/.test(id) || id.endsWith('.')) {
+      errors.id = 'ID 只能用英文字母、数字和 . _ : -，最多 95 个字符，且不能以 . 结尾';
+    } else if (recipes[id]) errors.id = `ID「${id}」已存在，请换一个`;
+    if (!draft.template) {
+      if (!draft.engine.trim()) errors.engine = '请选择引擎';
+      if (!draft.executable.trim()) errors.executable = '请填写可执行文件路径';
+      if (!draft.cwd.trim()) errors.cwd = '请填写默认工作目录';
+    }
+  }
+  const max = draft.maxConcurrency.trim();
+  if (max && (!/^\d+$/.test(max) || Number(max) < 1 || Number(max) > 1024)) {
+    errors.maxConcurrency = '并发上限需为 1–1024 的整数，留空不限';
+  }
+  if (draft.mcpServers.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(draft.mcpServers);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) errors.mcpServers = 'MCP 服务器必须是 JSON 对象';
+    } catch { errors.mcpServers = 'MCP 服务器必须是有效 JSON'; }
+  }
+  if (draft.env.split(/\r?\n/).some((line) => line.trim() !== '' && !line.trim().includes('='))) {
+    errors.env = '环境变量每行需为 KEY=VALUE';
+  }
+  const proxy = draft.loopbackProxy.trim();
+  if (proxy && !/^http:\/\/127\.0\.0\.1:\d+$/.test(proxy)) errors.loopbackProxy = '只接受 http://127.0.0.1:端口';
+  return errors;
 }
 
 /** The `默认` badge on a model row: the engine default, or any profile's explicit default. */
@@ -613,8 +768,34 @@ export interface ReviewerEngineMeta {
   reason?: string | null;
 }
 
+/** The external review backend's masked summary; the key itself never leaves the trusted file. */
+export interface ReviewerBackend {
+  configured: boolean;
+  enabled: boolean;
+  protocol: string | null;
+  base_url: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+  timeout_sec: number | null;
+  max_concurrency: number | null;
+  api_key_configured: boolean;
+}
+
+/** `POST /api/approval-reviewer/probe` — a live round trip to the configured reviewer. */
+export interface ReviewerProbeResult {
+  ok: boolean;
+  latency_ms: number | null;
+  mode: string | null;
+  protocol: string | null;
+  model: string | null;
+  error_code: string | null;
+  detail: string | null;
+}
+
 export interface ReviewerPayload {
   config: ReviewerConfig;
+  /** The external API reviewer when one is configured; `null` keeps the local Agent only. */
+  backend?: ReviewerBackend | null;
   engines_meta: readonly ReviewerEngineMeta[];
   /** The profiles that can review. */
   agents: ReadonlyArray<{ id: string; name: string; model: string | null }>;
@@ -745,9 +926,105 @@ export interface RoutingCriticPayload {
   has_key?: boolean;
 }
 
+/** A 0–1 ratio as a percentage with one decimal, or `—` when the Hub gave none. */
+export function formatRatio(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+/** Epoch seconds as local `MM-DD HH:MM`, or `—`. */
+export function formatAuditTime(epochSec: number | null | undefined): string {
+  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) return '—';
+  const at = new Date(epochSec * 1000);
+  const two = (n: number): string => String(n).padStart(2, '0');
+  return `${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+
 export interface RoutingCriticTestResult {
   ok: boolean;
   reason_code?: string;
+}
+
+/** `GET /api/routing-critic/recent` — the audit log of the recent verdicts. */
+export interface RoutingCriticRecentSummary {
+  total: number;
+  pass: number;
+  warning: number;
+  high_risk: number;
+  overridden: number;
+  error: number;
+  block_rate: number;
+  override_rate: number;
+}
+
+export interface RoutingCriticRecentItem {
+  review_id: string;
+  session_id: string | null;
+  turn_id: string | null;
+  created_at: number | null;
+  verdict: string;
+  agent_type: string | null;
+  model: string | null;
+  thinking_level: string | null;
+  overridden: boolean;
+  override_reason: string | null;
+  summary: string | null;
+  reasons: readonly string[];
+  latency_ms: number | null;
+  error_code: string | null;
+}
+
+export interface RoutingCriticRecent {
+  v: number;
+  window_hours: number;
+  limit: number;
+  total: number;
+  summary: RoutingCriticRecentSummary;
+  items: readonly RoutingCriticRecentItem[];
+}
+
+/** Normalizes that payload; anything a Hub omits reads as an empty figure. */
+export function normalizeRoutingCriticRecent(raw: unknown): RoutingCriticRecent {
+  const data = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+  const summary = data.summary && typeof data.summary === 'object' ? data.summary as Record<string, unknown> : {};
+  const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+  const text = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
+  const items = Array.isArray(data.items) ? data.items.map((rawItem): RoutingCriticRecentItem => {
+    const item = rawItem && typeof rawItem === 'object' ? rawItem as Record<string, unknown> : {};
+    return {
+      review_id: String(item.review_id ?? ''),
+      session_id: text(item.session_id),
+      turn_id: text(item.turn_id),
+      created_at: typeof item.created_at === 'number' ? item.created_at : null,
+      verdict: String(item.verdict ?? '').toUpperCase(),
+      agent_type: text(item.agent_type),
+      model: text(item.model),
+      thinking_level: text(item.thinking_level),
+      overridden: item.overridden === true,
+      override_reason: text(item.override_reason),
+      summary: text(item.summary),
+      reasons: Array.isArray(item.reasons) ? item.reasons.map((reason) => String(reason)).filter(Boolean) : [],
+      latency_ms: typeof item.latency_ms === 'number' ? item.latency_ms : null,
+      error_code: text(item.error_code),
+    };
+  }) : [];
+  return {
+    v: count(data.v) || 1,
+    window_hours: count(data.window_hours) || 168,
+    limit: count(data.limit) || 50,
+    total: count(data.total),
+    summary: {
+      total: count(summary.total),
+      pass: count(summary.pass),
+      warning: count(summary.warning),
+      high_risk: count(summary.high_risk),
+      overridden: count(summary.overridden),
+      error: count(summary.error),
+      block_rate: count(summary.block_rate),
+      override_rate: count(summary.override_rate),
+    },
+    items,
+  };
 }
 
 // ------------------------------------------------------------------------------- update
@@ -766,7 +1043,7 @@ export interface UpdatePreferencesBlock {
   requires_restart: boolean;
 }
 
-export type DesktopAppAction = 'open_logs' | 'save_update_preferences';
+export type DesktopAppAction = 'open_logs' | 'save_update_preferences' | 'account_login';
 
 export interface DesktopAppReceipt {
   request_id: string;
@@ -782,6 +1059,8 @@ export interface DesktopAppInfo {
   mode: AppMode;
   shell_version: string;
   can_open_logs: boolean;
+  /** `true` only when the desktop app can open an engine login window itself. */
+  can_login_accounts?: boolean;
   update_preferences: UpdatePreferencesBlock;
   receipts: readonly DesktopAppReceipt[];
 }
@@ -937,6 +1216,8 @@ export interface SettingsSnapshot {
   profiles: Record<string, ProfileRecipe>;
   /** Whether the Hub can make and delete profiles. */
   canDeriveProfiles: boolean;
+  /** Whether the owner may edit every field of a profile here (v2 owner accounts). */
+  canEditProfiles?: boolean;
   engines: Record<string, EngineInfo>;
   concurrency: ConcurrencyDocument;
   routing: RoutingGuideState;
@@ -957,6 +1238,8 @@ export interface ProfilesPayload {
   presets?: PresetState;
   profiles?: Record<string, ProfileRecipe> | null;
   can_derive_profiles?: boolean;
+  /** True when this Hub lets the console create and edit Profiles in place. */
+  can_edit_profiles?: boolean;
   engines_catalog?: Record<string, EngineInfo> | null;
   global_routing_instructions?: string | null;
   subagent_idle_timeout_minutes?: number | null;
@@ -1027,7 +1310,7 @@ export type LoadedAccountState = Required<AccountState>;
 export interface AccountRequest {
   action:
     | 'add' | 'rename' | 'bind' | 'disable' | 'enable' | 'pool' | 'policy' | 'weight'
-    | 'clear_cooldown';
+    | 'clear_cooldown' | 'delete';
   engine: AccountEngine;
   account?: string;
   name?: string;
@@ -1073,6 +1356,8 @@ export interface SettingsPorts extends Partial<DispatchApi> {
 
   saveProfile(payload: ProfileSavePayload, options?: ProfileSaveOptions): Promise<ProfileRecipe>;
   deleteProfile(id: string): Promise<void>;
+  /** The shell's undo toast after a delete, offered while the deleted id still counts as retired. */
+  onUndoDeleteProfile?(payload: { recipe: ProfileRecipe; name: string }): void;
 
   setEngineEnabled(engine: string, enabled: boolean): Promise<void>;
   setModelEnabled(engine: string, model: string, enabled: boolean): Promise<void>;
@@ -1091,7 +1376,13 @@ export interface SettingsPorts extends Partial<DispatchApi> {
 
   saveRoutingCriticConfig(payload: { enabled: boolean }): Promise<RoutingCriticPayload | null>;
   testRoutingCriticConfig(): Promise<RoutingCriticTestResult>;
+  /** `GET /api/routing-critic/recent` — the audit log of the last week. */
+  loadRoutingCriticRecent?(query?: { limit?: number; windowHours?: number }): Promise<RoutingCriticRecent>;
   saveReviewerConfig(payload: ReviewerConfigUpdate): Promise<ReviewerPayload>;
+  /** `POST /api/approval-reviewer/probe` — a live round trip to the configured reviewer. */
+  testReviewerConfig?(): Promise<ReviewerProbeResult>;
+  /** Asks the desktop app to open the engine's own login window for a managed account. */
+  loginAccount?(accountId: string): Promise<{ requestId: string }>;
 
   /** `GET /api/hub/desktop-update/status`, now. */
   readUpdate(): Promise<UpdateSnapshot>;

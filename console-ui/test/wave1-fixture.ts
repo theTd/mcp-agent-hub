@@ -59,9 +59,17 @@ export function harness(
     const answer = intercept?.(call);
     if (answer) return answer;
     if (call.url.pathname === '/api/sessions') return json({ sessions: rows });
-    if (call.url.pathname === '/api/profiles') return json({
+    if (call.url.pathname === '/api/profiles' || call.url.pathname === '/api/profiles/rescan') return json({
       profiles: settings.profiles, engines_catalog: settings.engines, concurrency: settings.concurrency,
       default_cwd: settings.defaultCwd, ...settings.routing,
+    });
+    if (call.url.pathname === '/api/routing-critic/recent') return json({
+      v: 1, window_hours: 168, limit: 50, total: 0,
+      summary: { total: 0, pass: 0, warning: 0, high_risk: 0, overridden: 0, error: 0, block_rate: 0, override_rate: 0 },
+      items: [],
+    });
+    if (call.url.pathname === '/api/approval-reviewer/probe') return json({
+      ok: true, latency_ms: 12, mode: 'external_api', protocol: 'chat_completions', model: 'gpt-5.1', error_code: null, detail: null,
     });
     if (call.url.pathname === '/api/routing-critic') return json(settings.routingCritic);
     if (call.url.pathname === '/api/approval-reviewer') return json(settings.reviewer);

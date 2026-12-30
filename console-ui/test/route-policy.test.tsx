@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RoutePolicy } from '../src/settings/RoutePolicy';
 import type { PresetAction, PresetState } from '../src/settings/types';
+// @ts-expect-error A plain ES module shared with the shipped console.
+import { toCatalog } from '../../static/js/hub-view.js';
 import {
   action, all, bodyText, click, flush, makeHost, mount, setValue, text, unmount, within,
 } from './settings/dom';
@@ -276,6 +278,34 @@ describe('RoutePolicy · project bindings', () => {
 });
 
 describe('RoutePolicy · quota failover and rules', () => {
+  it('renders a failover mapped by toCatalog and restores its source preset', async () => {
+    const items = [
+      { id: 'main', name: '主路由', description: '', instructions: '', version: 2 },
+      { id: 'backup', name: '备用路由', description: '', instructions: '', version: 1 },
+    ];
+    const catalog = toCatalog({ profiles: [] }, {
+      routing: {
+        revision: 9, active: 'main', items,
+        failovers: { main: { id: 'backup', until_ms: Date.now() + 1_800_000 } },
+      },
+    });
+    const { submit } = renderPolicy(catalog.presets);
+    await expand();
+
+    const row = within(host, '[data-kind="failover"]');
+    expect(row.dataset.source).toBe('main');
+    expect(bodyText(row)).toContain('主路由');
+    expect(bodyText(row)).toContain('备用路由');
+    const restore = row.querySelector('[data-action="restore-failover"]') as HTMLButtonElement;
+    expect(restore.textContent?.trim()).toBe('提前恢复');
+    click(restore);
+    await flush();
+    expect(submit).not.toHaveBeenCalled();
+    click(restore);
+    await flush();
+    expect(submit).toHaveBeenCalledWith({ op: 'restore', version: 9, id: 'main' });
+  });
+
   it('shows active and expired failovers, and restores by source after confirmation', async () => {
     const now = Math.floor(Date.now() / 1000);
     const state = baseState({

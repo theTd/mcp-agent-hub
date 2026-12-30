@@ -6,12 +6,13 @@ import type { JSX } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 
 import { Card, Icon, ReadonlyRows, Switch, errorText } from './SettingsWorkbench';
+import { RoutingCriticAuditLog } from './RoutingCriticAuditLog';
 import type { RoutingCriticPayload, SettingsPageBridge, SettingsPorts } from './types';
 import { routingCriticReason } from '../review-labels';
 
 const PROTOCOLS: Record<string, string> = { chat_completions: 'Chat Completions', responses: 'Responses' };
 
-export function RoutingCriticPage({ config, loading, error, onRetry, ports, bridge }: {
+export function RoutingCriticPage({ config, loading, error, onRetry, ports, bridge, active = true }: {
   /** `null`: this Hub has no routing review. `undefined`: not read yet. */
   config?: RoutingCriticPayload | null;
   loading: boolean;
@@ -19,6 +20,7 @@ export function RoutingCriticPage({ config, loading, error, onRetry, ports, brid
   onRetry(): void;
   ports: SettingsPorts;
   bridge: SettingsPageBridge;
+  active?: boolean;
 }): JSX.Element {
   const [shown, setShown] = useState(config);
   const [busy, setBusy] = useState<'switch' | 'probe' | null>(null);
@@ -100,6 +102,7 @@ export function RoutingCriticPage({ config, loading, error, onRetry, ports, brid
             <p class="field-help">这些内容写在受信配置文件里，这里不能改。</p>
           </Card>
         </>}
+        {shown && configured && <RoutingCriticAuditLog ports={ports} active={active} />}
       </div>
     </>
   );

@@ -155,35 +155,49 @@ describe('the console on the v1 interface', () => {
     expect(commands()).toHaveLength(before);
   });
 
-  it('does not launch without a task, which v1 refuses', async () => {
+  it('lets any Profile launch without a task, and asks before queueing behind a full engine', async () => {
     const before = commands().length;
     document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await until(() => expect($('#historyModal').hidden).toBe(true));
     document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, bubbles: true }));
     await until(() => $('[data-ql-field="task"] textarea'));
-    expect(text('[data-ql-field="task"] .field-label')).not.toContain('可选');
+    expect(text('[data-ql-field="task"] .field-label')).toContain('可选');
     const launch = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] .btn-primary')]
       .find((button) => button.textContent?.includes('启动'))!;
     await until(() => expect(launch.disabled).toBe(false));
-    launch.click();
-    await until(() => expect(text('[data-ql-field="task"] .field-error')).toBe('请填写任务'));
-    expect(commands()).toHaveLength(before);
 
-    type('[data-ql-field="task"] textarea', '检查');
-    type('#ql-cwd-input', 'X:/outside');
-    await until(() => expect(text('[data-ql-field="task"] .field-error')).toBe(''));
-    launch.click(); // omp is full here, so the person is asked before the launch goes out.
+    // An empty task needs no filling in: omp is full here, so the person is asked before the launch goes out.
+    launch.click();
     const join = () => [...document.querySelectorAll<HTMLButtonElement>('.ql-capacity button')]
       .find((button) => button.textContent?.trim() === '加入队列');
     await until(() => expect(join()).toBeTruthy());
+    expect(text('[data-ql-field="task"] .field-error')).toBe('');
     expect(commands()).toHaveLength(before);
+    join()!.click();
+    await until(() => expect(document.querySelector('.ql-modal')).toBeNull());
+    expect(commands()).toHaveLength(before + 1);
+    expect(commands().at(-1)).toMatchObject({
+      v: 1, action: 'spawn_subagent', payload: { agent_type: 'omp', leaf_worker: false, task: '' },
+    });
+
+    // A working directory outside the Profile is refused with its own words.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, bubbles: true }));
+    await until(() => $('[data-ql-field="task"] textarea'));
+    const again = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] .btn-primary')]
+      .find((button) => button.textContent?.includes('启动'))!;
+    await until(() => expect(again.disabled).toBe(false));
+    type('[data-ql-field="task"] textarea', '检查');
+    type('#ql-cwd-input', 'X:/outside');
+    await until(() => expect(text('[data-ql-field="task"] .field-error')).toBe(''));
+    again.click(); // omp is still full here, so the person is asked before the launch goes out.
+    await until(() => expect(join()).toBeTruthy());
     join()!.click();
     await until(() => expect(text('.ql-error-line')).toContain('不在这个 Profile 允许的范围内'));
 
     // A refusal for another reason is not reported as a full engine.
     hub.concurrency.engines.omp = 9;
     hub.profiles[0].enabled = false;
-    launch.click();
+    again.click();
     await until(() => expect(text('.ql-error-line')).toContain('这个 Profile 已停用'));
     hub.profiles[0].enabled = true;
     hub.concurrency.engines.omp = 2;

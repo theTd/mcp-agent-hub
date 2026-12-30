@@ -10,7 +10,7 @@ import { ProfilesPage } from '../../src/settings/ProfilesPage';
 import type { SettingsPorts, SettingsSnapshot } from '../../src/settings/types';
 import { baseSnapshot, harness, makeBridge, profileRecipe } from './fixtures';
 import {
-  action, all, bodyText, button, click, fieldControl, flush, makeHost, mount, setValue, text, unmount, within,
+  action, all, bodyText, button, click, fieldControl, flush, makeHost, mount, setValue, switchInput, text, toggle, unmount, within,
 } from './dom';
 
 let host: HTMLDivElement;
@@ -29,6 +29,7 @@ function mountProfiles(options: {
   snapshot?: Partial<SettingsSnapshot>;
   errorMessage?: string | null;
   overrides?: Partial<SettingsPorts>;
+  canEdit?: boolean;
 } = {}) {
   const h = harness({ snapshot: options.snapshot, overrides: options.overrides });
   const snapshot = h.snapshot();
@@ -41,6 +42,7 @@ function mountProfiles(options: {
         profiles: snapshot.profiles,
         engines: snapshot.engines,
         canDerive: snapshot.canDeriveProfiles,
+        ...(options.canEdit ? { canEdit: true } : {}),
       }}
       loading={false}
       error={null}
@@ -340,5 +342,174 @@ describe('ProfilesPage · derived profiles', () => {
     for (const code of ['command', 'args', 'env', 'submit_key', 'bypass_approvals']) expect(labels).not.toContain(code);
     expect(bodyText(host)).toContain('写在受信配置文件里');
     expect((fieldControl(host, '引擎') as HTMLInputElement).readOnly).toBe(true);
+  });
+});
+
+describe('ProfilesPage · owner-editable profiles (Q9)', () => {
+  const editableRecipe = profileRecipe({
+    editable: true, removable: true, executable: 'claude.exe', cwd: 'W:/repo', home: 'W:/home', roots: ['W:/extra'],
+    env: { A: '1' }, args: ['--print'], bypass_approvals: false, max_concurrency: 2,
+    mcp_servers: { fs: { command: 'fs.exe' } }, models: ['claude/sonnet-4.6'], loopback_proxy: 'http://127.0.0.1:7890',
+  });
+
+  it('shows every editable field and sends all of them back on save', async () => {
+    const h = mountProfiles({ canEdit: true, snapshot: { profiles: { 'code-reviewer': editableRecipe } } });
+    await flush();
+
+    expect(bodyText(host)).not.toContain('写在受信配置文件里');
+    expect(bodyText(host)).toContain('保存在这个账号的 Hub 配置文件里');
+    expect((fieldControl(host, '可执行文件') as HTMLInputElement).value).toBe('claude.exe');
+    expect((fieldControl(host, '工作目录') as HTMLInputElement).value).toBe('W:/repo');
+    expect((fieldControl(host, '主目录') as HTMLInputElement).value).toBe('W:/home');
+    expect((fieldControl(host, '并发上限') as HTMLInputElement).value).toBe('2');
+    expect((fieldControl(host, '回环代理') as HTMLInputElement).value).toBe('http://127.0.0.1:7890');
+    expect((fieldControl(host, '额外可读目录') as HTMLTextAreaElement).value).toBe('W:/extra');
+    expect((fieldControl(host, '环境变量') as HTMLTextAreaElement).value).toBe('A=1');
+    expect((fieldControl(host, '启动参数') as HTMLTextAreaElement).value).toBe('--print');
+    expect((fieldControl(host, '可用模型') as HTMLTextAreaElement).value).toBe('claude/sonnet-4.6');
+    expect((fieldControl(host, 'MCP 服务器') as HTMLTextAreaElement).value).toContain('"fs"');
+
+    setValue(fieldControl(host, '显示名称'), '代码审查 v3');
+    setValue(fieldControl(host, '环境变量'), 'A=2\nB=3');
+    setValue(fieldControl(host, '并发上限'), '4');
+    setValue(fieldControl(host, '启动参数'), '--verbose');
+    toggle(switchInput(host, '跳过审批（bypass_approvals）'), true);
+    await flush();
+    click(action(host, 'save'));
+    await flush();
+
+    expect(h.calls.saveProfile).toHaveBeenCalledTimes(1);
+    expect((h.calls.saveProfile.mock.calls[0] as [Record<string, unknown>, unknown])[0]).toMatchObject({
+      id: 'code-reviewer', name: '代码审查 v3', executable: 'claude.exe', cwd: 'W:/repo', home: 'W:/home',
+      roots: ['W:/extra'], env: { A: '2', B: '3' }, args: ['--verbose'], bypass_approvals: true, max_concurrency: 4,
+      mcp_servers: { fs: { command: 'fs.exe' } }, models: ['claude/sonnet-4.6'], loopback_proxy: 'http://127.0.0.1:7890',
+    });
+    expect((h.calls.saveProfile.mock.calls[0] as [Record<string, unknown>, unknown])[1]).toEqual({ createOnly: false });
+  });
+
+  it('refuses invalid advanced values before asking the Hub', async () => {
+    const h = mountProfiles({ canEdit: true, snapshot: { profiles: { 'code-reviewer': editableRecipe } } });
+    await flush();
+    setValue(fieldControl(host, '并发上限'), '0');
+    setValue(fieldControl(host, 'MCP 服务器'), '[1,2]');
+    setValue(fieldControl(host, '环境变量'), 'NO_EQUALS');
+    await flush();
+    click(action(host, 'save'));
+    await flush();
+    expect(h.calls.saveProfile).not.toHaveBeenCalled();
+    expect(bodyText(host)).toContain('并发上限需为 1–1024 的整数');
+    setValue(fieldControl(host, '并发上限'), '2');
+    await flush();
+    click(action(host, 'save'));
+    await flush();
+    expect(h.calls.saveProfile).not.toHaveBeenCalled();
+    expect(bodyText(host)).toContain('MCP 服务器必须是 JSON 对象');
+    setValue(fieldControl(host, 'MCP 服务器'), '{"fs":{"command":"fs.exe"}}');
+    await flush();
+    click(action(host, 'save'));
+    await flush();
+    expect(h.calls.saveProfile).not.toHaveBeenCalled();
+    expect(bodyText(host)).toContain('环境变量每行需为 KEY=VALUE');
+  });
+
+  it('creates a profile from scratch for any engine with every field', async () => {
+    const h = mountProfiles({ canEdit: true });
+    await flush();
+
+    click(action(host, 'new-profile'));
+    await flush();
+    setValue(fieldControl(host, '模板'), '');
+    await flush();
+    setValue(fieldControl(host, 'Profile ID'), 'scratch');
+    setValue(fieldControl(host, '显示名称'), '从零开始');
+    setValue(fieldControl(host, '引擎'), 'omp');
+    await flush();
+    setValue(fieldControl(host, '可执行文件'), 'omp.exe');
+    setValue(fieldControl(host, '工作目录'), 'W:/scratch');
+    setValue(fieldControl(host, '主目录'), 'W:/home/scratch');
+    setValue(fieldControl(host, '并发上限'), '3');
+    setValue(fieldControl(host, '回环代理'), 'http://127.0.0.1:7890');
+    setValue(fieldControl(host, '环境变量'), 'A=1\nB=2');
+    setValue(fieldControl(host, '启动参数'), '--fast\n--quiet');
+    setValue(fieldControl(host, '额外可读目录'), 'W:/extra\nW:/shared');
+    setValue(fieldControl(host, '可用模型'), 'kimi-code/k3.1-pro, glm/4.7');
+    setValue(fieldControl(host, 'MCP 服务器'), '{"fs":{"command":"fs.exe","args":["--root","W:/"]}}');
+    toggle(switchInput(host, '跳过审批（bypass_approvals）'), true);
+    await flush();
+    click(action(host, 'save'));
+    await flush();
+
+    expect(h.calls.saveProfile).toHaveBeenCalledWith({
+      id: 'scratch', enabled: true, name: '从零开始', when_to_use: '', description: '',
+      default_model: '', default_thinking_level: '', engine: 'omp', bypass_approvals: true, executable: 'omp.exe',
+      cwd: 'W:/scratch', home: 'W:/home/scratch', roots: ['W:/extra', 'W:/shared'], env: { A: '1', B: '2' },
+      args: ['--fast', '--quiet'], max_concurrency: 3, mcp_servers: { fs: { command: 'fs.exe', args: ['--root', 'W:/'] } },
+      models: ['kimi-code/k3.1-pro', 'glm/4.7'], loopback_proxy: 'http://127.0.0.1:7890',
+    }, { createOnly: true });
+  });
+
+  it('handles a delete through the undo port and lets an owner delete an editable trusted profile', async () => {
+    const onUndoDeleteProfile = vi.fn();
+    const h = mountProfiles({
+      canEdit: true,
+      snapshot: { profiles: { 'code-reviewer': editableRecipe } },
+      overrides: { onUndoDeleteProfile },
+    });
+    await flush();
+
+    click(action(host, 'delete-profile'));
+    await flush();
+    expect(h.calls.deleteProfile).not.toHaveBeenCalled();
+    click(action(host, 'delete-profile'));
+    await flush();
+    expect(h.calls.deleteProfile).toHaveBeenCalledWith('code-reviewer');
+    expect(onUndoDeleteProfile).toHaveBeenCalledWith({ recipe: editableRecipe, name: '代码审查员' });
+  });
+
+  it('gates the delete button on the Hub removable flag and falls back to template when absent', async () => {
+    mountProfiles({
+      canEdit: true,
+      snapshot: { profiles: {
+        'code-reviewer': editableRecipe,
+        'static-trusted': profileRecipe({
+          id: 'static-trusted', name: '受信锁定', editable: true, removable: false,
+        }),
+        'legacy-derived': profileRecipe({ id: 'legacy-derived', name: '旧派生', template: 'code-reviewer' }),
+        'legacy-static': profileRecipe({ id: 'legacy-static', name: '旧静态' }),
+      } },
+    });
+    await flush();
+
+    const select = async (name: string): Promise<void> => {
+      click(all(host, '.swb-master-row').find((row) => row.textContent?.includes(name))!);
+      await flush();
+    };
+
+    // removable: true permits deleting an owner-editable row that has no template.
+    await select('代码审查员');
+    expect(host.querySelector('[data-action="delete-profile"]')).not.toBeNull();
+
+    // An explicit removable: false hides delete even for an editable trusted profile.
+    await select('受信锁定');
+    expect(host.querySelector('[data-action="delete-profile"]')).toBeNull();
+
+    // Without removable (older Hub) the derived-template rule still applies.
+    await select('旧派生');
+    expect(host.querySelector('[data-action="delete-profile"]')).not.toBeNull();
+    await select('旧静态');
+    expect(host.querySelector('[data-action="delete-profile"]')).toBeNull();
+  });
+
+  it('duplicates an editable profile keeping its engine and every field', async () => {
+    mountProfiles({ canEdit: true, snapshot: { profiles: { 'code-reviewer': editableRecipe } } });
+    await flush();
+    click(action(host, 'duplicate-profile'));
+    await flush();
+    expect((fieldControl(host, 'Profile ID') as HTMLInputElement).value).toBe('code-reviewer-copy');
+    expect((fieldControl(host, '模板') as HTMLSelectElement).value).toBe('');
+    expect((fieldControl(host, '引擎') as HTMLSelectElement).value).toBe('claude');
+    expect((fieldControl(host, '可执行文件') as HTMLInputElement).value).toBe('claude.exe');
+    click(action(host, 'save'));
+    await flush();
   });
 });

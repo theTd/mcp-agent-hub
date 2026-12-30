@@ -296,7 +296,11 @@ async function openSessions() {
     found.push(...data.sessions);
     if (data.sessions.length < PAGE) break;
   }
-  return { seq: first.seq, live: found };
+  return {
+    seq: first.seq, live: found,
+    recent_events: first.recent_events ?? [], default_cwd: first.default_cwd ?? '',
+    doubao_dispatch_degraded: first.doubao_dispatch_degraded ?? null, restart_result: first.restart_result ?? null,
+  };
 }
 
 async function listSessions() {
@@ -315,6 +319,10 @@ async function listSessions() {
     persisted_sessions: archive.sessions.map((row) => toSession(row)),
     archive_total: archive.total,
     hub_port: Number(location.port) || null,
+    recent_events: open.recent_events,
+    default_cwd: open.default_cwd,
+    doubao_dispatch_degraded: open.doubao_dispatch_degraded,
+    restart_result: open.restart_result,
   };
 }
 
@@ -511,9 +519,12 @@ async function clearSessionDraft(id) {
   return { ok: state === 'cleared', ...(state === 'cleared' ? {} : { code: 'clear_unconfirmed' }) };
 }
 
-async function sendMessage(id, text) {
+async function sendMessage(id, text, options = {}) {
   const row = rows.get(id);
-  const receipt = await command(row && isAlive(row) ? 'send_to_subagent' : 'resume_subagent', { session_id: id }, { text });
+  const alive = Boolean(row && isAlive(row));
+  // A running turn takes a live interjection; anything else queues the text for the next turn.
+  const intent = options?.intent ?? (row?.status === 'running' ? 'interject' : 'queue');
+  const receipt = await command(alive ? 'send_to_subagent' : 'resume_subagent', { session_id: id }, alive ? { text, intent } : { text });
   const entry = { receipt, text, at: Date.now() / 1000 };
   messages.set(id, [...(messages.get(id) ?? []), entry].slice(-10));
   return { ok: true, steer_delivery: toDelivery(receipt, text, entry.at) };
@@ -533,6 +544,7 @@ async function respondInteraction(id, body) {
     ...(decision === 'answer' ? { text: body.custom_input.trim() } : {}),
     ...(body.approval_principle ? { approval_principle: oneLine(body.approval_principle) } : {}),
     ...(body.principle_one_off ? { principle_one_off: true } : {}),
+    ...(body.principle_group_scope === true ? { principle_group_scope: true } : {}),
   });
   waits.delete(id); // The card has moved on: read it again rather than trusting the old revision.
   if (receipt.delivery === 'failed') throw hubError('终端没有接受这次答复，请按当前请求重新处理', { status: 409, code: 'failed' });
@@ -602,8 +614,6 @@ async function launchFacts({ profile_id: id, model }, signal) {
   return { profile, capacity: capacityOf(profile, model || profile.model, facts) };
 }
 
-/** Launch fields v1 has no place for. A filled one is refused, never dropped. */
-const UNSENT = { env: '环境变量', extra_args: '启动参数' };
 const filled = (value) => (value && typeof value === 'object' ? Object.keys(value).length > 0 : Boolean(value));
 
 function refuseLaunch(message) {
@@ -616,25 +626,50 @@ function compaction(text) {
   return unit === '%' ? { unit: 'percent', value: Number(number) } : { unit: 'tokens', value: Number(number) * (unit ? 1000 : 1) };
 }
 
+/** `KEY=VALUE` lines as the Hub's spawn payload spells them: an object of strings. */
+function envMap(value) {
+  const out = {};
+  // The launcher sends raw `KEY=VALUE` lines; direct callers may hand over an object.
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [key, raw] of Object.entries(value)) {
+      if (String(key).trim() && raw !== undefined && raw !== null) out[String(key).trim()] = String(raw);
+    }
+    return out;
+  }
+  for (const line of String(value ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const at = trimmed.indexOf('=');
+    if (at <= 0) continue;
+    out[trimmed.slice(0, at).trim()] = trimmed.slice(at + 1);
+  }
+  return out;
+}
+
 function launchPayload(body) {
   const { notes, max_auto_approvals: max, enabled } = body.approval_reviewer ?? {};
-  const extra = Object.keys(UNSENT).filter((key) => filled(body[key])).map((key) => UNSENT[key]);
-  if (filled(notes) || filled(max)) extra.push('审批代理的备注和上限');
-  if (extra.length) refuseLaunch(`当前 Hub 接口不支持：${extra.join('、')}`);
-  const local = Object.entries(body.mcp_servers ?? {}).find(([, server]) => !server.url);
-  if (local) refuseLaunch(`MCP ${local[0]} 只能用 url 接入，启动命令要写在受信配置里`);
-  const optional = {
-    title: body.title, cwd: body.cwd, model: body.model, thinking_level: body.thinking_level, approval_mode: body.approval_mode,
-    mcp_servers: body.mcp_servers, disabled_mcp_servers: body.disabled_mcp_servers,
-    strict_mcp_config: body.strict_mcp_config, extra_roots: body.extra_roots,
-    auto_approve_once_prefixes: body.auto_approve_once_prefixes,
-    compaction_threshold: body.compaction_threshold && compaction(body.compaction_threshold),
-  };
-  return {
+  const env = envMap(body.env);
+  const payload = {
     agent_type: body.profile_id, leaf_worker: false, task: body.task ?? '',
     ...(typeof enabled === 'boolean' ? { approval_reviewer: enabled } : {}),
-    ...Object.fromEntries(Object.entries(optional).filter(([, value]) => filled(value))),
   };
+  const optional = {
+    title: body.title, cwd: body.cwd, model: body.model, thinking_level: body.thinking_level, approval_mode: body.approval_mode,
+    env: Object.keys(env).length ? env : null, extra_args: body.extra_args,
+    mcp_servers: body.mcp_servers, disabled_mcp_servers: body.disabled_mcp_servers,
+    strict_mcp_config: body.strict_mcp_config === true ? true : null, extra_roots: body.extra_roots,
+    auto_approve_once_prefixes: body.auto_approve_once_prefixes,
+    approval_reviewer_notes: filled(notes) ? String(notes).trim() : null,
+    approval_reviewer_max_auto_approvals: typeof max === 'number' && Number.isInteger(max) ? max : null,
+    compaction_threshold: body.compaction_threshold && compaction(body.compaction_threshold),
+  };
+  for (const [key, value] of Object.entries(optional)) {
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string' ? value === '' : Array.isArray(value) ? value.length === 0
+      : typeof value === 'object' ? Object.keys(value).length === 0 : false) continue;
+    payload[key] = value;
+  }
+  return payload;
 }
 
 async function createSession({ queue_if_full: queueIfFull = false, ...body }) {
@@ -700,6 +735,14 @@ async function change(payload) {
 /** Objects are merged by field on the Hub, so what `next` leaves out has to be sent as `null`. */
 const replacing = (old, next) => ({ ...Object.fromEntries(Object.keys(old ?? {}).map((key) => [key, null])), ...next });
 
+/** Every field the owner may edit on a profile; a recipe that omits one leaves it to the Hub. */
+const PROFILE_FIELDS = [
+  'executable', 'cwd', 'home', 'roots', 'env', 'args', 'bypass_approvals', 'max_concurrency',
+  'mcp_servers', 'models', 'loopback_proxy',
+];
+const comparable = (value) => (value === undefined || value === '' ? null : value);
+const sameValue = (a, b) => JSON.stringify(comparable(a)) === JSON.stringify(comparable(b));
+
 /** Sends what was edited. An empty model or level falls back to the configuration file. */
 async function saveProfile(recipe, { createOnly } = {}) {
   const { id, template } = recipe;
@@ -708,12 +751,17 @@ async function saveProfile(recipe, { createOnly } = {}) {
     enabled: recipe.enabled !== false, name: recipe.name ?? '', description: recipe.description ?? '',
     when_to_use: recipe.when_to_use ?? '', model: recipe.default_model || null, thinking_level: recipe.default_thinking_level || null,
   };
+  for (const field of PROFILE_FIELDS) if (recipe[field] !== undefined) next[field] = recipe[field];
   if (createOnly) {
     const filledIn = Object.entries(next).filter(([, value]) => value !== null && value !== '');
-    const data = await change({ create_profile: { id, template, ...Object.fromEntries(filledIn) } });
+    const created = {
+      id, ...(template ? { template } : {}), ...(template ? {} : { engine: recipe.engine }),
+      ...Object.fromEntries(filledIn),
+    };
+    const data = await change({ create_profile: created });
     return { ...data, profile: data.profiles[id] };
   }
-  const edited = Object.entries(next).filter(([key, value]) => (value || null) !== (known[key] || null));
+  const edited = Object.entries(next).filter(([key, value]) => !sameValue(value, known[key]));
   const data = edited.length ? await change({ profiles: { [id]: Object.fromEntries(edited) } }) : await listProfiles();
   return { ...data, profile: data.profiles[id] };
 }
@@ -770,6 +818,7 @@ function accountChange({ action, engine, account, name, model, policy, member, m
     case 'bind': return { ...of('bindings', { [model]: account || null }), ...of('policies', { [model]: null }) };
     case 'policy': return { ...of('policies', { [model]: policy || null }), ...of('bindings', { [model]: null }) };
     case 'weight': return of('weights', { [member]: weight });
+    case 'delete': return { delete: { engine, account } };
     case 'pool': {
       if (!members.length && Object.keys(now.policies?.[engine] ?? {}).length) throw refused('还有模型在使用账号池，请先取消');
       const left = without(Object.keys(now.weights?.[engine] ?? {}), members);
@@ -812,6 +861,7 @@ function routingChange(action, { routing: now, idle_timeout_minutes: idle }, { i
       };
     }
     case 'activate': return { active: action.id };
+    case 'restore': return { restore_fallback: true, ...(action.id ? { restore_id: action.id } : {}) };
     case 'delete': return { items: items.filter((item) => item.id !== action.id) };
     case 'order': return { items: action.ids.map((id) => items.find((item) => item.id === id)) };
     case 'temporary': return { temporary: action.id ? { id: action.id, minutes: action.minutes } : null };
@@ -846,6 +896,40 @@ async function saveApprovalReviewerConfig({ agent, ...review }) {
   return getApprovalReviewerConfig();
 }
 
+/** Probes the configured external review backend; `{ok, latency_ms, mode, protocol, model, error_code, detail}`. */
+async function testApprovalReviewerConfig() {
+  return request('POST', '/api/approval-reviewer/probe', {}, { timeoutMs: 60_000 });
+}
+
+/** Re-scans the engines' model catalogs, then reads the profiles again. */
+async function rescanProfiles() {
+  let fresh;
+  try {
+    fresh = await request('POST', '/api/profiles/rescan', {}, { timeoutMs: 60_000 });
+  } catch (error) {
+    if (error.status !== 404 && error.status !== 405) throw error;
+    fresh = await get('/api/profiles?refresh=1', { timeoutMs: 60_000 });
+  }
+  const settings = await ownerOnly(readSettings());
+  catalog = fresh;
+  return toCatalog(fresh, settings, [...rows.values()]);
+}
+
+/** Marks a restart result as seen; the Hub answers 204 without a body. */
+async function ackRestartResult(restartId) {
+  const res = await hubFetch('/api/hub/restart-result/ack', {
+    method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ restart_id: restartId }),
+  });
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch { /* no body */ }
+    const code = data?.code ?? data?.error ?? null;
+    throw hubError(codeText(code) || `${res.status} ${res.statusText}`, { status: res.status, code, data });
+  }
+  return { ok: true };
+}
+
 // --------------------------------------------------------------------------- routing critic
 
 /** `null` where the Hub has no routing review, or keeps it from this client. */
@@ -859,6 +943,12 @@ async function saveRoutingCriticConfig({ enabled }) {
   return getRoutingCriticConfig();
 }
 
+/** The recent routing-critic verdicts of the last week, as the audit log reads them. */
+async function getRoutingCriticRecent({ limit = 50, windowHours = 168 } = {}) {
+  const qs = new URLSearchParams({ limit: String(limit), window_hours: String(windowHours) });
+  return request('GET', `/api/routing-critic/recent?${qs}`, undefined, { timeoutMs: COMMAND_MS });
+}
+
 /** A read that not every Hub has. A bare 404 is a missing feature, one with a code a missing session. */
 const optional = (path, signal) => request('GET', path, undefined, { signal, nullable: true }).catch((error) => {
   if (error.status !== 404 || error.code) throw error;
@@ -868,12 +958,10 @@ const optional = (path, signal) => request('GET', path, undefined, { signal, nul
 /** What the settings and launch forms must lock, and why. Kept beside the calls it describes. */
 export const consoleLimits = {
   settings: {
-    profiles: { note: '引擎、启动命令、审批和高级项写在受信配置文件里，这里不能改。模型和思考等级留空会恢复配置文件里的值。' },
     routing: { note: '只有 Hub 所有者可以查看和修改路由总则。' },
     reviewer: { note: '只有 Hub 所有者可以查看和修改审批代理。' },
     mcp: { note: '这个端点需要访问凭据。下面的配置从环境变量 HUB_TOKEN 读取它，页面不会显示凭据。' },
   },
-  launch: { note: '环境变量和启动参数还不能在这里设置，请写在受信配置里。', taskRequired: true },
 };
 
 export function errorText(error) {
@@ -898,7 +986,7 @@ export const hubApi = {
     return ticket;
   },
 
-  listProfiles, saveProfile, setEngineConcurrency,
+  listProfiles, saveProfile, rescanProfiles, setEngineConcurrency,
   toggleEngine: (engine, enabled) => change({ engines: { [engine]: { enabled } } }),
   toggleEngineModel: (engine, model, enabled) => toggleModels(engine, [model], enabled),
   toggleEngineModelsBatch: toggleModels,
@@ -906,6 +994,7 @@ export const hubApi = {
   setModelNote: (engine, model, note) => change({ engines: { [engine]: { model_notes: { [model]: note.trim() || null } } } }),
   saveGlobalConcurrency: (concurrency) => change({ concurrency }),
   engineAccounts, saveRoutingGuide, getApprovalReviewerConfig, saveApprovalReviewerConfig,
+  testApprovalReviewerConfig, ackRestartResult,
   routingStatus: async (signal) => {
     const { routing } = await get('/api/profiles', { signal });
     return { version: routing?.revision ?? 0, id: routing?.id ?? '', source: routing?.source ?? '' };
@@ -922,7 +1011,7 @@ export const hubApi = {
   routingReview: (id, turnId, signal) => optional(
     `/api/sessions/${enc(id)}/routing-review${turnId ? `?turn_id=${enc(turnId)}` : ''}`, signal),
   deleteProfile: (id) => change({ remove_profile: id }),
-  getRoutingCriticConfig, saveRoutingCriticConfig,
+  getRoutingCriticConfig, saveRoutingCriticConfig, getRoutingCriticRecent,
   testRoutingCriticConfig: () => request('POST', '/api/routing-critic/probe', undefined, { timeoutMs: COMMAND_MS }),
   requestDesktopApp: (body) => request('POST', '/api/hub/desktop-update/app-request', body, { via: desktopFetch }),
 

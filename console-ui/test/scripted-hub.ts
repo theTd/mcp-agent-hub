@@ -27,6 +27,7 @@ const get = (url: string, signal?: AbortSignal) => request('GET', url, undefined
 export const scriptedHub = {
   engineAccounts: (op?: unknown) => request(op ? 'POST' : 'GET', '/api/engine-accounts', op),
   listProfiles: (refresh = false) => get(refresh ? '/api/profiles?refresh=true' : '/api/profiles'),
+  rescanProfiles: () => request('POST', '/api/profiles/rescan'),
   saveProfile: (profile: object, { createOnly }: { createOnly?: boolean } = {}) =>
     request('POST', '/api/profiles', createOnly ? { ...profile, create_only: true } : profile),
   deleteProfile: (id: string) => request('DELETE', `/api/profiles/${enc(id)}`),
@@ -48,8 +49,11 @@ export const scriptedHub = {
   getRoutingCriticConfig: () => get('/api/routing-critic'),
   saveRoutingCriticConfig: (payload: unknown) => request('PUT', '/api/routing-critic', payload),
   testRoutingCriticConfig: () => request('POST', '/api/routing-critic/probe'),
+  getRoutingCriticRecent: ({ limit = 50, windowHours = 168 }: { limit?: number; windowHours?: number } = {}) =>
+    get(`/api/routing-critic/recent?${new URLSearchParams({ limit: String(limit), window_hours: String(windowHours) })}`),
   getApprovalReviewerConfig: () => get('/api/approval-reviewer'),
   saveApprovalReviewerConfig: (payload: unknown) => request('PUT', '/api/approval-reviewer', payload),
+  testApprovalReviewerConfig: () => request('POST', '/api/approval-reviewer/probe', {}),
   setSessionApprovalReviewer: (id: string, payload: unknown) => request('PUT', session(id, '/approval-reviewer'), payload),
   getSessionApprovalReviews: (id: string, limit = 50, signal?: AbortSignal) =>
     get(session(id, `/approval-reviews?limit=${limit}`), signal),

@@ -292,9 +292,29 @@ describe('launch and settings', () => {
     expect(last().payload).toEqual({ agent_type: 'omp', leaf_worker: false, task: '检查' });
   });
 
-  it('refuses a launch field it cannot carry instead of dropping it', async () => {
-    await expect(api.createSession({ profile_id: 'omp', task: '检查', env: { A: '1' } })).rejects.toThrow('环境变量');
-    expect(commands()).toHaveLength(0);
+  it('carries env, extra args, stdio MCP and reviewer tuning instead of dropping them', async () => {
+    const caps = { follow_up: true, resume: true, interrupt: true, interactive: false, bypass: false };
+    await load({ profiles: [
+      { id: 'omp', engine: 'omp', enabled: true, available: true, reason: null, model: 'demo/one', models: ['demo/one'],
+        name: null, description: null, when_to_use: null, thinking_level: null, capabilities: caps },
+      { id: 'cc', engine: 'claude', enabled: true, available: true, reason: null, model: 'claude/sonnet', models: ['claude/sonnet'],
+        name: null, description: null, when_to_use: null, thinking_level: null, capabilities: caps },
+    ] });
+    await api.createSession({
+      profile_id: 'cc', task: '检查', env: 'A=1\nB=two=2', extra_args: ['--flag', 'value'],
+      mcp_servers: { fs: { command: 'fs.exe', args: ['--root', 'W:/demo'] } },
+      approval_reviewer: { enabled: true, notes: '只看高风险操作', max_auto_approvals: 3 },
+    });
+    expect(last().payload).toEqual({
+      agent_type: 'cc', leaf_worker: false, task: '检查', env: { A: '1', B: 'two=2' }, extra_args: ['--flag', 'value'],
+      mcp_servers: { fs: { command: 'fs.exe', args: ['--root', 'W:/demo'] } }, approval_reviewer: true,
+      approval_reviewer_notes: '只看高风险操作', approval_reviewer_max_auto_approvals: 3,
+    });
+  });
+
+  it('carries an env object and a reviewer opt-out the same way', async () => {
+    await api.createSession({ profile_id: 'omp', task: '检查', env: { A: '1' }, approval_reviewer: { enabled: false } });
+    expect(last().payload).toEqual({ agent_type: 'omp', leaf_worker: false, task: '检查', env: { A: '1' }, approval_reviewer: false });
   });
 
   it('sends the title', async () => {
@@ -538,7 +558,8 @@ describe('the owner\'s settings', () => {
     await expect(save({ id: day.id, expected: 7 })).rejects.toMatchObject({ code: 'revision_conflict' });
     expect((await save({ id: day.id, name: '白天', expected: 1 }, '新总则')).presets.items[1]).toMatchObject({ name: '白天', version: 2, instructions: '新总则' });
     await act({ op: 'delete', id: day.id });
-    await expect(act({ op: 'restore', id: day.id })).rejects.toMatchObject({ code: 'unsupported' });
+    await act({ op: 'restore', id: day.id });
+    expect(last().payload.routing).toMatchObject({ restore_fallback: true, restore_id: day.id });
   });
 
   it('chooses the profile that reviews', async () => {
@@ -602,7 +623,8 @@ describe('launch options', () => {
   it('says why an option is refused, already in the preview', async () => {
     await expect(api.createSession({ profile_id: 'omp', task: '检查', extra_roots: ['W:/demo'] })).rejects.toThrow('不支持其中一项启动设置');
     const local = { profile_id: 'cc', task: '检查', mcp_servers: { fs: { command: 'fs.exe' } } };
-    expect(await api.launchPreview(local)).toMatchObject({ ok: false, error: 'MCP fs 只能用 url 接入，启动命令要写在受信配置里' });
+    // A local (stdio) MCP server is part of the restored launch contract, so the preview accepts it.
+    expect(await api.launchPreview(local)).toMatchObject({ ok: true, mcp_servers: { fs: { command: 'fs.exe' } } });
   });
 });
 
@@ -814,5 +836,133 @@ describe('records', () => {
     await api.listSessions();
     expect(await api.transcript('a')).toMatchObject({ status: 'waiting_parent', pending_interaction: { request_id: 'r1' } });
     await expect(api.terminalTicket('a')).rejects.toThrow('不在本机');
+  });
+});
+
+describe('v2 parity restoration', () => {
+  it('passes the session envelope through listSessions and keeps idle rows active', async () => {
+    const recent = [{ id: 'ev1', kind: 'notice', text: 'Hub 已重启' }];
+    const restart = { restart_id: 'rs-1', outcome: 'restarted' };
+    await load({
+      recent_events: recent, default_cwd: 'W:/work', doubao_dispatch_degraded: { reason: 'no_token' }, restart_result: restart,
+      sessions: [{ session_id: 'empty', status: 'idle', engine: 'codex', task: '' }],
+    });
+    const data = await api.listSessions();
+    expect(data).toMatchObject({
+      recent_events: recent, default_cwd: 'W:/work', doubao_dispatch_degraded: { reason: 'no_token' }, restart_result: restart,
+    });
+    expect(data.sessions[0]).toMatchObject({ session_id: 'empty', status: 'idle', process_alive: true, turn_open: false });
+  });
+
+  it('sends a live interjection only to a running turn, and queues otherwise', async () => {
+    await load({ sessions: [{ session_id: 'r' }] });
+    await api.listSessions();
+    await api.sendMessage('r', '插一句');
+    expect(last()).toMatchObject({ action: 'send_to_subagent', target: { session_id: 'r' }, payload: { text: '插一句', intent: 'interject' } });
+    await api.sendMessage('r', '等会再说', { intent: 'queue' });
+    expect(last().payload).toEqual({ text: '等会再说', intent: 'queue' });
+    hub.set('r', { status: 'idle' });
+    await api.listSessions();
+    await api.sendMessage('r', '下一轮再做');
+    expect(last().payload).toEqual({ text: '下一轮再做', intent: 'queue' });
+  });
+
+  it('forwards the group scope flag when applying a principle to the whole group', async () => {
+    await load({ sessions: [{ session_id: 'a', requests: [demoRequest('a', 'r1')] }] });
+    await api.listSessions();
+    await api.respondInteraction('a', { request_id: 'r1', decision: 'approve', approval_principle: '本组只读可以放行', principle_group_scope: true });
+    expect(last().payload).toEqual({ decision: 'approve', approval_principle: '本组只读可以放行', principle_group_scope: true });
+  });
+
+  it('starts any profile with an empty task', async () => {
+    await load();
+    await expect(api.createSession({ profile_id: 'omp', task: '' })).resolves.toMatchObject({ session: { agent_type: 'omp' } });
+    expect(last().payload).toEqual({ agent_type: 'omp', leaf_worker: false, task: '' });
+  });
+
+  it('deletes a managed account through the accounts channel', async () => {
+    const id = 'acc0000000000000001';
+    await load({ settings: { accounts: {
+      accounts: { [id]: { engine: 'codex', name: '工作账号', enabled: true, state: 'ready', managed: true } },
+      bindings: { codex: {}, agy: {} }, pools: { codex: [], agy: [] }, policies: {}, weights: {},
+    } } });
+    expect((await api.engineAccounts()).accounts.map((row: any) => row.id)).toContain(id);
+    await api.engineAccounts({ engine: 'codex', account: id, action: 'delete' });
+    expect(last()).toMatchObject({ action: 'configure', payload: { accounts: { delete: { engine: 'codex', account: id } } } });
+    expect((await api.engineAccounts()).accounts.map((row: any) => row.id)).not.toContain(id);
+  });
+
+  it('acknowledges a restart result with an empty 204 body', async () => {
+    await load();
+    await expect(api.ackRestartResult('rs-1')).resolves.toEqual({ ok: true });
+    expect(hub.acked).toEqual([{ restart_id: 'rs-1' }]);
+    expect(hub.calls.find((call: any) => call.path === '/api/hub/restart-result/ack')).toMatchObject({ method: 'POST' });
+    await load({ owner: false });
+    await expect(api.ackRestartResult('rs-2')).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('rescans profiles through POST /api/profiles/rescan and falls back to the refresh read', async () => {
+    await load({ default_cwd: 'W:/work' });
+    const catalog = await api.rescanProfiles();
+    expect(hub.calls.some((call: any) => call.method === 'POST' && call.path === '/api/profiles/rescan')).toBe(true);
+    expect(catalog).toMatchObject({ default_cwd: 'W:/work', profiles: { omp: { engine: 'omp' } }, engines_catalog: { omp: { enabled: true } } });
+
+    vi.mocked(fetch).mockImplementationOnce(async () => new Response(JSON.stringify({ v: 1, error: 'unknown', code: 'unknown' }), { status: 404 }));
+    const fallback = await api.rescanProfiles();
+    const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    expect(urls).toContain('/api/profiles?refresh=1');
+    expect(fallback.profiles.omp).toBeTruthy();
+  });
+
+  it('reads the recent routing-critic audit log with the query the page asks for', async () => {
+    const recent = {
+      v: 1, window_hours: 48, limit: 20, total: 1,
+      summary: { total: 1, pass: 1, warning: 0, high_risk: 0, overridden: 0, error: 0, block_rate: 0, override_rate: 0 },
+      items: [{
+        review_id: 'rv1', session_id: 's1', turn_id: 't1', created_at: 1_760_000_000, verdict: 'PASS', agent_type: 'codex',
+        model: 'gpt-5.1', thinking_level: 'high', overridden: false, override_reason: null, summary: '没问题', reasons: [], latency_ms: 120, error_code: null,
+      }],
+    };
+    await load({ routingRecent: recent });
+    await expect(api.getRoutingCriticRecent({ limit: 20, windowHours: 48 })).resolves.toEqual(recent);
+    expect(hub.calls.find((call: any) => call.path === '/api/routing-critic/recent')).toMatchObject({ search: '?limit=20&window_hours=48' });
+  });
+
+  it('probes the external approval reviewer backend with an empty body', async () => {
+    const probe = { ok: false, latency_ms: 1200, mode: 'external_api', protocol: 'responses', model: 'gpt-5.1', error_code: 'http_401', detail: 'invalid api key' };
+    await load({ reviewerProbe: probe });
+    await expect(api.testApprovalReviewerConfig()).resolves.toEqual(probe);
+    expect(hub.calls.find((call: any) => call.path === '/api/approval-reviewer/probe')).toMatchObject({ method: 'POST', body: {} });
+  });
+
+  it('saves every editable profile field the owner changed, and creates without a template', async () => {
+    const caps = { follow_up: true, resume: true, interrupt: true, interactive: false, bypass: false };
+    await load({ profiles: [{
+      id: 'mine', engine: 'codex', enabled: true, available: true, reason: null, model: 'gpt-5.2-codex', models: ['gpt-5.2-codex'],
+      model_notes: {}, name: '我的代理', description: null, when_to_use: null, thinking_level: null, capabilities: caps, editable: true,
+      executable: 'codex.exe', cwd: 'W:/a', home: null, roots: ['W:/r'], env: { X: '1' }, args: ['--x'], bypass_approvals: true,
+      max_concurrency: 3, mcp_servers: {}, loopback_proxy: null,
+    }] });
+    const catalog = await api.listProfiles();
+    expect(catalog.profiles.mine).toMatchObject({
+      editable: true, executable: 'codex.exe', cwd: 'W:/a', roots: ['W:/r'], env: { X: '1' }, args: ['--x'],
+      bypass_approvals: true, max_concurrency: 3,
+    });
+    await api.saveProfile({ ...catalog.profiles.mine, name: '改名', env: { X: '2', Y: '3' }, args: ['--y'], max_concurrency: 4 });
+    expect(last()).toMatchObject({ payload: { profiles: { mine: { name: '改名', env: { X: '2', Y: '3' }, args: ['--y'], max_concurrency: 4 } } } });
+
+    await api.saveProfile({
+      id: 'fresh', engine: 'codex', name: '新代理', enabled: true, default_model: '', default_thinking_level: '', description: null,
+      when_to_use: null, executable: 'codex.exe', cwd: 'W:/fresh', env: { K: 'V' }, args: ['--x'], bypass_approvals: true,
+      max_concurrency: 2, roots: ['W:/r'], models: ['gpt-5.2-codex'], mcp_servers: { fs: { command: 'fs.exe' } },
+      loopback_proxy: 'http://127.0.0.1:7890',
+    }, { createOnly: true });
+    expect(last().payload).toEqual({
+      create_profile: {
+        id: 'fresh', engine: 'codex', name: '新代理', enabled: true, executable: 'codex.exe', cwd: 'W:/fresh', env: { K: 'V' },
+        args: ['--x'], bypass_approvals: true, max_concurrency: 2, roots: ['W:/r'], models: ['gpt-5.2-codex'],
+        mcp_servers: { fs: { command: 'fs.exe' } }, loopback_proxy: 'http://127.0.0.1:7890',
+      },
+    });
   });
 });

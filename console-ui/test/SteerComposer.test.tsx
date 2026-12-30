@@ -159,13 +159,14 @@ describe('resolveSteerMode precedence', () => {
 });
 
 describe('mode copy and controls', () => {
-  it('offers 追加 as the primary action while a turn is open', async () => {
+  it('offers 插话 as the primary action while a turn is open', async () => {
     const modes: string[] = [];
     await mount({ session: row({ turn_open: true }), onModeChange: (mode) => modes.push(mode) });
-    expect(host.querySelector('.sc-pill')?.textContent).toBe('追加');
-    expect(textarea()?.getAttribute('aria-label')).toBe('追加一条消息，这一轮结束后发送');
+    expect(host.querySelector('.sc-pill')?.textContent).toBe('插话');
+    expect(textarea()?.getAttribute('aria-label')).toBe('插话一条消息，补充给正在进行的这一轮');
+    expect(textarea()?.getAttribute('placeholder')).toBe('插话：补充给正在进行的这一轮');
     expect(textarea()?.disabled).toBe(false);
-    expect(sendButton()?.textContent).toBe('追加');
+    expect(sendButton()?.textContent).toBe('插话');
     expect(sendButton()?.disabled).toBe(false);
     expect(sendButton()?.classList.contains('btn-primary')).toBe(true);
     expect(modes).toEqual(['interject']);
@@ -181,6 +182,25 @@ describe('mode copy and controls', () => {
     expect(host.querySelector('.sc-pill')?.textContent).toBe('继续');
     expect(sendButton()?.textContent).toBe('继续');
     expect(host.querySelector('.sc-hint')?.textContent).toContain('自动恢复');
+  });
+
+  it('sends an interjection while the turn is open and queues once it is not', async () => {
+    const onSend = vi.fn(async (_id: string, _payload: SteerSendPayload): Promise<SteerSendResult> => ({ ok: true }));
+    await mount({ session: row({ turn_open: true }), onSend });
+    type(textarea()!, '先跑测试再提交');
+    await flush();
+    press(textarea()!, 'Enter');
+    await flush();
+    expect(onSend.mock.calls[0][1]).toEqual({ text: '先跑测试再提交', intent: 'interject' });
+
+    render(null, host);
+    resetSteerComposerState();
+    await mount({ session: row({ turn_open: false }), onSend });
+    type(textarea()!, '下一轮再补');
+    await flush();
+    press(textarea()!, 'Enter');
+    await flush();
+    expect(onSend.mock.calls[1][1]).toEqual({ text: '下一轮再补', intent: 'queue' });
   });
 
   it('locks the box while queued and says which place in line the session holds', async () => {
@@ -315,7 +335,7 @@ describe('delivery strip', () => {
     click(host.querySelector('.sc-retry'));
     await flush();
     expect(onSend).toHaveBeenCalledTimes(1);
-    expect(onSend.mock.calls[0][1]).toEqual({ text: 'still there?', intent: 'steer' });
+    expect(onSend.mock.calls[0][1]).toEqual({ text: 'still there?', intent: 'queue' });
   });
 
   it('merges a later poll into the receipt already shown instead of replacing it', async () => {
@@ -509,7 +529,7 @@ describe('sending and drafts', () => {
     click(retry);
     await flush();
     expect(onSend).toHaveBeenCalledTimes(2);
-    expect(onSend.mock.calls[1][1]).toEqual({ text: 'ship it now', intent: 'steer' });
+    expect(onSend.mock.calls[1][1]).toEqual({ text: 'ship it now', intent: 'queue' });
   });
 
   it('shows a 409 refused by a late POST on the remounted composer and keeps the draft', async () => {
@@ -548,7 +568,7 @@ describe('sending and drafts', () => {
     click(host.querySelector('.sc-retry'));
     await flush();
     expect(onSend).toHaveBeenCalledTimes(1);
-    expect(onSend.mock.calls[0][1]).toEqual({ text: 'the old text', intent: 'steer' });
+    expect(onSend.mock.calls[0][1]).toEqual({ text: 'the old text', intent: 'queue' });
 
     // Before and after the acceptance the reader's own text is untouched — the retry is a resend.
     expect(textarea()?.value).toBe('a brand new draft');

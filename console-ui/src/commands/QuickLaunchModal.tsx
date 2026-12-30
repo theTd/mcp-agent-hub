@@ -48,6 +48,7 @@ import type {
   LaunchPreviewReply,
   LaunchProfile,
   LaunchRequest,
+  ModelOption,
   LaunchedRecord,
   LaunchSessionSummary,
   QuickLaunchModalProps,
@@ -140,6 +141,9 @@ function hubDiagnostic(text: string | null | undefined, fallback: string): strin
   if (/mcp/i.test(text ?? '')) return 'MCP 配置未通过 Hub 校验：请检查高级选项中的服务器定义';
   if (/env|环境变量/i.test(text ?? '')) return '环境变量未通过 Hub 校验：请检查高级选项';
   if (/args|参数|command/i.test(text ?? '')) return '启动参数未通过 Hub 校验：请检查高级选项';
+  // The shipped Hub client turns its fixed codes into plain Chinese sentences ("这个 Profile 已停用").
+  // Keep those; a message carrying a path or a URL is held back as a possible echo of what was typed.
+  if (text && /[\u3400-\u9fff]/.test(text) && !/[A-Za-z]:[\\/]|https?:\/\//i.test(text)) return text;
   return fallback;
 }
 
@@ -232,7 +236,11 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
   const levels = thinkingLevelsFor(profile, engines, draft.model);
   const defaultLevel = defaultThinkingLevel(profile, engines, draft.model);
   const defaultModel = defaultModelEntry(profile, engines);
-  const modelLabel = (id: string) => models.find((model) => model.id === id)?.label || id;
+  const modelText = (model: ModelOption): string => model.display_name || model.label || model.id;
+  const modelLabel = (id: string) => {
+    const found = models.find((model) => model.id === id);
+    return found ? modelText(found) : id;
+  };
   const chips = useMemo(() => cwdChips(recentCwds), [recentCwds]);
   const reviewerHint = reviewHint(profile, reviewerConfig, draft.approvalMode, Boolean(limit));
   const engine = String(profile?.engine ?? '').toLowerCase();
@@ -505,13 +513,11 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     }, 0);
   };
 
-  // The owner's own shell starts without a task.
-  const taskRequired = Boolean(limit?.taskRequired) && !profile?.interactive;
+  // Any profile may start without a task: an empty task opens the interactive session directly.
   const noBypass = Boolean(limit) && !profile?.bypass_approvals;
   const submit = async (queueIfFull = false): Promise<void> => {
     if (submitOwner.current !== null) return;
     const built = buildLaunch(draft, profile, engines, reviewerConfig);
-    if (taskRequired && !draft.task.trim()) built.errors.task = '请填写任务';
     if (hasLaunchErrors(built.errors)) {
       setErrors(built.errors);
       const first = firstErrorField(built.errors);
@@ -811,8 +817,8 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
     const entry = models.find((model) => model.id === wanted);
     const firstEnabled = models.find((model) => model.enabled !== false);
     return entry && entry.enabled === false
-      ? `Profile 默认（${entry.label || wanted} 已停用 → ${firstEnabled?.label || firstEnabled?.id || '无可用模型'}）`
-      : `Profile 默认（${entry?.label || wanted}）`;
+      ? `Profile 默认（${modelText(entry)} 已停用 → ${firstEnabled ? modelText(firstEnabled) : '无可用模型'}）`
+      : `Profile 默认（${entry ? modelText(entry) : wanted}）`;
   })();
 
   return (
@@ -926,12 +932,12 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
           </div>
 
           <label class="field" data-ql-field="task">
-            <span class="field-label">初始任务 {!taskRequired && <span class="opt">可选</span>}</span>
+            <span class="field-label">初始任务 <span class="opt">可选</span></span>
             <textarea
               ref={taskRef}
               rows={4}
               value={draft.task}
-              placeholder={taskRequired ? 'Ctrl+Enter 启动' : '留空则直接进入交互界面 · Ctrl+Enter 启动'}
+              placeholder="留空则直接进入交互界面 · Ctrl+Enter 启动"
               spellcheck={false}
               aria-invalid={errors.task ? 'true' : undefined}
               onInput={(event) => patch({ task: event.currentTarget.value })}
@@ -987,7 +993,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
               onClick={() => togglePanel('model')}
             >
               <span class="ql-ov-label">模型</span>
-              {draft.model ? modelLabel(draft.model) : defaultModel?.label || defaultModel?.id || '默认'}
+              {draft.model ? modelLabel(draft.model) : defaultModel ? modelText(defaultModel) : '默认'}
             </button>
             <button
               type="button"
@@ -1034,7 +1040,7 @@ export function QuickLaunchModal(props: QuickLaunchModalProps): JSX.Element | nu
                       <option value="">{defaultModelLabel}</option>
                       {models.filter((model) => model.enabled !== false).map((model) => (
                         <option key={model.id} value={model.id} title={model.note ?? undefined}>
-                          {model.label && model.label !== model.id ? `${model.label} (${model.id})` : model.id}
+                          {modelText(model) !== model.id ? `${modelText(model)} (${model.id})` : model.id}
                         </option>
                       ))}
                     </select>

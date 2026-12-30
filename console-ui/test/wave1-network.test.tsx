@@ -402,8 +402,10 @@ describe('Wave 3 surface wiring', () => {
       element<HTMLButtonElement>('[data-action="rescan"]').click();
       await settle();
     });
-    expect(reads(app.calls.slice(start)).map(({ url }) => url.pathname + url.search))
-      .toEqual(['/api/profiles?refresh=true']);
+    const rescans = app.calls.slice(start).filter(({ url }) => url.pathname === '/api/profiles/rescan');
+    expect(rescans).toHaveLength(1);
+    expect(rescans[0]!.method).toBe('POST');
+    expect(reads(app.calls.slice(start)).map(({ url }) => url.pathname + url.search)).not.toContain('/api/profiles?refresh=true');
   });
 
   it('opens Concurrency Settings on queue_full and launches immediately on a successful retry', async () => {

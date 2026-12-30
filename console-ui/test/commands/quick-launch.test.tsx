@@ -992,3 +992,32 @@ describe('QuickLaunchModal IME composition', () => {
     expect(line.textContent).not.toContain('powershell');
   });
 });
+
+describe('QuickLaunchModal v2 parity restoration (Q3, Q8)', () => {
+  it('shows the discovered display name for the default model and launches any Profile with an empty task', async () => {
+    const engines: EngineCatalog = {
+      ...ENGINES,
+      codex: {
+        ...ENGINES.codex,
+        default_model: 'gpt-6.2-sol',
+        models: [{
+          id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol',
+          thinking_levels: ['low', 'medium', 'high'], default_thinking_level: 'medium',
+        }],
+      },
+    };
+    const { root, submitLaunch } = mount({ engines });
+    await vi.advanceTimersByTimeAsync(250);
+    await flush();
+    expect(element(root, '.ql-ov').textContent).toContain('GPT-6.2 Sol');
+    expect(element(root, '[data-ql-field="task"] .field-label').textContent).toContain('可选');
+    const task = element<HTMLTextAreaElement>(root, '[data-ql-field="task"] textarea');
+    expect(task.placeholder).toBe('留空则直接进入交互界面 · Ctrl+Enter 启动');
+
+    element<HTMLButtonElement>(root, '.modal-foot .btn-primary').click();
+    await flush();
+    expect(submitLaunch).toHaveBeenCalledTimes(1);
+    const [request] = submitLaunch.mock.calls[0] as [LaunchRequest, LaunchSubmitOptions | undefined];
+    expect(request).toMatchObject({ profile_id: 'codex-tui', task: null, cwd: 'E:\\repo\\alpha' });
+  });
+});

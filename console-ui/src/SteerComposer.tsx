@@ -31,7 +31,8 @@ export type SteerMode = 'disabled' | 'context' | 'interject' | 'followup' | 'res
 
 export interface SteerSendPayload {
   text: string;
-  intent: 'steer';
+  /** `interject` joins the open turn; `queue` waits for the next one. */
+  intent: 'interject' | 'queue';
 }
 
 export interface SteerSendResult {
@@ -163,6 +164,11 @@ export function resolveSteerMode(
   return 'resume';
 }
 
+/** A live turn (or a pending question) takes an interjection; a later turn queues the text. */
+export function steerIntent(mode: SteerMode): 'interject' | 'queue' {
+  return mode === 'followup' || mode === 'resume' ? 'queue' : 'interject';
+}
+
 /** Why a disabled composer is disabled, in the operator's words. */
 export function disabledReason(session: HubSession | null | undefined): string {
   if (!session) return '会话不可用';
@@ -198,10 +204,10 @@ const MODE_COPY: Record<SteerMode, ModeCopy> = {
     primary: false,
   },
   interject: {
-    pill: '追加',
-    placeholder: '追加：这一轮结束后发送',
-    hint: 'Enter 追加，Shift+Enter 换行',
-    send: '追加',
+    pill: '插话',
+    placeholder: '插话：补充给正在进行的这一轮',
+    hint: 'Enter 插话，Shift+Enter 换行',
+    send: '插话',
     primary: true,
   },
   followup: {
@@ -483,7 +489,7 @@ export function SteerComposer({
     setError(null);
     let result: SteerSendResult;
     try {
-      result = await (onSend ? onSend(sessionId, { text: sent, intent: 'steer' }) : NO_TRANSPORT);
+      result = await (onSend ? onSend(sessionId, { text: sent, intent: steerIntent(mode) }) : NO_TRANSPORT);
     } catch (thrown) {
       result = { ok: false, error: thrown instanceof Error ? thrown.message : String(thrown) };
     }
@@ -647,7 +653,7 @@ export function SteerComposer({
             rows={1}
             value={value}
             placeholder={mode === 'disabled' || resumeBlocked ? hint : copy.placeholder}
-            aria-label={mode === 'interject' ? '追加一条消息，这一轮结束后发送' : '发送消息给 Agent'}
+            aria-label={mode === 'interject' ? '插话一条消息，补充给正在进行的这一轮' : '发送消息给 Agent'}
             disabled={mode === 'disabled' || resumeBlocked}
             readOnly={busy}
             onInput={(event) => updateValue((event.target as HTMLTextAreaElement).value)}

@@ -9,10 +9,10 @@ import type {
   EngineCatalog, LaunchedRecord, LaunchOutcome, LaunchPorts, LaunchProfile,
   LaunchSeed, LaunchSessionSummary, PaletteAction, PaletteArchiveSession,
 } from './commands';
-import { isSettingsPageId, normalizeProfiles, SETTINGS_PAGES, SettingsWorkbench } from './settings';
+import { isSettingsPageId, normalizeProfiles, normalizeRoutingCriticRecent, SETTINGS_PAGES, SettingsWorkbench } from './settings';
 import type {
-  ProfilesPayload, ProfileRecipe, RoutingCriticPayload, ReviewerPayload, SettingsPageId, SettingsPorts, LoadedSettings,
-  SettingsUpdateStatus, UpdatePreferences, UpdateRequestAck, UpdateSnapshot,
+  ProfilesPayload, ProfileRecipe, ReviewerProbeResult, RoutingCriticPayload, ReviewerPayload,
+  SettingsPageId, SettingsPorts, LoadedSettings, SettingsUpdateStatus, UpdatePreferences, UpdateRequestAck, UpdateSnapshot,
 } from './settings';
 import { consoleTheme, type ThemeController } from './theme';
 import type { UpdateController, UpdateViewState } from './update-controller';
@@ -40,8 +40,11 @@ import type { TranscriptData, TranscriptRegistration, TranscriptTransport } from
 interface ConsoleApi {
   engineAccounts?: SettingsPorts['accounts'];
   listProfiles(refresh?: boolean): Promise<ProfilesPayload>;
+  rescanProfiles?(): Promise<ProfilesPayload>;
   getRoutingCriticConfig?(): Promise<RoutingCriticPayload | null>;
+  getRoutingCriticRecent?(query?: { limit?: number; windowHours?: number }): Promise<unknown>;
   getApprovalReviewerConfig?(): Promise<ReviewerPayload | null>;
+  testApprovalReviewerConfig?(): Promise<unknown>;
   saveProfile(profile: ProfileRecipe | Parameters<SettingsPorts['saveProfile']>[0],
     options?: Parameters<SettingsPorts['saveProfile']>[1]): Promise<ProfilesPayload & { profile: ProfileRecipe }>;
   deleteProfile(id: string): Promise<ProfilesPayload>;
@@ -59,7 +62,7 @@ interface ConsoleApi {
   testRoutingCriticConfig: SettingsPorts['testRoutingCriticConfig'];
   requestDesktopApp(body: { action: 'open_logs' } | {
     action: 'save_update_preferences'; preferences: UpdatePreferences;
-  }): Promise<UpdateRequestAck>;
+  } | { action: 'account_login'; account_id: string }): Promise<UpdateRequestAck>;
   launchPreview: LaunchPorts['previewLaunch'];
   createSession(body: Parameters<LaunchPorts['submitLaunch']>[0] & { queue_if_full: boolean }): Promise<{
     session: unknown;
@@ -441,6 +444,26 @@ export function mountWave1(options: Wave1Options) {
     renderCommands(store.getSnapshot());
   }
 
+  function loadedSettings(current: ProfilesPayload): LoadedSettings {
+    return {
+      profiles: normalizeProfiles(current.profiles),
+      engines: current.engines_catalog ?? {},
+      canDeriveProfiles: current.can_derive_profiles === true,
+      canEditProfiles: current.can_edit_profiles === true || current.can_derive_profiles === true,
+      concurrency: current.concurrency ?? {},
+      routing: {
+        presets: current.presets,
+        global_routing_instructions: current.global_routing_instructions ?? '',
+        subagent_idle_timeout_minutes: current.subagent_idle_timeout_minutes ?? 60,
+        routing_guide_markdown: current.routing_guide_markdown ?? '',
+      },
+      routingCritic,
+      reviewer,
+      defaultCwd: current.default_cwd ?? null,
+      hubPort: current.hub_port ?? null,
+    };
+  }
+
   const catalogLoads = new Map<boolean, Promise<LoadedSettings>>();
   function loadSettings(refresh = false): Promise<LoadedSettings> {
     const pending = catalogLoads.get(refresh) ?? (!refresh ? catalogLoads.get(true) : undefined);
@@ -454,23 +477,7 @@ export function mountWave1(options: Wave1Options) {
 
     const load = Promise.all([profilesRequest, reviewerRequest, routingCriticRequest]).then(() => {
       if (destroyed) throw new DOMException('Aborted', 'AbortError');
-      const current = profileData;
-      return {
-        profiles: normalizeProfiles(current.profiles),
-        engines: current.engines_catalog ?? {},
-        canDeriveProfiles: current.can_derive_profiles === true,
-        concurrency: current.concurrency ?? {},
-        routing: {
-          presets: current.presets,
-          global_routing_instructions: current.global_routing_instructions ?? '',
-          subagent_idle_timeout_minutes: current.subagent_idle_timeout_minutes ?? 60,
-          routing_guide_markdown: current.routing_guide_markdown ?? '',
-        },
-        routingCritic,
-        reviewer,
-        defaultCwd: current.default_cwd ?? null,
-        hubPort: current.hub_port ?? null,
-      };
+      return loadedSettings(profileData);
     }).finally(() => catalogLoads.delete(refresh));
     catalogLoads.set(refresh, load);
     return load;
@@ -529,12 +536,35 @@ export function mountWave1(options: Wave1Options) {
     accounts: source.engineAccounts,
     dispatchPauses: source.dispatchPauses,
     pauseDispatch: api.pauseDispatch,
-    rescanEngines: () => loadSettings(true),
+    rescanEngines: async () => {
+      if (source.rescanProfiles) {
+        const data = await updateCatalog(source.rescanProfiles());
+        if (destroyed) throw new DOMException('Aborted', 'AbortError');
+        return loadedSettings(data);
+      }
+      return loadSettings(true);
+    },
     async saveProfile(payload, options) {
       const data = await updateCatalog(source.saveProfile(payload, options));
       return data.profile;
     },
     async deleteProfile(id) { await updateCatalog(source.deleteProfile(id)); },
+    onUndoDeleteProfile({ recipe, name }) {
+      snackbar({
+        message: `已删除 Profile「${name}」`,
+        undo: { label: '撤销', run: () => {
+          void updateCatalog(source.saveProfile(recipe, { createOnly: true })).then(
+            () => {
+              if (destroyed) return;
+              settingsRefresh += 1;
+              renderSettings(store.getSnapshot());
+              snackbar({ message: `已恢复 Profile「${name}」`, tone: 'success' });
+            },
+            (error) => banner({ message: `恢复 Profile 失败：${error.message}`, tone: 'danger' }),
+          );
+        } },
+      });
+    },
     async setEngineEnabled(...args) { await updateCatalog(source.toggleEngine(...args)); },
     async setModelEnabled(...args) { await updateCatalog(source.toggleEngineModel(...args)); },
     async setModelsEnabled(...args) { await updateCatalog(source.toggleEngineModelsBatch(...args)); },
@@ -546,6 +576,27 @@ export function mountWave1(options: Wave1Options) {
     saveRoutingCriticConfig: saveRoutingCritic,
     saveReviewerConfig: saveReviewer,
     testRoutingCriticConfig: () => source.testRoutingCriticConfig(),
+    async loadRoutingCriticRecent(query) {
+      if (!source.getRoutingCriticRecent) throw new Error('当前 Hub 不支持路由复查审计');
+      return normalizeRoutingCriticRecent(await source.getRoutingCriticRecent(query));
+    },
+    async testReviewerConfig(): Promise<ReviewerProbeResult> {
+      if (!source.testApprovalReviewerConfig) throw new Error('当前 Hub 不支持测试审批配置');
+      const raw = (await source.testApprovalReviewerConfig()) as Record<string, unknown> | null;
+      return {
+        ok: raw?.ok === true,
+        latency_ms: typeof raw?.latency_ms === 'number' ? raw.latency_ms : null,
+        mode: typeof raw?.mode === 'string' ? raw.mode : null,
+        protocol: typeof raw?.protocol === 'string' ? raw.protocol : null,
+        model: typeof raw?.model === 'string' ? raw.model : null,
+        error_code: typeof raw?.error_code === 'string' ? raw.error_code : null,
+        detail: typeof raw?.detail === 'string' ? raw.detail : null,
+      };
+    },
+    async loginAccount(accountId) {
+      const ack = await source.requestDesktopApp({ action: 'account_login', account_id: accountId });
+      return { requestId: ack.request_id };
+    },
     readUpdate: async () => updateSnapshot(await options.updateController?.refresh()),
     watchUpdate: (listener) => options.updateController?.subscribe((view) => listener(updateSnapshot(view)))
       ?? (() => undefined),

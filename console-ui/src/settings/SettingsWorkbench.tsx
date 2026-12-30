@@ -781,6 +781,8 @@ export function SettingsWorkbench({
     profiles: snapshot?.profiles ?? {},
     engines: snapshot?.engines ?? {},
     canDerive: snapshot?.canDeriveProfiles === true,
+    canEdit: snapshot?.canEditProfiles === true
+      || Object.values(snapshot?.profiles ?? {}).some((recipe) => recipe.editable === true),
   }), [snapshot]);
   const enginesData = useMemo(() => ({
     engines: snapshot?.engines ?? {},
@@ -991,7 +993,7 @@ export function SettingsWorkbench({
 
             <section class="swb-page" data-page="accounts" role="tabpanel"
               id="swb-panel-accounts" aria-labelledby="swb-tab-accounts" hidden={active !== 'accounts'}>
-              <AccountsPage accounts={accounts} models={() => selectPage('engines')} />
+              <AccountsPage accounts={accounts} models={() => selectPage('engines')} ports={ports} />
             </section>
 
             <section
@@ -1053,6 +1055,7 @@ export function SettingsWorkbench({
                 onRetry={() => { void load(); }}
                 ports={ports}
                 bridge={bridges['routing-critic']}
+                active={active === 'routing-critic'}
               />
             </section>
 

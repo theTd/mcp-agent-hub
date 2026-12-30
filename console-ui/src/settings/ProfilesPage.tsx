@@ -2,9 +2,10 @@
  * Page 1 — `profiles`.
  *
  * A 240px master column (search + one row per profile) next to the detail editor. The draft is the
- * unit of work: it survives switching pages and is compared against the last confirmed profile. The
- * engine, command, approval mode and environment belong to the trusted file; a new profile takes them
- * from the template it is made from.
+ * unit of work: it survives switching pages and is compared against the last confirmed profile. A new
+ * profile can inherit a trusted template, or be written from scratch for any engine the owner has;
+ * a profile the Hub marks `editable` shows every field the owner may change (command, directories,
+ * environment, arguments, MCP servers, approval).
  */
 import type { JSX } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -35,6 +36,8 @@ export interface ProfilesPageData {
   engines: Record<string, EngineInfo>;
   /** Whether this Hub can make and delete profiles. */
   canDerive: boolean;
+  /** Whether the owner may edit every field of a profile here. */
+  canEdit?: boolean;
 }
 
 export interface ProfilesPageProps extends SettingsPageProps<ProfilesPageData> {
@@ -49,7 +52,9 @@ type Pending = { kind: 'select'; id: string } | { kind: 'new' } | null;
 const canonical = (draft: ProfileDraft): string => JSON.stringify(profilePayload(draft));
 
 const LOCKED_NOTE = '引擎、启动命令、参数、环境变量和审批方式写在受信配置文件里，这里不能改。模型和思考等级留空时沿用配置文件里的值。';
+const EDITABLE_NOTE = '这些字段保存在这个账号的 Hub 配置文件里；保存后对新会话生效，已归档的会话不受影响。';
 const CANNOT_DERIVE = '当前 Hub 还不支持在这里新建 Profile';
+const NO_ENGINE = '当前 Hub 还没有可用的引擎';
 
 export function ProfilesPage({
   data, loading, error, onRetry, anchor, ports, bridge, rescan, errorMessage,
@@ -99,6 +104,7 @@ export function ProfilesPage({
   const engines = data.engines;
   const profiles = data.profiles;
   const { canDerive } = data;
+  const canEdit = data.canEdit === true || Object.values(profiles).some((entry) => entry.editable === true);
   const dirty = useMemo(() => canonical(draft) !== baseline, [draft, baseline]);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
@@ -204,13 +210,14 @@ export function ProfilesPage({
     if (saving) return false;
     const current = draftRef.current;
     const payload = profilePayload(current);
-    const found = current.isNew ? validateNewProfile(current, dataRef.current.profiles) : {};
+    const found = validateNewProfile(current, dataRef.current.profiles);
     setErrors(found);
-    const problem = found.template ?? found.id ?? null;
+    const problem = Object.values(found).find(Boolean) ?? null;
     setFormError(problem);
     if (problem) {
       bridge.fail(problem);
-      (found.template ? templateRef : idRef).current?.focus();
+      if (found.template) templateRef.current?.focus();
+      else if (found.id) idRef.current?.focus();
       return false;
     }
     setSaving(true);
@@ -305,11 +312,13 @@ export function ProfilesPage({
       id = `${base}-copy-${suffix}`;
       suffix += 1;
     }
-    const template = profileTemplates(dataRef.current.profiles)
+    // A trusted template can seed a copy; an owner-editable profile is copied field for field instead.
+    const template = !current.editable && profileTemplates(dataRef.current.profiles)
       .some(([own]) => own === (current.template || current.id)) ? current.template || current.id : '';
     const next: ProfileDraft = {
-      ...current, isNew: true, id, template, name: current.name ? `${current.name} 副本` : '',
+      ...current, isNew: true, editable: true, id, template, name: current.name ? `${current.name} 副本` : '',
     };
+    if (!template) next.engine = current.engine;
     setSelectedId(null);
     applyDraft(next, newProfileDraft(template, dataRef.current.profiles));
     bridge.setDirty(true);
@@ -330,7 +339,8 @@ export function ProfilesPage({
       await ports.deleteProfile(id);
       selectedIdRef.current = null;
       setSelectedId(null);
-      bridge.announce(`已删除 ${name}`);
+      if (ports.onUndoDeleteProfile && recipe) ports.onUndoDeleteProfile({ recipe, name });
+      else bridge.announce(`已删除 ${name}`);
       seedForced.current = true;
       await bridge.refresh();
     } catch (failure) {
@@ -362,6 +372,14 @@ export function ProfilesPage({
   const usingProfiles = draft.defaultModel
     ? profileIdsUsingDefault(profiles, draft.engine, draft.defaultModel)
     : [];
+  const engineIds = useMemo(() => Object.keys(engines).sort((a, b) => engineName(a, engines).localeCompare(engineName(b, engines), 'zh-CN')), [engines]);
+  const canCreate = canEdit ? engineIds.length > 0 || templates.length > 0 : canDerive && templates.length > 0;
+  const canDuplicate = canDerive || canEdit;
+  // New Hubs say directly whether the row may be deleted; older ones only allowed derived profiles.
+  const canDelete = Boolean(recipe && (typeof recipe.removable === 'boolean' ? recipe.removable : Boolean(recipe.template)));
+  // A profile made from a template inherits the trusted file's fields; its own fields open once the
+  // profile is the account's (editable), or when a new profile is written from scratch.
+  const showAdvanced = canEdit && (draft.isNew ? !draft.template : recipe?.editable === true);
 
   return (
     <>
@@ -387,8 +405,8 @@ export function ProfilesPage({
                   : '重新扫描'}
           </button>
           <button type="button" class="btn btn-primary btn-sm" data-action="new-profile"
-            disabled={!canDerive || !templates.length}
-            title={!canDerive ? CANNOT_DERIVE : templates.length ? undefined : '受信配置里没有启用的 Profile 可作模板'} onClick={requestNew}>
+            disabled={!canCreate}
+            title={!canCreate ? (!canEdit && !canDerive ? CANNOT_DERIVE : NO_ENGINE) : undefined} onClick={requestNew}>
             <Icon name="plus" />
             新建
           </button>
@@ -463,7 +481,7 @@ export function ProfilesPage({
             })}
             {!rows.length && (
               <div class="list-empty">
-                {filter.trim() ? '没有匹配的 Profile。' : '还没有 Profile。请先在受信配置文件里添加。'}
+                {filter.trim() ? '没有匹配的 Profile。' : '还没有 Profile。请新建一个，或在受信配置文件里添加。'}
               </div>
             )}
           </div>
@@ -486,11 +504,11 @@ export function ProfilesPage({
             {!draft.isNew && (
               <>
                 <button type="button" class="btn btn-sm" data-action="duplicate-profile"
-                  disabled={!canDerive} title={canDerive ? undefined : CANNOT_DERIVE} onClick={duplicate}>
+                  disabled={!canDuplicate} title={canDuplicate ? undefined : CANNOT_DERIVE} onClick={duplicate}>
                   <Icon name="copy" />
                   复制为新 Profile
                 </button>
-                {recipe?.template && <button
+                {canDelete && <button
                   type="button"
                   class={armedDelete ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-danger-text'}
                   data-action="delete-profile"
@@ -528,7 +546,7 @@ export function ProfilesPage({
               </div>
             )}
 
-            <p class="swb-inline-note">{LOCKED_NOTE}</p>
+            <p class="swb-inline-note">{canEdit ? EDITABLE_NOTE : LOCKED_NOTE}</p>
             {recipe?.unavailable && (
               <p class="swb-inline-note is-warn">当前不能启动：{recipe.unavailable}</p>
             )}
@@ -564,17 +582,17 @@ export function ProfilesPage({
                 </Field>
                 {draft.isNew ? (
                   <Field label="模板" code="template" error={errors.template}
-                    hint="引擎、启动命令和审批方式都沿用这个 Profile。">
+                    hint="沿用模板的启动命令和审批方式；也可以不用模板，直接为任意引擎新建。">
                     <select
                       ref={templateRef}
                       value={draft.template}
                       onChange={(event) => {
                         const template = event.currentTarget.value;
                         update({ template, engine: profiles[template]?.engine ?? '', defaultModel: '', defaultThinking: '' });
-                        setErrors((prev) => ({ ...prev, template: undefined }));
+                        setErrors((prev) => ({ ...prev, template: undefined, engine: undefined }));
                       }}
                     >
-                      <option value="">选择模板…</option>
+                      <option value="">不使用模板（直接选择引擎）</option>
                       {templates.map(([id, { name, engine }]) => (
                         <option value={id} key={id}>{name || id} · {engineName(engine, engines)}</option>
                       ))}
@@ -584,6 +602,19 @@ export function ProfilesPage({
                   <Field label="引擎" code="engine"
                     hint={recipe?.template ? `由「${profiles[recipe.template]?.name || recipe.template}」派生。` : undefined}>
                     <input type="text" value={engineName(draft.engine, engines)} readOnly />
+                  </Field>
+                )}
+                {draft.isNew && !draft.template && (
+                  <Field label="引擎" code="engine" error={errors.engine} hint="从这个引擎的模型目录里选择默认模型。">
+                    <select
+                      value={draft.engine}
+                      onChange={(event) => update({ engine: event.currentTarget.value, defaultModel: '', defaultThinking: '' })}
+                    >
+                      <option value="">选择引擎…</option>
+                      {engineIds.map((id) => (
+                        <option value={id} key={id}>{engineName(id, engines)}</option>
+                      ))}
+                    </select>
                   </Field>
                 )}
                 <Field
@@ -640,7 +671,132 @@ export function ProfilesPage({
               )}
             </Card>
 
-            {recipe?.bypass_approvals && <p class="swb-inline-note is-warn">这个 Profile 跳过审批，高风险操作会直接执行。</p>}
+            {showAdvanced && (
+              <>
+                <Card title="审批">
+                  <div class="form-grid">
+                    <Field label="跳过审批" code="bypass_approvals" class="full"
+                      hint="打开后这个 Profile 的高风险操作会直接执行，不再询问。">
+                      <Switch
+                        checked={draft.bypassApprovals}
+                        onChange={(checked) => update({ bypassApprovals: checked })}
+                        label="跳过审批（bypass_approvals）"
+                      />
+                    </Field>
+                  </div>
+                </Card>
+
+                <Card title="启动与命令">
+                  <div class="form-grid">
+                    <Field label="可执行文件" code="executable" error={errors.executable}
+                      hint={draft.isNew && !draft.template ? '引擎的启动命令或可执行文件路径。' : '留空沿用配置文件里的值。'}>
+                      <input
+                        type="text"
+                        class="mono-input"
+                        value={draft.executable}
+                        spellcheck={false}
+                        placeholder={draft.isNew && !draft.template ? '例如 codex' : '按配置文件'}
+                        onInput={(event) => update({ executable: event.currentTarget.value })}
+                      />
+                    </Field>
+                    <Field label="工作目录" code="cwd" error={errors.cwd}
+                      hint={draft.isNew && !draft.template ? '新会话的默认目录。' : '留空沿用配置文件里的值。'}>
+                      <input
+                        type="text"
+                        class="mono-input"
+                        value={draft.cwd}
+                        spellcheck={false}
+                        placeholder={draft.isNew && !draft.template ? '例如 ~/work 或项目目录' : '按配置文件'}
+                        onInput={(event) => update({ cwd: event.currentTarget.value })}
+                      />
+                    </Field>
+                    <Field label="主目录" code="home" hint="引擎的登录目录；留空沿用配置文件或默认目录。">
+                      <input
+                        type="text"
+                        class="mono-input"
+                        value={draft.home}
+                        spellcheck={false}
+                        placeholder="按配置文件"
+                        onInput={(event) => update({ home: event.currentTarget.value })}
+                      />
+                    </Field>
+                    <Field label="并发上限" code="max_concurrency" error={errors.maxConcurrency} hint="同时最多跑几个会话；留空不限。">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={draft.maxConcurrency}
+                        placeholder="不限"
+                        onInput={(event) => update({ maxConcurrency: event.currentTarget.value })}
+                      />
+                    </Field>
+                    <Field label="回环代理" code="loopback_proxy" error={errors.loopbackProxy}
+                      hint="只接受 http://127.0.0.1:端口；留空沿用配置文件。">
+                      <input
+                        type="text"
+                        class="mono-input"
+                        value={draft.loopbackProxy}
+                        spellcheck={false}
+                        placeholder="按配置文件"
+                        onInput={(event) => update({ loopbackProxy: event.currentTarget.value })}
+                      />
+                    </Field>
+                  </div>
+                </Card>
+
+                <Card title="高级">
+                  <div class="form-grid">
+                    <Field label="额外可读目录" code="roots" class="full" optional hint="每行一个目录路径。">
+                      <textarea
+                        rows={2}
+                        class="mono-input"
+                        value={draft.roots}
+                        spellcheck={false}
+                        onInput={(event) => update({ roots: (event.currentTarget as HTMLTextAreaElement).value })}
+                      />
+                    </Field>
+                    <Field label="环境变量" code="env" class="full" optional error={errors.env} hint="每行一个 KEY=VALUE。">
+                      <textarea
+                        rows={3}
+                        class="mono-input"
+                        value={draft.env}
+                        spellcheck={false}
+                        onInput={(event) => update({ env: (event.currentTarget as HTMLTextAreaElement).value })}
+                      />
+                    </Field>
+                    <Field label="启动参数" code="args" class="full" optional hint="每行一个参数，按顺序追加到启动命令后。">
+                      <textarea
+                        rows={2}
+                        class="mono-input"
+                        value={draft.args}
+                        spellcheck={false}
+                        onInput={(event) => update({ args: (event.currentTarget as HTMLTextAreaElement).value })}
+                      />
+                    </Field>
+                    <Field label="可用模型" code="models" class="full" optional hint="每行或逗号分隔一个模型 ID；留空沿用配置文件。">
+                      <textarea
+                        rows={2}
+                        class="mono-input"
+                        value={draft.models}
+                        spellcheck={false}
+                        onInput={(event) => update({ models: (event.currentTarget as HTMLTextAreaElement).value })}
+                      />
+                    </Field>
+                    <Field label="MCP 服务器" code="mcp_servers" class="full" optional error={errors.mcpServers}
+                      hint='JSON 对象，例如 {"fs":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem"]}}；也支持 url 接入。'>
+                      <textarea
+                        rows={4}
+                        class="mono-input"
+                        value={draft.mcpServers}
+                        spellcheck={false}
+                        onInput={(event) => update({ mcpServers: (event.currentTarget as HTMLTextAreaElement).value })}
+                      />
+                    </Field>
+                  </div>
+                </Card>
+              </>
+            )}
+
+            {(draft.bypassApprovals || recipe?.bypass_approvals) && <p class="swb-inline-note is-warn">这个 Profile 跳过审批，高风险操作会直接执行。</p>}
           </div>
 
           {(errorMessage || formError) && <FormError message={errorMessage || formError} />}

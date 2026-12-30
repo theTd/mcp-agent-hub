@@ -9,6 +9,7 @@ const ERROR_TEXT = {
   account_exists: '这个引擎已有同名账号',
   account_home_too_long: '数据目录的路径太长，Codex 账号无法使用',
   account_home_unsafe: '账号目录不符合安全要求，不能使用',
+  account_in_use: '这个账号还有未归档的活跃会话，请先关闭后再删除',
   account_not_managed: '这个账号的目录写在受信配置里，不由 Hub 管理',
   account_root_missing: '数据目录不可用，不能添加账号',
   account_unavailable: '绑定的登录账号当前不可用',
@@ -208,6 +209,7 @@ export function toInteraction(request, { waitingOn = 'parent', seenAt = 0, engin
     evidence: JSON.stringify([command, offered, request.details ?? null, request.incomplete_command === true,
       request.principle_required === true, request.option_digest ?? null]),
     principle_required: request.principle_required === true,
+    active_principles: request.active_principles ?? null,
     ...adviceOf(request.advice),
     plain_answers: true,
     free_answer: offered.includes('answer'),
@@ -242,6 +244,12 @@ export function toSession(row, { interaction = null, deliveries = [], reviewer, 
     : row.status === 'failed' && row.error === 'terminated' ? 'terminated'
     : row.status === 'running' && interaction?.waiting_on === 'parent' ? 'waiting_parent' : row.status;
   const firstLine = String(row.task ?? '').trim().split('\n', 1)[0];
+  // An interactive session with no task keeps the `idle` state: it is alive, but no turn is open.
+  const idle = row.status === 'idle';
+  // Before v2 the Hub only named the owner; a row without `spawned_by` keeps that reading.
+  const spawnedBy = row.spawned_by !== undefined
+    ? row.spawned_by
+    : row.owner ? { process: row.owner === 'policy' ? '审批代理' : row.owner } : null;
   return {
     session_id: row.session_id,
     title: row.title || firstLine || null,
@@ -259,7 +267,7 @@ export function toSession(row, { interaction = null, deliveries = [], reviewer, 
     end_reason: endText(row.error),
     last_turn_error: row.error ? { kind: row.error, message: failureText(row), retryable: false } : null,
     exit_code: row.exit_code ?? null,
-    process_alive: alive,
+    process_alive: alive || idle,
     turn_open: row.status === 'running',
     turn_id: row.turn_id ?? null,
     task_id: row.task_id ?? null,
@@ -270,10 +278,25 @@ export function toSession(row, { interaction = null, deliveries = [], reviewer, 
     paused_by: row.archived ? [] : pausesOf(row, pauses),
     context_window: row.context_window ?? null,
     effective_thinking_level: row.thinking_level ?? null,
+    effective_model_label: row.effective_model_label ?? null,
     routing_preset: row.route ?? null,
     owner: row.owner || null,
-    // The client in charge of it. The Hub's own reviews carry a reserved name.
-    spawned_by: row.owner ? { process: row.owner === 'policy' ? '审批代理' : row.owner } : null,
+    // Who started it: another session (`{session_id, title}`), a process (`{process, pid}`), or nobody.
+    spawned_by: spawnedBy,
+    git_root: row.git_root ?? null,
+    worktree_name: row.worktree_name ?? null,
+    git_repo_label: row.git_repo_label ?? null,
+    git_project_root: row.git_project_root ?? null,
+    files_changed: Array.isArray(row.files_changed) ? row.files_changed : [],
+    conversation_ref: row.conversation_ref ?? null,
+    step_count: Number(row.step_count ?? 0),
+    current_activity: row.current_activity ?? null,
+    last_output_at: seconds(row.last_output_at_ms ?? null),
+    approval_principle_group: row.approval_principle_group ?? null,
+    approval_reviewer: row.approval_reviewer ?? reviewer?.approval_reviewer ?? null,
+    approval_reviewer_status: row.approval_reviewer_status ?? reviewer?.approval_reviewer_status ?? null,
+    undelivered_count: Number(row.undelivered_count ?? 0),
+    undelivered_since: seconds(row.undelivered_since_ms ?? null),
     account: row.account ?? null,
     created_at: row.created_at ?? seconds(row.created_at_ms),
     updated_at: seconds(row.updated_at_ms),
@@ -288,7 +311,6 @@ export function toSession(row, { interaction = null, deliveries = [], reviewer, 
     resume_block_reason: row.read_only ? '旧版历史，只读' : row.resumable ? null : '没有可续接的引擎会话',
     archived: row.archived === true,
     read_only: row.read_only === true,
-    ...reviewer,
   };
 }
 
@@ -311,9 +333,11 @@ const DELIVERY = {
 /** A message receipt. Only a refused or cancelled one may be sent again. */
 export function toDelivery(receipt, text, at) {
   const [state, reason] = DELIVERY[receipt.state] ?? ['unconfirmed', null];
+  // A live interjection the engine could not take is queued instead; the receipt says why.
+  const fallback = receipt.fallback_reason ? `已改为排队：${codeText(receipt.fallback_reason)}` : null;
   return {
     submit_id: receipt.command_id, state, at, text,
-    reason: receipt.error ? codeText(receipt.error) : reason,
+    reason: receipt.error ? codeText(receipt.error) : fallback ?? reason,
     retryable: state === 'failed',
   };
 }
@@ -536,30 +560,94 @@ function offers({ disabled_models: off, enabled_models: kept, disabled_model_gro
   return !list(off).includes(model) && (!list(groups).includes(groupOf(model)) || list(kept).includes(model));
 }
 
-/** `template` names the profile that this one was made from; the trusted file's own have none. */
-function toRecipe(profile, template = null) {
-  return {
+/** Profile fields the owner may edit here; a derived or projected profile carries none of them. */
+const PROFILE_EDIT_FIELDS = [
+  'executable', 'cwd', 'home', 'roots', 'env', 'args', 'bypass_approvals', 'max_concurrency',
+  'mcp_servers', 'models', 'loopback_proxy',
+];
+
+/**
+ * `template` names the profile that this one was made from; the trusted file's own have none.
+ * The owner (`editable`) also gets every field the settings form may change back to the Hub.
+ */
+function toRecipe(profile, full = null) {
+  const editable = profile.editable === true || full?.editable === true;
+  const source = editable ? { ...full, ...profile } : profile;
+  // The Hub decides whether the owner may delete this row (`removable`); older Hubs omit it.
+  const removable = typeof profile.removable === 'boolean' ? profile.removable
+    : typeof full?.removable === 'boolean' ? full.removable : undefined;
+  const recipe = {
     id: profile.id, name: profile.name ?? null, engine: profile.engine, enabled: profile.enabled !== false,
     description: profile.description ?? null, when_to_use: profile.when_to_use ?? null,
     default_model: profile.model ?? null, default_thinking_level: profile.thinking_level ?? null,
     interactive: profile.capabilities?.interactive === true,
-    bypass_approvals: profile.capabilities?.bypass === true,
+    bypass_approvals: typeof source.bypass_approvals === 'boolean' ? source.bypass_approvals : profile.capabilities?.bypass === true,
     unavailable: profile.available === false ? codeText(profile.reason) || '原因未知' : null,
-    template,
+    template: full?.template ?? profile.template ?? null,
+    editable,
+    ...(removable !== undefined ? { removable } : {}),
   };
+  if (editable) for (const field of PROFILE_EDIT_FIELDS) recipe[field] = source[field] ?? null;
+  return recipe;
 }
 
-/** One engine: its profiles, and for the owner every model with its switch and note. */
+/** One engine: its profiles, and for the owner every model with its label, switch and note. */
 function toEngine(engine, profiles, settings) {
   const set = settings?.engines?.[engine] ?? {};
   const notes = Object.assign({}, ...profiles.map((profile) => profile.model_notes), set.model_notes);
-  const known = profiles.flatMap(({ id, model, models }) => [model, ...list(settings?.profiles?.[id]?.models), ...list(models)]);
+  // Discovery names each model and lists the thinking levels it accepts; profiles of one engine
+  // share it, so the engine catalog is the union of what its profiles reported.
+  const details = new Map();
+  const levels = new Set(list(set.thinking_levels));
+  for (const profile of profiles) {
+    for (const level of list(profile.thinking_levels)) levels.add(level);
+    for (const detail of list(profile.model_details)) {
+      if (!detail || !detail.id) continue;
+      const id = String(detail.id);
+      // A model's friendly label: the discovery label when it says more than the id, else its display name.
+      const label = detail.label && detail.label !== id ? detail.label : (detail.display_name ?? detail.label ?? null);
+      const known = details.get(id);
+      if (known) {
+        known.thinking_levels = [...new Set([...known.thinking_levels, ...list(detail.thinking_levels)])];
+        known.label ??= label;
+        known.display_name ??= detail.display_name ?? detail.label ?? null;
+        known.context_window ??= detail.context_window ?? null;
+      } else {
+        details.set(id, {
+          id,
+          label,
+          display_name: detail.display_name ?? detail.label ?? null,
+          thinking_levels: list(detail.thinking_levels).filter(Boolean),
+          context_window: detail.context_window ?? null,
+        });
+      }
+    }
+  }
+  const known = [
+    ...profiles.flatMap(({ id, model, models }) => [model, ...list(settings?.profiles?.[id]?.models), ...list(models)]),
+    ...details.keys(),
+  ];
+  const models = [...new Set(known.filter(Boolean))].map((id) => {
+    const detail = details.get(id);
+    const thinking = detail?.thinking_levels ?? [];
+    return {
+      id,
+      label: detail?.label ?? null,
+      display_name: detail?.display_name ?? null,
+      enabled: offers(set, id),
+      note: notes[id] ?? null,
+      thinking_levels: thinking.length ? [...new Set(thinking)] : null,
+      ...(detail?.context_window != null ? { context_window: detail.context_window } : {}),
+    };
+  });
+  const thinking = [...new Set([...models.flatMap((model) => model.thinking_levels ?? []), ...levels])];
   return {
     name: engine,
     enabled: set.enabled !== false && (Boolean(settings) || profiles.some((profile) => profile.enabled !== false && profile.reason !== 'engine_disabled')),
     installed: profiles.some((profile) => profile.available !== false || !['engine_unavailable', 'executable_missing'].includes(profile.reason)),
     default_model: profiles[0].model ?? null,
-    models: [...new Set(known.filter(Boolean))].map((id) => ({ id, enabled: offers(set, id), note: notes[id] ?? null })),
+    models,
+    thinking_levels: thinking,
     disabled_model_groups: list(set.disabled_model_groups),
   };
 }
@@ -576,17 +664,28 @@ function toUsage(engine, load, { engines = {}, default: shared = null, model_gro
 /** The presets of the owner's settings, and the one that a launch without a project gets now. */
 function toPresets(routing, effective) {
   const items = list(routing.items);
+  // Active quota failovers arrive in milliseconds; the route panel reads epoch seconds.
+  const failovers = {};
+  if (routing.failovers && typeof routing.failovers === 'object' && !Array.isArray(routing.failovers)) {
+    for (const [source, entry] of Object.entries(routing.failovers)) {
+      if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') continue;
+      const until = seconds(entry.until_ms);
+      if (until === null) continue;
+      failovers[source] = { id: entry.id, until };
+    }
+  }
   return {
     items, active: routing.active ?? '', version: routing.revision, revision: routing.revision,
     previous: items.some((item) => item.id === routing.previous) ? routing.previous : null,
     policy: { projects: {}, fallbacks: {}, fallback_minutes: 0, ...routing.policy },
     temporary: routing.temporary ? { id: routing.temporary.id, until: seconds(routing.temporary.until_ms) } : null,
+    failovers,
     ...(effective ? { effective: { id: effective.id, name: effective.name, source: effective.source, revision: effective.revision } } : {}),
   };
 }
 
 /** `/api/profiles`, the owner's `/api/settings` and the queued rows, as the settings and launch forms read them. */
-export function toCatalog({ profiles = [], concurrency = {}, load = [], routing }, settings, rows = []) {
+export function toCatalog({ profiles = [], concurrency = {}, load = [], routing, default_cwd: cwd = '', can_edit_profiles: canEdit = false }, settings, rows = []) {
   const engines = Map.groupBy(profiles, (profile) => profile.engine);
   const usage = Object.fromEntries([...engines.keys()].map((engine) => [engine, toUsage(engine, load, concurrency)]));
   const queued = rows.filter((row) => row.status === 'queued').map((row) => ({
@@ -594,9 +693,12 @@ export function toCatalog({ profiles = [], concurrency = {}, load = [], routing 
     engine: row.engine ?? null, position: row.queue?.position ?? null, queued_at: seconds(row.created_at_ms),
   }));
   const active = settings?.routing?.items?.find((item) => item.id === settings.routing.active);
+  const recipes = profiles.map((profile) => [profile.id, toRecipe(profile, settings?.profiles?.[profile.id] ?? null)]);
   return {
-    profiles: Object.fromEntries(profiles.map((profile) => [profile.id, toRecipe(profile, settings?.profiles?.[profile.id]?.template)])),
+    default_cwd: cwd ?? '',
+    profiles: Object.fromEntries(recipes),
     can_derive_profiles: managesAccounts(settings?.accounts),
+    can_edit_profiles: canEdit === true || recipes.some(([, recipe]) => recipe.editable) || managesAccounts(settings?.accounts),
     engines_catalog: Object.fromEntries([...engines].map(([engine, own]) => [engine, toEngine(engine, own, settings)])),
     concurrency: {
       config: { ...concurrency, queue_timeout_sec: concurrency.queue_timeout_sec || null }, usage, queued,
@@ -640,9 +742,25 @@ export function toAccounts({ accounts = {}, resting = [], usage: reported, ...sh
   };
 }
 
+/** The external review backend's masked summary; secrets never leave the trusted file. */
+const REVIEW_BACKEND_FIELDS = [
+  'configured', 'enabled', 'protocol', 'base_url', 'model', 'reasoning_effort', 'timeout_sec',
+  'max_concurrency', 'api_key_configured',
+];
+
+function toReviewBackend(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const backend = Object.fromEntries(REVIEW_BACKEND_FIELDS.map((field) => [field, raw[field] ?? null]));
+  backend.configured = raw.configured === true;
+  backend.enabled = raw.enabled !== false;
+  backend.api_key_configured = raw.api_key_configured === true;
+  return backend;
+}
+
 /** `approval` of the owner's settings. An engine the review does not name may be reviewed. */
 export function toReviewer({ approval = {}, profiles = {} }) {
-  const review = approval.review ?? {};
+  const { backend: inline, ...rest } = approval.review ?? {};
+  const review = rest;
   const agents = Object.entries(profiles).filter(([, profile]) => !isShell(profile));
   const engines = [...new Set(Object.values(profiles).map((profile) => profile.engine))];
   return {
@@ -652,6 +770,7 @@ export function toReviewer({ approval = {}, profiles = {} }) {
       ...review, enabled: review.enabled === true, agent: approval.agent ?? '',
       engines: Object.fromEntries(engines.map((engine) => [engine, review.engines?.[engine] !== false])),
     },
+    backend: toReviewBackend(approval.backend ?? inline),
     engines_meta: engines.map((engine) => ({ engine, supported: !isShell({ engine }), reason: '这个引擎没有审批入口' })),
     agents: agents.map(([id, profile]) => ({ id, name: profile.name || id, model: profile.model ?? null })),
   };

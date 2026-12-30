@@ -112,7 +112,7 @@ it('treats the archive modal as the active surface and disposes read-only xterm 
   click('#historyComposerMount [type="submit"]');
   await settle();
   const send = app.calls.find(({ url }) => url.pathname.endsWith('/old/message'));
-  expect(JSON.parse(String(send?.init.body))).toEqual({ text: '继续任务', intent: 'steer' });
+  expect(JSON.parse(String(send?.init.body))).toEqual({ text: '继续任务', intent: 'queue' });
   expect(app.terminals[2].dispose).toHaveBeenCalledOnce();
   expect(app.terminals[0].dispose).not.toHaveBeenCalled();
   expect(element('#historyModal').hidden).toBe(true);

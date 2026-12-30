@@ -36,7 +36,10 @@ export interface LaunchProfile {
 
 export interface ModelOption {
   id: string;
+  /** Friendly short label the Hub derives from the model's display name. */
   label?: string | null;
+  /** The engine's own name for the model (e.g. from its discovery metadata). */
+  display_name?: string | null;
   note?: string | null;
   enabled?: boolean;
   thinking_levels?: readonly string[];

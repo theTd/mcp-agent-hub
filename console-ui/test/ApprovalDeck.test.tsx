@@ -451,6 +451,21 @@ describe('ApprovalDeck click guards', () => {
     }));
   });
 
+  it('keeps 本组 selectable on a plain-answers Hub when the session has a principle group', async () => {
+    const state = createApprovalState();
+    const api = apiStub();
+    const grouped = subject({ plain_answers: true }, { approval_principle_group: 'g-1' });
+    expect(grouped.pending_interaction?.plain_answers).toBe(true);
+    render(deck(grouped, api, state, () => true), host);
+    await flush();
+    const radios = Array.from(host.querySelectorAll<HTMLElement>('.ad-principle-row [role="radio"]'));
+    expect(radios[1]?.hasAttribute('disabled')).toBe(false);
+    expect(radios[1]?.getAttribute('title')).toBeNull();
+    radios[1]!.click();
+    await flush();
+    expect(radios[1]?.getAttribute('aria-checked')).toBe('true');
+  });
+
   it('scrolls the opened principles list into view once it has something to show', async () => {
     const original = Element.prototype.scrollIntoView;
     const scrollIntoView = vi.fn();

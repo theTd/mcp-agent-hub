@@ -13,9 +13,11 @@ import {
   canonicalReviewerDraft,
   reviewerDraftFromPayload,
   validateReviewerDraft,
+  type ReviewerBackend,
   type ReviewerDraft,
   type ReviewerFieldErrors,
   type ReviewerPayload,
+  type ReviewerProbeResult,
   type SettingsPageProps,
 } from './types';
 
@@ -25,6 +27,76 @@ export interface ReviewerPageData {
 
 export interface ReviewerPageProps extends SettingsPageProps<ReviewerPageData> {
   errorMessage: string | null;
+}
+
+const PROTOCOL_NAMES: Readonly<Record<string, string>> = {
+  chat_completions: 'Chat Completions',
+  responses: 'Responses',
+};
+
+/** Runs the live probe: it validates the external backend or the local reviewer Agent, whichever serves. */
+function ProbeControls({ probe, onTest, testAvailable }: {
+  probe: { state: 'idle' | 'testing' | 'done'; result?: ReviewerProbeResult; error?: string };
+  onTest: () => void;
+  testAvailable: boolean;
+}): JSX.Element | null {
+  if (!testAvailable) return null;
+  const result = probe.result;
+  return (
+    <div class="swb-row">
+      <button type="button" class="btn btn-sm" data-action="test-reviewer"
+        disabled={probe.state === 'testing'} onClick={onTest}>
+        {probe.state === 'testing' && <span class="spinner spinner-12" aria-hidden="true" />}
+        {probe.state === 'testing' ? '正在测试…' : '测试配置'}
+      </button>
+      {probe.state === 'done' && probe.error && (
+        <span class="swb-inline-note is-danger" role="alert">{probe.error}</span>
+      )}
+      {probe.state === 'done' && result && (
+        <span class={result.ok ? 'swb-inline-note' : 'swb-inline-note is-danger'} role="status">
+          {result.ok
+            ? `测试通过${result.latency_ms != null ? ` · ${Math.round(result.latency_ms)} ms` : ''}${result.model ? ` · ${result.model}` : ''}`
+            : `测试失败：${result.detail || result.error_code || '没有响应'}`}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** The external HTTP review backend, when one is configured. Its secrets never come back here. */
+function ExternalBackendCard({ backend, probe, onTest, testAvailable }: {
+  backend: ReviewerBackend | null;
+  probe: { state: 'idle' | 'testing' | 'done'; result?: ReviewerProbeResult; error?: string };
+  onTest: () => void;
+  testAvailable: boolean;
+}) {
+  if (!backend) {
+    return (
+      <Card title="外部 API 审批后端" sub="外部 HTTP 评审后端写在受信配置文件里；当前没有配置，只使用上方的评审 Profile。">
+        <p class="swb-inline-note">未配置外部 API 审批后端。</p>
+        <ProbeControls probe={probe} onTest={onTest} testAvailable={testAvailable} />
+      </Card>
+    );
+  }
+  const rows: ReadonlyArray<[string, string]> = [
+    ['协议', backend.protocol ? (PROTOCOL_NAMES[backend.protocol] ?? backend.protocol) : '—'],
+    ['接口地址', backend.base_url || '已配置（隐藏）'],
+    ['模型', backend.model || '—'],
+    ['推理强度', backend.reasoning_effort || '默认'],
+    ['单次超时', backend.timeout_sec != null ? `${backend.timeout_sec} 秒` : '—'],
+    ['最大并发', backend.max_concurrency != null ? String(backend.max_concurrency) : '—'],
+    ['API Key', backend.api_key_configured ? '已配置（不回显）' : '未配置'],
+  ];
+  return (
+    <Card title="外部 API 审批后端" sub="地址、模型和 API Key 写在受信配置文件里，这里只读显示。">
+      <div class="swb-row">
+        <span class={'swb-badge' + (backend.enabled ? ' is-accent' : '')}>{backend.enabled ? '已启用' : '已停用'}</span>
+        <span class="swb-card-sub">密钥只保存在受信配置文件里，页面不显示也不接受修改。</span>
+      </div>
+      <ReadonlyRows rows={[...rows]} />
+      <ProbeControls probe={probe} onTest={onTest} testAvailable={testAvailable} />
+    </Card>
+  );
 }
 
 export function ReviewerPage({
@@ -42,6 +114,9 @@ export function ReviewerPage({
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, flashSaved] = useFlash();
+  const [probe, setProbe] = useState<{ state: 'idle' | 'testing' | 'done'; result?: ReviewerProbeResult; error?: string }>(
+    { state: 'idle' },
+  );
 
   const saveRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
   const revertRef = useRef<() => void>(() => undefined);
@@ -135,6 +210,20 @@ export function ReviewerPage({
   const revert = (): void => seed(dataRef.current.reviewer);
   revertRef.current = revert;
 
+  const runProbe = async (): Promise<void> => {
+    if (probe.state === 'testing') return;
+    if (!ports.testReviewerConfig) {
+      setProbe({ state: 'done', error: '当前 Hub 不支持测试配置' });
+      return;
+    }
+    setProbe({ state: 'testing' });
+    try {
+      setProbe({ state: 'done', result: await ports.testReviewerConfig() });
+    } catch (failure) {
+      setProbe({ state: 'done', error: errorText(failure) });
+    }
+  };
+
   return (
     <>
       <header class="swb-page-head">
@@ -199,6 +288,14 @@ export function ReviewerPage({
             </Field>
           </div>
         </Card>
+
+        <ExternalBackendCard
+          backend={data.reviewer.backend ?? null}
+          probe={probe}
+          onTest={() => { void runProbe(); }}
+          testAvailable={Boolean(ports.testReviewerConfig)
+            && (data.reviewer.backend?.configured === true || Boolean(data.reviewer.config?.agent))}
+        />
 
         <Card title="限额与超时" sub="超时与并发是保护：模型慢或没有回应时，不能把队列拖死。">
           <div class="form-grid">

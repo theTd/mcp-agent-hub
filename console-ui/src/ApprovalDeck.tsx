@@ -248,8 +248,8 @@ export function ApprovalDeck({ model, session, api, state, refresh, accept, step
                 <div class="segmented seg-xs" role="radiogroup" aria-label="原则范围">
                   {SCOPES.map(([scope, label]) => (
                     <button type="button" role="radio" key={scope} aria-checked={draft.scope === scope}
-                      disabled={scope === 'group' && (plain || !model.allowGroup)}
-                      title={plain && scope === 'group' ? '当前 Hub 接口不支持这个范围' : undefined}
+                      disabled={scope === 'group' && !model.allowGroup}
+                      title={scope === 'group' && !model.allowGroup ? '当前会话没有审批原则分组，不能选「本组」' : undefined}
                       onClick={() => { draft.scope = scope as PrincipleScope; repaint(); }}>{label}</button>
                   ))}
                 </div>

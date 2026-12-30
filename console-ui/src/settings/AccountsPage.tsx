@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import {
   DEFAULT_ACCOUNT_WEIGHT, DEFAULT_POOL_MEMBER, MAX_ACCOUNT_WEIGHT, clearCooldownRequest, weightRequest,
   type AccountEngine, type AccountRequest, type AccountRoutingPolicy, type AccountState, type AccountUsageSummary,
-  type EngineAccount, type LoadedAccountState, type SettingsPorts,
+  type DesktopAppInfo, type EngineAccount, type LoadedAccountState, type SettingsPorts, type UpdateSnapshot,
 } from './types';
 import './accounts.css';
 
@@ -333,10 +333,33 @@ function PoolBlock({ engine, accounts }: { engine: AccountEngine; accounts: Acco
   );
 }
 
-function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: Accounts }) {
+/** Why a desktop login intent did not finish; the receipt only carries the code. */
+function loginErrorText(code?: string | null): string {
+  if (!code) return '登录没有完成';
+  const known: Record<string, string> = {
+    account_login_failed: '登录没有完成，请重试',
+    hub_unavailable: '桌面应用没有找到 Runner 服务，请重启桌面应用后再试',
+    busy: '桌面应用正在处理另一个请求，请稍后再试',
+  };
+  return known[code] ?? `登录未完成（${code}）`;
+}
+
+export interface AccountLoginState {
+  accountId: string;
+  requestId: string | null;
+  phase: 'starting' | 'waiting' | 'done' | 'failed';
+  message: string;
+}
+
+function AccountGroup({ engine, accounts, desktop, login, onLogin }: {
+  engine: AccountEngine; accounts: Accounts; desktop: DesktopAppInfo | null;
+  login: AccountLoginState | null; onLogin: (row: EngineAccount) => void;
+}) {
   const { busy, state, apply } = accounts;
   const [editing, setEditing] = useState('');
   const [help, setHelp] = useState('');
+  const [armedDelete, setArmedDelete] = useState('');
+  const canDesktopLogin = desktop?.can_login_accounts === true;
   const rows = state?.accounts.filter(a => a.engine === engine) ?? [];
   const bound = Object.entries(state?.bindings[engine] ?? {});
   const pooled = state?.pools[engine].length ?? 0;
@@ -368,7 +391,11 @@ function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: A
       {rows.map(row => {
         const models = bound.filter(([, id]) => id === row.id).map(([model]) => model);
         const paused = row.status === 'disabled';
-        const login = row.managed && !paused;
+        const managed = row.managed === true;
+        const inPool = (state?.pools[engine] ?? []).includes(row.id);
+        const deleteBlock = models.length ? '请先解除下方的模型绑定'
+          : inPool ? '请先把账号移出账号池' : !state?.manageable ? CANNOT_MANAGE : undefined;
+        const loginBusy = login?.accountId === row.id && (login.phase === 'starting' || login.phase === 'waiting');
         const change = (action: AccountRequest['action']) => { void apply({ engine, account: row.id, action }); };
         return (
           <div key={row.id} class="swb-account-entry">
@@ -382,17 +409,38 @@ function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: A
                   <div class="swb-card-actions">
                     <PoolToggle engine={engine} id={row.id} name={row.name} ready={row.status === 'ready'}
                       accounts={accounts} />
-                    {login && row.status === 'ready' &&
-                      <button type="button" class="btn btn-sm btn-ghost" aria-expanded={help === row.id}
-                        onClick={() => setHelp(help === row.id ? '' : row.id)}>重新登录</button>}
+                    {managed && !paused &&
+                      <button type="button" class="btn btn-sm btn-ghost" data-action="account-login"
+                        disabled={busy || loginBusy}
+                        aria-expanded={canDesktopLogin ? undefined : help === row.id}
+                        title={canDesktopLogin
+                          ? (row.status === 'new' ? '在桌面应用里打开登录窗口' : '重新打开登录窗口，授权这个账号')
+                          : '查看登录命令'}
+                        onClick={() => {
+                          if (canDesktopLogin) onLogin(row);
+                          else setHelp(help === row.id ? '' : row.id);
+                        }}>{row.status === 'new' ? '登录' : '重新授权'}</button>}
                     <button type="button" class="btn btn-sm btn-ghost" disabled={busy || !!editing}
                       onClick={() => setEditing(row.id)}>重命名</button>
                     <button type="button" class="btn btn-sm btn-ghost" disabled={busy || !!models.length}
                       title={models.length ? '请先解除下方的模型绑定' : paused ? '恢复使用此账号' : '保留本机登录，暂停新建和恢复会话'}
                       onClick={() => change(paused ? 'enable' : 'disable')}>{paused ? '启用' : '停用'}</button>
+                    {managed && <button type="button"
+                      class={armedDelete === row.id ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-danger-text'}
+                      data-action="delete-account"
+                      disabled={busy || !!editing || !!deleteBlock}
+                      title={deleteBlock ?? '删除这个账号及其登录文件；已有会话不受影响'}
+                      aria-live="polite"
+                      onBlur={() => setArmedDelete('')}
+                      onClick={() => {
+                        if (armedDelete === row.id) { setArmedDelete(''); change('delete'); return; }
+                        setArmedDelete(row.id);
+                      }}>{armedDelete === row.id ? '确认删除?' : '删除账号'}</button>}
                   </div>
                 </div>}
-            {login && (row.status === 'new' || help === row.id) && <div class="swb-account-login">
+            {login?.accountId === row.id && <div class={'swb-account-login' + (login.phase === 'failed' ? ' is-danger' : '')}
+              role="status" aria-live="polite">{login.message}</div>}
+            {managed && (row.status === 'new' || help === row.id) && !canDesktopLogin && <div class="swb-account-login">
               <span>登录要在本机完成：先退出 Hub，再在终端运行下面的命令，并把两处路径换成这个 Hub 实际使用的配置文件和数据目录。
                 请在官方授权页核对账号身份。完成后启动 Hub，回到这里刷新状态。</span>
               <code>hub account login --profile "配置文件" --data-dir "数据目录" --account {row.id}</code>
@@ -414,7 +462,138 @@ function AccountGroup({ engine, accounts }: { engine: AccountEngine; accounts: A
   );
 }
 
-export function AccountsPage({ accounts, models }: { accounts: Accounts; models: () => void }): JSX.Element {
+/** How often an in-flight desktop login checks for its receipt, and how long it waits at most. */
+const LOGIN_POLL_INTERVAL_MS = 1000;
+const LOGIN_POLL_MAX_MS = 10 * 60 * 1000;
+
+export function AccountsPage({ accounts, models, ports }: {
+  accounts: Accounts; models: () => void; ports?: Partial<Pick<SettingsPorts, 'readUpdate' | 'watchUpdate' | 'loginAccount'>>;
+}): JSX.Element {
+  const [desktop, setDesktop] = useState<DesktopAppInfo | null>(null);
+  const [login, setLogin] = useState<AccountLoginState | null>(null);
+  const mounted = useRef(true);
+  const readUpdateRef = useRef(ports?.readUpdate);
+  readUpdateRef.current = ports?.readUpdate;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!ports?.readUpdate) return undefined;
+    let cancelled = false;
+    const show = (snapshot: UpdateSnapshot): void => {
+      if (!cancelled) setDesktop(snapshot.status?.desktop_app ?? null);
+    };
+    void ports.readUpdate().then(show, () => { /* keep the last known status */ });
+    const unwatch = ports.watchUpdate?.(show);
+    return () => {
+      cancelled = true;
+      unwatch?.();
+    };
+  }, [ports]);
+  // A login intent is settled by the desktop app's receipt, which rides on the update status poll.
+  useEffect(() => {
+    if (!login || login.phase !== 'waiting' || !login.requestId || !desktop) return;
+    const receipt = (desktop.receipts ?? []).find((item) => item.request_id === login.requestId);
+    if (!receipt) return;
+    if (receipt.phase === 'completed') {
+      const requestId = login.requestId;
+      setLogin((prev) => (prev && prev.requestId === requestId && prev.phase === 'waiting'
+        ? { ...prev, phase: 'done', message: '登录完成，正在刷新账号列表…' } : prev));
+      void accounts.apply().then((refreshed) => {
+        if (!mounted.current) return;
+        setLogin((prev) => (prev && prev.requestId === requestId && prev.phase === 'done'
+          ? { ...prev, message: refreshed ? '登录完成，账号状态已刷新' : '登录完成，但刷新账号列表失败，请点「刷新状态」重试' }
+          : prev));
+      });
+    } else {
+      setLogin({ ...login, phase: 'failed', message: loginErrorText(receipt.error_code) });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desktop, login]);
+  // Installed desktop builds report `supported: false` and schedule no passive status poll, so while a
+  // login is waiting this page polls the update status itself, pausing while hidden and stopping on
+  // the terminal receipt, a timeout or unmount.
+  const waitingLoginId = login?.phase === 'waiting' ? login.requestId : null;
+  useEffect(() => {
+    if (!waitingLoginId) return undefined;
+    let cancelled = false;
+    let timer: number | undefined;
+    let inFlight = false;
+    let settled = false;
+    let polls = 0;
+    const deadline = Date.now() + LOGIN_POLL_MAX_MS;
+    const maxPolls = Math.ceil(LOGIN_POLL_MAX_MS / LOGIN_POLL_INTERVAL_MS);
+    const stop = (): void => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const schedule = (): void => {
+      if (cancelled || settled || timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void tick();
+      }, LOGIN_POLL_INTERVAL_MS);
+    };
+    const tick = async (): Promise<void> => {
+      if (cancelled || settled || inFlight) return;
+      if (Date.now() >= deadline || polls >= maxPolls) {
+        settled = true;
+        setLogin((prev) => (prev && prev.requestId === waitingLoginId && prev.phase === 'waiting'
+          ? { ...prev, phase: 'failed', message: '等待登录结果超时，请重试' } : prev));
+        return;
+      }
+      if (document.hidden) {
+        schedule();
+        return;
+      }
+      const readUpdate = readUpdateRef.current;
+      if (!readUpdate) return;
+      inFlight = true;
+      polls += 1;
+      try {
+        const snapshot = await readUpdate();
+        if (cancelled) return;
+        const current = snapshot.status?.desktop_app ?? null;
+        if (current) setDesktop(current);
+        const receipt = (current?.receipts ?? []).find((item) => item.request_id === waitingLoginId);
+        if (receipt && (receipt.phase === 'completed' || receipt.phase === 'failed' || receipt.phase === 'rejected')) {
+          settled = true;
+          return;
+        }
+      } catch {
+        // A transient status read failure keeps the last known status and retries on the next tick.
+      } finally {
+        inFlight = false;
+        if (!cancelled && !settled) schedule();
+      }
+    };
+    const onVisibility = (): void => {
+      if (document.hidden || cancelled || settled) return;
+      stop();
+      void tick();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    schedule();
+    return () => {
+      cancelled = true;
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [waitingLoginId]);
+  const startLogin = (row: EngineAccount): void => {
+    if (!ports?.loginAccount) return;
+    setLogin({ accountId: row.id, requestId: null, phase: 'starting', message: '正在打开登录窗口…' });
+    void ports.loginAccount(row.id).then(
+      ({ requestId }) => setLogin({ accountId: row.id, requestId, phase: 'waiting', message: '已打开登录窗口，请在弹出的窗口里完成登录…' }),
+      (error: unknown) => setLogin({
+        accountId: row.id, requestId: null, phase: 'failed',
+        message: error instanceof Error ? error.message : '无法打开登录窗口',
+      }),
+    );
+  };
   return <>
     <header class="swb-page-head">
       <h2 class="swb-page-title">登录账号</h2>
@@ -431,7 +610,8 @@ export function AccountsPage({ accounts, models }: { accounts: Accounts; models:
           把多个账号加入账号池后，模型可选「轮询」（按顺序轮流使用池中的可用账号）、「权重随机」（按各账号的权重比例抽取）或「用量均衡」（{balanceRule(accounts.state)}）。
           额度用尽的账号会冷却一段时间，期间账号池跳过它，已有会话不会改用其他账号。</p>
         {accounts.state && ENGINES.map(engine =>
-          <AccountGroup key={engine} engine={engine} accounts={accounts} />)}
+          <AccountGroup key={engine} engine={engine} accounts={accounts}
+            desktop={desktop} login={login} onLogin={startLogin} />)}
         <div class="swb-card-sub">「可用」只表示账号目录存在，Hub 不检查登录是否有效。停用后保留登录文件，暂停新建和恢复会话。</div>
       </div>
     </div>
