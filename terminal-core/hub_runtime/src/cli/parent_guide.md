@@ -22,7 +22,7 @@ If the Hub came back on another port, use the handle, not the old URL.
 
 An `undelivered` wake reports messages that did not reach the worker. Inspect each `message_id` with `hub receipt ID` and keep waiting on the original handle. A paused dispatch stays queued. A session marked `needs_takeover` requires the desktop owner to hand it off before anyone can answer.
 
-On `review_pending`, retry the identical dispatch with the same ID later. The receipt may be absent during review. A `routing_audit_rejected` receipt is final. If an override is justified, use a new ID and keep each task unchanged except for the one-use `review_token` and a specific `routing_override_reason` on rejected tasks. Only the first rejection includes these tokens. Never log them or put them in a brief.
+On `review_pending`, retry the identical dispatch with the same ID later. The receipt may be absent during review. A `routing_audit_rejected` receipt is final (both `WARNING` and `HIGH_RISK` rejections can be overridden). If an override is justified, use a new ID and keep each task unchanged except for the one-use `review_token` from `rejected_specs` and a specific `routing_override_reason` on rejected tasks. Only the first rejection includes these tokens. Never log them or put them in a brief.
 
 ## Answer
 

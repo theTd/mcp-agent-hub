@@ -812,6 +812,9 @@ async fn duplicate_specs_and_late_configuration_switch() {
         panic!("expected refusal")
     };
     assert_eq!(body["rejected_count"], 2);
+    assert_eq!(body["next_actions"], NEXT_ACTIONS_BATCH);
+    assert_eq!(body["rejected_specs"][0]["override_allowed"], true);
+    assert_eq!(body["rejected_specs"][1]["override_allowed"], true);
     assert_ne!(
         body["rejected_specs"][0]["review_token"],
         body["rejected_specs"][1]["review_token"]

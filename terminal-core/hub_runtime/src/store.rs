@@ -260,6 +260,9 @@ impl Store {
         };
         gate.finish_with(&mut self.db, actor, specs, checked, |tx, body| {
             body["command_id"] = json!(command.command_id);
+            if command.action == "spawn_subagents" {
+                body["next_actions"] = json!(crate::critic::NEXT_ACTIONS_BATCH);
+            }
             for entry in body["rejected_specs"].as_array_mut().ok_or(STALE)? {
                 let i = entry["index"].as_u64().ok_or(STALE)? as usize;
                 entry["index"] = json!(pending.get(i).ok_or(STALE)?.0);
@@ -270,6 +273,7 @@ impl Store {
             for item in saved["rejected_specs"].as_array_mut().ok_or(STALE)? {
                 item.as_object_mut().ok_or(STALE)?.remove("review_token");
             }
+            saved["next_actions"] = json!(crate::critic::NEXT_ACTIONS_REPLAY);
             if let Some(old) = prior {
                 saved["commands"] = old["commands"].clone();
                 body["commands"] = old["commands"].clone();

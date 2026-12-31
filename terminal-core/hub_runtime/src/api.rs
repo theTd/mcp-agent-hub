@@ -991,6 +991,35 @@ fn list_schema_accepts_an_exact_session_filter() {
             && mode.contains("allow")
             && mode.contains("bypass_not_allowed")
     );
+    let spawn_desc = spawn["description"].as_str().unwrap();
+    assert!(
+        spawn_desc.contains("WARNING")
+            && spawn_desc.contains("HIGH_RISK")
+            && spawn_desc.contains("review_token")
+            && spawn_desc.contains("routing_override_reason")
+    );
+    let batch = schema["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "spawn_subagents")
+        .unwrap();
+    let batch_desc = batch["description"].as_str().unwrap();
+    assert!(
+        batch_desc.contains("WARNING")
+            && batch_desc.contains("HIGH_RISK")
+            && batch_desc.contains("review_token")
+            && batch_desc.contains("routing_override_reason")
+    );
+    let token_desc = spawn["inputSchema"]["properties"]["review_token"]["description"]
+        .as_str()
+        .unwrap();
+    let reason_desc = spawn["inputSchema"]["properties"]["routing_override_reason"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(token_desc.contains("WARNING") && token_desc.contains("HIGH_RISK"));
+    assert!(reason_desc.contains("WARNING") && reason_desc.contains("HIGH_RISK"));
+    assert!(GUIDE.contains("WARNING") && GUIDE.contains("HIGH_RISK"));
 }
 
 fn catalog() -> Value {
@@ -1004,7 +1033,15 @@ fn catalog() -> Value {
     let close = json!({"command_id":text,"session_id":text,"wait_handle":text});
     let say = json!({"command_id":text,"session_id":text,"text":text});
     let task = json!({"agent_type":text,"task":text,"title":text,"leaf_worker":flag,"cwd":text,"model":text,
-        "brief_markdown":text,"routing_reason":text,"user_directive":text,"review_token":text,"routing_override_reason":text,
+        "brief_markdown":text,
+        "routing_reason":{"type":"string",
+            "description":"Optional rationale for choosing this profile/model, evaluated by the pre-launch routing critic."},
+        "user_directive":{"type":"string",
+            "description":"Optional explicit user instruction about model, profile, or routing (for example a user-specified model or review exemption), evaluated by the pre-launch routing critic."},
+        "review_token":{"type":"string",
+            "description":"One-use override token from rejected_specs[i].review_token on a routing_audit_rejected response (valid for both WARNING and HIGH_RISK). Pair with routing_override_reason, a new command_id, and the exact same specification."},
+        "routing_override_reason":{"type":"string",
+            "description":"Concrete single-line justification when overriding a WARNING or HIGH_RISK routing_audit_rejected decision with review_token (placeholder values like 'ok', 'none', 'test' are rejected)."},
         "thinking_level":text,"approval_mode":{"type":"string","enum":["ask","auto","bypass"],
             "description":"Defaults to bypass when profile bypass_approvals is true, otherwise auto (native auto on Claude and Codex; ask on other engines). Bypass requires profile permission (403 bypass_not_allowed). In ask mode, Kimi and AGY user allow rules and routine auto-approved actions can skip Hub cards."},
         "approval_reviewer":{"type":"boolean",
@@ -1035,9 +1072,9 @@ fn catalog() -> Value {
         tool("list_agent_profiles","List active profiles with their models, load and the routing guide for work in cwd (compact by default; pass view=\"full\" for disabled profiles and full concurrency config). Read it before you choose a profile.",json!({"cwd":text,"view":{"type":"string","enum":["compact","full"]}}),&[]),
         tool("list_subagents","List your sessions, open ones first. q finds text in the title or task, since and until take Unix milliseconds.",
             json!({"limit":number,"offset":number,"archived":flag,"agent_type":text,"session_id":text,"q":text,"since":number,"until":number}),&[]),
-        tool("spawn_subagent","Start one worker with task or brief_markdown. On a routing warning, use a new command_id, the same specification, review_token and a concrete routing_override_reason. Reuse command_id only for identical retries.",
+        tool("spawn_subagent","Start one worker with task or brief_markdown. On routing_audit_rejected (both WARNING and HIGH_RISK can be overridden), either reroute with a new command_id (without review_token), or keep the exact same specification with a new command_id, rejected_specs[0].review_token, and a concrete routing_override_reason. Reuse command_id only for identical retries.",
             with(&task),&["command_id","agent_type","leaf_worker"]),
-        tool("spawn_subagents","Start up to 32 workers and get one wait handle for all of them",
+        tool("spawn_subagents","Start up to 32 workers and get one wait handle for all of them. On routing_audit_rejected (both WARNING and HIGH_RISK can be overridden), resubmit with a new command_id after rerouting flagged tasks or attaching each flagged task's review_token and concrete routing_override_reason without modifying its specification; unchanged passing tasks are cached for 5 minutes.",
             json!({"command_id":text,"tasks":list(object(&task,&spawn)),"mode":mode}),&["command_id","tasks"]),
         tool("create_wait_group","Combine wait handles. An open approval of any member always comes first.",
             json!({"command_id":text,"handles":list(text.clone()),"mode":mode}),&["command_id","handles"]),

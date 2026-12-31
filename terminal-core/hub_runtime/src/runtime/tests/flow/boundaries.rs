@@ -229,6 +229,8 @@ fn rejection_is_a_receipt_even_after_restart() {
         assert_eq!(server.join().unwrap().len(), 1);
         assert_eq!(rejected["error"], "routing_audit_rejected");
         assert!(rejected["rejected_specs"][0]["review_token"].is_string());
+        assert_eq!(rejected["rejected_specs"][0]["override_allowed"], true);
+        assert_eq!(rejected["next_actions"], crate::critic::NEXT_ACTIONS_SINGLE);
         assert!(rt.store.active().unwrap().is_empty());
         drop(rt);
         let mut rt = start(&cfg, dir);
@@ -237,6 +239,8 @@ fn rejection_is_a_receipt_even_after_restart() {
         assert_eq!(replay["command_id"], "blocked");
         assert_eq!(replay["retryable"], false);
         assert_eq!(replay["code"], "routing_audit_rejected");
+        assert_eq!(replay["next_actions"], crate::critic::NEXT_ACTIONS_REPLAY);
+        assert_eq!(replay["rejected_specs"][0]["override_allowed"], true);
         assert_eq!(
             replay,
             rt.store
@@ -288,8 +292,11 @@ fn a_rejection_seals_the_remaining_members_of_an_incomplete_batch() {
         let rejected = r.rt.finish(*plans, checked).unwrap();
         assert_eq!(server.join().unwrap().len(), 1);
         assert_eq!(rejected["rejected_specs"][0]["index"], 2);
+        assert_eq!(rejected["rejected_specs"][0]["override_allowed"], true);
+        assert_eq!(rejected["next_actions"], crate::critic::NEXT_ACTIONS_BATCH);
         let replay = r.rt.command("parent", c).unwrap();
         assert_eq!(replay["state"], "rejected");
+        assert_eq!(replay["next_actions"], crate::critic::NEXT_ACTIONS_REPLAY);
         assert!(replay["rejected_specs"][0].get("review_token").is_none());
         assert_eq!(replay["results"], before["results"]);
         assert_eq!(r.rt.store.active().unwrap().len(), 2);

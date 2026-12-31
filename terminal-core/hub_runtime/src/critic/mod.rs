@@ -21,6 +21,10 @@ use tokio::{sync::watch, task::JoinSet};
 const BAD_TOKEN: Error = Error(400, "invalid_routing_override");
 const PASS_TTL: Duration = Duration::from_secs(300);
 
+pub(crate) const NEXT_ACTIONS_SINGLE: &str = "Both WARNING and HIGH_RISK rejections can be overridden. Prefer following the recommendation: skip the spawn if unnecessary, or reroute and call again with a new command_id (without review_token). If this is a false positive or you must keep this route, resubmit with a new command_id, the exact same specification, rejected_specs[0].review_token, and a concrete single-line routing_override_reason (do not modify task/model/fields or reuse command_id).";
+pub(crate) const NEXT_ACTIONS_BATCH: &str = "Both WARNING and HIGH_RISK rejections can be overridden. No new workers were started for the rejected specs. For each entry in rejected_specs (matched by index), either follow the recommendation (drop or reroute it without review_token), or keep that task unchanged and attach its review_token plus a concrete single-line routing_override_reason, then resubmit with a new command_id. Unchanged passing tasks stay cached for 5 minutes.";
+pub(crate) const NEXT_ACTIONS_REPLAY: &str = "This rejection receipt is final and omits the one-use review_token(s) issued on the first rejection. Both WARNING and HIGH_RISK rejections can be overridden: submit a new command_id, either rerouting per recommendation (without review_token) or resubmitting the exact same specification(s) with the original review_token(s) and a concrete single-line routing_override_reason.";
+
 struct Proof {
     hash: String,
     reason: String,
@@ -347,6 +351,7 @@ impl Gate {
                 if blocks(row) {
                     let mut entry = ledger::prelaunch(&tx, s, row, true)?;
                     entry["index"] = json!(i);
+                    entry["override_allowed"] = json!(true);
                     denied.push(entry);
                 } else if row["status"] == "unreviewed" {
                     ledger::prelaunch(&tx, s, row, false)?;
@@ -357,6 +362,11 @@ impl Gate {
             body["rejected_count"] = json!(denied.len());
             body["passed_count"] = json!(all.len() - denied.len());
             body["rejected_specs"] = Value::Array(denied);
+            body["next_actions"] = json!(if all.len() == 1 {
+                NEXT_ACTIONS_SINGLE
+            } else {
+                NEXT_ACTIONS_BATCH
+            });
             rejected(&tx, &mut body)?;
             tx.commit()?;
             refusal = Some(body);
