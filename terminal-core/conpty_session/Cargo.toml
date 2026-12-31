@@ -1,6 +1,6 @@
 [package]
 name = "conpty_session"
-version = "2.0.6"
+version = "2.0.7"
 edition = "2021"
 description = "Windows ConPTY sessions: command line parity, spawn, pipe I/O, job objects, session table"
 publish = false
